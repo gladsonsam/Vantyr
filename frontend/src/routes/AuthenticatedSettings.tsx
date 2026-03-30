@@ -9,6 +9,7 @@ interface Props {
   onBack: () => void;
   onLogout: () => void;
   onShowPreferences: () => void;
+  onOpenActivityLog: () => void;
   notifications: NotificationItem[];
   onDismissNotification: (id: string) => void;
   toolsOpen: boolean;
@@ -21,6 +22,7 @@ export function AuthenticatedSettings({
   onBack,
   onLogout,
   onShowPreferences,
+  onOpenActivityLog,
   notifications,
   onDismissNotification,
   toolsOpen,
@@ -31,6 +33,7 @@ export function AuthenticatedSettings({
       content={<SettingsPage themeMode={themeMode} onThemeChange={onThemeChange} onBack={onBack} />}
       onLogout={onLogout}
       onShowPreferences={onShowPreferences}
+      onOpenActivityLog={onOpenActivityLog}
       contentType="default"
       notifications={notifications}
       onDismissNotification={onDismissNotification}
