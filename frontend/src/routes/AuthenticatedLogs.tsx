@@ -7,6 +7,7 @@ interface Props {
   onLogout: () => void;
   onShowPreferences: () => void;
   onOpenUsers: () => void;
+  onOpenNotifications?: () => void;
   onGoHome: () => void;
   currentUser?: { username: string; role: "admin" | "operator" | "viewer" } | null;
   notifications: NotificationItem[];
@@ -20,6 +21,7 @@ export function AuthenticatedLogs({
   onLogout,
   onShowPreferences,
   onOpenUsers,
+  onOpenNotifications,
   onGoHome,
   currentUser = null,
   notifications,
@@ -33,6 +35,7 @@ export function AuthenticatedLogs({
       onLogout={onLogout}
       onShowPreferences={onShowPreferences}
       onOpenUsers={onOpenUsers}
+      onOpenNotifications={onOpenNotifications}
       onGoHome={onGoHome}
       onBackToOverview={onBack}
       contentType="default"
