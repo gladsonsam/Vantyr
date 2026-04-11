@@ -9,7 +9,6 @@ interface Props {
   onOpenActivityLog: () => void;
   onOpenUsers: () => void;
   onOpenNotifications?: () => void;
-  onOpenAgentGroups?: () => void;
   onGoHome: () => void;
   currentUser?: DashboardNavUser | null;
   notifications: NotificationItem[];
@@ -24,7 +23,6 @@ export function AuthenticatedNotifications({
   onOpenActivityLog,
   onOpenUsers,
   onOpenNotifications,
-  onOpenAgentGroups,
   onGoHome,
   currentUser = null,
   notifications,
@@ -34,13 +32,12 @@ export function AuthenticatedNotifications({
 }: Props) {
   return (
     <DashboardLayout
-      content={<NotificationsAdminPage />}
+      content={<NotificationsAdminPage mode="alerts" />}
       onLogout={onLogout}
       onShowPreferences={onShowPreferences}
       onOpenActivityLog={onOpenActivityLog}
       onOpenUsers={onOpenUsers}
       onOpenNotifications={onOpenNotifications}
-      onOpenAgentGroups={onOpenAgentGroups}
       onGoHome={onGoHome}
       contentType="default"
       currentUser={currentUser}
