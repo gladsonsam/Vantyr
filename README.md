@@ -7,9 +7,14 @@
 
 <br />
 
-<div align="center">
-  <video src="https://github.com/gladsonsam/Vantyr/raw/main/assets/vantyr-promo.mp4" width="820" autoplay loop muted playsinline></video>
-</div>
+
+
+
+
+Demo recording removed
+
+
+
 
 <br />
 
