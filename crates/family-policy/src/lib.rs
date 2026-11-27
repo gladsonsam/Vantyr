@@ -571,6 +571,58 @@ mod tests {
     }
 
     #[test]
+    fn overnight_schedule_uses_the_local_start_day() {
+        // Use local weekdays in Perth, including Monday morning while it is
+        // still Sunday in UTC. Exercise deny and allow rules at either edge.
+        for effect in [Effect::Deny, Effect::Allow] {
+            for (instant, active) in [
+                ("2026-11-22T17:00:00Z", false), // Monday 01:00
+                ("2026-11-23T13:59:59Z", false), // Monday 21:59:59
+                ("2026-11-23T14:00:00Z", true),  // Monday 22:00
+                ("2026-11-23T17:00:00Z", true),  // Tuesday 01:00
+                ("2026-11-23T21:59:59Z", true),  // Tuesday 05:59:59
+                ("2026-11-23T22:00:00Z", false), // Tuesday 06:00
+                ("2026-11-24T14:00:00Z", false), // Tuesday 22:00
+            ] {
+                let at = ts(instant);
+                let (f, mut p) = scheduled_policy("1320", "Australia/Perth", at);
+                p.default_effect = if effect == Effect::Deny {
+                    Effect::Allow
+                } else {
+                    Effect::Deny
+                };
+                let rule = &mut p.device_profiles.get_mut("family").unwrap()[0];
+                rule.effect = effect;
+                let schedule = rule.schedule.as_mut().unwrap();
+                schedule.weekdays = vec![0];
+                schedule.end_minute = 360;
+                let ctx = EvaluationContext {
+                    now: at,
+                    device: &f.pc,
+                    session: None,
+                    assignments: &[],
+                    connections: &[],
+                    action: Action::DnsResolve {
+                        name: "example.org".into(),
+                    },
+                    heartbeat_ttl_secs: 90,
+                };
+                let result = evaluate(&p, &ctx);
+                assert_eq!(
+                    result.allow,
+                    if active {
+                        effect == Effect::Allow
+                    } else {
+                        p.default_effect == Effect::Allow
+                    },
+                    "{effect:?} at {instant}"
+                );
+                assert_eq!(result.applied_rule.as_deref(), active.then_some("window"));
+            }
+        }
+    }
+
+    #[test]
     fn fold_window_covers_both_occurrences_and_gap_window_is_inactive() {
         // Sydney falls back at 03:00 DST -> 02:00 AEST on 2026-04-05.
         // The 02:00-03:00 window covers BOTH 15:30Z and 16:30Z: the more

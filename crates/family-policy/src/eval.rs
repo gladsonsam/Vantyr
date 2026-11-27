@@ -75,10 +75,6 @@ fn schedule_active(schedule: &Schedule, now: DateTime<Utc>) -> bool {
         return false;
     };
     let local = now.with_timezone(&tz);
-    let weekday = local.weekday().num_days_from_monday() as u8;
-    if !schedule.weekdays.contains(&weekday) {
-        return false;
-    }
     // Check today's window, plus yesterday's window when it spans midnight.
     let today = local.date_naive();
     let mut dates = vec![today];
@@ -86,6 +82,12 @@ fn schedule_active(schedule: &Schedule, now: DateTime<Utc>) -> bool {
         dates.push(today - ChronoDuration::days(1));
     }
     for date in dates {
+        // Weekdays select the day a window starts, including the portion
+        // that continues into the following local day.
+        let weekday = date.weekday().num_days_from_monday() as u8;
+        if !schedule.weekdays.contains(&weekday) {
+            continue;
+        }
         let start = date.and_hms_opt(0, 0, 0).and_then(|base| {
             base.checked_add_signed(ChronoDuration::minutes(schedule.start_minute as i64))
         });

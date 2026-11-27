@@ -265,7 +265,7 @@ impl RuleMatcher {
 /// minutes from local midnight (0..=1440); `end <= start` spans midnight.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Schedule {
-    /// chrono weekday numbers: Monday = 0 … Sunday = 6.
+    /// Days on which a window starts; chrono numbers: Monday = 0 … Sunday = 6.
     pub weekdays: Vec<u8>,
     pub start_minute: u32,
     pub end_minute: u32,
