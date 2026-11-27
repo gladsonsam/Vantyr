@@ -22,7 +22,14 @@ use hickory_server::proto::rr::{RData, RecordType};
 use support::*;
 
 const WORKER: &str = "dns-filter-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real socket queries use the wall clock. Keep one publication instant for
+// this process so durable fixture policies do not age out as time passes.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn mapped() -> IpAddr {
@@ -520,7 +527,7 @@ async fn atomic_reload_changes_answers_without_mixed_revisions_under_concurrency
 async fn bad_candidates_retain_the_whole_old_runtime_and_disk() {
     let st = fixture("bad-candidates");
     st.write_lists(GOOD_HOSTS, GOOD_ABP);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
     let server = DnsServer::start_durable(st.options(Utc::now()))
         .await
         .unwrap();
@@ -529,8 +536,11 @@ async fn bad_candidates_retain_the_whole_old_runtime_and_disk() {
 
     // Missing source file.
     let missing = st.dir.join("gone.txt");
-    let mut candidate =
-        st.config_with_sources(3, Some(STAMP), st.sources_with_paths(&missing, &st.abp));
+    let mut candidate = st.config_with_sources(
+        3,
+        Some(policy_stamp()),
+        st.sources_with_paths(&missing, &st.abp),
+    );
     assert!(matches!(
         server.reload(candidate.as_bytes(), Utc::now()),
         Err(ReloadError::FilterFailed(_))
@@ -541,7 +551,7 @@ async fn bad_candidates_retain_the_whole_old_runtime_and_disk() {
 
     // Unsupported ABP modifier must be diagnosed, never silently matched.
     fs::write(&st.abp, "||ads.filter.example^$third-party\n").unwrap();
-    candidate = st.config(4, Some(STAMP));
+    candidate = st.config(4, Some(policy_stamp()));
     assert!(matches!(
         server.reload(candidate.as_bytes(), Utc::now()),
         Err(ReloadError::FilterFailed(_))
@@ -551,13 +561,13 @@ async fn bad_candidates_retain_the_whole_old_runtime_and_disk() {
 
     // Malformed UTF-8 and an oversized file are rejected before compile.
     fs::write(&st.hosts, [0xff, 0xfe, 0x00]).unwrap();
-    candidate = st.config(5, Some(STAMP));
+    candidate = st.config(5, Some(policy_stamp()));
     assert!(matches!(
         server.reload(candidate.as_bytes(), Utc::now()),
         Err(ReloadError::FilterFailed(_))
     ));
     fs::write(&st.hosts, vec![b'a'; 8 * 1024 * 1024 + 1]).unwrap();
-    candidate = st.config(6, Some(STAMP));
+    candidate = st.config(6, Some(policy_stamp()));
     assert!(matches!(
         server.reload(candidate.as_bytes(), Utc::now()),
         Err(ReloadError::FilterFailed(_))
@@ -593,8 +603,8 @@ async fn symlinked_source_file_is_not_a_regular_file() {
 async fn restart_preserves_persisted_bytes_when_source_file_changes_or_vanishes() {
     let st = fixture("restart");
     st.write_lists(GOOD_HOSTS, GOOD_ABP);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let first = DnsServer::start_durable(st.options(now)).await.unwrap();
     let committed = st.disk();
     let original_sha = persisted_sha(&committed, "hosts-local");
@@ -636,14 +646,14 @@ async fn restart_preserves_persisted_bytes_when_source_file_changes_or_vanishes(
 async fn controller_pull_after_local_filter_change_keeps_the_new_filter() {
     let st = fixture("controller-basis");
     st.write_lists(GOOD_HOSTS, GOOD_ABP);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let server = DnsServer::start_durable(st.options(now)).await.unwrap();
 
     // A local filter change wins revision 3 and replaces the material.
     fs::write(&st.hosts, "other.filter.example\n").unwrap();
     server
-        .reload(st.config(3, Some(STAMP)).as_bytes(), now)
+        .reload(st.config(3, Some(policy_stamp())).as_bytes(), now)
         .unwrap();
     assert_allowed(&query(&server, false, "blocked.filter.example.", mapped()).await);
     assert_denied(&query(&server, false, "other.filter.example.", mapped()).await);
@@ -683,8 +693,8 @@ async fn controller_pull_after_local_filter_change_keeps_the_new_filter() {
 async fn typed_material_apply_seam_uses_the_same_persist_publish_path() {
     let st = fixture("material-seam");
     st.write_lists(GOOD_HOSTS, GOOD_ABP);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let server = DnsServer::start_durable(st.options(now)).await.unwrap();
     let committed = st.disk();
 
@@ -763,7 +773,7 @@ async fn persistence_failure_keeps_old_filter_material_and_disk() {
     FAIL_RENAME.store(false, Ordering::SeqCst);
     let st = fixture("persist-failure");
     st.write_lists(GOOD_HOSTS, GOOD_ABP);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
     let opts = DurableOptions {
         hooks: Some(WriteHooks {
             before_rename: injected_failure,
@@ -777,7 +787,7 @@ async fn persistence_failure_keeps_old_filter_material_and_disk() {
     fs::write(&st.hosts, "other.filter.example\n").unwrap();
     FAIL_RENAME.store(true, Ordering::SeqCst);
     let error = server
-        .reload(st.config(3, Some(STAMP)).as_bytes(), Utc::now())
+        .reload(st.config(3, Some(policy_stamp())).as_bytes(), Utc::now())
         .unwrap_err();
     assert!(matches!(
         &error,
@@ -790,7 +800,7 @@ async fn persistence_failure_keeps_old_filter_material_and_disk() {
 
     FAIL_RENAME.store(false, Ordering::SeqCst);
     server
-        .reload(st.config(3, Some(STAMP)).as_bytes(), Utc::now())
+        .reload(st.config(3, Some(policy_stamp())).as_bytes(), Utc::now())
         .unwrap();
     assert_denied(&query(&server, false, "other.filter.example.", mapped()).await);
     server.stop().await;
@@ -1168,8 +1178,8 @@ async fn list_dnsrewrite_survives_reload_and_restart_from_persisted_bytes() {
 ||cname-stable.filter.example^$dnsrewrite=NOERROR;CNAME;safe-target.filter.example
 ";
     st.write_lists(GOOD_HOSTS, RULES);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let first = DnsServer::start_durable(st.options(now)).await.unwrap();
     let initial = first.status();
     let original_sha = persisted_sha(&st.disk(), "abp-local");
@@ -1182,7 +1192,7 @@ async fn list_dnsrewrite_survives_reload_and_restart_from_persisted_bytes() {
     // filter identity and generation, and the compiled answer is unchanged.
     fs::write(&st.abp, RULES).unwrap();
     first
-        .reload(st.config(3, Some(STAMP)).as_bytes(), now)
+        .reload(st.config(3, Some(policy_stamp())).as_bytes(), now)
         .unwrap();
     let reloaded = first.status();
     assert_eq!(reloaded.filter_identity, initial.filter_identity);
@@ -1200,7 +1210,11 @@ async fn list_dnsrewrite_survives_reload_and_restart_from_persisted_bytes() {
     let vanished = st.dir.join("vanished.txt");
     fs::write(
         &st.config,
-        st.config_with_sources(99, Some(STAMP), st.sources_with_paths(&st.hosts, &vanished)),
+        st.config_with_sources(
+            99,
+            Some(policy_stamp()),
+            st.sources_with_paths(&st.hosts, &vanished),
+        ),
     )
     .unwrap();
     let restarted = DnsServer::start_durable(st.options(now)).await.unwrap();
@@ -1394,8 +1408,8 @@ async fn suppression_rules_survive_reload_and_restart_from_persisted_bytes() {
 ||refused-stable.filter.example^$dnsrewrite=REFUSED
 ";
     st.write_lists(GOOD_HOSTS, RULES);
-    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let first = DnsServer::start_durable(st.options(now)).await.unwrap();
     let initial = first.status();
     let original_sha = persisted_sha(&st.disk(), "abp-local");
@@ -1408,7 +1422,7 @@ async fn suppression_rules_survive_reload_and_restart_from_persisted_bytes() {
     // generation, and the compiled suppression is unchanged.
     fs::write(&st.abp, RULES).unwrap();
     first
-        .reload(st.config(3, Some(STAMP)).as_bytes(), now)
+        .reload(st.config(3, Some(policy_stamp())).as_bytes(), now)
         .unwrap();
     let reloaded = first.status();
     assert_eq!(reloaded.filter_identity, initial.filter_identity);
@@ -1426,7 +1440,11 @@ async fn suppression_rules_survive_reload_and_restart_from_persisted_bytes() {
     let vanished = st.dir.join("vanished.txt");
     fs::write(
         &st.config,
-        st.config_with_sources(99, Some(STAMP), st.sources_with_paths(&st.hosts, &vanished)),
+        st.config_with_sources(
+            99,
+            Some(policy_stamp()),
+            st.sources_with_paths(&st.hosts, &vanished),
+        ),
     )
     .unwrap();
     let restarted = DnsServer::start_durable(st.options(now)).await.unwrap();

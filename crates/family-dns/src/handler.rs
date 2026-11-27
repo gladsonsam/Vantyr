@@ -36,9 +36,9 @@ use chrono::Utc;
 use hickory_server::net::runtime::Time;
 use hickory_server::net::NetError;
 use hickory_server::proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
-use hickory_server::proto::rr::rdata::svcb::{IpHint, SvcParamValue};
+use hickory_server::proto::rr::rdata::svcb::{IpHint, Mandatory, SvcParamKey, SvcParamValue};
 use hickory_server::proto::rr::rdata::{
-    A as AData, AAAA as AaaaData, CNAME as CnameData, SVCB, TXT,
+    A as AData, AAAA as AaaaData, CNAME as CnameData, HTTPS, SVCB, TXT,
 };
 use hickory_server::proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::proto::serialize::binary::BinEncoder;
@@ -420,19 +420,67 @@ impl FilteringHandler {
         None
     }
 
+    /// Remove `ipv6hint` from one SVCB/HTTPS payload, rebuilding it with the
+    /// pinned typed constructor. Owner, TTL, SvcPriority, TargetName and every
+    /// unrelated SvcParam (including private-use/unknown keys) are kept exactly
+    /// as received. When `mandatory` lists `ipv6hint`, that key is also removed
+    /// from the mandatory list so the record stays self-consistent; an empty
+    /// mandatory list is dropped entirely, because Hickory refuses to encode
+    /// one. No arbitrary key or value is rewritten.
+    fn strip_ipv6_hint_payload(svcb: &SVCB) -> Option<SVCB> {
+        let mut changed = false;
+        let mut params = Vec::with_capacity(svcb.svc_params.len());
+        for (key, value) in &svcb.svc_params {
+            match (key, value) {
+                (SvcParamKey::Ipv6Hint, _) => changed = true,
+                (SvcParamKey::Mandatory, SvcParamValue::Mandatory(mandatory)) => {
+                    let mut keys = mandatory.0.clone();
+                    keys.retain(|item| *item != SvcParamKey::Ipv6Hint);
+                    if keys.len() == mandatory.0.len() {
+                        params.push((*key, value.clone()));
+                    } else if !keys.is_empty() {
+                        changed = true;
+                        params.push((*key, SvcParamValue::Mandatory(Mandatory(keys))));
+                    } else {
+                        changed = true;
+                    }
+                }
+                _ => params.push((*key, value.clone())),
+            }
+        }
+        changed.then(|| SVCB::new(svcb.svc_priority, svcb.target_name.clone(), params))
+    }
+
+    /// Apply hint stripping to one SVCB or HTTPS record in place, preserving
+    /// the RData variant and the enclosing record's owner, class and TTL.
+    fn strip_ipv6_hint_data(data: &RData) -> Option<RData> {
+        let stripped = Self::strip_ipv6_hint_payload(Self::svcb(data)?)?;
+        Some(match data {
+            RData::SVCB(_) => RData::SVCB(stripped),
+            RData::HTTPS(_) => RData::HTTPS(HTTPS(stripped)),
+            _ => return None,
+        })
+    }
+
     /// Remove AAAA data from every section, including CNAME glue in the
-    /// additional section and IPv6 authority records. HTTPS/SVCB hints are not
-    /// covered by this slice and remain an open row.
+    /// additional section and IPv6 authority records, and strip `ipv6hint`
+    /// from SVCB/HTTPS records in those same sections. Bogus-IP shaping has
+    /// already run before this point, so a banned hint cannot hide behind the
+    /// strip. Alias/root evaluation, policy denial and all other record types
+    /// are untouched.
     fn strip_ipv6_records(message: &mut Message) {
-        message
-            .answers
-            .retain(|record| !matches!(&record.data, RData::AAAA(_)));
-        message
-            .authorities
-            .retain(|record| !matches!(&record.data, RData::AAAA(_)));
-        message
-            .additionals
-            .retain(|record| !matches!(&record.data, RData::AAAA(_)));
+        for section in [
+            &mut message.answers,
+            &mut message.authorities,
+            &mut message.additionals,
+        ] {
+            section.retain(|record| !matches!(&record.data, RData::AAAA(_)));
+            for record in section.iter_mut() {
+                if let Some(data) = Self::strip_ipv6_hint_data(&record.data) {
+                    record.data = data;
+                }
+            }
+        }
     }
 
     async fn send_denied<R: ResponseHandler>(
@@ -860,6 +908,7 @@ async fn send_error<R: ResponseHandler>(
 mod tests {
     use super::*;
     use hickory_server::proto::rr::rdata::svcb::SvcParamKey;
+    use hickory_server::proto::rr::rdata::svcb::{Alpn, EchConfigList, Unknown};
     use hickory_server::proto::rr::rdata::HTTPS;
     use std::str::FromStr;
 
@@ -954,5 +1003,271 @@ mod tests {
             FilteringHandler::svcb_alias_target(&service, &other, &qname),
             Some(other)
         );
+    }
+
+    fn full_params(v4: Ipv4Addr, v6: Ipv6Addr) -> Vec<(SvcParamKey, SvcParamValue)> {
+        vec![
+            (
+                SvcParamKey::Alpn,
+                SvcParamValue::Alpn(Alpn(vec!["h2".to_owned(), "http/1.1".to_owned()])),
+            ),
+            (SvcParamKey::Port, SvcParamValue::Port(8443)),
+            (
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(vec![AData(v4)])),
+            ),
+            (
+                SvcParamKey::EchConfigList,
+                SvcParamValue::EchConfigList(EchConfigList(vec![1, 2, 3])),
+            ),
+            (
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(vec![AaaaData(v6)])),
+            ),
+            (
+                SvcParamKey::Key(65280),
+                SvcParamValue::Unknown(Unknown(vec![9, 8, 7])),
+            ),
+        ]
+    }
+
+    fn svcb_data(priority: u16, target: &str, params: Vec<(SvcParamKey, SvcParamValue)>) -> RData {
+        RData::SVCB(SVCB::new(priority, Name::from_str(target).unwrap(), params))
+    }
+
+    fn https_data(priority: u16, target: &str, params: Vec<(SvcParamKey, SvcParamValue)>) -> RData {
+        RData::HTTPS(HTTPS(SVCB::new(
+            priority,
+            Name::from_str(target).unwrap(),
+            params,
+        )))
+    }
+
+    fn has_ipv6_hint(data: &RData) -> bool {
+        FilteringHandler::svcb(data)
+            .map(|svcb| {
+                svcb.svc_params
+                    .iter()
+                    .any(|(key, _)| *key == SvcParamKey::Ipv6Hint)
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn strip_ipv6_records_removes_aaaa_and_hints_in_every_section() {
+        let owner = Name::from_str("v6.filter.test.").unwrap();
+        let v4 = Ipv4Addr::new(192, 0, 2, 10);
+        let v6 = Ipv6Addr::from_str("2001:db8::10").unwrap();
+        let values = full_params(v4, v6);
+        let expected: Vec<_> = values
+            .iter()
+            .filter(|(key, _)| *key != SvcParamKey::Ipv6Hint)
+            .cloned()
+            .collect();
+
+        let mut message = Message::new(0x1234, MessageType::Response, OpCode::Query);
+        message.answers.push(Record::from_rdata(
+            owner.clone(),
+            120,
+            https_data(1, ".", values.clone()),
+        ));
+        message.answers.push(Record::from_rdata(
+            owner.clone(),
+            90,
+            RData::AAAA(AaaaData(v6)),
+        ));
+        message
+            .answers
+            .push(Record::from_rdata(owner.clone(), 90, RData::A(AData(v4))));
+        message.authorities.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            svcb_data(0, "alias.filter.test.", values.clone()),
+        ));
+        message.authorities.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::AAAA(AaaaData(v6)),
+        ));
+        message.additionals.push(Record::from_rdata(
+            owner.clone(),
+            30,
+            https_data(2, "svc.filter.test.", values),
+        ));
+        message.additionals.push(Record::from_rdata(
+            owner.clone(),
+            30,
+            RData::AAAA(AaaaData(v6)),
+        ));
+
+        FilteringHandler::strip_ipv6_records(&mut message);
+
+        for section in [&message.answers, &message.authorities, &message.additionals] {
+            assert!(
+                section
+                    .iter()
+                    .all(|record| !matches!(&record.data, RData::AAAA(_))),
+                "no AAAA may remain in any section"
+            );
+            assert!(
+                section
+                    .iter()
+                    .filter(|record| FilteringHandler::svcb(&record.data).is_some())
+                    .all(|record| !has_ipv6_hint(&record.data)),
+                "no ipv6hint may remain in any SVCB/HTTPS record"
+            );
+        }
+
+        // Answer HTTPS: owner, TTL, priority, root target and all other
+        // parameters survive; AAAA is gone and A is retained.
+        let answer = &message.answers[0];
+        assert_eq!(answer.name, owner);
+        assert_eq!(answer.ttl, 120);
+        let svcb = FilteringHandler::svcb(&answer.data).unwrap();
+        assert_eq!(svcb.svc_priority, 1);
+        assert!(svcb.target_name.is_root());
+        assert_eq!(svcb.svc_params, expected);
+        assert_eq!(message.answers[1].data, RData::A(AData(v4)));
+
+        // AliasMode/root and ServiceMode target/TTL survive stripping.
+        let authority = &message.authorities[0];
+        assert_eq!(authority.ttl, 60);
+        let alias = FilteringHandler::svcb(&authority.data).unwrap();
+        assert_eq!(alias.svc_priority, 0);
+        assert_eq!(
+            alias.target_name,
+            Name::from_str("alias.filter.test.").unwrap()
+        );
+        assert_eq!(alias.svc_params, expected);
+
+        let additional = &message.additionals[0];
+        assert_eq!(additional.ttl, 30);
+        let service = FilteringHandler::svcb(&additional.data).unwrap();
+        assert_eq!(service.svc_priority, 2);
+        assert_eq!(
+            service.target_name,
+            Name::from_str("svc.filter.test.").unwrap()
+        );
+        assert_eq!(service.svc_params, expected);
+        assert_eq!(message.authorities.len(), 1);
+        assert_eq!(message.additionals.len(), 1);
+    }
+
+    #[test]
+    fn strip_ipv6_hint_repairs_mandatory_without_rewriting_other_params() {
+        let owner = Name::from_str("mandatory.filter.test.").unwrap();
+        let v4 = Ipv4Addr::new(192, 0, 2, 11);
+        let v6 = Ipv6Addr::from_str("2001:db8::11").unwrap();
+
+        // Mandatory lists ipv6hint alongside keys that stay. Only the ipv6hint
+        // entries are removed; the remaining mandatory keys and every other
+        // parameter keep their order and values.
+        let params = vec![
+            (
+                SvcParamKey::Mandatory,
+                SvcParamValue::Mandatory(Mandatory(vec![
+                    SvcParamKey::Alpn,
+                    SvcParamKey::Ipv6Hint,
+                    SvcParamKey::Key(65280),
+                ])),
+            ),
+            (
+                SvcParamKey::Alpn,
+                SvcParamValue::Alpn(Alpn(vec!["h2".to_owned()])),
+            ),
+            (
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(vec![AData(v4)])),
+            ),
+            (
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(vec![AaaaData(v6)])),
+            ),
+            (
+                SvcParamKey::Key(65280),
+                SvcParamValue::Unknown(Unknown(vec![9, 8, 7])),
+            ),
+        ];
+        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+        message.answers.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            https_data(1, ".", params),
+        ));
+        FilteringHandler::strip_ipv6_records(&mut message);
+        let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
+        let remaining = vec![SvcParamKey::Alpn, SvcParamKey::Key(65280)];
+        assert_eq!(
+            svcb.svc_params
+                .iter()
+                .find(|(key, _)| *key == SvcParamKey::Mandatory)
+                .map(|(_, value)| value),
+            Some(&SvcParamValue::Mandatory(Mandatory(remaining.clone())))
+        );
+        assert!(svcb
+            .svc_params
+            .iter()
+            .all(|(key, _)| *key != SvcParamKey::Ipv6Hint));
+        for key in &remaining {
+            assert!(
+                svcb.svc_params.iter().any(|(present, _)| present == key),
+                "every remaining mandatory key must still be present: {key}"
+            );
+        }
+        assert_eq!(
+            svcb.svc_params
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>(),
+            vec![
+                SvcParamKey::Mandatory,
+                SvcParamKey::Alpn,
+                SvcParamKey::Ipv4Hint,
+                SvcParamKey::Key(65280)
+            ],
+            "parameter order and unknown keys are preserved"
+        );
+        assert_eq!(
+            svcb.svc_params.last().unwrap().1,
+            SvcParamValue::Unknown(Unknown(vec![9, 8, 7]))
+        );
+
+        // Mandatory lists only ipv6hint: drop the whole mandatory param rather
+        // than emit an empty (unencodable) list.
+        let params = vec![
+            (
+                SvcParamKey::Mandatory,
+                SvcParamValue::Mandatory(Mandatory(vec![SvcParamKey::Ipv6Hint])),
+            ),
+            (
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(vec![AaaaData(v6)])),
+            ),
+            (SvcParamKey::Port, SvcParamValue::Port(443)),
+        ];
+        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+        message.answers.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            svcb_data(1, ".", params),
+        ));
+        FilteringHandler::strip_ipv6_records(&mut message);
+        let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
+        assert_eq!(
+            svcb.svc_params,
+            vec![(SvcParamKey::Port, SvcParamValue::Port(443))]
+        );
+
+        // No ipv6hint anywhere: the payload is left untouched.
+        let params = vec![(SvcParamKey::Port, SvcParamValue::Port(443))];
+        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+        message.answers.push(Record::from_rdata(
+            owner,
+            60,
+            svcb_data(1, ".", params.clone()),
+        ));
+        FilteringHandler::strip_ipv6_records(&mut message);
+        let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
+        assert_eq!(svcb.svc_params, params);
     }
 }

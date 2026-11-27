@@ -18,7 +18,7 @@ use chrono::Utc;
 use family_dns::{DecisionObservation, DnsEventDto, DnsServer, DurableOptions, EventQueue};
 use hickory_server::proto::op::{Message, ResponseCode};
 use hickory_server::proto::rr::rdata::svcb::{
-    Alpn, EchConfigList, IpHint, SvcParamKey, SvcParamValue, Unknown,
+    Alpn, EchConfigList, IpHint, Mandatory, SvcParamKey, SvcParamValue, Unknown,
 };
 use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, HTTPS, SVCB};
 use hickory_server::proto::rr::{Name, RData, Record, RecordType};
@@ -302,6 +302,21 @@ fn params(v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Vec<(SvcParamKey, SvcParamValue)>
             SvcParamValue::Unknown(Unknown(vec![9, 8, 7])),
         ),
     ]
+}
+
+/// Same clean params, with a `mandatory` list prepended (key 0 sorts first).
+/// Used to exercise the mandatory/ipv6hint interaction through real responses.
+fn params_with_mandatory(
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+    mandatory: Vec<SvcParamKey>,
+) -> Vec<(SvcParamKey, SvcParamValue)> {
+    let mut values = vec![(
+        SvcParamKey::Mandatory,
+        SvcParamValue::Mandatory(Mandatory(mandatory)),
+    )];
+    values.extend(params(v4, v6));
+    values
 }
 
 fn svcb_record(
@@ -697,7 +712,8 @@ async fn bogus_svcb_https_hints_in_any_section_force_empty_nxdomain() {
             ..ResponseSpec::default()
         },
     );
-    // Clean IPv6 hints are deliberately NOT stripped when IPv6 is disabled.
+    // Clean IPv6 hints are stripped when IPv6 is disabled, but only after the
+    // bogus-IP scan above has had a chance to deny a configured address.
     specs.insert(
         "clean-v6.filter.example.".to_owned(),
         ResponseSpec {
@@ -742,15 +758,28 @@ async fn bogus_svcb_https_hints_in_any_section_force_empty_nxdomain() {
     )
     .await;
     assert_allowed(&clean);
+    let expected: Vec<_> = params(&[clean_v4], &[clean_v6])
+        .into_iter()
+        .filter(|(key, _)| *key != SvcParamKey::Ipv6Hint)
+        .collect();
+    let stripped = clean
+        .answers
+        .iter()
+        .find_map(|record| match &record.data {
+            RData::SVCB(svcb) => Some(svcb),
+            _ => None,
+        })
+        .expect("canonical SVCB answer survived");
     assert!(
-        clean.answers.iter().any(|record| matches!(
-            &record.data,
-            RData::SVCB(svcb) if svcb.svc_params.iter().any(|(_, value)| matches!(
-                value,
-                SvcParamValue::Ipv6Hint(IpHint(ips)) if ips.iter().any(|ip| ip.0 == clean_v6)
-            ))
-        )),
-        "clean IPv6 hints remain; hint stripping is an explicit open gap"
+        stripped
+            .svc_params
+            .iter()
+            .all(|(key, _)| *key != SvcParamKey::Ipv6Hint),
+        "a clean IPv6 hint must be stripped when disable_ipv6 is on"
+    );
+    assert_eq!(
+        stripped.svc_params, expected,
+        "unrelated params must survive hint stripping"
     );
     server.stop_shared().await;
 }
@@ -836,6 +865,197 @@ async fn allowed_svcb_https_preserves_records_params_priority_and_sections() {
         assert_eq!(upstream.count_for(name), 1);
     }
     server.stop().await;
+}
+
+#[tokio::test]
+async fn disable_ipv6_strips_hints_from_typed_svcb_https_on_udp_and_tcp() {
+    let v4 = Ipv4Addr::new(192, 0, 2, 30);
+    let v6 = Ipv6Addr::from_str("2001:db8::30").unwrap();
+    let plain = params(&[v4], &[v6]);
+    let mixed = params_with_mandatory(
+        &[v4],
+        &[v6],
+        vec![
+            SvcParamKey::Alpn,
+            SvcParamKey::Ipv6Hint,
+            SvcParamKey::Key(65280),
+        ],
+    );
+    let only = params_with_mandatory(&[v4], &[v6], vec![SvcParamKey::Ipv6Hint]);
+
+    let without_hint =
+        |values: &[(SvcParamKey, SvcParamValue)]| -> Vec<(SvcParamKey, SvcParamValue)> {
+            values
+                .iter()
+                .filter(|(key, _)| *key != SvcParamKey::Ipv6Hint)
+                .cloned()
+                .collect()
+        };
+    let expected_plain = without_hint(&plain);
+    let expected_mixed = without_hint(&mixed)
+        .into_iter()
+        .map(|(key, value)| match value {
+            SvcParamValue::Mandatory(mandatory) => {
+                let keys = mandatory
+                    .0
+                    .into_iter()
+                    .filter(|item| *item != SvcParamKey::Ipv6Hint)
+                    .collect();
+                (key, SvcParamValue::Mandatory(Mandatory(keys)))
+            }
+            other => (key, other),
+        })
+        .collect::<Vec<_>>();
+    // Mandatory listed only ipv6hint, so the whole param is dropped.
+    let expected_only = expected_plain.clone();
+
+    let mut specs = HashMap::new();
+    for (name, values) in [
+        ("plain.filter.example.", plain.clone()),
+        ("mandatory.filter.example.", mixed.clone()),
+        ("only-mandatory.filter.example.", only.clone()),
+    ] {
+        let owner = Name::from_str(name).unwrap();
+        specs.insert(
+            name.to_owned(),
+            ResponseSpec {
+                answers: vec![
+                    svcb_record(name, 1, "svc.filter.example.", values.clone()),
+                    https_record(name, 2, ".", values),
+                ],
+                authorities: vec![Record::from_rdata(
+                    owner.clone(),
+                    60,
+                    RData::AAAA(AaaaData(v6)),
+                )],
+                additionals: vec![
+                    Record::from_rdata(owner, 60, RData::AAAA(AaaaData(v6))),
+                    svcb_record(name, 1, ".", plain.clone()),
+                ],
+            },
+        );
+    }
+    let upstream = spawn_mock(specs).await;
+
+    let control = fixture("ipv6-control");
+    control.write_lists(
+        "unlisted.filter.example\n",
+        "||unlisted-ads.filter.example^\n",
+    );
+    fs::write(&control.config, control.config(upstream.addr, "")).unwrap();
+    let control_server = DnsServer::start_durable(control.options()).await.unwrap();
+
+    let enabled = fixture("ipv6-enabled");
+    enabled.write_lists(
+        "unlisted.filter.example\n",
+        "||unlisted-ads.filter.example^\n",
+    );
+    fs::write(
+        &enabled.config,
+        enabled.config(upstream.addr, r#","cache": {"disable_ipv6": true}"#),
+    )
+    .unwrap();
+    let enabled_server = DnsServer::start_durable(enabled.options()).await.unwrap();
+
+    let cases = [
+        (
+            "plain.filter.example.",
+            RecordType::SVCB,
+            plain,
+            expected_plain,
+        ),
+        (
+            "mandatory.filter.example.",
+            RecordType::HTTPS,
+            mixed,
+            expected_mixed,
+        ),
+        (
+            "only-mandatory.filter.example.",
+            RecordType::SVCB,
+            only,
+            expected_only,
+        ),
+    ];
+
+    for (name, qtype, original, expected) in &cases {
+        for tcp in [false, true] {
+            // Control: disable_ipv6 absent, so the hint and all params survive
+            // on both transports with the original query flags.
+            let control_answer = query(&control_server, tcp, name, *qtype, mapped()).await;
+            assert_allowed(&control_answer);
+            assert_eq!(
+                control_answer.answers.len(),
+                2,
+                "both typed records survive"
+            );
+            for record in &control_answer.answers {
+                let svcb = match &record.data {
+                    RData::SVCB(svcb) => svcb,
+                    RData::HTTPS(https) => &https.0,
+                    _ => panic!("unexpected record in a typed answer"),
+                };
+                assert_eq!(
+                    &svcb.svc_params, original,
+                    "disable_ipv6=false must preserve the hint and every param"
+                );
+            }
+
+            // Enabled: no AAAA and no ipv6hint in ANY section, while priority,
+            // target, owner, TTL, unrelated params and query flags are intact.
+            let answer = query(&enabled_server, tcp, name, *qtype, mapped()).await;
+            assert_allowed(&answer);
+            for section in [&answer.answers, &answer.authorities, &answer.additionals] {
+                assert!(
+                    section
+                        .iter()
+                        .all(|record| !matches!(&record.data, RData::AAAA(_))),
+                    "no AAAA may remain in any section"
+                );
+                for record in section
+                    .iter()
+                    .filter(|record| matches!(&record.data, RData::SVCB(_) | RData::HTTPS(_)))
+                {
+                    let svcb = match &record.data {
+                        RData::SVCB(svcb) => svcb,
+                        RData::HTTPS(https) => &https.0,
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        svcb.svc_params
+                            .iter()
+                            .all(|(key, _)| *key != SvcParamKey::Ipv6Hint),
+                        "no ipv6hint may remain in any section"
+                    );
+                }
+            }
+            assert_eq!(answer.answers.len(), 2);
+            for record in &answer.answers {
+                assert_eq!(record.name, Name::from_str(name).unwrap());
+                assert_eq!(record.ttl, 60);
+                match &record.data {
+                    RData::SVCB(svcb) => {
+                        assert_eq!(svcb.svc_priority, 1);
+                        assert_eq!(
+                            svcb.target_name,
+                            Name::from_str("svc.filter.example.").unwrap()
+                        );
+                        assert_eq!(&svcb.svc_params, expected);
+                    }
+                    RData::HTTPS(https) => {
+                        assert_eq!(https.0.svc_priority, 2);
+                        assert!(https.0.target_name.is_root());
+                        assert_eq!(&https.0.svc_params, expected);
+                    }
+                    _ => panic!("unexpected record in a typed answer"),
+                }
+            }
+            assert_eq!(observation(&enabled_server, name).query_type, *qtype);
+        }
+    }
+
+    control_server.stop().await;
+    enabled_server.stop().await;
 }
 
 #[tokio::test]
