@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use family_dns::filter_repair::{apply_file, check_file};
 use family_dns::{no_remote, prepare_filter_material, DnsServer, DurableOptions, FilterConfig};
 use hickory_server::proto::op::ResponseCode;
-use hickory_server::proto::rr::RecordType;
+use hickory_server::proto::rr::{RData, RecordType};
 use serde_json::{json, Value};
 use support::test_config;
 
@@ -412,5 +412,123 @@ async fn historical_saturated_material_repairs_from_persisted_bytes_and_restarts
     .await;
     assert_eq!(allowed.response_code, ResponseCode::NoError);
     assert_eq!(allowed.answers.len(), 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn formerly_unsupported_txt_corpus_repairs_after_sources_removed() {
+    let st = Fixture::new("historical-txt");
+    // 64 hosts entries emit 64 informational notes. At the old compiler that
+    // saturated MAX_DIAGNOSTICS, so the Unsupported diagnostic for the TXT
+    // rewrite was dropped and the candidate was accepted with only the A rule.
+    // `git show 98b3229b` confirms TXT was rejected there; the e264eccd
+    // checkpoint proves the same saturation mechanism for a dropped fatal.
+    let hosts: String = (1..=64)
+        .map(|index| format!("0.0.0.0 h{index:02}.history.example\n"))
+        .collect();
+    let abp = "\
+||a.history.example^$dnsrewrite=192.0.2.7
+||txt.history.example^$dnsrewrite=NOERROR;TXT;persisted-text
+";
+    let abp_path = st.dir.join("rules.txt");
+    fs::write(&st.hosts, &hosts).unwrap();
+    fs::write(&abp_path, abp).unwrap();
+    let extra = format!(
+        r#", "filter": {{ "sources": [{{"id":"abp-hist","format":"abp","path":"{}"}},{{"id":"hosts-hist","format":"hosts","path":"{}"}}] }}"#,
+        abp_path.display(),
+        st.hosts.display()
+    );
+    fs::write(&st.config, test_config(0, &extra)).unwrap();
+    let server = DnsServer::start_durable(st.options()).await.unwrap();
+    server.stop().await;
+
+    let current: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    let derivation = &current["policy"]["filter"]["derivation"];
+    assert_eq!(derivation["diagnostic_notes"], json!(64));
+    assert_eq!(derivation["total_rules"], json!(66));
+    assert_eq!(
+        derivation["total_bytes"],
+        json!(hosts.len() + abp.len()),
+        "derivation counts the exact source bytes"
+    );
+
+    // Mutate only the derivation: one A rewrite instead of A + TXT, and the
+    // old total of 65. This is the shape the old compiler could persist.
+    let mut historical = current.clone();
+    let lists = historical["policy"]["filter"]["derivation"]["lists"]
+        .as_array_mut()
+        .unwrap();
+    let entry = lists
+        .iter_mut()
+        .find(|item| item["id"] == json!("abp-hist"))
+        .unwrap();
+    assert_eq!(entry["accepted_rules"], json!(2));
+    entry["accepted_rules"] = json!(1);
+    historical["policy"]["filter"]["derivation"]["total_rules"] = json!(65);
+    let original = serde_json::to_vec(&historical).unwrap();
+    st.write_state(&original);
+
+    // Sources are gone; every later decision uses only the persisted bytes.
+    fs::remove_file(&st.hosts).unwrap();
+    fs::remove_file(&abp_path).unwrap();
+    assert!(DnsServer::start_durable(st.options()).await.is_err());
+    assert_eq!(fs::read(&st.state).unwrap(), original);
+
+    let summary = apply_file(&st.state).unwrap();
+    assert!(summary.changed);
+    assert_eq!(summary.next_generation, summary.generation + 1);
+    assert_eq!(
+        summary.next_filter_generation,
+        summary.filter_generation + 1
+    );
+    assert_eq!(fs::read(st.backup()).unwrap(), original);
+
+    let before: Value = serde_json::from_slice(&original).unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert_eq!(
+        after["policy"]["filter"]["derivation"]["total_rules"],
+        json!(66)
+    );
+    assert_eq!(
+        after["highwater"],
+        json!(before["highwater"].as_u64().unwrap() + 1)
+    );
+    assert_eq!(
+        after["policy"]["generation"],
+        json!(before["policy"]["generation"].as_u64().unwrap() + 1)
+    );
+    assert_eq!(
+        after["policy"]["filter_generation"],
+        json!(before["policy"]["filter_generation"].as_u64().unwrap() + 1)
+    );
+    let mut left = before.clone();
+    let mut right = after.clone();
+    strip_repair_paths(&mut left);
+    strip_repair_paths(&mut right);
+    assert_eq!(left, right, "only the four allowed paths may change");
+
+    let server = DnsServer::start_durable(st.options()).await.unwrap();
+    let answer = support::udp_query(
+        mapped(),
+        server.bind_addr(),
+        "txt.history.example.",
+        RecordType::TXT,
+    )
+    .await;
+    assert_eq!(answer.response_code, ResponseCode::NoError);
+    assert_eq!(answer.answers.len(), 1);
+    let record = &answer.answers[0];
+    assert_eq!(record.ttl, 60, "list rewrites keep the fixed TTL");
+    assert_eq!(
+        record.name.to_string().to_ascii_lowercase(),
+        "txt.history.example."
+    );
+    match &record.data {
+        RData::TXT(txt) => {
+            assert_eq!(txt.txt_data.len(), 1);
+            assert_eq!(&txt.txt_data[0][..], &b"persisted-text"[..]);
+        }
+        other => panic!("expected a TXT answer, got {other:?}"),
+    }
     server.stop().await;
 }

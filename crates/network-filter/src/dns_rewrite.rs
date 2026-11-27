@@ -1,9 +1,11 @@
 //! Bounded, compiler-only typed DNS rewrite slice for ABP list sources.
 //!
 //! This module parses the documented `$dnsrewrite` slice: typed `NOERROR`
-//! `A`, `AAAA` and `CNAME` values, the shorthand IPv4, IPv6 and hostname
-//! forms, and the explicit suppression responses `NOERROR`/NODATA,
-//! `NXDOMAIN` and `REFUSED`. It produces immutable typed values and an owner
+//! `A`, `AAAA`, `CNAME` and `TXT` values, the shorthand IPv4, IPv6 and
+//! hostname forms, and the explicit suppression responses `NOERROR`/NODATA,
+//! `NXDOMAIN` and `REFUSED`. A TXT value is one verbatim character string:
+//! quotes, backslashes, spaces and semicolons inside it are content, not zone
+//! syntax. It produces immutable typed values and an owner
 //! index; it does NOT build DNS messages, enforce anything at runtime, or
 //! claim a capability. A thin worker integration owns response construction
 //! and ordering against the household policy.
@@ -15,7 +17,9 @@
 //!
 //! The grammar uses domain anchors, the `RCODE;RRTYPE;VALUE` form and
 //! shorthands. Zero delimiters select a shorthand; exactly two select the full
-//! form; one delimiter is a documented syntax error. Suppression is expressed
+//! form; one delimiter is a documented syntax error. Only the TXT form keeps
+//! further delimiters as part of its one character string; every other form
+//! rejects them. Suppression is expressed
 //! either as an all-caps response-code keyword shorthand, or as a full form
 //! with empty RR type and value fields (`RCODE;;`). Keyword, IP and hostname
 //! classification is explicit and bounded.
@@ -23,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hickory_server::proto::rr::RecordType;
+use hickory_server::proto::rr::{rdata::TXT, RecordType};
 
 use crate::canonical;
 use crate::limits::MAX_RULE_LEN;
@@ -86,6 +90,10 @@ pub enum DnsRewriteValue {
     /// `NOERROR;CNAME;<host>` or the hostname shorthand. The target is the
     /// canonical ASCII/punycode presentation without a trailing dot.
     Cname(String),
+    /// `NOERROR;TXT;<text>`. One verbatim character string with no zone-file
+    /// interpretation: embedded quotes, backslashes, spaces and semicolons
+    /// are content. An empty string is a valid TXT value.
+    Txt(String),
     /// An explicit suppression response (`RCODE;;` or the keyword shorthand).
     /// It owns the whole response for every query type and never falls back.
     Suppression(SuppressionRcode),
@@ -125,9 +133,10 @@ impl DnsRewriteSelection {
     /// is a distinct outcome from a matched owner with no record of the
     /// queried type, which remains `MatchedEmpty`.
     ///
-    /// Otherwise `A`, `AAAA` and `CNAME` keep only records of that type. `ANY`
-    /// is an explicit operator-rewrite query: it keeps every distinct record
-    /// of the owner. Any other query type returns `MatchedEmpty`: the owner
+    /// Otherwise `A`, `AAAA`, `CNAME` and `TXT` keep only records of that
+    /// type. `ANY` is an explicit operator-rewrite query: it keeps every
+    /// distinct record of the owner. Any other query type returns
+    /// `MatchedEmpty`: the owner
     /// matched, so this is a distinct NODATA outcome and never an ordinary
     /// fallback.
     pub fn records_for(&self, qtype: RecordType) -> DnsRewriteRecords {
@@ -141,6 +150,7 @@ impl DnsRewriteSelection {
             RecordType::A => self.by_type(|value| matches!(value, DnsRewriteValue::A(_))),
             RecordType::AAAA => self.by_type(|value| matches!(value, DnsRewriteValue::Aaaa(_))),
             RecordType::CNAME => self.by_type(|value| matches!(value, DnsRewriteValue::Cname(_))),
+            RecordType::TXT => self.by_type(|value| matches!(value, DnsRewriteValue::Txt(_))),
             RecordType::ANY => self.records.clone(),
             // Matched owner, unsupported query type: explicit NODATA, not a
             // fall-through to ordinary resolution.
@@ -205,9 +215,10 @@ impl DnsRewritePlan {
 ///
 /// The documented grammar splits on `;` with a limit of three: zero
 /// delimiters is a shorthand, one is a syntax error, two is the full
-/// `RCODE;RRTYPE;VALUE` form. Extra delimiters can never be part of an
-/// A/AAAA/CNAME value or a suppression code, so they are diagnosed here
-/// instead of being silently absorbed.
+/// `RCODE;RRTYPE;VALUE` form. For TXT the third field is one verbatim
+/// character string, so further delimiters stay inside it. Extra delimiters
+/// can never be part of an A/AAAA/CNAME value or a suppression code, so those
+/// forms still diagnose them here instead of silently absorbing them.
 pub(crate) fn parse_value(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind, String)> {
     if raw.is_empty() {
         return Err((
@@ -222,19 +233,27 @@ pub(crate) fn parse_value(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind,
             "dnsrewrite value exceeds the bounded rule length".to_owned(),
         ));
     }
-    let parts: Vec<&str> = raw.split(';').collect();
-    match parts.len() {
-        1 => parse_shorthand(raw),
-        2 => Err((
+    let mut fields = raw.splitn(3, ';');
+    let rcode = fields.next().unwrap_or("");
+    let Some(rrtype) = fields.next() else {
+        return parse_shorthand(raw);
+    };
+    let Some(value) = fields.next() else {
+        return Err((
             DiagnosticKind::Unsupported,
             "dnsrewrite needs zero or two ; delimiters, not one".to_owned(),
-        )),
-        3 => parse_full(parts[0], parts[1], parts[2]),
-        _ => Err((
+        ));
+    };
+    // Only a full NOERROR;TXT value owns the remaining delimiters as content.
+    // Every other form keeps the original extra-delimiter rejection.
+    let txt_form = rcode.eq_ignore_ascii_case("NOERROR") && rrtype.eq_ignore_ascii_case("TXT");
+    if !txt_form && value.contains(';') {
+        return Err((
             DiagnosticKind::Unsupported,
             "dnsrewrite value has too many ; delimiters".to_owned(),
-        )),
+        ));
     }
+    parse_full(rcode, rrtype, value)
 }
 
 fn parse_shorthand(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind, String)> {
@@ -308,6 +327,25 @@ fn parse_full(
             )
         })?;
         Ok(DnsRewriteValue::Cname(target))
+    } else if rrtype.eq_ignore_ascii_case("TXT") {
+        // A TXT value is carried verbatim into a single Hickory TXT character
+        // string. Zone-file quoting, escaping and multiple segments are not
+        // interpreted, so literal quotes/backslashes are ordinary content.
+        // Control characters are rejected as malformed instead of being
+        // silently carried onto the wire.
+        if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return Err((
+                DiagnosticKind::Malformed,
+                "TXT value contains a control character".to_owned(),
+            ));
+        }
+        TXT::try_from(value.to_owned()).map_err(|_| {
+            (
+                DiagnosticKind::Malformed,
+                "TXT value is not a valid single character string".to_owned(),
+            )
+        })?;
+        Ok(DnsRewriteValue::Txt(value.to_owned()))
     } else {
         Err((
             DiagnosticKind::Unsupported,
@@ -512,7 +550,42 @@ mod tests {
             DiagnosticKind::Unsupported
         );
         assert_eq!(
-            parse_value("NOERROR;TXT;hello").unwrap_err().0,
+            parse_value("NOERROR;TXT;hello").unwrap(),
+            DnsRewriteValue::Txt("hello".to_owned())
+        );
+    }
+
+    #[test]
+    fn txt_values_are_verbatim_single_character_strings() {
+        // Empty is valid, and quotes/backslashes/spaces/semicolons are content
+        // rather than zone-file syntax or extra fields.
+        assert_eq!(
+            parse_value("NOERROR;TXT;").unwrap(),
+            DnsRewriteValue::Txt(String::new())
+        );
+        assert_eq!(
+            parse_value("NOERROR;TXT;  two  spaces").unwrap(),
+            DnsRewriteValue::Txt("  two  spaces".to_owned())
+        );
+        assert_eq!(
+            parse_value("NOERROR;TXT;\"quoted\"\\path").unwrap(),
+            DnsRewriteValue::Txt("\"quoted\"\\path".to_owned())
+        );
+        assert_eq!(
+            parse_value("noerror;txt;a;b;c").unwrap(),
+            DnsRewriteValue::Txt("a;b;c".to_owned())
+        );
+        assert_eq!(
+            parse_value("NOERROR;TXT;bad\u{7}byte").unwrap_err().0,
+            DiagnosticKind::Malformed
+        );
+        // Non-TXT forms still reject the extra delimiter.
+        assert_eq!(
+            parse_value("NOERROR;A;192.0.2.1;extra").unwrap_err().0,
+            DiagnosticKind::Unsupported
+        );
+        assert_eq!(
+            parse_value("NXDOMAIN;;a;b").unwrap_err().0,
             DiagnosticKind::Unsupported
         );
     }

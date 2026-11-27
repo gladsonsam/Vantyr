@@ -275,7 +275,7 @@ impl FilterSnapshot {
     /// specific matching owner and every distinct typed record for it, in
     /// deterministic `(source id, line)` order with per-record provenance.
     /// Call `DnsRewriteSelection::records_for` to shape those records for a
-    /// query type (`A`, `AAAA`, `CNAME` and `ANY` are operator-rewrite
+    /// query type (`A`, `AAAA`, `CNAME`, `TXT` and `ANY` are rewrite
     /// semantics); a matched owner with no record of that type yields
     /// `DnsRewriteRecords::MatchedEmpty`, never an ordinary fallback. A
     /// configured suppression yields `DnsRewriteRecords::Suppressed` for every

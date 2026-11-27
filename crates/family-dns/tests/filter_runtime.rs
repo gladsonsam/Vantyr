@@ -18,7 +18,7 @@ use family_dns::{
     EventQueue, ReloadError, WriteHooks,
 };
 use hickory_server::proto::op::{Message, ResponseCode};
-use hickory_server::proto::rr::RecordType;
+use hickory_server::proto::rr::{RData, RecordType};
 use support::*;
 
 const WORKER: &str = "dns-filter-worker";
@@ -1443,4 +1443,131 @@ async fn suppression_rules_survive_reload_and_restart_from_persisted_bytes() {
         assert_flags(&answer);
     }
     restarted.stop().await;
+}
+
+/// The compiler keeps one verbatim character string; this reads that string
+/// straight from the decoded Hickory record without re-parsing source syntax.
+fn txt_strings(message: &Message) -> Vec<String> {
+    message
+        .answers
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::TXT(txt) => txt
+                .txt_data
+                .first()
+                .map(|part| String::from_utf8_lossy(part).into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn txt_list_rewrite_answers_udp_tcp_owner_suffix_and_denials() {
+    let st = fixture("rewrite-txt");
+    const RULES: &str = "\
+||txt.filter.example^$dnsrewrite=NOERROR;TXT;hello \"world\";path\\value
+||txt.filter.example^$dnsrewrite=192.0.2.60
+||suffix-txt.filter.example^$dnsrewrite=NOERROR;TXT;inherited;value
+||except-txt.filter.example^$dnsrewrite=NOERROR;TXT;secret
+@@||except-txt.filter.example^
+||blocked.lab.example^$dnsrewrite=NOERROR;TXT;must-not-appear
+";
+    st.write_lists(GOOD_HOSTS, RULES);
+    fs::write(&st.config, st.config(2, None)).unwrap();
+    let server = DnsServer::start_durable(st.options(Utc::now()))
+        .await
+        .unwrap();
+
+    for tcp in [false, true] {
+        let answer = query_type(
+            &server,
+            tcp,
+            "txt.filter.example.",
+            RecordType::TXT,
+            mapped(),
+        )
+        .await;
+        assert_allowed(&answer);
+        assert_eq!(
+            txt_strings(&answer),
+            vec!["hello \"world\";path\\value".to_owned()],
+            "TXT is one verbatim character string"
+        );
+        assert!(answer.answers.iter().all(|record| record.ttl == 60));
+        assert_eq!(
+            answer.answers[0].name.to_string().to_ascii_lowercase(),
+            "txt.filter.example.",
+            "the answer is owned by the original question"
+        );
+        // The same owner may also carry an A record; address shaping is
+        // unchanged and the two records never leak into one another.
+        let address = query(&server, tcp, "txt.filter.example.", mapped()).await;
+        assert_allowed(&address);
+        assert_eq!(
+            addresses(&address),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 60))]
+        );
+    }
+
+    // Capture the mapped-device observation before the later unknown-source
+    // denial on the same name, which must not be mistaken for a rewrite event.
+    let observed = observation(&server, "txt.filter.example.");
+    assert!(observed.allow);
+    assert!(!observed.filter_blocked);
+    assert!(observed.filter_rule.is_none());
+    assert!(observed.filter_note.is_none());
+
+    let inherited = query_type(
+        &server,
+        false,
+        "www.suffix-txt.filter.example.",
+        RecordType::TXT,
+        mapped(),
+    )
+    .await;
+    assert_allowed(&inherited);
+    assert_eq!(txt_strings(&inherited), vec!["inherited;value".to_owned()]);
+    assert_eq!(
+        inherited.answers[0].name.to_string().to_ascii_lowercase(),
+        "www.suffix-txt.filter.example."
+    );
+
+    // A list exception suppresses only the list-layer rewrite; no TXT answer
+    // is synthesized. Household denial still wins over a configured TXT
+    // answer, and an unknown source is denied before any rewrite is consulted.
+    let excepted = query_type(
+        &server,
+        true,
+        "except-txt.filter.example.",
+        RecordType::TXT,
+        mapped(),
+    )
+    .await;
+    assert_code(&excepted, ResponseCode::NXDomain);
+    assert!(
+        txt_strings(&excepted).is_empty(),
+        "a suppressed rewrite must not synthesize a TXT answer"
+    );
+    assert_denied(
+        &query_type(
+            &server,
+            false,
+            "blocked.lab.example.",
+            RecordType::TXT,
+            mapped(),
+        )
+        .await,
+    );
+    assert_denied(
+        &query_type(
+            &server,
+            true,
+            "txt.filter.example.",
+            RecordType::TXT,
+            unknown(),
+        )
+        .await,
+    );
+
+    server.stop().await;
 }

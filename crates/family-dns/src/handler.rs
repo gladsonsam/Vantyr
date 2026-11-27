@@ -20,8 +20,9 @@
 //! same snapshot. They are gated by the one policy/filter decision, applied
 //! after SafeSearch and operator exact rewrites, and shaped from the accepted
 //! typed compiler contract. A list CNAME is returned as an alias for the client
-//! to resolve with a follow-up query; no glue is synthesized here. A configured
-//! suppression (`NOERROR`/NODATA, `NXDOMAIN` or `REFUSED`) instead returns an
+//! to resolve with a follow-up query; no glue is synthesized here. A TXT value
+//! becomes one verbatim Hickory TXT character string under the original owner.
+//! A configured suppression (`NOERROR`/NODATA, `NXDOMAIN` or `REFUSED`) returns an
 //! empty answer at the configured header code without consulting an upstream;
 //! it is an answer source, never a household or list denial.
 
@@ -34,7 +35,7 @@ use chrono::Utc;
 use hickory_server::net::runtime::Time;
 use hickory_server::net::NetError;
 use hickory_server::proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
-use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, CNAME as CnameData};
+use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, CNAME as CnameData, TXT};
 use hickory_server::proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::proto::serialize::binary::BinEncoder;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
@@ -243,6 +244,13 @@ impl FilteringHandler {
                     RData::CNAME(CnameData(
                         Name::from_str(&fqdn).expect("validated dnsrewrite CNAME target"),
                     ))
+                }
+                // The compiler keeps one verbatim character string (including
+                // embedded spaces, quotes, backslashes and semicolons) and has
+                // already rejected control characters and oversized values, so
+                // Hickory's maintained TXT constructor accepts it unchanged.
+                DnsRewriteValue::Txt(text) => {
+                    RData::TXT(TXT::try_from(text.clone()).expect("validated dnsrewrite TXT value"))
                 }
                 // The compiler rejects an owner that mixes a suppression with
                 // address records, and selection returns `Suppressed` instead

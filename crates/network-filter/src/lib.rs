@@ -27,7 +27,7 @@
 //!   share a global count/work/reservation budget charged across all sources
 //!   before compilation; the automata engines keep their own lazily allocated
 //!   and partly thread-local caches, so no strict process RSS bound is claimed.
-//! * typed `$dnsrewrite` rules (typed `NOERROR` A/AAAA/CNAME, shorthand
+//! * typed `$dnsrewrite` rules (typed `NOERROR` A/AAAA/CNAME/TXT, shorthand
 //!   IP/hostname forms, and explicit `NOERROR`/NODATA, `NXDOMAIN` and
 //!   `REFUSED` suppressions) -> a thin bounded parser in this crate, feature
 //!   `abp`. The maintained adblock 0.13.6 engine exposes no typed DNS rewrite,
@@ -37,8 +37,9 @@
 //!   the whole response and is kept distinct from a matched owner with no
 //!   record of the queried type. This is a compiler-only slice: it builds no
 //!   DNS response, enforces nothing at runtime and does not close a capability
-//!   row. A thin worker integration owns response construction and ordering
-//!   against policy.
+//!   row. A TXT value is one verbatim character string: quotes, backslashes,
+//!   spaces and semicolons are content, not zone syntax. A thin worker
+//!   integration owns response construction and ordering against policy.
 //!
 //! A small typed `ServiceCatalog` maps operator-selected service ids to exact
 //! and suffix domain sets. Services are compiled through the same Hickory

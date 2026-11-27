@@ -19,7 +19,7 @@ use adblock::request::Request;
 use adblock::sourcemap::FilterRuleDebugInfo;
 
 use crate::canonical::canonical_entry;
-use crate::dns_rewrite::{self, DnsRewrite, DnsRewritePlan};
+use crate::dns_rewrite::{self, DnsRewrite, DnsRewritePlan, DnsRewriteValue};
 use crate::hostname_regex::{
     self, HostnameRegexEngine, RegexBudget, RegexPlan, RegexRule, RegexVerdictKind,
 };
@@ -299,7 +299,7 @@ fn validate(line: &str) -> Result<Accepted, (DiagnosticKind, String)> {
                     .map(|(key, _)| key.eq_ignore_ascii_case("dnsrewrite"))
                     .unwrap_or(false)
         }) {
-            return validate_rewrite(rule, pattern, options);
+            return validate_rewrite(rule, pattern, options, line);
         }
         for option in options.split(',') {
             if option != "important" {
@@ -432,12 +432,14 @@ fn validate(line: &str) -> Result<Accepted, (DiagnosticKind, String)> {
 /// narrow: the maintained adblock engine exposes no typed DNS rewrite, so the
 /// bounded parser here is the authority and combined/context modifiers,
 /// rewrite exceptions, wildcards, unsupported response codes and other RR
-/// types are diagnosed rather than given invented meanings. NOERROR,
-/// NXDOMAIN and REFUSED whole-response rules are supported explicitly.
+/// types are diagnosed rather than given invented meanings. NOERROR A, AAAA,
+/// CNAME and TXT records plus NXDOMAIN and REFUSED whole-response rules are
+/// supported explicitly.
 fn validate_rewrite(
     rule: &str,
     pattern: &str,
     options: &str,
+    exact_line: &str,
 ) -> Result<Accepted, (DiagnosticKind, String)> {
     if options.split(',').count() != 1 {
         return Err((
@@ -494,6 +496,28 @@ fn validate_rewrite(
         ));
     }
     let value = dns_rewrite::parse_value(value)?;
+    // `rule` is the trimmed line used for classification. A TXT value is one
+    // verbatim character string, so trailing spaces must not be lost to that
+    // trim. Recover the exact value from the validated line (only leading
+    // whitespace is outside it) and keep the trimmed path for every other
+    // form. If the exact value cannot be located, reject rather than claim a
+    // verbatim value that was never actually inspected.
+    let value = if matches!(value, DnsRewriteValue::Txt(_)) {
+        let exact_value = exact_line
+            .trim_start()
+            .split_once('$')
+            .and_then(|(_, options)| options.split_once('='))
+            .map(|(_, value)| value)
+            .ok_or_else(|| {
+                (
+                    DiagnosticKind::Unsupported,
+                    "cannot recover the exact TXT value from the source line".to_owned(),
+                )
+            })?;
+        dns_rewrite::parse_value(exact_value)?
+    } else {
+        value
+    };
     Ok(Accepted::DnsRewrite(DnsRewritePlan {
         owner,
         value,

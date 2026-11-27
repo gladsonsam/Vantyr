@@ -766,7 +766,7 @@ fn unsupported_and_malformed_rewrites_are_diagnosed_not_silently_applied() {
         "||bad.example^$dnsrewrite=NOERROR;\n",
         "||bad.example^$dnsrewrite=NOERROR;A\n",
         "||bad.example^$dnsrewrite=NOERROR;;1.2.3.4\n",
-        "||bad.example^$dnsrewrite=NOERROR;TXT;hello\n",
+        "||bad.example^$dnsrewrite=NOERROR;TXT;\u{1}hello\n",
         "||bad.example^$dnsrewrite=NOERROR;MX;10 mail.example\n",
         "||bad.example^$dnsrewrite=NOERROR;A;nope\n",
         "||bad.example^$dnsrewrite=NOERROR;AAAA;192.0.2.1\n",
@@ -870,4 +870,183 @@ fn no_rewrite_without_a_matching_rule() {
     )
     .unwrap();
     assert_eq!(selection(&snapshot, "example.com."), None);
+}
+
+#[test]
+fn txt_values_are_distinct_verbatim_and_deduped_with_first_provenance() {
+    const TEXT: &[u8] = b"\
+||text.example^$dnsrewrite=NOERROR;TXT;first value
+||text.example^$dnsrewrite=NOERROR;TXT;first value
+||text.example^$dnsrewrite=NOERROR;TXT;second;value
+||text.example^$dnsrewrite=NOERROR;TXT;
+||mixed.example^$dnsrewrite=NOERROR;A;192.0.2.1
+||mixed.example^$dnsrewrite=NOERROR;TXT;coexist
+";
+    const LATE: &[u8] = b"||text.example^$dnsrewrite=NOERROR;TXT;first value\n";
+    let snapshot = compile(
+        1,
+        &[abp_source("a", TEXT), abp_source("z", LATE)],
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(snapshot.lists()[0].accepted_rules, 6);
+    assert_eq!(snapshot.lists()[1].accepted_rules, 1);
+
+    let selected = selection(&snapshot, "sub.text.example.").unwrap();
+    assert_eq!(selected.owner, "text.example");
+    assert_eq!(
+        selected.records.len(),
+        3,
+        "duplicates collapse across sources"
+    );
+    let values: Vec<DnsRewriteValue> = selected
+        .records
+        .iter()
+        .map(|record| record.value.clone())
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            DnsRewriteValue::Txt("first value".to_owned()),
+            DnsRewriteValue::Txt("second;value".to_owned()),
+            DnsRewriteValue::Txt(String::new()),
+        ]
+    );
+    assert_eq!(selected.records[0].evidence.source_id, "a");
+    assert_eq!(
+        selected.records[0].line, 1,
+        "first line supplies provenance"
+    );
+
+    // A TXT owner can coexist with A; each query type keeps only its own
+    // records, while ANY keeps the whole distinct set.
+    assert_eq!(
+        records_for(&snapshot, "mixed.example.", RecordType::TXT),
+        Some(vec![DnsRewriteValue::Txt("coexist".to_owned())])
+    );
+    assert_eq!(
+        records_for(&snapshot, "mixed.example.", RecordType::A),
+        Some(vec![DnsRewriteValue::A(Ipv4Addr::new(192, 0, 2, 1))])
+    );
+    let any = shaped(&snapshot, "mixed.example.", RecordType::ANY)
+        .unwrap_or_else(|| panic!("ANY must include every typed value"));
+    match any {
+        DnsRewriteRecords::Matched(records) => assert_eq!(records.len(), 2),
+        other => panic!("ANY must shape records, got {other:?}"),
+    }
+}
+
+#[test]
+fn txt_type_shaping_keeps_matched_empty_and_unmatched_distinct() {
+    const TEXT: &[u8] = b"\
+||only-txt.example^$dnsrewrite=NOERROR;TXT;value
+||a-and-txt.example^$dnsrewrite=192.0.2.5
+||a-and-txt.example^$dnsrewrite=NOERROR;TXT;value
+";
+    let snapshot = compile(1, &[abp_source("abp", TEXT)], None, &[]).unwrap();
+    assert_eq!(
+        shaped(&snapshot, "unrelated.example.", RecordType::TXT),
+        None,
+        "no owner matched is not NODATA"
+    );
+    // Subdomain inheritance keeps the owner's TXT record at a label boundary.
+    assert_eq!(
+        records_for(&snapshot, "www.only-txt.example.", RecordType::TXT),
+        Some(vec![DnsRewriteValue::Txt("value".to_owned())]),
+        "a subdomain inherits the most specific matching owner"
+    );
+    // The generic helper collapses MatchedEmpty to an empty vector; assert
+    // the real outcome here so the distinction stays visible.
+    match selection(&snapshot, "only-txt.example.")
+        .unwrap()
+        .records_for(RecordType::A)
+    {
+        DnsRewriteRecords::MatchedEmpty => {}
+        other => panic!("A query on a TXT-only owner must be MatchedEmpty, got {other:?}"),
+    }
+    match selection(&snapshot, "only-txt.example.")
+        .unwrap()
+        .records_for(RecordType::TXT)
+    {
+        DnsRewriteRecords::Matched(records) => {
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].value, DnsRewriteValue::Txt("value".to_owned()));
+        }
+        other => panic!("TXT query must shape the TXT record, got {other:?}"),
+    }
+    assert_eq!(
+        snapshot.evaluate(&name("only-txt.example."), RecordType::TXT),
+        FilterOutcome::NoMatch,
+        "a rewrite is not a block"
+    );
+}
+
+#[test]
+fn txt_literal_quotes_backslashes_spaces_and_semicolons_are_content() {
+    // The source line has two trailing spaces after the value; the exact
+    // validated line must preserve them rather than applying the generic trim.
+    let text = concat!(
+        "||quoted.example^$dnsrewrite=NOERROR;TXT;\"a\\b\" c;d  \n",
+        "||lead.example^$dnsrewrite=NOERROR;TXT;  leading\n",
+    );
+    let snapshot = compile(1, &[abp_source("abp", text.as_bytes())], None, &[]).unwrap();
+    assert_eq!(
+        records_for(&snapshot, "quoted.example.", RecordType::TXT),
+        Some(vec![DnsRewriteValue::Txt("\"a\\b\" c;d  ".to_owned())])
+    );
+    assert_eq!(
+        records_for(&snapshot, "lead.example.", RecordType::TXT),
+        Some(vec![DnsRewriteValue::Txt("  leading".to_owned())])
+    );
+}
+
+#[test]
+fn txt_control_and_oversized_values_are_malformed() {
+    let control = "||bad.example^$dnsrewrite=NOERROR;TXT;a\u{1}b\n";
+    match compile(1, &[abp_source("abp", control.as_bytes())], None, &[]) {
+        Err(CompileError::Rejected(diagnostics)) => assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.detail.contains("control character")),
+            "{diagnostics:?}"
+        ),
+        _ => panic!("a control character in TXT must be rejected"),
+    }
+
+    let oversized = format!(
+        "||big.example^$dnsrewrite=NOERROR;TXT;{}\n",
+        "x".repeat(201)
+    );
+    match compile(1, &[abp_source("abp", oversized.as_bytes())], None, &[]) {
+        Err(CompileError::Rejected(diagnostics)) => assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.detail.contains("bounded rule length")),
+            "{diagnostics:?}"
+        ),
+        _ => panic!("an oversized TXT value must be rejected"),
+    }
+}
+
+#[test]
+fn txt_keeps_comma_modifier_and_owner_conflict_rejections() {
+    for (index, text) in [
+        "||mix.example^$dnsrewrite=NOERROR;TXT;hi,important\n",
+        "||mix.example^$dnsrewrite=NOERROR;CNAME;target.example\n||mix.example^$dnsrewrite=NOERROR;TXT;hi\n",
+        "||mix.example^$dnsrewrite=NXDOMAIN\n||mix.example^$dnsrewrite=NOERROR;TXT;hi\n",
+        "||mix.example^$dnsrewrite=NOERROR;A;192.0.2.1;extra\n",
+        "@@||mix.example^$dnsrewrite=NOERROR;TXT;hi\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        match compile(1, &[abp_source("abp", text.as_bytes())], None, &[]) {
+            Err(CompileError::Rejected(diagnostics)) => assert!(
+                !diagnostics.is_empty(),
+                "case {index} must carry a diagnostic"
+            ),
+            _ => panic!("case {index} must be rejected (got Ok)"),
+        }
+    }
 }
