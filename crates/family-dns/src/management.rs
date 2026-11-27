@@ -6,6 +6,7 @@
 //! requests use verified HTTPS with no proxy and no redirects. Status reports
 //! are observations, not applied/enforced/verified claims.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +57,14 @@ pub struct ManagementState {
     /// restart followed by reset still reveals the operator's local intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_local_safe_search: Option<crate::config::SafeSearchConfig>,
+    /// Per-device baseline bookkeeping, NOT a wire field. One entry per
+    /// currently managed device UUID; `None` means that device had no local
+    /// override and inherits the global default. Absent when no device is
+    /// managed, so an old bundle with neither map stays byte-identical. The key
+    /// set must equal `config.runtime.device_safe_search` exactly, checked on
+    /// load and on every management commit; no repair or default is invented.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub captured_device_safe_search: BTreeMap<Uuid, Option<crate::config::SafeSearchConfig>>,
 }
 
 /// Server `MAX_SOURCES` also bounds refresh_ack in WorkerStatusBody.
@@ -71,6 +80,9 @@ pub fn receipt_key(id: &str, seq: u64, version: u64) -> String {
 fn validate_runtime(settings: &RuntimeSettingsDto) -> Result<(), ManagementError> {
     let invalid = || ManagementError::Integrity("applied runtime settings are invalid".into());
     if settings.cache.max_entries > MAX_CACHE_ENTRIES {
+        return Err(invalid());
+    }
+    if settings.device_safe_search.len() > crate::config::MAX_DEVICES {
         return Err(invalid());
     }
     for (min, max) in [
@@ -128,6 +140,24 @@ pub fn validate_state(state: &ManagementState) -> Result<(), ManagementError> {
     if state.config.runtime.safe_search.is_some() != state.captured_local_safe_search.is_some() {
         return Err(ManagementError::Integrity(
             "managed SafeSearch state has no single captured local baseline".into(),
+        ));
+    }
+    // Per-device management is independent of the global switch, but every
+    // managed device must have exactly one captured baseline and nothing else.
+    // A wider, narrower or otherwise mismatched key set is malformed state,
+    // never something to repair or default on load.
+    let managed: std::collections::BTreeSet<_> = state
+        .config
+        .runtime
+        .device_safe_search
+        .keys()
+        .copied()
+        .collect();
+    let captured: std::collections::BTreeSet<_> =
+        state.captured_device_safe_search.keys().copied().collect();
+    if managed != captured {
+        return Err(ManagementError::Integrity(
+            "managed per-device SafeSearch keys do not match captured baselines".into(),
         ));
     }
     if state.filter_identity.len() > 64 || state.filter_identity.chars().any(|c| c.is_control()) {
@@ -522,3 +552,70 @@ pub fn now() -> DateTime<Utc> {
 
 /// Arc alias used by the coordinator.
 pub type SharedClient = Arc<ManagementClient>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management_dto::{ManagementConfig, SafeSearchSettingsDto, SafeSearchYouTubeDto};
+
+    fn state() -> ManagementState {
+        ManagementState {
+            config_version: 1,
+            digest: "a".repeat(64),
+            config: ManagementConfig {
+                runtime: RuntimeSettingsDto::default(),
+                ..Default::default()
+            },
+            filter_identity: String::new(),
+            receipts: Vec::new(),
+            receipt_expiry: BTreeMap::new(),
+            applied_at: None,
+            last_error: None,
+            captured_local_safe_search: None,
+            captured_device_safe_search: BTreeMap::new(),
+        }
+    }
+
+    fn managed() -> SafeSearchSettingsDto {
+        SafeSearchSettingsDto {
+            enabled: true,
+            google: true,
+            bing: false,
+            youtube: SafeSearchYouTubeDto::Off,
+        }
+    }
+
+    #[test]
+    fn device_baselines_must_match_the_managed_key_set_exactly() {
+        let mut candidate = state();
+        let first = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let second = Uuid::parse_str("bbbbbbbb-cccc-dddd-eeee-ffffffffffff").unwrap();
+        candidate
+            .config
+            .runtime
+            .device_safe_search
+            .insert(first, managed());
+        // A managed key without a captured baseline is malformed, not defaulted.
+        assert!(validate_state(&candidate).is_err());
+        candidate.captured_device_safe_search.insert(first, None);
+        assert!(validate_state(&candidate).is_ok());
+        // An extra baseline is just as invalid as a missing one.
+        candidate.captured_device_safe_search.insert(second, None);
+        assert!(validate_state(&candidate).is_err());
+    }
+
+    #[test]
+    fn managed_device_entries_are_bounded_by_max_devices() {
+        let mut candidate = state();
+        for n in 0..=crate::config::MAX_DEVICES {
+            let id = Uuid::from_u128(n as u128);
+            candidate
+                .config
+                .runtime
+                .device_safe_search
+                .insert(id, managed());
+            candidate.captured_device_safe_search.insert(id, None);
+        }
+        assert!(validate_state(&candidate).is_err());
+    }
+}

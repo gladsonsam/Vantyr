@@ -1930,6 +1930,15 @@ impl Config {
         }
     }
 
+    /// Resolve an existing configured device UUID without inferring source or
+    /// person identity. Config validation rejects duplicate UUIDs, including
+    /// differently formatted spellings of the same UUID.
+    pub(crate) fn configured_device_index(&self, id: &uuid::Uuid) -> Option<usize> {
+        self.devices
+            .iter()
+            .position(|device| uuid::Uuid::parse_str(&device.id).ok() == Some(*id))
+    }
+
     /// The single source-selection rule shared by the device value and the
     /// effective SafeSearch policy. Exact IPs are checked first; otherwise the
     /// most specific matching CIDR wins. `None` means an unrecognized source.

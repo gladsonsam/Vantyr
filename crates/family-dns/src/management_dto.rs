@@ -4,6 +4,8 @@
 //! `body_sha256` is a digest of canonical serde bytes. Unknown fields are
 //! rejected; there is no version dispatch, legacy reader or fallback shape.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -188,6 +190,14 @@ pub struct RuntimeSettingsDto {
     /// prior migration bytes/checksums stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_search: Option<SafeSearchSettingsDto>,
+    /// Managed per-device SafeSearch overrides, keyed by the UUID of an
+    /// EXISTING operator `DeviceConfig`. Empty means no device is managed;
+    /// an entry replaces that device's whole provider policy, including its
+    /// `enabled` switch. No device, identity, IP/range, profile or allow rule
+    /// is created from this field. Malformed UUID keys are rejected at parse.
+    /// Omission reserializes to the pinned fixture bytes unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_safe_search: BTreeMap<Uuid, SafeSearchSettingsDto>,
 }
 
 /// The ONLY desired config shape. `runtime` is required: an older body that

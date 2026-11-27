@@ -2,6 +2,7 @@
 //! HTTPS mock implementing the wire DTOs, real UDP/TCP DNS and durable disk.
 //! No server crate code is linked; no live provider is contacted.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -37,7 +38,9 @@ use vantyr_network_subscriptions::config::SourceMetadata;
 use vantyr_network_subscriptions::fetcher::Fetcher;
 use vantyr_network_subscriptions::transport::{HttpTransport, ReqwestTransport};
 
-use support::{assert_flags, tcp_query, udp_query, HOUSEHOLD};
+use support::{
+    addresses, assert_code, assert_flags, cname_targets, tcp_query, udp_query, HOUSEHOLD,
+};
 
 mod support;
 
@@ -1999,6 +2002,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
         },
         deny: DenySettingsDto::Refused,
         safe_search: None,
+        device_safe_search: BTreeMap::new(),
     };
     let desired = ManagementConfig {
         sources: Vec::new(),
@@ -2176,6 +2180,7 @@ fn managed_safe_search(safe_search: Option<SafeSearchSettingsDto>) -> Management
             cache: CacheSettingsDto::default(),
             deny: DenySettingsDto::default(),
             safe_search,
+            ..Default::default()
         },
     }
 }
@@ -2409,6 +2414,7 @@ fn omitted_safe_search_keeps_pinned_fixture_bytes_and_digest() {
     let response: WorkerReadResponse = serde_json::from_value(expected.clone()).unwrap();
     let config = response.config.unwrap();
     assert!(config.runtime.safe_search.is_none());
+    assert!(config.runtime.device_safe_search.is_empty());
     assert_eq!(
         config_digest(&config),
         "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
@@ -2472,4 +2478,526 @@ async fn equal_version_with_changed_safe_search_digest_is_rejected() {
     assert_eq!(server.status().bundle_generation, generation);
     assert!(server.local_config().safe_search.google);
     server.stop_shared().await;
+}
+
+// ─── Managed per-device SafeSearch (worker/DTO foundation) ──────────────────
+
+const DEVICE_A: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const DEVICE_B: &str = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+const DEVICE_C: &str = "cccccccc-dddd-eeee-ffff-000000000000";
+
+fn device_id(raw: &str) -> Uuid {
+    Uuid::parse_str(raw).unwrap()
+}
+
+/// Minimal authoritative loopback upstream for the two rewrite targets and the
+/// original question names. Every target is local to this process: no public
+/// resolver, host DNS or provider address is used.
+fn safesearch_upstream_config(port: u16) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "household_id": HOUSEHOLD,
+        "policy_revision": 3,
+        "bind": { "address": "127.0.0.1", "port": port },
+        "local_zones": {
+            "forcesafesearch.google.com.": [
+                { "type": "a", "name": "forcesafesearch.google.com.", "ttl": 60, "addr": "192.0.2.120" }
+            ],
+            "strict.bing.com.": [
+                { "type": "a", "name": "strict.bing.com.", "ttl": 60, "addr": "192.0.2.220" }
+            ],
+            "www.google.com.": [
+                { "type": "a", "name": "www.google.com.", "ttl": 30, "addr": "192.0.2.10" }
+            ],
+            "www.bing.com.": [
+                { "type": "a", "name": "www.bing.com.", "ttl": 30, "addr": "192.0.2.20" }
+            ]
+        },
+        "profiles": {
+            "adult": [
+                { "effect": "allow", "match": { "type": "suffix", "value": "com" }, "reason": "upstream allow" }
+            ],
+            "restricted": [
+                { "effect": "deny", "match": { "type": "suffix", "value": "com" }, "reason": "upstream deny" }
+            ]
+        },
+        "default_device_profile": "adult"
+    }))
+    .unwrap()
+}
+
+/// Two real operator devices: A has a raw local override (a `Some` baseline),
+/// B has none (a `None` baseline that means inherit global). An optional third
+/// device has no managed entry and must keep inheriting the global default.
+fn safesearch_local(upstream: SocketAddr, third_device: bool) -> Value {
+    let mut value = config_value(0, 2);
+    value["upstreams"] = json!([upstream.to_string()]);
+    value["safe_search"] = json!({ "enabled": true, "google": true, "bing": false });
+    value["profiles"]["adult"] = json!([
+        { "effect": "allow", "match": { "type": "suffix", "value": "google.com" }, "reason": "google" },
+        { "effect": "allow", "match": { "type": "suffix", "value": "bing.com" }, "reason": "bing" }
+    ]);
+    let mut devices = json!([
+        {
+            "id": DEVICE_A,
+            "default_profile": "adult",
+            "source_ips": ["127.0.0.2"],
+            "safe_search": { "enabled": false, "bing": true }
+        },
+        { "id": DEVICE_B, "default_profile": "adult", "source_ips": ["127.0.0.3"] }
+    ]);
+    if third_device {
+        devices.as_array_mut().unwrap().push(
+            json!({ "id": DEVICE_C, "default_profile": "adult", "source_ips": ["127.0.0.4"] }),
+        );
+    }
+    value["devices"] = devices;
+    value
+}
+
+fn managed_runtime(
+    safe_search: Option<SafeSearchSettingsDto>,
+    entries: BTreeMap<Uuid, SafeSearchSettingsDto>,
+) -> ManagementConfig {
+    let mut config = managed_safe_search(safe_search);
+    config.runtime.device_safe_search = entries;
+    config
+}
+
+const GOOGLE_TARGET: &str = "forcesafesearch.google.com.";
+const BING_TARGET: &str = "strict.bing.com.";
+
+#[tokio::test]
+async fn managed_device_safe_search_two_baselines_and_live_udp_tcp_queries() {
+    let st = fixture("device-safesearch-live");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let upstream = DnsServer::start(Config::parse(&safesearch_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let (server, worker) = standalone(
+        &st,
+        &mgmt,
+        &ca,
+        safesearch_local(upstream.bind_addr(), true),
+    )
+    .await;
+
+    let mut entries = BTreeMap::new();
+    // A: Bing only, so Google must not leak in from the global default.
+    entries.insert(
+        device_id(DEVICE_A),
+        safe(true, false, true, SafeSearchYouTubeDto::Off),
+    );
+    // B: disabled master, so even requested providers do not rewrite.
+    entries.insert(
+        device_id(DEVICE_B),
+        safe(false, true, true, SafeSearchYouTubeDto::Off),
+    );
+    set_desired(&control, 1, &managed_runtime(None, entries));
+    worker.sync_once(&server).await;
+
+    let state = server.management_state().unwrap();
+    let baseline_a = state
+        .captured_device_safe_search
+        .get(&device_id(DEVICE_A))
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert!(!baseline_a.enabled && baseline_a.bing && !baseline_a.google);
+    assert_eq!(
+        state.captured_device_safe_search.get(&device_id(DEVICE_B)),
+        Some(&None)
+    );
+    assert_eq!(server.local_config().devices.len(), 3);
+
+    // UDP, device A: its managed Bing override is authoritative, and the
+    // global Google switch does not leak into the whole-policy replacement.
+    let a = udp_query(mapped(), server.bind_addr(), "www.bing.com.", RecordType::A).await;
+    assert_code(&a, ResponseCode::NoError);
+    assert!(cname_targets(&a).contains(&BING_TARGET.to_owned()));
+    assert!(addresses(&a).contains(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 220))));
+    let a_google = udp_query(
+        mapped(),
+        server.bind_addr(),
+        "www.google.com.",
+        RecordType::A,
+    )
+    .await;
+    assert_code(&a_google, ResponseCode::NoError);
+    assert!(cname_targets(&a_google).is_empty());
+
+    // TCP, device B: a disabled whole-policy override beats the enabled global.
+    let from_b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+    let b_google = tcp_query(from_b, server.bind_addr(), "www.google.com.", RecordType::A).await;
+    assert_code(&b_google, ResponseCode::NoError);
+    assert!(cname_targets(&b_google).is_empty());
+
+    // UDP, unmanaged device C: inherits the independent global Google default.
+    let from_c = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 4));
+    let inherited = udp_query(from_c, server.bind_addr(), "www.google.com.", RecordType::A).await;
+    assert_code(&inherited, ResponseCode::NoError);
+    assert!(cname_targets(&inherited).contains(&GOOGLE_TARGET.to_owned()));
+
+    // An unknown source keeps the restrictive profile: no override and no
+    // inferred identity can weaken the household decision.
+    let unknown = udp_query(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 99)),
+        server.bind_addr(),
+        "www.google.com.",
+        RecordType::A,
+    )
+    .await;
+    assert_eq!(unknown.response_code, ResponseCode::NXDomain);
+    assert!(cname_targets(&unknown).is_empty());
+
+    server.stop_shared().await;
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn managed_device_narrow_and_clear_restore_only_matching_baselines() {
+    let st = fixture("device-safesearch-narrow");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let upstream = DnsServer::start(Config::parse(&safesearch_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let (server, worker) = standalone(
+        &st,
+        &mgmt,
+        &ca,
+        safesearch_local(upstream.bind_addr(), false),
+    )
+    .await;
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        device_id(DEVICE_A),
+        safe(true, true, false, SafeSearchYouTubeDto::Off),
+    );
+    entries.insert(
+        device_id(DEVICE_B),
+        safe(true, false, true, SafeSearchYouTubeDto::Off),
+    );
+    // Global management stays independent of the per-device map.
+    let global = safe(true, false, true, SafeSearchYouTubeDto::Off);
+    set_desired(&control, 1, &managed_runtime(Some(global.clone()), entries));
+    worker.sync_once(&server).await;
+    let baseline_a = server
+        .management_state()
+        .unwrap()
+        .captured_device_safe_search
+        .get(&device_id(DEVICE_A))
+        .unwrap()
+        .clone()
+        .unwrap();
+
+    let mut narrower = BTreeMap::new();
+    narrower.insert(
+        device_id(DEVICE_A),
+        safe(true, true, false, SafeSearchYouTubeDto::Off),
+    );
+    set_desired(
+        &control,
+        2,
+        &managed_runtime(Some(global.clone()), narrower),
+    );
+    worker.sync_once(&server).await;
+    let devices = server.local_config().devices;
+    // A is still managed; only B was removed and must recover its baseline.
+    assert_eq!(
+        devices[0].safe_search,
+        Some(safe(true, true, false, SafeSearchYouTubeDto::Off).to_local())
+    );
+    assert_eq!(devices[1].safe_search, None);
+    let state = server.management_state().unwrap();
+    assert_eq!(
+        state
+            .captured_device_safe_search
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([device_id(DEVICE_A)])
+    );
+    assert_eq!(server.local_config().safe_search, global.to_local());
+    assert!(state.captured_local_safe_search.is_some());
+
+    set_desired(
+        &control,
+        3,
+        &managed_runtime(Some(global.clone()), BTreeMap::new()),
+    );
+    worker.sync_once(&server).await;
+    let devices = server.local_config().devices;
+    assert_eq!(devices[0].safe_search, Some(baseline_a));
+    assert_eq!(devices[1].safe_search, None);
+    let state = server.management_state().unwrap();
+    assert!(state.captured_device_safe_search.is_empty());
+    assert_eq!(server.local_config().safe_search, global.to_local());
+    assert!(state.captured_local_safe_search.is_some());
+
+    server.stop_shared().await;
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn managed_device_safe_search_durable_restart_then_reset() {
+    let st = fixture("device-safesearch-restart");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let upstream = DnsServer::start(Config::parse(&safesearch_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let (server, worker) = standalone(
+        &st,
+        &mgmt,
+        &ca,
+        safesearch_local(upstream.bind_addr(), false),
+    )
+    .await;
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        device_id(DEVICE_A),
+        safe(true, true, false, SafeSearchYouTubeDto::Moderate),
+    );
+    set_desired(&control, 1, &managed_runtime(None, entries));
+    worker.sync_once(&server).await;
+    let state = server.management_state().unwrap();
+    assert_eq!(
+        state
+            .captured_device_safe_search
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([device_id(DEVICE_A)])
+    );
+    let persisted: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert!(persisted["policy"]["management"]["captured_device_safe_search"].is_object());
+
+    server.stop_shared().await;
+    let restarted = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        restarted
+            .management_state()
+            .unwrap()
+            .captured_device_safe_search,
+        state.captured_device_safe_search
+    );
+    assert_eq!(
+        restarted.local_config().devices[0].safe_search,
+        Some(safe(true, true, false, SafeSearchYouTubeDto::Moderate).to_local())
+    );
+
+    let worker = local_worker(&st);
+    set_desired(&control, 2, &managed_runtime(None, BTreeMap::new()));
+    worker.sync_once(&restarted).await;
+    assert_eq!(
+        restarted.local_config().devices[0].safe_search,
+        state.captured_device_safe_search[&device_id(DEVICE_A)].clone()
+    );
+    assert!(restarted
+        .management_state()
+        .unwrap()
+        .captured_device_safe_search
+        .is_empty());
+    restarted.stop_shared().await;
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn raw_local_reload_refreshes_device_baselines_and_rejects_missing_target() {
+    let st = fixture("device-safesearch-reload");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let upstream = DnsServer::start(Config::parse(&safesearch_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let (server, worker) = standalone(
+        &st,
+        &mgmt,
+        &ca,
+        safesearch_local(upstream.bind_addr(), false),
+    )
+    .await;
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        device_id(DEVICE_A),
+        safe(true, true, false, SafeSearchYouTubeDto::Off),
+    );
+    entries.insert(
+        device_id(DEVICE_B),
+        safe(true, false, true, SafeSearchYouTubeDto::Off),
+    );
+    set_desired(&control, 1, &managed_runtime(None, entries));
+    worker.sync_once(&server).await;
+    let before = server.management_state().unwrap();
+    let before_devices = server.local_config().devices.clone();
+
+    // A raw file that lost a managed device is rejected atomically: the old
+    // bundle, its state and every device override stay exactly as they were.
+    let mut missing = safesearch_local(upstream.bind_addr(), false);
+    missing["policy_revision"] = json!(3);
+    missing["devices"].as_array_mut().unwrap().remove(1);
+    let error = server
+        .reload(&serde_json::to_vec(&missing).unwrap(), Utc::now())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("absent from the reloaded config"),
+        "unexpected reload rejection: {error}"
+    );
+    assert_eq!(server.management_state().unwrap(), before);
+    assert_eq!(server.local_config().devices, before_devices);
+
+    // A valid raw reload captures the NEW local override as the baseline
+    // BEFORE the managed effective value is carried forward.
+    let mut reloaded = safesearch_local(upstream.bind_addr(), false);
+    reloaded["policy_revision"] = json!(4);
+    reloaded["devices"][0]["safe_search"] = json!({ "enabled": true, "youtube": "strict" });
+    server
+        .reload(&serde_json::to_vec(&reloaded).unwrap(), Utc::now())
+        .unwrap();
+    let state = server.management_state().unwrap();
+    let refreshed = state.captured_device_safe_search[&device_id(DEVICE_A)]
+        .clone()
+        .unwrap();
+    assert!(refreshed.enabled);
+    assert_eq!(refreshed.youtube, YouTubeSafeSearch::Strict);
+    assert_eq!(
+        server.local_config().devices[0].safe_search,
+        Some(safe(true, true, false, SafeSearchYouTubeDto::Off).to_local())
+    );
+    assert_eq!(state.captured_device_safe_search.len(), 2);
+
+    set_desired(&control, 2, &managed_runtime(None, BTreeMap::new()));
+    worker.sync_once(&server).await;
+    assert_eq!(
+        server.local_config().devices[0].safe_search,
+        Some(refreshed)
+    );
+    assert_eq!(server.local_config().devices[1].safe_search, None);
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_device_safe_search
+        .is_empty());
+
+    server.stop_shared().await;
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_captured_device_key_set_is_rejected_on_load() {
+    let st = fixture("device-safesearch-malformed-baseline");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let upstream = DnsServer::start(Config::parse(&safesearch_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let (server, worker) = standalone(
+        &st,
+        &mgmt,
+        &ca,
+        safesearch_local(upstream.bind_addr(), false),
+    )
+    .await;
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        device_id(DEVICE_A),
+        safe(true, true, false, SafeSearchYouTubeDto::Off),
+    );
+    entries.insert(
+        device_id(DEVICE_B),
+        safe(true, false, true, SafeSearchYouTubeDto::Off),
+    );
+    set_desired(&control, 1, &managed_runtime(None, entries));
+    worker.sync_once(&server).await;
+    server.stop_shared().await;
+
+    let original: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    // Missing baselines and extra baselines are both malformed state, never a
+    // chance to invent a default or drop the unknown key on load.
+    for extra in [false, true] {
+        let mut tampered = original.clone();
+        if extra {
+            tampered["policy"]["management"]["captured_device_safe_search"][DEVICE_C] = json!(null);
+        } else {
+            tampered["policy"]["management"]["captured_device_safe_search"] = json!({});
+        }
+        fs::write(&st.state, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(
+            DnsServer::start_durable(durable_options(&st))
+                .await
+                .is_err(),
+            "malformed captured device key set was accepted"
+        );
+    }
+    // Equal key sets alone are insufficient: every managed UUID must still
+    // name an actual configured device in the persisted bundle.
+    let mut missing = original;
+    const ABSENT: &str = "dddddddd-eeee-ffff-aaaa-000000000000";
+    for field in ["config", "captured_device_safe_search"] {
+        let entries = if field == "config" {
+            &mut missing["policy"]["management"]["config"]["runtime"]["device_safe_search"]
+        } else {
+            &mut missing["policy"]["management"][field]
+        };
+        let value = entries.as_object_mut().unwrap().remove(DEVICE_A).unwrap();
+        entries[ABSENT] = value;
+    }
+    let desired: ManagementConfig =
+        serde_json::from_value(missing["policy"]["management"]["config"].clone()).unwrap();
+    missing["policy"]["management"]["digest"] = json!(family_dns::config_digest(&desired));
+    let bytes = serde_json::to_vec(&missing).unwrap();
+    fs::write(&st.state, &bytes).unwrap();
+    let error = match DnsServer::start_durable(durable_options(&st)).await {
+        Ok(server) => {
+            server.stop_shared().await;
+            panic!("persisted managed device without a local target was accepted");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("absent from persisted config"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&st.state).unwrap(), bytes);
+    upstream.stop().await;
+}
+
+#[test]
+fn device_safe_search_dto_rejects_malformed_keys_and_keeps_deterministic_order() {
+    const READ: &str = include_str!("../../../tests/network-contracts/dns-management/read.json");
+    let base: Value = serde_json::from_str::<Value>(READ).unwrap()["config"].clone();
+
+    for bad in [
+        json!({"not-a-uuid": {"enabled": true}}),
+        json!({DEVICE_A: {"enabled": true, "provider_ip": "192.0.2.1"}}),
+        json!({DEVICE_A: {"youtube": "strict"}}),
+    ] {
+        let mut value = base.clone();
+        value["runtime"]["device_safe_search"] = bad;
+        assert!(
+            serde_json::from_value::<ManagementConfig>(value).is_err(),
+            "invalid device_safe_search accepted"
+        );
+    }
+
+    let mut good = base.clone();
+    good["runtime"]["device_safe_search"] = json!({
+        DEVICE_B: {"enabled": true, "bing": true},
+        DEVICE_A: {"enabled": false}
+    });
+    let parsed: ManagementConfig = serde_json::from_value(good).unwrap();
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    let keys: Vec<&str> = serialized["runtime"]["device_safe_search"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec![DEVICE_A, DEVICE_B]);
 }

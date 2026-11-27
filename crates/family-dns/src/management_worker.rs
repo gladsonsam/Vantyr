@@ -5,12 +5,13 @@
 //! rejected if another update won first. The canonical server Arc is owned by
 //! the caller; this task keeps only a Weak reference and is joined on stop.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use chrono::Utc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use vantyr_network_subscriptions::config::SourceMetadata;
 
 use crate::config::{
@@ -192,9 +193,21 @@ impl ManagementWorker {
             if let Some(state) = &applied {
                 if state.config.runtime.safe_search.is_some()
                     != state.captured_local_safe_search.is_some()
+                    || state
+                        .config
+                        .runtime
+                        .device_safe_search
+                        .keys()
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                        != state
+                            .captured_device_safe_search
+                            .keys()
+                            .copied()
+                            .collect::<BTreeSet<_>>()
                 {
                     return Err(ManagementError::Integrity(
-                        "applied SafeSearch state is missing its captured local baseline".into(),
+                        "applied SafeSearch state is missing a captured local baseline".into(),
                     ));
                 }
             }
@@ -206,6 +219,28 @@ impl ManagementWorker {
                     .clone()
                     .unwrap_or_else(|| local.safe_search.clone())
             });
+            // Device baselines are captured per managed key. Keys already
+            // managed retain their original raw baseline; a newly managed
+            // device captures the raw local override (`None` = inherit global).
+            let previous_device_baselines = applied
+                .as_ref()
+                .map(|state| state.captured_device_safe_search.clone())
+                .unwrap_or_default();
+            let mut captured_device_safe_search = BTreeMap::new();
+            for id in desired.runtime.device_safe_search.keys() {
+                let baseline = match previous_device_baselines.get(id) {
+                    Some(baseline) => baseline.clone(),
+                    None => {
+                        let index = local.configured_device_index(id).ok_or_else(|| {
+                            ManagementError::Conflict(format!(
+                                "managed SafeSearch device {id} is not an existing operator device"
+                            ))
+                        })?;
+                        local.devices[index].safe_search.clone()
+                    }
+                };
+                captured_device_safe_search.insert(*id, baseline);
+            }
             let combined = merge_config(&local, desired)?;
             combined
                 .validate("managed")
@@ -258,7 +293,12 @@ impl ManagementWorker {
             // policy revision/publication time and all local operator fields
             // are carried verbatim from the current config.
             let mut candidate = local.clone();
-            apply_runtime_settings(&mut candidate, &desired.runtime, previous_baseline.as_ref())?;
+            apply_runtime_settings(
+                &mut candidate,
+                &desired.runtime,
+                previous_baseline.as_ref(),
+                &previous_device_baselines,
+            )?;
             let state = ManagementState {
                 config_version: version,
                 digest: digest_value.to_owned(),
@@ -269,6 +309,7 @@ impl ManagementWorker {
                 applied_at: Some(Utc::now()),
                 last_error: None,
                 captured_local_safe_search,
+                captured_device_safe_search,
             };
             match server.commit_management_with_config(
                 Some(candidate),
@@ -649,12 +690,13 @@ pub(crate) fn to_source_spec(
 
 /// Overlay ONLY the server-manageable runtime fields onto a candidate config.
 /// Every local operator field (bind, upstream, trust, hosts file, bogus-NXDOMAIN
-/// IPs, device mapping and paths) is left untouched, and the result is fully
-/// revalidated before it can be persisted.
+/// IPs, device identity/profile/source selection and paths) is left untouched,
+/// and the result is fully revalidated before it can be persisted.
 pub(crate) fn apply_runtime_settings(
     config: &mut Config,
     settings: &RuntimeSettingsDto,
     captured_baseline: Option<&crate::config::SafeSearchConfig>,
+    device_baselines: &BTreeMap<Uuid, Option<crate::config::SafeSearchConfig>>,
 ) -> Result<(), ManagementError> {
     config.cache.enabled = settings.cache.enabled;
     config.cache.max_entries = settings.cache.max_entries;
@@ -675,15 +717,40 @@ pub(crate) fn apply_runtime_settings(
             ttl: *ttl_secs,
         },
     };
-    // Only the GLOBAL config.safe_search is mapped. Device overrides stay
-    // authoritative and untouched. `Some` replaces the whole provider policy;
-    // `None` restores the captured operator-local baseline when one exists,
-    // otherwise the incoming local value is kept as-is.
+    // The GLOBAL config.safe_search maps independently of per-device entries.
+    // `Some` replaces the whole provider policy; `None` restores the captured
+    // operator-local baseline when one exists, otherwise the incoming local
+    // value is kept as-is.
     match &settings.safe_search {
         Some(managed) => config.safe_search = managed.to_local(),
         None => {
             if let Some(baseline) = captured_baseline {
                 config.safe_search = baseline.clone();
+            }
+        }
+    }
+    // Resolve every managed target before mutating any device. A single
+    // missing local target rejects the whole candidate, so the previous
+    // last-known-good bundle stays authoritative and unchanged.
+    for id in settings.device_safe_search.keys() {
+        if config.configured_device_index(id).is_none() {
+            return Err(ManagementError::Conflict(format!(
+                "managed SafeSearch device {id} is not an existing operator device"
+            )));
+        }
+    }
+    for (id, managed) in &settings.device_safe_search {
+        let index = config
+            .configured_device_index(id)
+            .expect("targets resolved above");
+        config.devices[index].safe_search = Some(managed.to_local());
+    }
+    // Narrowing or clearing the map restores only the affected devices' own
+    // captured baselines (`None` = drop the override and inherit global).
+    for (id, baseline) in device_baselines {
+        if !settings.device_safe_search.contains_key(id) {
+            if let Some(index) = config.configured_device_index(id) {
+                config.devices[index].safe_search = baseline.clone();
             }
         }
     }

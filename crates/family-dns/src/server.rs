@@ -13,6 +13,7 @@
 //! invents a policy revision and cannot make the next controller revision
 //! stale.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -640,6 +641,23 @@ impl DnsServer {
                 // first so a later reset restores this latest local setting.
                 state.captured_local_safe_search = Some(config.safe_search.clone());
             }
+            if !state.config.runtime.device_safe_search.is_empty() {
+                // Same rule per device: capture raw local overrides from the
+                // freshly parsed file BEFORE overlaying managed values. A
+                // missing target rejects the whole reload, leaving the old
+                // bundle intact; no device or identity is created here.
+                let mut refreshed = BTreeMap::new();
+                for (id, managed) in &state.config.runtime.device_safe_search {
+                    let index = config.configured_device_index(id).ok_or_else(|| {
+                        ReloadError::InvalidConfig(format!(
+                            "managed SafeSearch device {id} is absent from the reloaded config"
+                        ))
+                    })?;
+                    refreshed.insert(*id, config.devices[index].safe_search.clone());
+                    config.devices[index].safe_search = Some(managed.to_local());
+                }
+                state.captured_device_safe_search = refreshed;
+            }
         }
         if management.is_some() {
             config.cache = active.config.cache.clone();
@@ -1193,10 +1211,7 @@ impl DnsServer {
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
-                        anyhow::bail!(
-                            "DoQ UDP port {addr} was not released within {:?}",
-                            timeout
-                        );
+                        anyhow::bail!("DoQ UDP port {addr} was not released within {:?}", timeout);
                     }
                     let remaining = deadline - now;
                     tokio::time::sleep(remaining.min(RELEASE_PROBE_BACKOFF)).await;

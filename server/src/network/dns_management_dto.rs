@@ -6,6 +6,7 @@
 //! only; it never resolves or fetches a URL. Provenance strings are operator
 //! declarations, never a claim of a curated catalogue or licence compliance.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -23,6 +24,8 @@ pub const DEFAULT_CACHE_ENTRIES: u64 = 4096;
 pub const MAX_TTL_SECS: u32 = 86_400;
 pub const DEFAULT_SINKHOLE_TTL: u32 = 60;
 pub const MAX_IP_LEN: usize = 45;
+/// Mirrors the worker `config::MAX_DEVICES`; bounds managed per-device keys.
+pub const MAX_DEVICES: usize = 256;
 pub const CACHE_CLEAR_COOLDOWN_SECS: i64 = 60;
 pub const CACHE_CLEAR_TTL_SECS: i64 = 10 * 60;
 
@@ -239,6 +242,13 @@ pub struct RuntimeSettingsDto {
     /// the previously pinned fixture, keeping its digest and migration bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_search: Option<SafeSearchSettingsDto>,
+    /// Managed per-device SafeSearch overrides keyed by an existing operator
+    /// device UUID. Empty omits the field and preserves the pinned bytes. There
+    /// is no dedicated server operation for it yet: this field exists only so
+    /// the one current wire shape and its canonical digest stay identical to
+    /// the worker's. Bounded by the worker's `config::MAX_DEVICES` mirror.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_safe_search: BTreeMap<Uuid, SafeSearchSettingsDto>,
 }
 
 /// The ONLY desired config shape. Canonical bytes are `serde_json::to_vec` of
@@ -905,6 +915,9 @@ pub fn canonical_bytes(config: &ManagementConfig) -> ApiResult<Vec<u8>> {
 pub fn validate_runtime_settings(settings: &RuntimeSettingsDto) -> ApiResult<()> {
     if settings.cache.max_entries > MAX_CACHE_ENTRIES {
         return Err(bad("cache max_entries must be 0..=65536 responses"));
+    }
+    if settings.device_safe_search.len() > MAX_DEVICES {
+        return Err(bad("too many managed device SafeSearch entries"));
     }
     for (_name, min, max) in [
         (

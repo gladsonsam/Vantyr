@@ -168,6 +168,7 @@ fn runtime_from_local(config: &Config) -> RuntimeSettingsDto {
         },
         deny,
         safe_search: None,
+        device_safe_search: BTreeMap::new(),
     }
 }
 
@@ -237,6 +238,7 @@ fn convert_management(
         applied_at: prior.applied_at,
         last_error: prior.last_error.clone(),
         captured_local_safe_search: None,
+        captured_device_safe_search: BTreeMap::new(),
     };
     validate_state(&state)
         .map_err(|_| ConvertError::new("converted management state is malformed"))?;
@@ -574,6 +576,7 @@ mod tests {
             },
             deny: DenySettingsDto::Refused,
             safe_search: None,
+            device_safe_search: BTreeMap::new(),
         };
         let state = prior_state(&config, 2, Some(runtime.clone()));
         let expected_digest = state.digest.clone();

@@ -219,6 +219,15 @@ fn consistency(
             "policy content disagrees with its DNS configuration".into(),
         ));
     }
+    if let Some(state) = management {
+        for id in state.config.runtime.device_safe_search.keys() {
+            if config.configured_device_index(id).is_none() {
+                return Err(LkgError::Malformed(
+                    "managed SafeSearch device is absent from persisted config".into(),
+                ));
+            }
+        }
+    }
     check_filter_consistency(config, filter, management)?;
     Ok(())
 }
