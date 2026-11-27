@@ -363,7 +363,10 @@ generation change, not a silent repair: policy revision and publication, the
 whole config and policy/history, CAS-visible management state, source bytes and
 metadata, and the original `saved_at` are carried through untouched. The exact
 original bytes stay in a sibling `0600` backup. A derivation that already
-matches is a no-op: no write, no backup and no counter change. A bad hash,
+matches is a no-op: no write, no backup and no counter change.
+If the backup succeeds but replacing the state fails, the original backup is
+retained and blocks another apply. Inspect both files while writers remain
+stopped before manually resolving the failed transition. A bad hash,
 config drift, missing counter, counter overflow, existing backup, non-private
 file or symlink is refused with the state untouched.
 
