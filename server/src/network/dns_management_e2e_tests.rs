@@ -392,6 +392,43 @@ async fn issue_cred(http: &Http, hid: Uuid, gid: Uuid) -> String {
     body["token"].as_str().unwrap().to_string()
 }
 
+/// A real inventory device with a real household assignment. The server
+/// validates every managed SafeSearch target through this assignment, never a
+/// fabricated registry; the worker's operator config uses the same UUID for
+/// source-to-device selection. `device_id` is explicit so it can match a
+/// `safe_search_dns_config` operator device.
+async fn assign_device(pool: &PgPool, hid: Uuid, device_id: Uuid, label: &str) {
+    let person: Uuid = sqlx::query_scalar(
+        "INSERT INTO network_persons (household_id, display_name) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(hid)
+    .bind(format!("{label} owner"))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_devices (household_id, id, canonical_key, label, device_type) \
+         VALUES ($1, $2, $3, $4, 'computer')",
+    )
+    .bind(hid)
+    .bind(device_id)
+    .bind(format!("e2e-device-{}", Uuid::new_v4()).replace('-', ""))
+    .bind(label)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_assignments (household_id, person_id, device_id, role) \
+         VALUES ($1, $2, $3, 'member')",
+    )
+    .bind(hid)
+    .bind(person)
+    .bind(device_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 // ─── Loopback list server (verified TLS, injected resolver only) ────────────
 
 #[derive(Default)]
@@ -2818,6 +2855,549 @@ async fn managed_safe_search_e2e(pool: PgPool) {
         udp_query_from(mapped_source(), recovered.bind_addr(), "www.youtube.com.").await;
     assert!(cname_targets(&override_youtube_after).is_empty());
     assert!(has_address(&override_youtube_after, Ipv4Addr::new(192, 0, 2, 60)));
+
+    worker2.shutdown().await;
+    recovered.stop_shared().await;
+    authoritative.stop().await;
+}
+
+/// Real server + real worker E2E for dedicated per-device SafeSearch
+/// management. Everything goes through the real HTTP routes behind session +
+/// CSRF, a real scoped worker credential, real PostgreSQL inventory/assignment
+/// and real loopback UDP/TCP sockets. Two devices with DIFFERENT local baselines
+/// (one explicit override, one inheriting) are managed; real queries prove a
+/// managed override wins, global inheritance is untouched and an unknown source
+/// is still denied. A narrow reset after a durable restart restores the actual
+/// captured local baseline while the other device stays managed. The whole
+/// set_runtime_settings path is validated against inventory too; stale targets
+/// can be removed; a worker missing a local target reports a truthful apply
+/// error and keeps its last known good bundle.
+#[sqlx::test]
+async fn managed_device_safe_search_e2e(pool: PgPool) {
+    let st = fixture("managed-device-safe-search");
+    let published = published_at();
+    let authoritative = DnsServer::start(Config::parse(&safe_search_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let upstream = authoritative.bind_addr();
+
+    let (base, ca_pem, _server_guard) = spawn_server(pool.clone()).await;
+    let (list_base, list_ca, _list_state, _list_guard) = start_list_server().await;
+    let user = insert_user(&pool, "device-admin", "admin").await;
+    let (token, csrf) = session_for(&pool, user, "device-admin").await;
+    let mgmt_base = base.clone();
+    let http = Http::new(base, &ca_pem, token, csrf);
+    let hid = bootstrap_as(&http, "Device SafeSearch household").await;
+    let gid = create_gateway(&http, hid).await;
+    let bearer = issue_cred(&http, hid, gid).await;
+    let mgmt_path = format!("/api/network/households/{hid}/dns/management");
+    let status_path = format!("/api/network/households/{hid}/dns/status");
+    let audit_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch'",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let last_ops = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT detail->'operations' FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch' \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Real inventory + assignment. A (aaa...) has a local SafeSearch override
+    // in the operator config; B (bbb...) has none and inherits the global.
+    // D exists only in inventory: the server may manage it, but this worker's
+    // operator config cannot resolve it, which is the honest-fanout case below.
+    let device_a = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+    let device_b = Uuid::parse_str("bbbbbbbb-cccc-dddd-eeee-ffffffffffff").unwrap();
+    let device_d = Uuid::new_v4();
+    assign_device(&pool, hid, device_a, "Device A").await;
+    assign_device(&pool, hid, device_b, "Device B").await;
+    assign_device(&pool, hid, device_d, "Device D").await;
+
+    let baseline_global = json!({"enabled":true,"google":true,"bing":false,"youtube":"moderate"});
+    let managed_a = json!({"enabled":false,"google":false,"bing":false,"youtube":"off"});
+    let managed_b = json!({"enabled":true,"google":true,"bing":true,"youtube":"strict"});
+
+    // v1: a non-default cache/deny that every later device operation preserves.
+    let mut ops = desired_ops(&format!("{list_base}/list"));
+    let preserved_runtime = json!({
+        "cache": {
+            "enabled": false,
+            "max_entries": 128,
+            "positive_min_ttl_secs": 60,
+            "positive_max_ttl_secs": 60,
+            "negative_min_ttl_secs": null,
+            "negative_max_ttl_secs": null
+        },
+        "deny": { "mode": "refused" }
+    });
+    ops.push(json!({"op":"set_runtime_settings","runtime":preserved_runtime.clone()}));
+    let (code, body) = http.patch(&mgmt_path, patch_with(0, ops)).await;
+    assert_eq!(code, 200, "initial PATCH failed: {body}");
+    let digest_v1 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(body["supported"]["device_safe_search"], true);
+    assert_eq!(body["supported"]["verified"], false);
+    assert_eq!(body["supported"]["worker_consumer"], "opt_in");
+
+    let local_config = safe_search_dns_config(0, 2, published, upstream, baseline_global.clone());
+    let (server, worker) = start_worker_with_config(
+        &st,
+        hid,
+        gid,
+        published,
+        &list_ca,
+        &mgmt_base,
+        &ca_pem,
+        &bearer,
+        &local_config,
+    )
+    .await;
+    worker.start(Arc::downgrade(&server));
+    wait_until(30, "worker applies the v1 baseline", || {
+        let server = &server;
+        let expected = digest_v1.clone();
+        async move {
+            server
+                .management_state()
+                .is_some_and(|state| state.config_version == 1 && state.digest == expected)
+        }
+    })
+    .await;
+    let initial = server.management_state().unwrap();
+    assert!(initial.config.runtime.device_safe_search.is_empty());
+    assert!(initial.captured_device_safe_search.is_empty());
+    assert_eq!(
+        serde_json::to_value(&server.local_config().safe_search).unwrap(),
+        baseline_global
+    );
+    let addr = server.bind_addr();
+
+    // ── v2: the WHOLE set_runtime_settings path carries the new map and is
+    // validated against real inventory. Only device A is managed; A's captured
+    // baseline is the explicit local override (Some), B's is still absent.
+    let mut runtime_v2 = preserved_runtime.clone();
+    let mut device_map_v2 = serde_json::Map::new();
+    device_map_v2.insert(device_a.to_string(), managed_a.clone());
+    runtime_v2["device_safe_search"] = Value::Object(device_map_v2);
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(
+                1,
+                vec![json!({"op":"set_runtime_settings","runtime":runtime_v2})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "whole-path device PATCH failed: {body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 2);
+    let digest_v2 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["device_safe_search"][device_a.to_string()],
+        managed_a
+    );
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["cache"],
+        preserved_runtime["cache"]
+    );
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["deny"],
+        preserved_runtime["deny"]
+    );
+    assert!(body["desired"]["config"]["runtime"]
+        .get("safe_search")
+        .is_none());
+    assert_eq!(last_ops().await, json!(["set_runtime_settings"]));
+    wait_until(30, "worker applies A via the whole runtime path", || {
+        let server = &server;
+        let expected = digest_v2.clone();
+        async move {
+            server
+                .management_state()
+                .is_some_and(|state| state.config_version == 2 && state.digest == expected)
+        }
+    })
+    .await;
+    let state_v2 = server.management_state().unwrap();
+    assert_eq!(state_v2.config.runtime.device_safe_search.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&state_v2.config.runtime.device_safe_search[&device_a]).unwrap(),
+        managed_a
+    );
+    assert!(state_v2.captured_device_safe_search[&device_a].is_some());
+
+    // Real UDP/TCP: A's managed disable wins over the global policy; B, still
+    // unmanaged, inherits the global baseline untouched.
+    let a_google = udp_query_from(mapped_source(), addr, "www.google.com.").await;
+    assert_eq!(a_google.response_code, ResponseCode::NoError);
+    assert!(
+        cname_targets(&a_google).is_empty(),
+        "A did not inherit its disable override"
+    );
+    assert!(has_address(&a_google, Ipv4Addr::new(192, 0, 2, 10)));
+    let a_google_tcp = tcp_query_from(mapped_source(), addr, "www.google.com.").await;
+    assert_eq!(a_google_tcp.response_code, ResponseCode::NoError);
+    assert!(cname_targets(&a_google_tcp).is_empty());
+    let b_google = udp_query_from(inheriting_source(), addr, "www.google.com.").await;
+    assert!(cname_targets(&b_google).contains(&"forcesafesearch.google.com.".to_owned()));
+    assert!(glue_owned_by(&b_google, "forcesafesearch.google.com."));
+    let b_bing = udp_query_from(inheriting_source(), addr, "www.bing.com.").await;
+    assert!(
+        cname_targets(&b_bing).is_empty(),
+        "global baseline bing was changed"
+    );
+    let b_youtube = udp_query_from(inheriting_source(), addr, "www.youtube.com.").await;
+    assert!(cname_targets(&b_youtube).contains(&"restrictmoderate.youtube.com.".to_owned()));
+
+    // ── v3: the narrow set operation manages B, whose baseline is None. ──────
+    let set_b =
+        json!({"op":"set_device_safe_search","device_id":device_b,"safe_search":managed_b.clone()});
+    let (code, body) = http
+        .patch(&mgmt_path, patch_with(2, vec![set_b.clone()]))
+        .await;
+    assert_eq!(code, 200, "narrow set_device_safe_search failed: {body}");
+    assert_eq!(body["desired"]["config_version"], 3);
+    let digest_v3 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(last_ops().await, json!(["set_device_safe_search"]));
+    wait_until(30, "worker applies B via the narrow path", || {
+        let server = &server;
+        let expected = digest_v3.clone();
+        async move {
+            server
+                .management_state()
+                .is_some_and(|state| state.config_version == 3 && state.digest == expected)
+        }
+    })
+    .await;
+    let state_v3 = server.management_state().unwrap();
+    assert_eq!(state_v3.config.runtime.device_safe_search.len(), 2);
+    assert!(state_v3.captured_device_safe_search[&device_b].is_none());
+    // B now has three distinct managed overrides, resolved through the real
+    // loopback upstream; A remains disabled. An unknown source is still denied.
+    for (name, target, glue) in [
+        (
+            "www.google.com.",
+            "forcesafesearch.google.com.",
+            Ipv4Addr::new(192, 0, 2, 120),
+        ),
+        (
+            "www.bing.com.",
+            "strict.bing.com.",
+            Ipv4Addr::new(192, 0, 2, 220),
+        ),
+        (
+            "www.youtube.com.",
+            "restrict.youtube.com.",
+            Ipv4Addr::new(192, 0, 2, 140),
+        ),
+    ] {
+        let answer = udp_query_from(inheriting_source(), addr, name).await;
+        assert_eq!(answer.response_code, ResponseCode::NoError);
+        assert!(
+            cname_targets(&answer).contains(&target.to_owned()),
+            "missing {target}"
+        );
+        assert!(glue_owned_by(&answer, target));
+        assert!(has_address(&answer, glue));
+    }
+    let b_bing_tcp = tcp_query_from(inheriting_source(), addr, "www.bing.com.").await;
+    assert!(cname_targets(&b_bing_tcp).contains(&"strict.bing.com.".to_owned()));
+    assert!(
+        cname_targets(&udp_query_from(mapped_source(), addr, "www.google.com.").await).is_empty()
+    );
+    let unknown = udp_query_from(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 99)),
+        addr,
+        "www.google.com.",
+    )
+    .await;
+    assert_eq!(
+        unknown.response_code,
+        ResponseCode::Refused,
+        "unknown source was granted a policy"
+    );
+
+    // ── No-op, audit names and stale CAS ─────────────────────────────────────
+    let audits_before = audit_count().await;
+    let (code, body) = http
+        .patch(&mgmt_path, patch_with(3, vec![set_b.clone()]))
+        .await;
+    assert_eq!(code, 200, "repeat PATCH failed: {body}");
+    assert_eq!(body["changed"], false);
+    assert_eq!(body["desired"]["body_sha256"], json!(digest_v3.clone()));
+    assert_eq!(audit_count().await, audits_before);
+    let (code, stale) = http
+        .patch(&mgmt_path, patch_with(2, vec![set_b.clone()]))
+        .await;
+    assert_eq!(code, 409, "stale CAS admitted: {stale}");
+    assert!(stale.to_string().contains("stale"));
+    assert_eq!(audit_count().await, audits_before);
+
+    // ── Invalid ids reject on ALL paths, with no audit / version / byte change
+    let out_of_household = Uuid::new_v4();
+    let mut bad_device_map = serde_json::Map::new();
+    bad_device_map.insert(out_of_household.to_string(), json!({"enabled":true}));
+    let invalid_bodies = [
+        json!({"op":"set_device_safe_search","device_id":"not-a-uuid","safe_search":{"enabled":true}}),
+        json!({"op":"set_device_safe_search","device_id":out_of_household,"safe_search":{"enabled":true}}),
+        // The whole runtime path must validate its carried map too.
+        json!({"op":"set_runtime_settings","runtime":{
+            "cache":{"enabled":false,"max_entries":128},
+            "deny":{"mode":"refused"},
+            "device_safe_search":Value::Object(bad_device_map)
+        }}),
+    ];
+    for bad in invalid_bodies {
+        let (code, body) = http
+            .patch(&mgmt_path, patch_with(3, vec![bad.clone()]))
+            .await;
+        assert_eq!(code, 400, "invalid device target admitted: {bad} -> {body}");
+    }
+    let (_, view) = http.get(&mgmt_path).await;
+    assert_eq!(view["desired"]["config_version"], 3);
+    assert_eq!(view["desired"]["body_sha256"], json!(digest_v3.clone()));
+    assert_eq!(audit_count().await, audits_before);
+
+    // ── v4: D is in inventory, so the server accepts it, but this worker's
+    // operator config has no device D. It must reject the whole candidate,
+    // truthfully report an apply error, and keep v3 as last known good.
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(3, vec![json!({"op":"set_device_safe_search","device_id":device_d,"safe_search":{"enabled":true}}) ]),
+        )
+        .await;
+    assert_eq!(
+        code, 200,
+        "valid inventory target rejected by server: {body}"
+    );
+    let digest_v4 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    wait_until(30, "worker reports the missing local target", || {
+        let http = &http;
+        let status_path = status_path.clone();
+        let expected = digest_v3.clone();
+        async move {
+            let (code, view) = http.get(&status_path).await;
+            code == 200
+                && view["gateways"].as_array().is_some_and(|gateways| {
+                    gateways.iter().any(|gateway| {
+                        gateway["gateway_id"] == json!(gid.to_string())
+                            && gateway["status"]["config_version"] == json!(4)
+                            && gateway["status"]["applied"]["config_version"] == json!(3)
+                            && gateway["status"]["applied"]["body_sha256"] == json!(expected)
+                            && gateway["status"]["applied"]["last_error"]
+                                .as_str()
+                                .is_some_and(|error| {
+                                    error.contains("not an existing operator device")
+                                })
+                    })
+                })
+        }
+    })
+    .await;
+    let lkg = server.management_state().unwrap();
+    assert_eq!(lkg.config_version, 3);
+    assert_eq!(lkg.digest, digest_v3);
+    assert_ne!(digest_v4, digest_v3);
+
+    // v5: unmanaging D restores the worker to a good state with no stale error.
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(
+                4,
+                vec![json!({"op":"reset_device_safe_search","device_id":device_d})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "reset of D failed: {body}");
+    let digest_v5 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    wait_until(30, "worker recovers after D is unmanaged", || {
+        let server = &server;
+        let expected = digest_v5.clone();
+        async move {
+            server.management_state().is_some_and(|state| {
+                state.config_version == 5 && state.digest == expected && state.last_error.is_none()
+            })
+        }
+    })
+    .await;
+    assert_eq!(last_ops().await, json!(["reset_device_safe_search"]));
+
+    // ── Durable restart while A and B are managed. A rewritten external global
+    // value proves every managed entry and captured baseline comes from the
+    // private durable bundle, not a later operator file edit. ─────────────────
+    worker.shutdown().await;
+    server.stop_shared().await;
+    let rewritten = safe_search_dns_config(
+        0,
+        99,
+        published,
+        upstream,
+        json!({"enabled":false,"google":false,"bing":false,"youtube":"off"}),
+    );
+    fs::write(&st.config, rewritten).unwrap();
+    let recovered = Arc::new(
+        DnsServer::start_durable(DurableOptions {
+            state_path: st.state.clone(),
+            worker_id: WORKER_ID.to_owned(),
+            config_path: Some(st.config.clone()),
+            now: Utc::now(),
+            hooks: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let recovered_state = recovered.management_state().unwrap();
+    assert_eq!(recovered_state.config_version, 5);
+    assert_eq!(recovered_state.config.runtime.device_safe_search.len(), 2);
+    assert!(recovered_state.captured_device_safe_search[&device_a].is_some());
+    assert!(recovered_state.captured_device_safe_search[&device_b].is_none());
+    assert_eq!(
+        serde_json::to_value(&recovered.local_config().safe_search).unwrap(),
+        baseline_global,
+        "restart read the rewritten external global policy instead of the bundle"
+    );
+    let recovered_addr = recovered.bind_addr();
+    let b_after_restart =
+        udp_query_from(inheriting_source(), recovered_addr, "www.bing.com.").await;
+    assert!(cname_targets(&b_after_restart).contains(&"strict.bing.com.".to_owned()));
+    assert!(glue_owned_by(&b_after_restart, "strict.bing.com."));
+
+    let runtime2 = build_runtime_from_cache(&st);
+    let options2 = ManagementOptions::load(&st.options).unwrap();
+    let client2 = Arc::new(ManagementClient::new(&options2).unwrap());
+    let worker2 = Arc::new(ManagementWorker::new(options2, client2, Some(runtime2)));
+    worker2.start(Arc::downgrade(&recovered));
+
+    // ── v6: narrow reset of A restores its ACTUAL captured local baseline
+    // (Google only), while B stays managed, cache/deny and global stay exact.
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(
+                5,
+                vec![json!({"op":"reset_device_safe_search","device_id":device_a})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "narrow reset of A failed: {body}");
+    let digest_v6 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    let v6 = body["desired"].clone();
+    assert_eq!(v6["config"]["runtime"]["cache"], preserved_runtime["cache"]);
+    assert_eq!(v6["config"]["runtime"]["deny"], preserved_runtime["deny"]);
+    assert!(v6["config"]["runtime"].get("safe_search").is_none());
+    assert_eq!(
+        v6["config"]["runtime"]["device_safe_search"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        v6["config"]["runtime"]["device_safe_search"][device_b.to_string()],
+        managed_b
+    );
+    assert_eq!(last_ops().await, json!(["reset_device_safe_search"]));
+    wait_until(30, "worker applies the narrow reset of A", || {
+        let recovered = &recovered;
+        let expected = digest_v6.clone();
+        async move {
+            recovered
+                .management_state()
+                .is_some_and(|state| state.config_version == 6 && state.digest == expected)
+        }
+    })
+    .await;
+    let reset_state = recovered.management_state().unwrap();
+    assert_eq!(reset_state.config.runtime.device_safe_search.len(), 1);
+    assert!(!reset_state
+        .config
+        .runtime
+        .device_safe_search
+        .contains_key(&device_a));
+    assert_eq!(
+        serde_json::to_value(&recovered.local_config().safe_search).unwrap(),
+        baseline_global,
+        "narrow device reset changed the global policy"
+    );
+    let a_restored = udp_query_from(mapped_source(), recovered_addr, "www.google.com.").await;
+    assert!(cname_targets(&a_restored).contains(&"forcesafesearch.google.com.".to_owned()));
+    assert!(glue_owned_by(&a_restored, "forcesafesearch.google.com."));
+    let a_restored_bing = udp_query_from(mapped_source(), recovered_addr, "www.bing.com.").await;
+    assert!(
+        cname_targets(&a_restored_bing).is_empty(),
+        "baseline Bing was not restored"
+    );
+    let a_restored_youtube =
+        udp_query_from(mapped_source(), recovered_addr, "www.youtube.com.").await;
+    assert!(
+        cname_targets(&a_restored_youtube).is_empty(),
+        "baseline YouTube was not restored"
+    );
+    let b_still = udp_query_from(inheriting_source(), recovered_addr, "www.bing.com.").await;
+    assert!(
+        cname_targets(&b_still).contains(&"strict.bing.com.".to_owned()),
+        "B stopped being managed"
+    );
+    let tcp_restored = tcp_query_from(mapped_source(), recovered_addr, "www.google.com.").await;
+    assert!(cname_targets(&tcp_restored).contains(&"forcesafesearch.google.com.".to_owned()));
+    let unknown_after = udp_query_from(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 99)),
+        recovered_addr,
+        "www.google.com.",
+    )
+    .await;
+    assert_eq!(unknown_after.response_code, ResponseCode::Refused);
+
+    // ── v7: a device deleted from inventory can still be removed. Validation
+    // checks only the FINAL remaining map, not the id being reset. ────────────
+    sqlx::query("DELETE FROM network_assignments WHERE household_id = $1 AND device_id = $2")
+        .bind(hid)
+        .bind(device_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(
+                6,
+                vec![json!({"op":"reset_device_safe_search","device_id":device_b})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "stale target could not be removed: {body}");
+    assert_eq!(body["desired"]["config_version"], 7);
+    // An empty managed map is omitted on the wire, preserving canonical bytes.
+    assert!(body["desired"]["config"]["runtime"]
+        .get("device_safe_search")
+        .is_none());
+    wait_until(30, "worker applies the stale-target removal", || {
+        let recovered = &recovered;
+        async move {
+            recovered.management_state().is_some_and(|state| {
+                state.config_version == 7 && state.config.runtime.device_safe_search.is_empty()
+            })
+        }
+    })
+    .await;
+    let b_inherit = udp_query_from(inheriting_source(), recovered_addr, "www.bing.com.").await;
+    assert!(
+        cname_targets(&b_inherit).is_empty(),
+        "B did not fall back to the global policy"
+    );
 
     worker2.shutdown().await;
     recovered.stop_shared().await;

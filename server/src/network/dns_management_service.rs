@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 
+use super::dns_events_db;
 use super::dns_management_db as db;
 use super::dns_management_dto as dto;
 use super::{authz, db as network_db, gateway_auth, gateway_db, gateway_dto, gateway_service};
@@ -186,13 +187,46 @@ pub async fn patch(
             dto::PatchOperation::ResetSafeSearch {} => {
                 // Unmanage global SafeSearch only. The worker restores the real
                 // local value it captured; the server does not invent a default.
+                // The per-device map is deliberately untouched.
                 config.runtime.safe_search = None;
+            }
+            dto::PatchOperation::SetDeviceSafeSearch {
+                device_id,
+                safe_search,
+            } => {
+                // Mutate ONLY this device's entry. Cache, deny, lists, catalog
+                // and global SafeSearch stay exactly as the caller left them.
+                config
+                    .runtime
+                    .device_safe_search
+                    .insert(device_id, safe_search);
+            }
+            dto::PatchOperation::ResetDeviceSafeSearch { device_id } => {
+                // Remove only this device. The final remaining map is validated
+                // below, so a device deleted from inventory can still be
+                // unmanaged here; no deleted id is required to still exist.
+                config.runtime.device_safe_search.remove(&device_id);
             }
         }
     }
 
     dto::canonicalize(&mut config);
     dto::validate_config(&config)?;
+    // Every managed target in the FINAL desired map must be a real inventory
+    // device assigned to this household. This runs on ALL patch paths inside
+    // the household-locked transaction, including a whole runtime object
+    // carried by set_runtime_settings, not just the narrow device operations.
+    // A single invalid or out-of-household id rejects the whole patch with no
+    // version bump, no audit row and no byte change (the transaction rolls
+    // back). Validating the final remaining map is what lets a reset remove a
+    // stale target after its inventory assignment was deleted.
+    for device_id in config.runtime.device_safe_search.keys() {
+        if !dns_events_db::device_in_household(&mut tx, household_id, *device_id).await? {
+            return Err(ApiError::bad_request(
+                "device_safe_search target is not assigned in this household",
+            ));
+        }
+    }
     let bytes = dto::canonical_bytes(&config)?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(ApiError::bad_request(

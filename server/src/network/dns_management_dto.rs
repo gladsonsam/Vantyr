@@ -243,10 +243,13 @@ pub struct RuntimeSettingsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_search: Option<SafeSearchSettingsDto>,
     /// Managed per-device SafeSearch overrides keyed by an existing operator
-    /// device UUID. Empty omits the field and preserves the pinned bytes. There
-    /// is no dedicated server operation for it yet: this field exists only so
-    /// the one current wire shape and its canonical digest stay identical to
-    /// the worker's. Bounded by the worker's `config::MAX_DEVICES` mirror.
+    /// device UUID that is really assigned inside the household. Empty omits
+    /// the field and preserves the pinned bytes. Managed only through the
+    /// dedicated `set_device_safe_search` / `reset_device_safe_search`
+    /// operations, or carried inside a whole `set_runtime_settings`; the server
+    /// validates every final target against household inventory in the locked
+    /// transaction on every patch path. No device, IP, profile, person or allow
+    /// grant is created here. Bounded by the worker's `config::MAX_DEVICES`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_safe_search: BTreeMap<Uuid, SafeSearchSettingsDto>,
 }
@@ -314,8 +317,24 @@ pub enum PatchOperation {
         safe_search: SafeSearchSettingsDto,
     },
     /// Stop managing global SafeSearch. The worker restores its captured
-    /// operator-local value; no other runtime field is touched.
+    /// operator-local value; no other runtime field is touched. The per-device
+    /// map is deliberately left unchanged.
     ResetSafeSearch {},
+    /// Manage ONLY one existing device's SafeSearch policy. The key must be a
+    /// real device assigned in this household; the worker further requires it
+    /// in its own operator config before applying, or it rejects the whole
+    /// candidate and keeps the last known good bundle. No device is created.
+    SetDeviceSafeSearch {
+        device_id: Uuid,
+        safe_search: SafeSearchSettingsDto,
+    },
+    /// Stop managing one device's SafeSearch. The worker restores that device's
+    /// captured local baseline (`None` inherits the global policy). Removal is
+    /// allowed even if the device was later deleted from household inventory:
+    /// validation checks only the remaining final map.
+    ResetDeviceSafeSearch {
+        device_id: Uuid,
+    },
 }
 
 impl PatchOperation {
@@ -330,6 +349,8 @@ impl PatchOperation {
             Self::ResetRuntimeSettings {} => "reset_runtime_settings",
             Self::SetSafeSearch { .. } => "set_safe_search",
             Self::ResetSafeSearch {} => "reset_safe_search",
+            Self::SetDeviceSafeSearch { .. } => "set_device_safe_search",
+            Self::ResetDeviceSafeSearch { .. } => "reset_device_safe_search",
         }
     }
 }
@@ -477,6 +498,11 @@ pub struct SupportedView {
     /// verification or per-device/UI management: `verified` stays false and the
     /// worker remains explicit opt-in.
     pub safe_search: bool,
+    /// Additive frontend gating for the dedicated per-device operations. Real
+    /// server + worker E2E evidence exists; `verified` stays false and the
+    /// worker remains explicit opt-in. This does not change the meaning of the
+    /// global `safe_search` flag above.
+    pub device_safe_search: bool,
     pub statistics: bool,
     pub serve_stale: bool,
     /// Runtime-supported cache enable/size/TTL bounds only.
@@ -498,6 +524,7 @@ impl Default for SupportedView {
             service_blocking: "dns_domains",
             worker_consumer: "opt_in",
             safe_search: true,
+            device_safe_search: true,
             statistics: false,
             serve_stale: false,
             cache_ttl_controls: true,
@@ -1314,6 +1341,54 @@ mod tests {
         }
     }
 
+    /// The per-device operations are audited by exact snake_case name and
+    /// reject malformed UUIDs, operator-local fields and provider addresses.
+    /// The device map itself stays a closed existing-DTO policy object.
+    #[test]
+    fn managed_device_safe_search_operations_are_named_and_strict() {
+        let device = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let body: PatchBody = serde_json::from_value(json!({
+            "expected_config_version": 1,
+            "operations": [
+                {"op":"set_device_safe_search","device_id":device,"safe_search":{
+                    "enabled":true,"google":true,"bing":true,"youtube":"strict"
+                }},
+                {"op":"reset_device_safe_search","device_id":device}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(body.operations[0].name(), "set_device_safe_search");
+        assert_eq!(body.operations[1].name(), "reset_device_safe_search");
+        let PatchOperation::SetDeviceSafeSearch {
+            device_id,
+            safe_search,
+        } = &body.operations[0]
+        else {
+            panic!("set operation did not carry the device id and SafeSearch object");
+        };
+        assert_eq!(*device_id, device);
+        assert!(safe_search.enabled && safe_search.google && safe_search.bing);
+        assert_eq!(safe_search.youtube, SafeSearchYouTubeDto::Strict);
+        let PatchOperation::ResetDeviceSafeSearch { device_id } = &body.operations[1] else {
+            panic!("reset operation did not carry the device id");
+        };
+        assert_eq!(*device_id, device);
+
+        for bad in [
+            json!({"op":"set_device_safe_search","device_id":"not-a-uuid","safe_search":{"enabled":true}}),
+            json!({"op":"set_device_safe_search","device_id":device,"safe_search":{"enabled":true,"provider_ip":"203.0.113.9"}}),
+            json!({"op":"set_device_safe_search","device_id":device,"safe_search":{"enabled":true,"google_domain":"example.com"}}),
+            json!({"op":"set_device_safe_search","device_id":device,"safe_search":{"youtube":"unrestricted"}}),
+            json!({"op":"reset_device_safe_search","device_id":device,"safe_search":{"enabled":true}}),
+            json!({"op":"reset_device_safe_search"}),
+        ] {
+            assert!(
+                serde_json::from_value::<PatchOperation>(bad.clone()).is_err(),
+                "malformed device SafeSearch operation accepted: {bad}"
+            );
+        }
+    }
+
     #[test]
     fn runtime_validation_rejects_unsupported_or_out_of_bounds_fields() {
         let mut settings = RuntimeSettingsDto::default();
@@ -1332,6 +1407,24 @@ mod tests {
             ipv6: None,
             ttl_secs: 60,
         };
+        assert!(validate_runtime_settings(&settings).is_err());
+        // The per-device map uses the existing DTO's MAX_DEVICES mirror.
+        let policy = || SafeSearchSettingsDto {
+            enabled: true,
+            google: true,
+            bing: false,
+            youtube: SafeSearchYouTubeDto::Off,
+        };
+        settings = RuntimeSettingsDto::default();
+        for n in 0..MAX_DEVICES {
+            settings
+                .device_safe_search
+                .insert(Uuid::from_u128(n as u128), policy());
+        }
+        assert!(validate_runtime_settings(&settings).is_ok());
+        settings
+            .device_safe_search
+            .insert(Uuid::from_u128(MAX_DEVICES as u128), policy());
         assert!(validate_runtime_settings(&settings).is_err());
         assert!(
             serde_json::from_value::<RuntimeSettingsDto>(serde_json::json!({
