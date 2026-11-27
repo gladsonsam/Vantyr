@@ -45,7 +45,14 @@ use vantyr_network_subscriptions::transport::{HttpTransport, ReqwestTransport};
 use support::{assert_code, assert_flags, tcp_query, udp_query, HOUSEHOLD};
 
 const WORKER: &str = "dns-subscription-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real queries use the wall clock; preserve one publication instant per
+// test process without allowing a fixed fixture date to become stale.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 static FAIL_RENAME: AtomicU64 = AtomicU64::new(0);
 
@@ -264,10 +271,11 @@ impl Fixture {
     }
 
     fn config_with_id(&self, revision: u64, url: &str, _id: &str, material_id: &str) -> String {
+        let stamp = policy_stamp();
         format!(
             r#"{{
   "household_id": "{HOUSEHOLD}",
-  "policy_published_at": "{STAMP}",
+  "policy_published_at": "{stamp}",
   "policy_revision": {revision},
   "bind": {{ "address": "127.0.0.1", "port": 0 }},
   "deny": {{ "mode": "nxdomain" }},
@@ -312,6 +320,7 @@ impl Fixture {
     }
 
     fn config_multi(&self, revision: u64, ids: &[&str], base: &str) -> String {
+        let stamp = policy_stamp();
         let sources: String = ids
             .iter()
             .map(|id| {
@@ -325,7 +334,7 @@ impl Fixture {
         format!(
             r#"{{
   "household_id": "{HOUSEHOLD}",
-  "policy_published_at": "{STAMP}",
+  "policy_published_at": "{stamp}",
   "policy_revision": {revision},
   "bind": {{ "address": "127.0.0.1", "port": 0 }},
   "deny": {{ "mode": "nxdomain" }},
@@ -354,7 +363,7 @@ impl Fixture {
             state_path: self.state.clone(),
             worker_id: WORKER.to_owned(),
             config_path: Some(self.config.clone()),
-            now: STAMP.parse::<DateTime<Utc>>().unwrap(),
+            now: policy_stamp().parse::<DateTime<Utc>>().unwrap(),
             hooks,
         }
     }
@@ -735,7 +744,7 @@ async fn list_refreshes_never_consume_controller_policy_revisions() {
     // Controller publishes policy 5.
     let mut policy_config = server.local_config();
     policy_config.policy_revision = 5;
-    let policy = policy_config.policy_at(STAMP.parse().unwrap());
+    let policy = policy_config.policy_at(policy_stamp().parse().unwrap());
     assert!(matches!(
         server.apply_controller_policy(&policy, Utc::now()).unwrap(),
         family_dns::SyncCapability::AppliedLocally { revision: 5 }
@@ -763,7 +772,7 @@ async fn list_refreshes_never_consume_controller_policy_revisions() {
     // The next controller revision is still accepted and keeps the last list.
     let mut next = server.local_config();
     next.policy_revision = 6;
-    let policy = next.policy_at(STAMP.parse().unwrap());
+    let policy = next.policy_at(policy_stamp().parse().unwrap());
     assert!(matches!(
         server.apply_controller_policy(&policy, Utc::now()).unwrap(),
         family_dns::SyncCapability::AppliedLocally { revision: 6 }

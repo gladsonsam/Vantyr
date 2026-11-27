@@ -31,7 +31,14 @@ use support::{assert_code, assert_flags, HOUSEHOLD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const WORKER: &str = "dns-doh-listener-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real queries use the wall clock; preserve one publication instant per
+// test process without allowing a fixed fixture date to become stale.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 const ANSWER: &str = "192.0.2.55";
 const HOSTNAME: &str = "dns.example.test";
 const PATH: &str = "/dns-query";
@@ -150,7 +157,7 @@ fn dot_spec(port: u16, cert: &str, key: &str) -> Value {
 fn config(plain_port: u16, doh: Value, dot: Option<Value>) -> Vec<u8> {
     let mut value = json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": 2,
         "bind": { "address": "127.0.0.1", "port": plain_port },
         "deny": { "mode": "nxdomain" },
@@ -697,7 +704,7 @@ async fn fresh_durable_start_with_invalid_custody_writes_no_state_and_releases_p
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
 
@@ -876,7 +883,7 @@ async fn rotation_doh_get_and_post_follow_the_new_ca() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doh_port);
@@ -999,7 +1006,7 @@ async fn rotation_invalid_listener_prevents_all_publication() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let dot_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dot_port);

@@ -32,7 +32,14 @@ use support::{assert_code, assert_flags, HOUSEHOLD};
 use tokio::net::UdpSocket;
 
 const WORKER: &str = "dns-doq-listener-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real queries use the wall clock; preserve one publication instant per
+// test process without allowing a fixed fixture date to become stale.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 const ANSWER: &str = "192.0.2.55";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -161,7 +168,7 @@ fn doq_spec(port: u16, cert: &str, key: &str, enabled: bool) -> serde_json::Valu
 fn config(plain_port: u16, doq: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": 2,
         "bind": { "address": "127.0.0.1", "port": plain_port },
         "deny": { "mode": "nxdomain" },
@@ -483,7 +490,7 @@ async fn fresh_durable_start_with_invalid_custody_writes_no_state_and_releases_p
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
 
@@ -552,7 +559,7 @@ async fn valid_durable_doq_start_and_restart_serve_the_persisted_listener() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doq_port);
@@ -633,7 +640,7 @@ async fn reload_rejects_doq_listener_transport_change() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let server = DnsServer::start_durable(options).await.unwrap();
@@ -729,7 +736,7 @@ async fn doq_coexists_with_dot_and_doh_on_one_handler() {
     let (plain, dot, doq, doh) = four_free_ports();
     let value = json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": 2,
         "bind": {"address":"127.0.0.1","port":plain},
         "local_zones": {"allowed.example.": [
@@ -875,7 +882,7 @@ async fn rotation_doq_new_ca_succeeds_old_fails_and_restart_uses_new_keys() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doq_port);

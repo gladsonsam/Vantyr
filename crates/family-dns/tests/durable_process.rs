@@ -15,7 +15,14 @@ use std::time::Duration;
 use support::test_config;
 
 const WORKER: &str = "dns-worker-1";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real queries use the wall clock; preserve one publication instant per
+// test process without allowing a fixed fixture date to become stale.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -145,7 +152,7 @@ fn abrupt_restart_loads_the_bundle_and_keeps_the_original_publication_time() {
     let dir = temp_dir("restart");
     let config = dir.join("dns.json");
     let state = dir.join("state.json");
-    write_config(&config, port, 2, "192.0.2.10", "192.0.2.11", STAMP);
+    write_config(&config, port, 2, "192.0.2.10", "192.0.2.11", policy_stamp());
 
     let mut guard = ProcessGuard { dir, child: None };
     guard.spawn(exe, &config, &state);
@@ -187,8 +194,19 @@ fn abrupt_restart_loads_the_bundle_and_keeps_the_original_publication_time() {
     );
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("revision 2"), "{text}");
-    assert!(
-        text.contains("published_at 2026-11-26T10:00:00"),
+    let published = text
+        .split_once("published_at ")
+        .expect("status includes the original publication time")
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_end_matches(',')
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    assert_eq!(
+        published,
+        policy_stamp().parse::<chrono::DateTime<chrono::Utc>>().unwrap(),
         "restart rejuvenated the policy age: {text}"
     );
 }
@@ -201,13 +219,13 @@ fn sighup_reloads_one_atomic_version() {
     let dir = temp_dir("sighup");
     let config = dir.join("dns.json");
     let state = dir.join("state.json");
-    write_config(&config, port, 2, "192.0.2.10", "192.0.2.11", STAMP);
+    write_config(&config, port, 2, "192.0.2.10", "192.0.2.11", policy_stamp());
 
     let mut guard = ProcessGuard { dir, child: None };
     guard.spawn(exe, &config, &state);
     wait_for(&mut guard, port, "192.0.2.10");
 
-    write_config(&config, port, 3, "192.0.2.20", "192.0.2.21", STAMP);
+    write_config(&config, port, 3, "192.0.2.20", "192.0.2.21", policy_stamp());
     let pid = guard.child.as_ref().unwrap().id().to_string();
     let signal = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
     assert!(signal.success());

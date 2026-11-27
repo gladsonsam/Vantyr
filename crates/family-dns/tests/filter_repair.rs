@@ -19,7 +19,14 @@ use serde_json::{json, Value};
 use support::test_config;
 
 const WORKER: &str = "dns-filter-repair-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real queries use the wall clock; preserve one publication instant per
+// test process without allowing a fixed fixture date to become stale.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 const HOSTS: &str = "www.lab.example\nstable.history.example\n";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -61,7 +68,7 @@ impl Fixture {
             state_path: self.state.clone(),
             worker_id: WORKER.to_owned(),
             config_path: Some(self.config.clone()),
-            now: STAMP.parse::<DateTime<Utc>>().unwrap(),
+            now: policy_stamp().parse::<DateTime<Utc>>().unwrap(),
             hooks: None,
         }
     }
@@ -181,8 +188,8 @@ async fn apply_changes_only_derivation_and_counters_and_keeps_a_private_backup()
             {"source_id": "prior-a", "refresh_seq": 2, "config_version": 8},
             {"source_id": "prior-b", "refresh_seq": 3, "config_version": 9}
         ],
-        "receipt_expiry": {"prior-a:2:8": STAMP, "prior-b:3:9": STAMP},
-        "applied_at": STAMP,
+        "receipt_expiry": {"prior-a:2:8": policy_stamp(), "prior-b:3:9": policy_stamp()},
+        "applied_at": policy_stamp(),
         "last_error": null,
         "captured_local_safe_search": {"enabled": false, "google": false, "bing": true, "youtube": "moderate"}
     });

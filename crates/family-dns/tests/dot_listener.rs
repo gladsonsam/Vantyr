@@ -28,7 +28,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::client::TlsStream as DotTlsStream;
 
 const WORKER: &str = "dns-dot-listener-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real queries use the wall clock; preserve one publication instant per
+// test process without allowing a fixed fixture date to become stale.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 const ANSWER: &str = "192.0.2.55";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -134,7 +141,7 @@ fn dot_spec(port: u16, cert: &str, key: &str, enabled: bool) -> serde_json::Valu
 fn config(plain_port: u16, dot: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": 2,
         "bind": { "address": "127.0.0.1", "port": plain_port },
         "deny": { "mode": "nxdomain" },
@@ -492,7 +499,7 @@ async fn fresh_durable_start_with_invalid_custody_writes_no_state_and_releases_p
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
 
@@ -580,7 +587,7 @@ async fn valid_durable_dot_start_and_restart_serve_the_persisted_listener() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dot_port);
@@ -647,9 +654,11 @@ async fn dot_native_and_mapped_cidr_ranges_deny_a_name_identically() {
     let device = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
     for range in ["127.0.0.0/24", "::ffff:127.0.0.0/120"] {
-        let (plain_port, dot_port) = two_free_ports();
+        let dot_port = free_port();
         let mut value: serde_json::Value = serde_json::from_slice(&config(
-            plain_port,
+            // Let startup acquire its UDP/TCP pair atomically. A TCP-only
+            // port probe cannot reserve the plaintext UDP port.
+            0,
             dot_spec(
                 dot_port,
                 st.cert.to_str().unwrap(),
@@ -762,7 +771,7 @@ async fn reload_rejects_dot_listener_transport_change() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let server = DnsServer::start_durable(options).await.unwrap();
@@ -821,7 +830,7 @@ async fn rotation_swaps_fresh_identities_and_restart_loads_new_disk_keys() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dot_port);
