@@ -1199,3 +1199,113 @@ async fn safesearch_glue_uses_the_selected_explicit_fallback_without_root_egress
     backup.stop().await;
     root.stop().await;
 }
+
+// --- Independent ANY guard (CAC-12) over explicit routes (UP-05) ------------
+
+#[tokio::test]
+async fn any_guard_refuses_routed_name_before_root_primary_or_fallback_egress() {
+    // The root carries a conflicting decoy for the routed zone, the route
+    // primary answers the real address and records observations, and the
+    // explicit fallback is a counted blackhole. A normal A control proves the
+    // mapped adult source is permitted and the route is genuinely forwardable;
+    // the enabled ANY guard must then refuse the very same name before any of
+    // the three pools sees either transport's wire egress.
+    let root = DnsServer::start(
+        Config::parse(
+            upstream_config(
+                0,
+                &[("root.test.", "192.0.2.30"), ("priv.test.", "192.0.2.99")],
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let primary = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv.test.", "192.0.2.40")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let fallback = CountedBlackhole::start().await;
+    let routes = json!([{
+        "suffix": "priv.test.",
+        "target": {"mode": "plain", "upstreams": [primary.bind_addr().to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.addr.to_string()]}
+    }]);
+    let mut config: Value = serde_json::from_str(&worker_config(
+        0,
+        root.bind_addr(),
+        routes,
+        Some(json!({"max_entries": 0})),
+    ))
+    .unwrap();
+    config["admission"] = json!({"any_guard": true});
+    let worker = DnsServer::start(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap())
+        .await
+        .unwrap();
+    let addr = worker.bind_addr();
+
+    // A control on both transports: this exact name is allowed by policy and
+    // reaches only the authoritative route primary, never root or fallback.
+    for tcp in [false, true] {
+        assert_address(addr, "app.priv.test.", v4(40), tcp).await;
+    }
+    assert!(
+        primary
+            .observations()
+            .iter()
+            .any(|event| event.name == "app.priv.test."),
+        "A control did not reach the authoritative route primary"
+    );
+    assert!(root.observations().is_empty(), "A control leaked to root");
+    assert_eq!(fallback.udp(), 0, "A control reached the fallback over UDP");
+    assert_eq!(fallback.tcp(), 0, "A control reached the fallback over TCP");
+    primary.clear_observations();
+    root.clear_observations();
+
+    // The same permitted name as ANY is refused by the guard with no answer,
+    // authority or additional records, over UDP and TCP alike.
+    for tcp in [false, true] {
+        let message = if tcp {
+            tcp_query(source(), addr, "app.priv.test.", RecordType::ANY).await
+        } else {
+            udp_query(source(), addr, "app.priv.test.", RecordType::ANY).await
+        };
+        assert_code(&message, ResponseCode::Refused);
+        assert!(
+            message.answers.is_empty(),
+            "ANY guard answered over tcp={tcp}"
+        );
+        assert!(
+            message.authorities.is_empty(),
+            "ANY guard added authorities over tcp={tcp}"
+        );
+        assert!(
+            message.additionals.is_empty(),
+            "ANY guard added additionals over tcp={tcp}"
+        );
+    }
+    assert!(
+        root.observations().is_empty(),
+        "ANY guard forwarded to the root pool"
+    );
+    assert!(
+        primary.observations().is_empty(),
+        "ANY guard forwarded to the route primary"
+    );
+    assert_eq!(
+        fallback.udp(),
+        0,
+        "ANY guard reached the explicit fallback over UDP"
+    );
+    assert_eq!(
+        fallback.tcp(),
+        0,
+        "ANY guard reached the explicit fallback over TCP"
+    );
+
+    worker.stop().await;
+    primary.stop().await;
+    root.stop().await;
+}
