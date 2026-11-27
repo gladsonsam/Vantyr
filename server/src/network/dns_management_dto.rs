@@ -213,8 +213,9 @@ pub enum SafeSearchYouTubeDto {
 /// Managed global provider switches. `enabled` is required; the providers and
 /// YouTube mode default off. No provider IP or domain is accepted here: unknown
 /// fields are rejected, and targets come only from the worker's maintained
-/// catalog. This field is structurally part of the single current DTO; it does
-/// not advertise SafeSearch management (`supported.safe_search` stays false).
+/// catalog. This field is structurally part of the single current DTO and is
+/// managed only through the dedicated `set_safe_search` / `reset_safe_search`
+/// operations. It never carries a provider address or a device mapping.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SafeSearchSettingsDto {
@@ -288,12 +289,23 @@ pub enum PatchOperation {
         ids: Vec<String>,
     },
     /// Replace the supported runtime settings in the current config.
-    /// Never touches operator-local fields.
+    /// Never touches operator-local fields. The whole runtime object is
+    /// replaced, including its optional `safe_search` field.
     SetRuntimeSettings {
         runtime: RuntimeSettingsDto,
     },
     /// Restore the current runtime defaults, retaining the runtime object.
+    /// This clears a managed global SafeSearch along with every other default.
     ResetRuntimeSettings {},
+    /// Manage ONLY the global SafeSearch policy. Cache, deny, lists and the
+    /// catalog are preserved verbatim; no device override or provider address
+    /// is inferred here.
+    SetSafeSearch {
+        safe_search: SafeSearchSettingsDto,
+    },
+    /// Stop managing global SafeSearch. The worker restores its captured
+    /// operator-local value; no other runtime field is touched.
+    ResetSafeSearch {},
 }
 
 impl PatchOperation {
@@ -306,6 +318,8 @@ impl PatchOperation {
             Self::SelectServices { .. } => "select_services",
             Self::SetRuntimeSettings { .. } => "set_runtime_settings",
             Self::ResetRuntimeSettings {} => "reset_runtime_settings",
+            Self::SetSafeSearch { .. } => "set_safe_search",
+            Self::ResetSafeSearch {} => "reset_safe_search",
         }
     }
 }
@@ -448,6 +462,10 @@ pub struct SupportedView {
     /// Accepted worker support requires explicit operator opt-in. This says
     /// nothing about installation, application or verification on a gateway.
     pub worker_consumer: &'static str,
+    /// The managed global SafeSearch operations have real server + worker E2E
+    /// evidence in this candidate. It still says nothing about installation,
+    /// verification or per-device/UI management: `verified` stays false and the
+    /// worker remains explicit opt-in.
     pub safe_search: bool,
     pub statistics: bool,
     pub serve_stale: bool,
@@ -469,7 +487,7 @@ impl Default for SupportedView {
             manual_refresh: true,
             service_blocking: "dns_domains",
             worker_consumer: "opt_in",
-            safe_search: false,
+            safe_search: true,
             statistics: false,
             serve_stale: false,
             cache_ttl_controls: true,
@@ -1129,7 +1147,7 @@ pub fn validate_worker_status(body: &WorkerStatusBody, now: DateTime<Utc>) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     #[test]
     fn url_policy_rejects_credentials_queries_private_and_viewer_pages() {
@@ -1244,6 +1262,43 @@ mod tests {
         };
         config.selected_services.push("missing".into());
         assert!(validate_config(&config).is_err());
+    }
+
+    /// The dedicated operations are audited by name and reject anything that
+    /// tries to smuggle an operator-local field or provider address onto them.
+    #[test]
+    fn managed_safe_search_operations_are_named_and_strict() {
+        let body: PatchBody = serde_json::from_value(json!({
+            "expected_config_version": 1,
+            "operations": [
+                {"op":"set_safe_search","safe_search":{
+                    "enabled":true,"google":true,"bing":true,"youtube":"strict"
+                }},
+                {"op":"reset_safe_search"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(body.operations.len(), 2);
+        assert_eq!(body.operations[0].name(), "set_safe_search");
+        assert_eq!(body.operations[1].name(), "reset_safe_search");
+        let PatchOperation::SetSafeSearch { safe_search } = &body.operations[0] else {
+            panic!("set operation did not carry the SafeSearch object");
+        };
+        assert!(safe_search.enabled && safe_search.google && safe_search.bing);
+        assert_eq!(safe_search.youtube, SafeSearchYouTubeDto::Strict);
+
+        for bad in [
+            json!({"op":"set_safe_search","safe_search":{"enabled":true,"provider_ip":"203.0.113.9"}}),
+            json!({"op":"set_safe_search","safe_search":{"enabled":true,"google_domain":"example.com"}}),
+            json!({"op":"set_safe_search","safe_search":{"youtube":"strict"}}),
+            json!({"op":"reset_safe_search","safe_search":{"enabled":true}}),
+            json!({"op":"set_safe_search","safe_search":{"enabled":true,"youtube":"unrestricted"}}),
+        ] {
+            assert!(
+                serde_json::from_value::<PatchOperation>(bad.clone()).is_err(),
+                "malformed SafeSearch operation accepted: {bad}"
+            );
+        }
     }
 
     #[test]

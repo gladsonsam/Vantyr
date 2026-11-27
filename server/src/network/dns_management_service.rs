@@ -175,7 +175,18 @@ pub async fn patch(
             }
             dto::PatchOperation::ResetRuntimeSettings {} => {
                 // Reset to the ONE current default runtime, not to an older shape.
+                // This unmanages global SafeSearch too: no silent preserve fallback.
                 config.runtime = RuntimeSettingsDto::default();
+            }
+            dto::PatchOperation::SetSafeSearch { safe_search } => {
+                // Mutate ONLY the global SafeSearch slot. Cache, deny, lists,
+                // catalog and every operator-local field stay byte-identical.
+                config.runtime.safe_search = Some(safe_search);
+            }
+            dto::PatchOperation::ResetSafeSearch {} => {
+                // Unmanage global SafeSearch only. The worker restores the real
+                // local value it captured; the server does not invent a default.
+                config.runtime.safe_search = None;
             }
         }
     }

@@ -444,11 +444,14 @@ fn question(name: &str, qtype: RecordType) -> Message {
     message
 }
 
-async fn udp_query(server: SocketAddr, name: &str) -> Message {
-    let client = UdpSocket::bind(SocketAddr::new(mapped_source(), 0))
-        .await
-        .unwrap();
-    let bytes = question(name, RecordType::A).to_vec().unwrap();
+async fn udp_query_type_from(
+    source: IpAddr,
+    server: SocketAddr,
+    name: &str,
+    qtype: RecordType,
+) -> Message {
+    let client = UdpSocket::bind(SocketAddr::new(source, 0)).await.unwrap();
+    let bytes = question(name, qtype).to_vec().unwrap();
     client.send_to(&bytes, server).await.unwrap();
     let mut buffer = vec![0u8; 4096];
     let (len, _) = tokio::time::timeout(Duration::from_secs(6), client.recv_from(&mut buffer))
@@ -458,9 +461,17 @@ async fn udp_query(server: SocketAddr, name: &str) -> Message {
     Message::from_vec(&buffer[..len]).unwrap()
 }
 
-async fn tcp_query(server: SocketAddr, name: &str) -> Message {
+async fn udp_query_from(source: IpAddr, server: SocketAddr, name: &str) -> Message {
+    udp_query_type_from(source, server, name, RecordType::A).await
+}
+
+async fn udp_query(server: SocketAddr, name: &str) -> Message {
+    udp_query_from(mapped_source(), server, name).await
+}
+
+async fn tcp_query_from(source: IpAddr, server: SocketAddr, name: &str) -> Message {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind(SocketAddr::new(mapped_source(), 0)).unwrap();
+    socket.bind(SocketAddr::new(source, 0)).unwrap();
     let mut stream = socket.connect(server).await.unwrap();
     let bytes = question(name, RecordType::A).to_vec().unwrap();
     stream
@@ -479,6 +490,39 @@ async fn tcp_query(server: SocketAddr, name: &str) -> Message {
         .expect("TCP body timed out")
         .unwrap();
     Message::from_vec(&buffer).unwrap()
+}
+
+async fn tcp_query(server: SocketAddr, name: &str) -> Message {
+    tcp_query_from(mapped_source(), server, name).await
+}
+
+/// CNAME targets are selected from the maintained local catalog; the query
+/// never supplies a provider address or a target of its own.
+fn cname_targets(message: &Message) -> Vec<String> {
+    message
+        .answers
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::CNAME(target) => Some(target.0.to_string().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Address glue must be owned by the canonical target, not by the original
+/// question owner. That is what proves the CNAME was actually followed through
+/// the configured authoritative upstream.
+fn glue_owned_by(message: &Message, target: &str) -> bool {
+    message.answers.iter().any(|record| {
+        matches!(&record.data, RData::A(_) | RData::AAAA(_))
+            && record.name.to_string().eq_ignore_ascii_case(target)
+    })
+}
+
+fn has_address(message: &Message, expected: Ipv4Addr) -> bool {
+    message.answers.iter().any(|record| {
+        matches!(&record.data, RData::A(AData(ip)) if *ip == expected)
+    })
 }
 
 async fn blocked(server: &DnsServer, name: &str, tcp: bool) -> bool {
@@ -583,6 +627,119 @@ fn dns_config(
             "default_profile": "adult",
             "source_ips": ["127.0.0.2"]
         }]
+    }))
+    .unwrap()
+}
+
+/// A second device with NO SafeSearch override: it must inherit the managed
+/// global policy. `mapped_source()` still identifies the device that DOES carry
+/// a local override, so the two paths can be compared over real sockets.
+fn inheriting_source() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3))
+}
+
+/// Authoritative loopback upstream. Only these local zones know the official
+/// target names, so returned glue proves resolution through this upstream and
+/// never a remembered provider address or a public resolver.
+fn safe_search_upstream_config(port: u16) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "household_id": "11111111-2222-3333-4444-555555555555",
+        "policy_revision": 3,
+        "bind": { "address": "127.0.0.1", "port": port },
+        "local_zones": {
+            "forcesafesearch.google.com.": [
+                { "type": "a", "name": "forcesafesearch.google.com.", "ttl": 60, "addr": "192.0.2.120" }
+            ],
+            "strict.bing.com.": [
+                { "type": "a", "name": "strict.bing.com.", "ttl": 60, "addr": "192.0.2.220" }
+            ],
+            "restrict.youtube.com.": [
+                { "type": "a", "name": "restrict.youtube.com.", "ttl": 60, "addr": "192.0.2.140" }
+            ],
+            "restrictmoderate.youtube.com.": [
+                { "type": "a", "name": "restrictmoderate.youtube.com.", "ttl": 60, "addr": "192.0.2.150" }
+            ],
+            "www.google.com.": [
+                { "type": "a", "name": "www.google.com.", "ttl": 30, "addr": "192.0.2.10" }
+            ],
+            "www.bing.com.": [
+                { "type": "a", "name": "www.bing.com.", "ttl": 30, "addr": "192.0.2.20" }
+            ],
+            "www.youtube.com.": [
+                { "type": "a", "name": "www.youtube.com.", "ttl": 30, "addr": "192.0.2.60" }
+            ]
+        },
+        "profiles": {
+            "adult": [
+                { "effect": "allow", "match": { "type": "suffix", "value": "google.com" }, "reason": "upstream google" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "bing.com" }, "reason": "upstream bing" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "youtube.com" }, "reason": "upstream youtube" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "googleapis.com" }, "reason": "upstream googleapis" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "test" }, "reason": "upstream test" }
+            ],
+            "restricted": [
+                { "effect": "deny", "match": { "type": "suffix", "value": "test" }, "reason": "upstream deny" }
+            ]
+        },
+        "default_device_profile": "restricted",
+        "devices": [{
+            "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "default_profile": "adult",
+            "source_ips": ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
+        }]
+    }))
+    .unwrap()
+}
+
+/// Worker-local operator config for the SafeSearch slice. The global baseline
+/// is deliberately non-default so a reset proves the real prior local value is
+/// restored, never an invented off/default policy. One device carries a whole
+/// override (Google only) and the other inherits the managed global value.
+fn safe_search_dns_config(
+    port: u16,
+    revision: u64,
+    published: DateTime<Utc>,
+    upstream: SocketAddr,
+    local_safe_search: Value,
+) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "household_id": "11111111-2222-3333-4444-555555555555",
+        "policy_published_at": published,
+        "policy_revision": revision,
+        "bind": { "address": "127.0.0.1", "port": port },
+        "upstreams": [upstream.to_string()],
+        "deny": { "mode": "nxdomain" },
+        "safe_search": local_safe_search,
+        "profiles": {
+            "adult": [
+                { "effect": "allow", "match": { "type": "suffix", "value": "google.com" }, "reason": "adult google" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "bing.com" }, "reason": "adult bing" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "youtube.com" }, "reason": "adult youtube" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "googleapis.com" }, "reason": "adult googleapis" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "youtube-nocookie.com" }, "reason": "adult nocookie" },
+                { "effect": "allow", "match": { "type": "suffix", "value": "test" }, "reason": "adult test" }
+            ],
+            "restricted": [
+                { "effect": "deny", "match": { "type": "suffix", "value": "google.com" }, "reason": "restricted google" },
+                { "effect": "deny", "match": { "type": "suffix", "value": "bing.com" }, "reason": "restricted bing" },
+                { "effect": "deny", "match": { "type": "suffix", "value": "youtube.com" }, "reason": "restricted youtube" },
+                { "effect": "deny", "match": { "type": "suffix", "value": "test" }, "reason": "restricted test" }
+            ]
+        },
+        "default_device_profile": "restricted",
+        "devices": [
+            {
+                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "default_profile": "adult",
+                "source_ips": ["127.0.0.2"],
+                "safe_search": { "enabled": true, "google": true }
+            },
+            {
+                "id": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+                "default_profile": "adult",
+                "source_ips": ["127.0.0.3"]
+            }
+        ]
     }))
     .unwrap()
 }
@@ -699,7 +856,24 @@ async fn start_worker(
     bearer: &str,
     upstream: SocketAddr,
 ) -> (Arc<DnsServer>, Arc<ManagementWorker>) {
-    fs::write(&st.config, dns_config(0, 2, published, Some(upstream))).unwrap();
+    let config = dns_config(0, 2, published, Some(upstream));
+    start_worker_with_config(st, hid, gid, published, list_ca, mgmt_base, mgmt_ca, bearer, &config)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_worker_with_config(
+    st: &Fixture,
+    hid: Uuid,
+    gid: Uuid,
+    published: DateTime<Utc>,
+    list_ca: &str,
+    mgmt_base: &str,
+    mgmt_ca: &str,
+    bearer: &str,
+    config: &[u8],
+) -> (Arc<DnsServer>, Arc<ManagementWorker>) {
+    fs::write(&st.config, config).unwrap();
     fs::write(&st.credential, format!("{bearer}\n")).unwrap();
     #[cfg(unix)]
     {
@@ -2258,4 +2432,394 @@ async fn full_upgrade_0085_0086_preserves_evidence_and_applies_once(pool: PgPool
     assert_eq!(after_cas, UPGRADE_VERSION + 2);
 
     recovered.stop().await;
+}
+
+/// Real server + real worker E2E for the dedicated managed SafeSearch
+/// operations. Everything is checked through the actual HTTP routes, scoped
+/// worker credential, real PostgreSQL and real loopback DNS sockets: a managed
+/// global policy is applied, its CNAMEs followed to an authoritative loopback
+/// upstream for glue, a device override is shown to win, the operation is
+/// audited by name, a repeat is an honest no-op, stale CAS is rejected, a
+/// durable restart recovers the captured baseline and a narrow reset restores
+/// that actual local value while preserving cache/deny/lists/catalog.
+#[sqlx::test]
+async fn managed_safe_search_e2e(pool: PgPool) {
+    let st = fixture("managed-safe-search");
+    let published = published_at();
+    let authoritative = DnsServer::start(Config::parse(&safe_search_upstream_config(0)).unwrap())
+        .await
+        .unwrap();
+    let upstream = authoritative.bind_addr();
+
+    let (base, ca_pem, _server_guard) = spawn_server(pool.clone()).await;
+    let (list_base, list_ca, _list_state, _list_guard) = start_list_server().await;
+    let user = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, user, "admin").await;
+    let mgmt_base = base.clone();
+    let http = Http::new(base, &ca_pem, token, csrf);
+    let hid = bootstrap_as(&http, "SafeSearch household").await;
+    let gid = create_gateway(&http, hid).await;
+    let bearer = issue_cred(&http, hid, gid).await;
+    let mgmt_path = format!("/api/network/households/{hid}/dns/management");
+    let status_path = format!("/api/network/households/{hid}/dns/status");
+    let audit_path_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch'",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Deliberately non-default operator-local baseline. A reset must restore
+    // THIS value, not an invented off/default policy and not a later file edit.
+    let baseline = json!({"enabled":true,"google":true,"bing":false,"youtube":"moderate"});
+    let managed = json!({"enabled":true,"google":true,"bing":true,"youtube":"strict"});
+    let set_op = json!({"op":"set_safe_search","safe_search":managed.clone()});
+
+    // Initial desired config carries a non-default cache/deny that every later
+    // SafeSearch operation must preserve byte-for-byte.
+    let mut ops = desired_ops(&format!("{list_base}/list"));
+    let preserved_runtime = json!({
+        "cache": {
+            // Disabled so a SafeSearch answer is never served from a cache
+            // after the policy is reset; preservation is still exact.
+            "enabled": false,
+            "max_entries": 128,
+            "positive_min_ttl_secs": 60,
+            "positive_max_ttl_secs": 60,
+            "negative_min_ttl_secs": null,
+            "negative_max_ttl_secs": null
+        },
+        "deny": { "mode": "refused" }
+    });
+    ops.push(json!({"op":"set_runtime_settings","runtime":preserved_runtime.clone()}));
+    let (code, body) = http.patch(&mgmt_path, patch_with(0, ops)).await;
+    assert_eq!(code, 200, "initial PATCH failed: {body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 1);
+    let v1 = body["desired"].clone();
+    let digest_v1 = v1["body_sha256"].as_str().unwrap().to_owned();
+    // Real E2E in this candidate earns the management capability flag; it does
+    // not claim installation, verification or per-device/UI management.
+    assert_eq!(body["supported"]["safe_search"], true);
+    assert_eq!(body["supported"]["worker_consumer"], "opt_in");
+    assert_eq!(body["supported"]["verified"], false);
+
+    let local_config = safe_search_dns_config(0, 2, published, upstream, baseline.clone());
+    let (server, worker) = start_worker_with_config(
+        &st,
+        hid,
+        gid,
+        published,
+        &list_ca,
+        &mgmt_base,
+        &ca_pem,
+        &bearer,
+        &local_config,
+    )
+    .await;
+    worker.start(Arc::downgrade(&server));
+    wait_until(30, "worker applies the baseline config", || async {
+        server
+            .management_state()
+            .is_some_and(|state| state.config_version == 1 && state.digest == digest_v1)
+    })
+    .await;
+    let initial_state = server.management_state().unwrap();
+    assert_eq!(initial_state.config.runtime.safe_search, None);
+    assert_eq!(initial_state.captured_local_safe_search, None);
+    assert_eq!(serde_json::to_value(&server.local_config().safe_search).unwrap(), baseline);
+
+    // ── Dedicated set operation: only runtime.safe_search changes ────────────
+    let (code, body) = http
+        .patch(&mgmt_path, patch_with(1, vec![set_op.clone()]))
+        .await;
+    assert_eq!(code, 200, "set_safe_search PATCH failed: {body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 2);
+    let v2 = body["desired"].clone();
+    let digest_v2 = v2["body_sha256"].as_str().unwrap().to_owned();
+    assert_ne!(digest_v2, digest_v1);
+    assert_eq!(v2["config"]["sources"], v1["config"]["sources"]);
+    assert_eq!(v2["config"]["catalog"], v1["config"]["catalog"]);
+    assert_eq!(v2["config"]["selected_services"], v1["config"]["selected_services"]);
+    assert_eq!(v2["config"]["runtime"]["cache"], v1["config"]["runtime"]["cache"]);
+    assert_eq!(v2["config"]["runtime"]["deny"], v1["config"]["runtime"]["deny"]);
+    assert_eq!(v2["config"]["runtime"]["safe_search"], managed);
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM network_audit \
+         WHERE household_id = $1 AND action = 'network_dns_management_patch' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["operations"], json!(["set_safe_search"]));
+
+    wait_until(30, "worker applies managed SafeSearch", || {
+        let server = &server;
+        let expected = digest_v2.clone();
+        async move {
+            server
+                .management_state()
+                .is_some_and(|state| state.config_version == 2 && state.digest == expected)
+        }
+    })
+    .await;
+    let applied = server.management_state().unwrap();
+    assert_eq!(
+        serde_json::to_value(applied.config.runtime.safe_search.as_ref().unwrap()).unwrap(),
+        managed
+    );
+    assert_eq!(
+        serde_json::to_value(applied.captured_local_safe_search.as_ref().unwrap()).unwrap(),
+        baseline
+    );
+    let effective = server.local_config();
+    assert!(effective.safe_search.enabled && effective.safe_search.google && effective.safe_search.bing);
+    let status_now = server.status();
+    assert_eq!(status_now.policy_revision, 2);
+    assert_eq!(status_now.policy_published_at, published);
+    // The worker's real report reaches the server's status view.
+    wait_until(30, "server reports the applied SafeSearch version", || {
+        let http = &http;
+        let status_path = status_path.clone();
+        let expected = digest_v2.clone();
+        async move {
+            let (code, body) = http.get(&status_path).await;
+            code == 200
+                && body["gateways"].as_array().is_some_and(|gateways| {
+                    gateways.iter().any(|gateway| {
+                        gateway["gateway_id"] == json!(gid.to_string())
+                            && gateway["status"]["applied"]["config_version"] == json!(2)
+                            && gateway["status"]["applied"]["body_sha256"] == json!(expected)
+                    })
+                })
+        }
+    })
+    .await;
+
+    // ── Real loopback DNS: CNAME + glue from the authoritative upstream ─────
+    let addr = server.bind_addr();
+    let google = udp_query_from(inheriting_source(), addr, "www.google.com.").await;
+    assert_eq!(google.response_code, ResponseCode::NoError);
+    assert!(
+        cname_targets(&google).contains(&"forcesafesearch.google.com.".to_owned()),
+        "managed Google CNAME missing: {:?}",
+        google.answers
+    );
+    assert!(glue_owned_by(&google, "forcesafesearch.google.com."));
+    assert!(has_address(&google, Ipv4Addr::new(192, 0, 2, 120)));
+    let bing = udp_query_from(inheriting_source(), addr, "www.bing.com.").await;
+    assert_eq!(bing.response_code, ResponseCode::NoError);
+    assert!(cname_targets(&bing).contains(&"strict.bing.com.".to_owned()));
+    assert!(glue_owned_by(&bing, "strict.bing.com."));
+    assert!(has_address(&bing, Ipv4Addr::new(192, 0, 2, 220)));
+    let youtube = udp_query_from(inheriting_source(), addr, "www.youtube.com.").await;
+    assert_eq!(youtube.response_code, ResponseCode::NoError);
+    assert!(cname_targets(&youtube).contains(&"restrict.youtube.com.".to_owned()));
+    assert!(glue_owned_by(&youtube, "restrict.youtube.com."));
+    assert!(has_address(&youtube, Ipv4Addr::new(192, 0, 2, 140)));
+    let tcp_google = tcp_query_from(inheriting_source(), addr, "www.google.com.").await;
+    assert_eq!(tcp_google.response_code, ResponseCode::NoError);
+    assert!(cname_targets(&tcp_google).contains(&"forcesafesearch.google.com.".to_owned()));
+    assert!(glue_owned_by(&tcp_google, "forcesafesearch.google.com."));
+
+    // ── The local device override still wins over the managed global ────────
+    let override_bing = udp_query_from(mapped_source(), addr, "www.bing.com.").await;
+    assert_eq!(override_bing.response_code, ResponseCode::NoError);
+    assert!(
+        cname_targets(&override_bing).is_empty(),
+        "device override did not win for Bing"
+    );
+    assert!(has_address(&override_bing, Ipv4Addr::new(192, 0, 2, 20)));
+    let override_google = udp_query_from(mapped_source(), addr, "www.google.com.").await;
+    assert!(cname_targets(&override_google).contains(&"forcesafesearch.google.com.".to_owned()));
+    let override_youtube = udp_query_from(mapped_source(), addr, "www.youtube.com.").await;
+    assert!(cname_targets(&override_youtube).is_empty());
+    assert!(has_address(&override_youtube, Ipv4Addr::new(192, 0, 2, 60)));
+    let effective = server.local_config();
+    assert!(effective.effective_safe_search(mapped_source()).google);
+    assert!(!effective.effective_safe_search(mapped_source()).bing);
+    assert!(effective.effective_safe_search(inheriting_source()).bing);
+
+    // ── Repeat is an honest no-op: no version, no digest, no audit row ───────
+    let audits_before = audit_path_count().await;
+    let (code, body) = http
+        .patch(&mgmt_path, patch_with(2, vec![set_op.clone()]))
+        .await;
+    assert_eq!(code, 200, "repeat PATCH failed: {body}");
+    assert_eq!(body["changed"], false);
+    assert_eq!(body["desired"]["config_version"], 2);
+    assert_eq!(body["desired"]["body_sha256"], json!(digest_v2));
+    assert_eq!(audit_path_count().await, audits_before);
+
+    // ── Stale CAS, unknown fields and missing admin credentials ─────────────
+    let (code, stale) = http
+        .patch(
+            &mgmt_path,
+            patch_with(1, vec![json!({"op":"reset_safe_search"})]),
+        )
+        .await;
+    assert_eq!(code, 409, "stale CAS was admitted: {stale}");
+    assert!(stale.to_string().contains("stale"));
+    for bad in [
+        json!({"op":"set_safe_search","safe_search":{"enabled":true,"provider_ip":"203.0.113.9"}}),
+        json!({"op":"reset_safe_search","safe_search":{"enabled":true}}),
+        json!({"op":"set_safe_search","safe_search":{"enabled":true,"youtube":"unrestricted"}}),
+    ] {
+        let (code, _) = http.patch(&mgmt_path, patch_with(2, vec![bad.clone()])).await;
+        assert_eq!(code, 400, "malformed SafeSearch op accepted: {bad}");
+    }
+    let no_csrf = http
+        .client
+        .patch(format!("{}{}", http.base, mgmt_path))
+        .header("cookie", format!("session={}", http.token))
+        .header("content-type", "application/json")
+        .json(&patch_with(2, vec![json!({"op":"reset_safe_search"})]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status().as_u16(), 403);
+    let no_session = http
+        .client
+        .patch(format!("{}{}", http.base, mgmt_path))
+        .header("x-csrf-token", http.csrf.clone())
+        .header("content-type", "application/json")
+        .json(&patch_with(2, vec![json!({"op":"reset_safe_search"})]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_session.status().as_u16(), 401);
+    assert_eq!(audit_path_count().await, audits_before);
+
+    // ── Durable restart while managed: baseline must survive in the bundle ──
+    worker.shutdown().await;
+    server.stop_shared().await;
+    // A different external local value proves the recovered baseline comes from
+    // the persisted bundle, not from a later operator file edit.
+    let rewritten = safe_search_dns_config(
+        0,
+        99,
+        published,
+        upstream,
+        json!({"enabled":false,"bing":true,"youtube":"strict"}),
+    );
+    fs::write(&st.config, rewritten).unwrap();
+    let recovered = Arc::new(
+        DnsServer::start_durable(DurableOptions {
+            state_path: st.state.clone(),
+            worker_id: WORKER_ID.to_owned(),
+            config_path: Some(st.config.clone()),
+            now: Utc::now(),
+            hooks: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let recovered_state = recovered.management_state().unwrap();
+    assert_eq!(
+        serde_json::to_value(recovered_state.config.runtime.safe_search.as_ref().unwrap()).unwrap(),
+        managed
+    );
+    assert_eq!(
+        serde_json::to_value(recovered_state.captured_local_safe_search.as_ref().unwrap()).unwrap(),
+        baseline
+    );
+    let recovered_local = recovered.local_config();
+    assert_eq!(
+        serde_json::to_value(&recovered_local.safe_search).unwrap(),
+        managed,
+        "restart read the rewritten external SafeSearch instead of the bundle"
+    );
+    let after_restart = udp_query_from(inheriting_source(), recovered.bind_addr(), "www.google.com.").await;
+    assert!(cname_targets(&after_restart).contains(&"forcesafesearch.google.com.".to_owned()));
+    assert!(glue_owned_by(&after_restart, "forcesafesearch.google.com."));
+
+    let runtime2 = build_runtime_from_cache(&st);
+    let options2 = ManagementOptions::load(&st.options).unwrap();
+    let client2 = Arc::new(ManagementClient::new(&options2).unwrap());
+    let worker2 = Arc::new(ManagementWorker::new(options2, client2, Some(runtime2)));
+    worker2.start(Arc::downgrade(&recovered));
+
+    // ── Dedicated reset: only SafeSearch is unmanaged ───────────────────────
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(2, vec![json!({"op":"reset_safe_search"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "reset_safe_search PATCH failed: {body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 3);
+    let v3 = body["desired"].clone();
+    let digest_v3 = v3["body_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(v3["config"]["sources"], v1["config"]["sources"]);
+    assert_eq!(v3["config"]["catalog"], v1["config"]["catalog"]);
+    assert_eq!(v3["config"]["selected_services"], v1["config"]["selected_services"]);
+    assert_eq!(v3["config"]["runtime"]["cache"], v1["config"]["runtime"]["cache"]);
+    assert_eq!(v3["config"]["runtime"]["deny"], v1["config"]["runtime"]["deny"]);
+    assert!(v3["config"]["runtime"].get("safe_search").is_none());
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM network_audit \
+         WHERE household_id = $1 AND action = 'network_dns_management_patch' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["operations"], json!(["reset_safe_search"]));
+
+    wait_until(30, "worker applies the SafeSearch reset", || {
+        let recovered = &recovered;
+        let expected = digest_v3.clone();
+        async move {
+            recovered
+                .management_state()
+                .is_some_and(|state| state.config_version == 3 && state.digest == expected)
+        }
+    })
+    .await;
+    let reset_state = recovered.management_state().unwrap();
+    assert!(reset_state.config.runtime.safe_search.is_none());
+    assert!(reset_state.captured_local_safe_search.is_none());
+    let reset_local = recovered.local_config();
+    assert_eq!(
+        serde_json::to_value(&reset_local.safe_search).unwrap(),
+        baseline,
+        "reset did not restore the actual captured local global policy"
+    );
+    assert_eq!(reset_local.cache.max_entries, 128);
+    let status_after_reset = recovered.status();
+    assert_eq!(status_after_reset.policy_revision, 2);
+    assert_eq!(status_after_reset.policy_published_at, published);
+
+    // Real answers after reset: the inheriting device uses the restored global,
+    // while the explicit device override remains authoritative.
+    let bing_after = udp_query_from(inheriting_source(), recovered.bind_addr(), "www.bing.com.").await;
+    assert_eq!(bing_after.response_code, ResponseCode::NoError);
+    assert!(cname_targets(&bing_after).is_empty(), "reset left Bing managed");
+    assert!(has_address(&bing_after, Ipv4Addr::new(192, 0, 2, 20)));
+    let google_after =
+        udp_query_from(inheriting_source(), recovered.bind_addr(), "www.google.com.").await;
+    assert!(cname_targets(&google_after).contains(&"forcesafesearch.google.com.".to_owned()));
+    assert!(glue_owned_by(&google_after, "forcesafesearch.google.com."));
+    let youtube_after =
+        udp_query_from(inheriting_source(), recovered.bind_addr(), "www.youtube.com.").await;
+    assert!(cname_targets(&youtube_after).contains(&"restrictmoderate.youtube.com.".to_owned()));
+    assert!(glue_owned_by(&youtube_after, "restrictmoderate.youtube.com."));
+    assert!(has_address(&youtube_after, Ipv4Addr::new(192, 0, 2, 150)));
+    let override_youtube_after =
+        udp_query_from(mapped_source(), recovered.bind_addr(), "www.youtube.com.").await;
+    assert!(cname_targets(&override_youtube_after).is_empty());
+    assert!(has_address(&override_youtube_after, Ipv4Addr::new(192, 0, 2, 60)));
+
+    worker2.shutdown().await;
+    recovered.stop_shared().await;
+    authoritative.stop().await;
 }
