@@ -39,6 +39,7 @@ vantyr-network-policy = { package = "family-policy", path = "../crates/family-po
 
 # ── Shared bounded block-page content policy (server write side only) ─────────
 vantyr-network-block-page = { path = "../crates/network-block-page" }
+vantyr-network-unifi = { path = "../crates/network-unifi" }
 
 # ── Serialisation ─────────────────────────────────────────────────────────────
 serde      = { version = "1.0.229", features = ["derive"] }
@@ -104,7 +105,7 @@ web-push-native = "0.5.0"
 [dev-dependencies]
 # Test-only: real proxy worker driven against the real server authority in the
 # proxy E2E test. Path-only edge; no version/checksum change (see design doc).
-family-proxy   = { path = "../crates/family-proxy" }
+family-proxy   = { path = "../crates/family-proxy", features = ["test-support"] }
 # Test-only: real-server / real-worker Stage B integration test. Every version
 # below is already pinned in the shared workspace Cargo.lock; no registry
 # version or checksum changes. Production server behaviour is untouched.
@@ -114,3 +115,6 @@ rcgen          = { version = "=0.14.10", default-features = false, features = ["
 rustls         = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 tokio-rustls   = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 vantyr-network-subscriptions = { path = "../crates/network-subscriptions" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"

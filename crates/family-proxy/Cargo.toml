@@ -9,7 +9,13 @@ publish = false
 name = "vantyr-proxy"
 path = "src/bin/vantyr-proxy.rs"
 
+[features]
+default = []
+# Explicit integration-test trust roots; normal constructors retain platform roots.
+test-support = ["dep:rustls"]
+
 [dependencies]
+rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["std"] }
 family-policy      = { path = "../family-policy" }
 vantyr-network-pki = { path = "../network-pki" }
 anyhow        = "=1.0.105"
