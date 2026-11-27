@@ -107,7 +107,7 @@ impl ControllerConfig {
         api_key: ApiKey,
         site_allowlist: Vec<String>,
     ) -> Result<Self, Error> {
-        Self::build(base_url, api_key, site_allowlist, false)
+        Self::build(base_url, api_key, site_allowlist, false, false)
     }
 
     /// Explicit hostname-authority form. Only use for an operator-trusted
@@ -117,7 +117,18 @@ impl ControllerConfig {
         api_key: ApiKey,
         site_allowlist: Vec<String>,
     ) -> Result<Self, Error> {
-        Self::build(base_url, api_key, site_allowlist, true)
+        Self::build(base_url, api_key, site_allowlist, true, false)
+    }
+
+    /// Explicit initial discovery scope: only Info/Sites have no site-specific
+    /// permission requirement. An empty allowlist authorizes no network/client
+    /// read or update. Ordinary constructors retain their nonempty requirement.
+    pub fn for_discovery(
+        base_url: &str,
+        api_key: ApiKey,
+        allow_hostname: bool,
+    ) -> Result<Self, Error> {
+        Self::build(base_url, api_key, Vec::new(), allow_hostname, true)
     }
 
     fn build(
@@ -125,11 +136,12 @@ impl ControllerConfig {
         api_key: ApiKey,
         site_allowlist: Vec<String>,
         allow_hostname: bool,
+        discovery_only: bool,
     ) -> Result<Self, Error> {
         for site in &site_allowlist {
             validate_resource_id(site)?;
         }
-        if site_allowlist.is_empty() {
+        if site_allowlist.is_empty() && !discovery_only {
             return Err(Error::InvalidConfig("site allowlist is empty".into()));
         }
         let parsed = Url::parse(base_url)

@@ -1,8 +1,9 @@
-//! Transport boundary. The trait exposes only read-only, typed endpoints: no
-//! caller can supply an arbitrary URL and there is no POST/PUT/PATCH/DELETE
-//! method in this slice. Live writes are deliberately deferred.
+//! Transport boundary. The read trait exposes only typed, read-only endpoints;
+//! a separate, narrow [`WriteTransport`] adds exactly one documented mutation:
+//! `PUT /v1/sites/{siteId}/networks/{networkId}` with a validated
+//! [`NetworkUpdate`] body. No caller-supplied URL or HTTP method is exposed.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use async_trait::async_trait;
 use reqwest::redirect::Policy;
@@ -12,7 +13,10 @@ use crate::{
     auth::ApiKey,
     config::{validate_resource_id, ControllerConfig},
     error::Error,
+    update::NetworkUpdate,
 };
+
+const WRITE_LABEL: &str = "network update";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint<'a> {
@@ -79,11 +83,24 @@ pub trait Transport: Send + Sync {
     async fn get(&self, endpoint: Endpoint<'_>) -> Result<RawResponse, Error>;
 }
 
+/// The only mutation seam. It takes a validated DTO and an explicit, bounded
+/// site/network pair; there is no arbitrary URL, method or body parameter.
+#[async_trait]
+pub trait WriteTransport: Transport {
+    async fn put_network(
+        &self,
+        site: &str,
+        network: &str,
+        update: &NetworkUpdate,
+    ) -> Result<RawResponse, Error>;
+}
+
 pub struct HttpTransport {
     client: reqwest::Client,
     base_url: String,
     api_key: ApiKey,
     max_body_bytes: usize,
+    request_timeout: Duration,
     site_allowlist: Vec<String>,
     max_page_size: u32,
 }
@@ -94,6 +111,7 @@ impl fmt::Debug for HttpTransport {
             .field("base_url", &self.base_url)
             .field("api_key", &"[REDACTED]")
             .field("max_body_bytes", &self.max_body_bytes)
+            .field("request_timeout", &self.request_timeout)
             .finish()
     }
 }
@@ -102,7 +120,13 @@ impl HttpTransport {
     pub fn new(config: &ControllerConfig) -> Result<Self, Error> {
         let mut builder = reqwest::Client::builder()
             .timeout(config.request_timeout())
-            .redirect(Policy::none());
+            .redirect(Policy::none())
+            // Each executor mutation is one attempt, including protocol-level
+            // transport failures. Reconciliation follows an uncertain result.
+            .retry(reqwest::retry::never())
+            // Never inherit HTTP(S)_PROXY from the process environment: the
+            // operator's configured authority is the only permitted peer.
+            .no_proxy();
         if let Some(pem) = config.trusted_ca_pem() {
             let cert = reqwest::Certificate::from_pem(pem.as_bytes())
                 .map_err(|_| Error::InvalidConfig("trusted CA PEM is invalid".into()))?;
@@ -118,6 +142,7 @@ impl HttpTransport {
             base_url: config.base_url().to_owned(),
             api_key: config.api_key().clone(),
             max_body_bytes: config.max_body_bytes(),
+            request_timeout: config.request_timeout(),
             site_allowlist: config.site_allowlist().to_vec(),
             max_page_size: config.max_page_size(),
         })
@@ -133,6 +158,24 @@ impl HttpTransport {
         }
         Ok(url)
     }
+
+    fn site_is_allowed(&self, site: &str) -> bool {
+        self.site_allowlist.iter().any(|allowed| allowed == site)
+    }
+}
+
+fn interpret_write_status(status: u16) -> Result<(), Error> {
+    match status {
+        200..=299 => Ok(()),
+        // Redirects are disabled in the client; seeing one means the controller
+        // asked us to go somewhere we are not allowed to follow.
+        300..=399 => Err(Error::Transport(WRITE_LABEL)),
+        401 | 403 => Err(Error::AuthDenied),
+        404 => Err(Error::Missing),
+        405 | 501 => Err(Error::Unsupported(WRITE_LABEL)),
+        429 | 500..=599 => Err(Error::Unavailable(WRITE_LABEL)),
+        _ => Err(Error::Unavailable(WRITE_LABEL)),
+    }
 }
 
 #[async_trait]
@@ -146,7 +189,7 @@ impl Transport for HttpTransport {
         };
         if let Some(site) = site {
             validate_resource_id(site)?;
-            if !self.site_allowlist.iter().any(|allowed| allowed == site) {
+            if !self.site_is_allowed(site) {
                 return Err(Error::SiteNotAllowed(site.to_owned()));
             }
         }
@@ -188,5 +231,65 @@ impl Transport for HttpTransport {
             body.extend_from_slice(&chunk);
         }
         Ok(RawResponse { status, body })
+    }
+}
+
+#[async_trait]
+impl WriteTransport for HttpTransport {
+    async fn put_network(
+        &self,
+        site: &str,
+        network: &str,
+        update: &NetworkUpdate,
+    ) -> Result<RawResponse, Error> {
+        // All checks below are local and happen before any network I/O.
+        validate_resource_id(site)?;
+        validate_resource_id(network)?;
+        if !self.site_is_allowed(site) {
+            return Err(Error::SiteNotAllowed(site.to_owned()));
+        }
+        if network != update.source_network_id() {
+            return Err(Error::InvalidConfig(
+                "network id does not match the validated update".into(),
+            ));
+        }
+        let body =
+            serde_json::to_vec(update.as_json()).map_err(|_| Error::Malformed(WRITE_LABEL))?;
+        if body.len() > self.max_body_bytes {
+            return Err(Error::LimitExceeded(WRITE_LABEL));
+        }
+        let url = Url::parse(&format!(
+            "{}/v1/sites/{site}/networks/{network}",
+            self.base_url
+        ))
+        .map_err(|_| Error::InvalidConfig("request URL could not be built".into()))?;
+
+        let mut response = self
+            .client
+            .put(url)
+            .header("x-api-key", self.api_key.expose())
+            .header("content-type", "application/json")
+            .timeout(self.request_timeout)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| Error::Transport(WRITE_LABEL))?;
+        let status = response.status().as_u16();
+        interpret_write_status(status)?;
+        let mut response_body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::Transport(WRITE_LABEL))?
+        {
+            if response_body.len().saturating_add(chunk.len()) > self.max_body_bytes {
+                return Err(Error::LimitExceeded(WRITE_LABEL));
+            }
+            response_body.extend_from_slice(&chunk);
+        }
+        Ok(RawResponse {
+            status,
+            body: response_body,
+        })
     }
 }

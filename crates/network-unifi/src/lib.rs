@@ -1,17 +1,14 @@
 //! Bounded, optional UniFi Network controller adapter for Vantyr Network.
 //!
-//! Scope of this slice:
-//! - read-only discovery through the official versioned Network API
-//!   (`v10.6.109` reference contract), with explicit operator URL/site scope,
-//!   verified TLS and redacted `X-API-KEY` custody;
-//! - a pure planner that produces before/proposed/rollback values only for
-//!   documented DNS override fields, plus dependencies, manual steps and
-//!   verification steps;
-//! - mock apply/preview/verify/rollback against an in-memory controller.
+//! Discovery uses the official versioned API with verified TLS, explicit
+//! operator URL/site scope and redacted API keys. Pure planners propose only
+//! documented DNS override fields and gateway DHCP proxy discovery. The guarded
+//! remote executor performs one-network apply, read-back verification and
+//! conflict-aware rollback; uncertain writes are never retried automatically.
 //!
-//! No live mutating HTTP method, credential prompt, DHCP server, VLAN/SSID or
-//! firewall change, CA installation or person-identity claim is included.
-//! Controller credentials and a live controller are intentionally deferred.
+//! These primitives do not provide saved controller credentials, parent-facing
+//! orchestration, host network changes, device trust installation or evidence
+//! of complete traffic coverage. No live controller validation is claimed.
 
 pub mod auth;
 pub mod capabilities;
@@ -21,7 +18,10 @@ pub mod error;
 pub mod execution;
 pub mod model;
 pub mod planner;
+pub mod proxy_discovery;
+pub mod remote_execution;
 pub mod transport;
+pub mod update;
 
 pub use auth::ApiKey;
 pub use capabilities::{Capabilities, Operation, Support};
@@ -42,4 +42,6 @@ pub use planner::{
     DependencyEvidence, PlanDisposition, PlannedChange, SetupInputs, SetupPlan, WorkerEndpoint,
     ADVERTISED_DNS_PORT, WORKER_DEFAULT_PORT,
 };
-pub use transport::{Endpoint, HttpTransport, RawResponse, Transport};
+pub use remote_execution::{RemoteExecutor, RemoteResult, RemoteState};
+pub use transport::{Endpoint, HttpTransport, RawResponse, Transport, WriteTransport};
+pub use update::NetworkUpdate;

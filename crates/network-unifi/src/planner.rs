@@ -13,7 +13,11 @@ use sha2::{Digest, Sha256};
 use crate::{
     config::API_DOC_VERSION,
     error::Error,
-    model::{BeforeValue, Management, NetworkObservation},
+    model::{get_field, BeforeValue, Management, NetworkObservation},
+    proxy_discovery::{
+        evidence_present, evidence_text, generate_pac, validate_pac_url, ProxySetupInputs,
+        WPAD_PATH,
+    },
 };
 
 /// The worker's local default. DHCP can only advertise port 53; reaching the
@@ -378,6 +382,175 @@ pub fn plan(inputs: &SetupInputs) -> Result<SetupPlan, Error> {
         manual_steps,
         verification_steps,
     };
+    plan.fingerprint = fingerprint_of(&plan);
+    Ok(plan)
+}
+
+fn push_wpad_verification(plan: &mut SetupPlan, pac_url: &str, pac_content: &str) {
+    plan.verification_steps.push(format!(
+        "Re-read GET /v1/sites/{{siteId}}/networks/{{networkId}} and confirm wpadUrl is '{pac_url}' while all unrelated fields are unchanged"
+    ));
+    plan.verification_steps.push(format!(
+        "Serve this exact fixed content at the validated discovery URL through a separately coordinated endpoint and confirm one test client returns only the declared PROXY entries:\n{pac_content}"
+    ));
+}
+
+/// Build a bounded DNS plus proxy-discovery candidate. The DNS portion is
+/// exactly the output of `plan`, so existing input and serialized shapes and
+/// all split-DNS, IPv6 and port-53 dependencies are preserved. A documented
+/// `wpadUrl` change is appended only for one gateway IPv4 DHCP server network
+/// with a validated discovery URL, validated proxy endpoints and, when a
+/// different value is already present, exact replacement approval.
+///
+/// Proxy, trust and client-authentication readiness stay explicit dependencies:
+/// operator observations are recorded honestly and are never presented as
+/// proof that any client is actually routed, trusts the CA or can authenticate.
+pub fn plan_with_proxy(inputs: &SetupInputs, proxy: &ProxySetupInputs) -> Result<SetupPlan, Error> {
+    if inputs.networks.len() != 1 {
+        return Err(Error::InvalidPlan(
+            "proxy candidate requires exactly one selected network".into(),
+        ));
+    }
+    let network = &inputs.networks[0];
+    if proxy.selected_network_id != network.id {
+        return Err(Error::InvalidPlan(
+            "proxy candidate network does not match the selected network".into(),
+        ));
+    }
+
+    let pac_url = validate_pac_url(&proxy.pac_url)?;
+    // Validate the bounded fixed content even though this planner does not
+    // serve it; the server seam is coordinated separately.
+    let pac_content = generate_pac(&proxy.proxy_endpoints)?;
+
+    let mut plan = plan(inputs)?;
+
+    let proxy_ready = evidence_present(
+        "proxy endpoint readiness",
+        proxy.proxy_readiness_evidence.as_deref(),
+    )?;
+    let trust_ready = evidence_present(
+        "device trust enrollment",
+        proxy.trust_enrollment_evidence.as_deref(),
+    )?;
+    let client_auth_ready = evidence_present(
+        "proxy client authentication compatibility",
+        proxy.client_auth_readiness_evidence.as_deref(),
+    )?;
+
+    plan.dependencies.push(Dependency {
+        name: "Proxy endpoint readiness evidence".to_owned(),
+        satisfied: proxy_ready,
+        evidence: evidence_text(
+            "proxy endpoint readiness",
+            proxy.proxy_readiness_evidence.as_deref(),
+        ),
+    });
+    plan.dependencies.push(Dependency {
+        name: "Device trust enrollment separation evidence".to_owned(),
+        satisfied: trust_ready,
+        evidence: evidence_text(
+            "device trust enrollment",
+            proxy.trust_enrollment_evidence.as_deref(),
+        ),
+    });
+    plan.dependencies.push(Dependency {
+        name: "Proxy client authentication compatibility evidence".to_owned(),
+        satisfied: client_auth_ready,
+        evidence: evidence_text(
+            "proxy client authentication compatibility",
+            proxy.client_auth_readiness_evidence.as_deref(),
+        ),
+    });
+
+    let mut needs_manual = !(proxy_ready && trust_ready && client_auth_ready);
+    let wpad_supported = network.enabled
+        && inputs.api_update_supported
+        && matches!(network.management, Management::Gateway)
+        && network.dns.ipv4_dns_path.is_some();
+
+    if !wpad_supported {
+        needs_manual = true;
+        plan.manual_steps.push(format!(
+            "network {} ({}): the documented wpadUrl field is not available for this network; configure proxy discovery manually and do not propose a WPAD write",
+            network.name, network.id
+        ));
+        plan.verification_steps
+            .push("Verify proxy discovery manually; no wpadUrl change was proposed".to_owned());
+    } else {
+        let current = match get_field(&network.raw, WPAD_PATH) {
+            None => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            // Never reinterpret an unsupported existing value as absence.
+            Some(_) => return Err(Error::Unsupported("network WPAD shape")),
+        };
+        match current {
+            None => {
+                plan.changes.push(PlannedChange {
+                    network_id: network.id.clone(),
+                    field_path: WPAD_PATH.to_owned(),
+                    before: BeforeValue::Absent,
+                    proposed: Value::String(pac_url.clone()),
+                    note: Some(
+                        "Documented WPAD URL on gateway IPv4 DHCP server; no other DHCP field is proposed"
+                            .to_owned(),
+                    ),
+                });
+                push_wpad_verification(&mut plan, &pac_url, &pac_content);
+            }
+            Some(existing) if existing == pac_url => {
+                plan.verification_steps.push(format!(
+                    "network {} ({}) already advertises the validated discovery URL; no WPAD write is proposed",
+                    network.name, network.id
+                ));
+            }
+            Some(existing) => {
+                let approved = proxy
+                    .approved_wpad_replacement
+                    .as_ref()
+                    .is_some_and(|approval| {
+                        approval.network_id == network.id && approval.current_value == existing
+                    });
+                if approved {
+                    plan.changes.push(PlannedChange {
+                        network_id: network.id.clone(),
+                        field_path: WPAD_PATH.to_owned(),
+                        before: BeforeValue::Present(Value::String(existing.clone())),
+                        proposed: Value::String(pac_url.clone()),
+                        note: Some(
+                            "Replaced only with explicit approval for this exact network and current value"
+                                .to_owned(),
+                        ),
+                    });
+                    push_wpad_verification(&mut plan, &pac_url, &pac_content);
+                } else {
+                    needs_manual = true;
+                    plan.manual_steps.push(format!(
+                        "network {} ({}) retains its existing WPAD value; replacement requires explicit approval for that exact network and current value",
+                        network.name, network.id
+                    ));
+                }
+            }
+        }
+    }
+
+    plan.manual_steps.extend([
+        "Proxy auto-configuration is advisory: clients may ignore it and connect directly; no PAC listener or server is enabled by this plan".to_owned(),
+        "HTTPS path visibility to proxy auto-configuration logic is generally limited to the destination origin; inspected URL evidence requires a separate trusted path".to_owned(),
+        "Device trust enrollment and proxy client authentication (for example Basic) compatibility remain separate administrator responsibilities; no credential, token or private key is placed in discovery content".to_owned(),
+        "Proxy endpoints are explicitly declared; no open proxy is implied or authorized".to_owned(),
+    ]);
+
+    plan.disposition = if !inputs.api_update_supported {
+        PlanDisposition::Unsupported
+    } else if needs_manual || plan.disposition == PlanDisposition::NeedsManual {
+        PlanDisposition::NeedsManual
+    } else if plan.disposition == PlanDisposition::Unknown {
+        PlanDisposition::Unknown
+    } else {
+        PlanDisposition::Ready
+    };
+
     plan.fingerprint = fingerprint_of(&plan);
     Ok(plan)
 }

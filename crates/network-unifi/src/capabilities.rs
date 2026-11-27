@@ -1,6 +1,6 @@
 //! Capability-aware status. The documentation version and the controller's
-//! reported `applicationVersion` are distinct facts. `NetworkUpdate` is a
-//! documented operation but live writes are not part of this slice.
+//! reported `applicationVersion` are distinct facts. Read discovery cannot
+//! establish write permission; guarded execution is an explicit separate call.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +22,7 @@ pub enum Support {
     Unsupported,
     Unavailable,
     AuthDenied,
-    /// Documented in the pinned contract, but never executed here.
+    /// Documented, but read discovery has not established write permission.
     WriteDeferred,
     Unknown,
 }
@@ -65,7 +65,8 @@ impl Capabilities {
             .unwrap_or(Support::Unknown)
     }
 
-    /// Always false in this slice: no live mutating HTTP method exists.
+    /// Read discovery alone never authorizes mutation. A caller must separately
+    /// authorize a scoped plan and invoke the guarded remote executor.
     pub fn live_writes_permitted(&self) -> bool {
         false
     }

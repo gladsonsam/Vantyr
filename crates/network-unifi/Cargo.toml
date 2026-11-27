@@ -2,7 +2,7 @@
 name = "vantyr-network-unifi"
 version = "0.1.0"
 edition = "2021"
-description = "Bounded read-only UniFi Network controller adapter and pure DNS setup planner for Vantyr Network"
+description = "Bounded UniFi Network controller discovery, setup planning and guarded execution for Vantyr Network"
 license = "MIT"
 publish = false
 
