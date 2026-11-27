@@ -1,9 +1,11 @@
 # Vantyr Proxy — centrally issued credentials and verified session evidence
 
-Status: **worker-side foundation implemented locally, pending review**. The
-server authority, issuance/revocation API and any UI integration described in
-section 6 are **not implemented and not claimed**. This is a bounded contract
-for parent coordination/review, not an end-to-end authentication delivery.
+Status: **bounded server authority and worker delivery accepted locally** through
+`1acec429`. The current routes, grants, migration boundary, validation evidence
+and limitations are in [the integration contract](proxy-management-integration.md).
+Frontend delivery, routing, trust installation and household coverage are not
+claimed. The sections below retain the original worker-foundation design and
+its limits; statements about server work being future work are historical.
 
 Scope ownership: `crates/family-proxy/**` and this document only. No server,
 DNS, network-runtime, PKI, frontend, root manifest or lock-file changes were
@@ -19,9 +21,9 @@ explicitly that it "never produces proxy credentials, never installs trust
 material and never claims network coverage". A setup grant or receipt therefore
 cannot, by itself, authorize proxy traffic.
 
-This increment adds an **opt-in, worker-side credential lifecycle and
-authorization library**. It does not fabricate a server API or claim that a real
-controller exists.
+The original increment added an **opt-in worker-side credential lifecycle and
+authorization library**. The subsequently accepted server-backed integration
+supplies the real authority without changing credential-family separation.
 
 ## 2. Implemented worker foundation
 
