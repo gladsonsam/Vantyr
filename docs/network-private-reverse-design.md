@@ -1,7 +1,7 @@
 # Private reverse-DNS isolation contract
 
-Status: runtime-tested correction; independent review of the committed alias
-bypass correction remains required. No deployment claim.
+Status: bounded runtime acceptance after independent review of the alias
+bypass correction. Integrated in `ada98e25` and `b7dbcdb9`. No deployment claim.
 The source batch builds on `4f7ce48b`. It gates UP-10 in the completion queue.
 
 The omitted `private_reverse` field intentionally changes runtime behavior:
@@ -114,7 +114,7 @@ fabricate a recovery or advance counters; unrelated corruption is rejected.
 The external startup config is never edited: operators must update it
 separately so later reloads do not reintroduce the conflict. The exact CLI
 contract is `vantyr-dns-private-reverse-recover (--check | --apply) STATE
---expected-sha256 HASH --stopped-writer` (flags/path after the mode may be reordered). Independent acceptance review remains pending. Guided network provisioning must preflight this conflict and
+--expected-sha256 HASH --stopped-writer` (flags/path after the mode may be reordered). Independent review found no recovery blocker. Guided network provisioning must preflight this conflict and
 resolve it before apply; that orchestration is a separate required contract.
 
 ## Pinned loopback forwarding limitation
@@ -192,6 +192,10 @@ targets: library 122, cache 14, encrypted upstream 17, private reverse 18,
 CNAME regressions 10, explicit recovery 11, SafeSearch 27 and routing 14. Zero
 failures or ignored tests; all requested targets ran. Strict all-target clippy
 passed on the same unchanged Rust source. The other targets from the earlier
-426-test run were not rerun for this correction. Fresh independent review of
-the committed correction is still required to close the blocker; passing
-these tests does not establish complete DNS acceptance.
+426-test run were not rerun for this correction. Fresh independent GPT review
+of `33b569e2` found no blockers and closed the P1 based on source plus the
+supplied runtime evidence. The ten new regressions comprise nine counted
+network tests and one static check. DNAME/referral variants have no dedicated
+new regression, although any generated outbound question crosses the same
+checked boundary. No independent runtime rerun by the reviewer or complete
+DNS acceptance is claimed.
