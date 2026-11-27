@@ -1056,9 +1056,9 @@ pub struct CacheConfig {
     /// worker never writes a hosts file.
     #[serde(default)]
     pub use_hosts_file: bool,
-    /// Strip A/AAAA answer data (including CNAME glue in the additional
-    /// section). HTTPS/SVCB IPv6 hints are NOT stripped by this setting;
-    /// they are only inspected against `bogus_nxdomain_ips`.
+    /// Strip AAAA data and SVCB/HTTPS IPv6 hints from every response section,
+    /// including additional glue. Remove the hint's mandatory reference too.
+    /// Bogus-IP checks run first; unrelated record data is preserved.
     #[serde(default)]
     pub disable_ipv6: bool,
     /// An answer containing one of these IPs becomes NXDOMAIN.

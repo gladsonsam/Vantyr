@@ -10,8 +10,9 @@
 //! inspection covers CNAME, differing-owner A/AAAA and SVCB/HTTPS targets;
 //! DNAME and other redirection mechanisms remain out of scope, as do
 //! TSIG-signed queries (keys are not validated and signatures are not
-//! preserved). SVCB/HTTPS IPv6 hints are inspected for configured bogus IPs
-//! but are not stripped when IPv6 is disabled.
+//! preserved). SVCB/HTTPS hints are inspected for configured bogus IPs;
+//! disabling IPv6 then strips AAAA data and IPv6 hints with their mandatory
+//! references, preserving unrelated parameters.
 //!
 //! Durable mode is opt-in: an explicit state path and worker id turn on one
 //! atomic config+policy bundle with a preserved original publication time and

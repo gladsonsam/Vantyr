@@ -472,8 +472,9 @@ bundle is authoritative even if the cache or config changed while down.
   IDNA is supported); no exhaustive service catalog is shipped.
 - Alias inspection covers CNAME, differing-owner A/AAAA answers and
   SVCB/HTTPS targets, including AliasMode/ServiceMode root-target handling.
-  SVCB/HTTPS IPv4/IPv6 hints are checked against configured bogus IPs, but
-  clean IPv6 hints are not stripped when IPv6 is disabled. DNAME, other
+  SVCB/HTTPS IPv4/IPv6 hints are checked against configured bogus IPs first.
+  Disabling IPv6 strips AAAA data and IPv6 hints in every section, removing
+  the hint's mandatory reference while preserving unrelated parameters. DNAME, other
   redirection mechanisms and TSIG-signed queries remain out of scope. RD/CD
   are preserved on every response path; multiple A/AAAA records per owner are
   retained.

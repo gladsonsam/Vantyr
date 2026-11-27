@@ -66,8 +66,9 @@ the native-agent current-config round-trip/obsolete-key rejection test pass
   single current management wire now delivers desired cache enable/size/TTL
   and denial mode/TTL, applies them by one atomic bundle publish, and issues a
   truthful cache-clear command with per-gateway delivery/ack; effect is checked
-  by real origin-hit counts. Serve-expired, DO/ECS and HTTPS/SVCB IPv6 hints
-  remain deliberately unsupported.
+  by real origin-hit counts. Disabling IPv6 strips AAAA data and HTTPS/SVCB
+  IPv6 hints, keeping mandatory parameters consistent; bogus-IP denial runs
+  first. Serve-expired and DO/ECS remain unsupported.
 - Shared policy core: independently accepted; 16 tests.
 - DNS immutable snapshots: independently accepted; no catalog lock across I/O.
 - Vantyr DNS executable and durable configuration/reload: independently accepted;
