@@ -27,7 +27,8 @@ selected-service operations remain unchanged. Unknown fields are rejected.
 `selected_services`, `runtime` required. The server owns the digest and versions;
 the UI need not reproduce canonical bytes or hashes.
 
-`RuntimeSettingsDto:236` contains `cache`, `deny`, optional `safe_search`, then optional `device_safe_search`:
+`RuntimeSettingsDto:236` contains `cache`, `deny`, optional `safe_search`,
+`device_safe_search`, then optional `block_page_html` last:
 
 - `CacheSettingsDto:157`: `enabled` boolean (default true), `max_entries`
   integer (default 4096, range 0..65536 cached responses), then nullable
@@ -55,12 +56,13 @@ Unknown fields, provider addresses and provider domains are rejected. An omitted
 fixture bytes and digest remain unchanged. An explicit object with
 `enabled:false` is a managed disabled policy, distinct from unmanaged.
 
-Cache/deny edits using `set_runtime_settings` MUST carry both saved global
-`safe_search` and the saved `device_safe_search` map unchanged. Carry the saved
+Cache/deny edits using `set_runtime_settings` MUST carry saved global
+`safe_search`, the saved `device_safe_search` map and `block_page_html` unchanged. Carry the saved
 runtime object first and replace only cache/deny; avoid a separate carry list.
-Omitting either field removes that management. Whole
+Omitting an optional field removes that management. Whole
 `reset_runtime_settings` deliberately resets cache/deny AND removes global and
-all device SafeSearch management; workers restore their captured local baselines.
+all device SafeSearch management and custom block-page HTML; workers restore
+their captured SafeSearch baselines and the built-in page.
 Its UI confirmation must say so. Use `reset_safe_search` for narrow
 unmanagement, without inventing a default baseline in the browser.
 
@@ -110,6 +112,27 @@ The real server/worker E2E covers household target checks on whole-runtime and
 narrow operations, no-op/audit/CAS/auth, real UDP/TCP answers, baseline capture,
 durable restart/narrow reset and missing-local-target error/LKG preservation.
 Frontend controls and browser behavior remain separate acceptance gates.
+
+Managed block-page HTML uses the existing
+`PATCH /api/network/households/{hid}/dns/management`, network-admin grant,
+session/CSRF and exact `expected_config_version` CAS. The operations are
+`{op:"set_block_page_html",html:"<h1>Access blocked</h1>"}` and
+`{op:"reset_block_page_html"}`. Set canonicalizes incoming HTML with the shared
+closed policy and stores/digests those canonical bytes; whole runtime replacement
+uses the same write policy. Both raw and canonical snippets are capped at 4096
+UTF-8 bytes within the total config cap. Scripts, attributes, CSS and resource
+URLs are not supported. There are no variables or template IDs. Stored reads
+and worker application require exact canonical bytes and never repair them.
+Narrow reset clears only HTML and restores the built-in page; other settings
+are preserved. No-op and stale CAS retain their existing semantics. Audit stores
+operation names, not HTML content.
+
+The optional operator-local page listener remains default off and independent
+of deny settings. Saving content cannot enable or bind it. The backend E2E
+proves real delivery and page GET, restart and reset, not browser interception.
+A reachable sinkhole listener on port 80 can serve ordinary HTTP; HTTPS/HSTS
+cannot display this page through DNS alone. No custom-page support flag or
+verification claim is supplied. Frontend wiring is deferred.
 
 JSON/semantic validation returns 400; request bodies over 32 KiB return 413.
 Saved canonical config is limited to 16 KiB. Other 409s include conflicting
