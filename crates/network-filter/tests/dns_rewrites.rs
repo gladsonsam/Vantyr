@@ -10,7 +10,7 @@ use hickory_server::proto::rr::{Name, RecordType};
 use vantyr_network_filter::{
     compile, compile_with_limits, CompileError, DiagnosticKind, DnsRewriteRecords,
     DnsRewriteSelection, DnsRewriteValue, FilterOutcome, FilterSnapshot, Limits, ListFormat,
-    ListSource,
+    ListSource, SuppressionRcode,
 };
 
 fn name(value: &str) -> Name {
@@ -41,21 +41,25 @@ fn selection(snapshot: &FilterSnapshot, host: &str) -> Option<DnsRewriteSelectio
     snapshot.select_dns_rewrite(&name(host))
 }
 
-/// Three-way test view of shaping: `None` means no owner matched (ordinary
-/// fallback); `Some(vec![])` is a matched owner with no record for the query
-/// type (NODATA); `Some(values)` is a matched record set for that type.
+/// The one shaping result, kept intact so a test can name all three outcomes:
+/// no owner (`None`), matched-empty NODATA, explicit suppression, or records.
+fn shaped(snapshot: &FilterSnapshot, host: &str, qtype: RecordType) -> Option<DnsRewriteRecords> {
+    Some(selection(snapshot, host)?.records_for(qtype))
+}
+
+/// Test view of record shaping. Suppression is deliberately absent here: it
+/// carries no records and is asserted through `shaped` instead.
 fn records_for(
     snapshot: &FilterSnapshot,
     host: &str,
     qtype: RecordType,
 ) -> Option<Vec<DnsRewriteValue>> {
-    let selected = selection(snapshot, host)?;
-    Some(match selected.records_for(qtype) {
+    match shaped(snapshot, host, qtype)? {
         DnsRewriteRecords::Matched(records) => {
-            records.into_iter().map(|record| record.value).collect()
+            Some(records.into_iter().map(|record| record.value).collect())
         }
-        DnsRewriteRecords::MatchedEmpty => Vec::new(),
-    })
+        DnsRewriteRecords::MatchedEmpty | DnsRewriteRecords::Suppressed(_) => Some(Vec::new()),
+    }
 }
 
 #[test]
@@ -123,7 +127,9 @@ fn typed_forms_shorthands_and_no_block_semantics() {
                     .unwrap_or_default()
                     .contains("$dnsrewrite"));
             }
-            DnsRewriteRecords::MatchedEmpty => panic!("{host} must have a typed record"),
+            DnsRewriteRecords::MatchedEmpty | DnsRewriteRecords::Suppressed(_) => {
+                panic!("{host} must have a typed record")
+            }
         }
         assert_eq!(
             snapshot.evaluate(&name(host), qtype),
@@ -194,7 +200,11 @@ fn canonical_unicode_punycode_owners_and_targets() {
 ||xn--bcher-kva.test^$dnsrewrite=192.0.2.7
 ";
     let snapshot = compile(1, &[abp_source("abp", TEXT.as_bytes())], None, &[]).unwrap();
-    for host in ["bücher.example.", "xn--bcher-kva.example.", "a.xn--bcher-kva.example."] {
+    for host in [
+        "bücher.example.",
+        "xn--bcher-kva.example.",
+        "a.xn--bcher-kva.example.",
+    ] {
         let selected = selection(&snapshot, host).unwrap_or_else(|| panic!("{host} must select"));
         assert_eq!(selected.owner, "xn--bcher-kva.example");
         assert_eq!(
@@ -204,7 +214,9 @@ fn canonical_unicode_punycode_owners_and_targets() {
     }
     assert_eq!(
         records_for(&snapshot, "idn.example.", RecordType::CNAME),
-        Some(vec![DnsRewriteValue::Cname("xn--bcher-kva.test".to_owned())])
+        Some(vec![DnsRewriteValue::Cname(
+            "xn--bcher-kva.test".to_owned()
+        )])
     );
     // The same canonical owner written as punycode in this source is a
     // separate rule for a different owner, typed by its own value.
@@ -228,7 +240,10 @@ fn multiple_distinct_a_records_are_all_preserved() {
         DnsRewriteValue::A(Ipv4Addr::new(192, 0, 2, 3)),
         DnsRewriteValue::A(Ipv4Addr::new(192, 0, 2, 4)),
     ]);
-    assert_eq!(records_for(&snapshot, "multi.example.", RecordType::A), expected);
+    assert_eq!(
+        records_for(&snapshot, "multi.example.", RecordType::A),
+        expected
+    );
     // A subdomain inherits the full record set of the most specific owner.
     assert_eq!(
         records_for(&snapshot, "www.multi.example.", RecordType::A),
@@ -248,7 +263,11 @@ fn mixed_a_and_aaaa_records_are_all_preserved_and_shaped() {
     assert_eq!(snapshot.lists()[0].accepted_rules, 4);
     let selected = selection(&snapshot, "mixed.example.").unwrap();
     assert_eq!(selected.owner, "mixed.example");
-    assert_eq!(selected.records.len(), 4, "all distinct values are retained");
+    assert_eq!(
+        selected.records.len(),
+        4,
+        "all distinct values are retained"
+    );
     assert_eq!(
         records_for(&snapshot, "mixed.example.", RecordType::A),
         Some(vec![
@@ -326,7 +345,10 @@ fn any_query_type_returns_all_distinct_records() {
         records_for(&snapshot, "cname.example.", RecordType::ANY),
         Some(vec![DnsRewriteValue::Cname("target.example".to_owned())])
     );
-    assert_eq!(records_for(&snapshot, "none.example.", RecordType::ANY), None);
+    assert_eq!(
+        records_for(&snapshot, "none.example.", RecordType::ANY),
+        None
+    );
 }
 
 #[test]
@@ -377,6 +399,214 @@ fn unmatched_owner_and_matched_empty_are_distinct() {
 }
 
 #[test]
+fn explicit_suppression_forms_are_typed_for_every_query_type() {
+    const TEXT: &[u8] = b"\
+||nx.example^$dnsrewrite=NXDOMAIN
+||refused.example^$dnsrewrite=REFUSED
+||nodata.example^$dnsrewrite=NOERROR
+||nx-full.example^$dnsrewrite=nxdomain;;
+||refused-full.example^$dnsrewrite=REFUSED;;
+||nodata-full.example^$dnsrewrite=NOERROR;;
+";
+    let snapshot = compile(1, &[abp_source("abp", TEXT)], None, &[]).unwrap();
+    assert_eq!(snapshot.lists()[0].accepted_rules, 6);
+
+    let expected = [
+        ("nx.example.", SuppressionRcode::NxDomain),
+        ("refused.example.", SuppressionRcode::Refused),
+        ("nodata.example.", SuppressionRcode::NoError),
+        ("nx-full.example.", SuppressionRcode::NxDomain),
+        ("refused-full.example.", SuppressionRcode::Refused),
+        ("nodata-full.example.", SuppressionRcode::NoError),
+    ];
+    for (host, code) in expected {
+        let selected = selection(&snapshot, host).unwrap_or_else(|| panic!("{host} must select"));
+        assert_eq!(selected.owner, host.trim_end_matches('.'));
+        assert_eq!(selected.records.len(), 1);
+        assert_eq!(
+            selected.records[0].value,
+            DnsRewriteValue::Suppression(code)
+        );
+        assert!(selected.records[0]
+            .evidence
+            .rule
+            .as_deref()
+            .unwrap_or_default()
+            .contains("$dnsrewrite"));
+        // A configured response code owns every query type, including types
+        // the ordinary filter evaluator does not inspect.
+        for qtype in [
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::CNAME,
+            RecordType::TXT,
+            RecordType::ANY,
+        ] {
+            assert_eq!(
+                shaped(&snapshot, host, qtype),
+                Some(DnsRewriteRecords::Suppressed(code)),
+                "{host} {qtype:?}"
+            );
+        }
+        // A suppression is an answer source, never a fabricated block.
+        assert_eq!(
+            snapshot.evaluate(&name(host), RecordType::A),
+            FilterOutcome::NoMatch
+        );
+    }
+}
+
+#[test]
+fn no_owner_matched_empty_and_explicit_rcode_are_three_distinct_outcomes() {
+    const TEXT: &[u8] = b"\
+||only-a.example^$dnsrewrite=192.0.2.1
+||nx.example^$dnsrewrite=NXDOMAIN
+";
+    let snapshot = compile(1, &[abp_source("abp", TEXT)], None, &[]).unwrap();
+    assert_eq!(
+        shaped(&snapshot, "unrelated.example.", RecordType::TXT),
+        None
+    );
+    assert_eq!(
+        shaped(&snapshot, "only-a.example.", RecordType::TXT),
+        Some(DnsRewriteRecords::MatchedEmpty)
+    );
+    assert_eq!(
+        shaped(&snapshot, "nx.example.", RecordType::TXT),
+        Some(DnsRewriteRecords::Suppressed(SuppressionRcode::NxDomain))
+    );
+}
+
+#[test]
+fn mixed_suppression_and_two_rcodes_reject_the_candidate() {
+    for (index, text) in [
+        "||mix.example^$dnsrewrite=NXDOMAIN\n||mix.example^$dnsrewrite=192.0.2.1\n",
+        "||mix.example^$dnsrewrite=REFUSED\n||mix.example^$dnsrewrite=NOERROR;CNAME;target.example\n",
+        "||mix.example^$dnsrewrite=NOERROR;;\n||mix.example^$dnsrewrite=192.0.2.1\n",
+        "||mix.example^$dnsrewrite=NXDOMAIN\n||mix.example^$dnsrewrite=REFUSED\n",
+        "||mix.example^$dnsrewrite=nxdomain;;\n||mix.example^$dnsrewrite=NOERROR\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        match compile(1, &[abp_source("abp", text.as_bytes())], None, &[]) {
+            Err(CompileError::Rejected(diagnostics)) => assert!(
+                diagnostics.iter().any(|d| d.detail.contains("conflicting")),
+                "case {index} must name the conflict: {diagnostics:?}"
+            ),
+            _ => panic!("case {index} must reject combined precedence (got Ok)"),
+        }
+    }
+}
+
+#[test]
+fn duplicate_suppression_dedups_after_the_global_cap_charge() {
+    const DUPLICATES: &str = "\
+||dup.example^$dnsrewrite=NXDOMAIN
+||dup.example^$dnsrewrite=NXDOMAIN
+||dup.example^$dnsrewrite=NXDOMAIN
+";
+    let limits = Limits {
+        max_dns_rewrites: 3,
+        ..Limits::default()
+    };
+    let snapshot = compile_with_limits(
+        1,
+        &[abp_source("abp", DUPLICATES.as_bytes())],
+        None,
+        &[],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(snapshot.lists()[0].accepted_rules, 3);
+    let selected = selection(&snapshot, "dup.example.").unwrap();
+    assert_eq!(selected.records.len(), 1, "identical suppressions collapse");
+    assert_eq!(
+        selected.records[0].value,
+        DnsRewriteValue::Suppression(SuppressionRcode::NxDomain)
+    );
+    assert_eq!(
+        selected.records[0].line, 1,
+        "first line supplies provenance"
+    );
+
+    // The cap is charged before dedup: a third duplicate over a budget of two
+    // is fatal even though only one record would be indexed.
+    let tight = Limits {
+        max_dns_rewrites: 2,
+        max_diagnostics: 1,
+        ..Limits::default()
+    };
+    match compile_with_limits(
+        1,
+        &[abp_source("abp", DUPLICATES.as_bytes())],
+        None,
+        &[],
+        &tight,
+    ) {
+        Err(CompileError::Rejected(diagnostics)) => assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::Limit("dns rewrite count".to_owned())),
+            "the fatal bound must survive: {diagnostics:?}"
+        ),
+        _ => panic!("duplicate cap overflow must be rejected (got Ok)"),
+    }
+}
+
+#[test]
+fn suppression_suffix_specificity_and_exceptions_are_unchanged() {
+    const TEXT: &[u8] = b"\
+||parent.example^$dnsrewrite=NXDOMAIN
+||child.parent.example^$dnsrewrite=REFUSED
+@@||except.example^
+||except.example^$dnsrewrite=NXDOMAIN
+||important.parent.example^$dnsrewrite=NXDOMAIN
+@@||important.parent.example^$important
+";
+    let snapshot = compile(1, &[abp_source("abp", TEXT)], None, &[]).unwrap();
+    // Label-boundary inheritance and the most-specific-owner rule still hold.
+    for host in [
+        "parent.example.",
+        "www.parent.example.",
+        "a.b.parent.example.",
+    ] {
+        assert_eq!(
+            shaped(&snapshot, host, RecordType::A),
+            Some(DnsRewriteRecords::Suppressed(SuppressionRcode::NxDomain)),
+            "{host}"
+        );
+    }
+    assert_eq!(
+        shaped(&snapshot, "child.parent.example.", RecordType::A),
+        Some(DnsRewriteRecords::Suppressed(SuppressionRcode::Refused))
+    );
+    assert_eq!(
+        shaped(&snapshot, "x.child.parent.example.", RecordType::AAAA),
+        Some(DnsRewriteRecords::Suppressed(SuppressionRcode::Refused))
+    );
+    for lookalike in ["notparent.example.", "parent.example.evil.test."] {
+        assert_eq!(
+            shaped(&snapshot, lookalike, RecordType::A),
+            None,
+            "{lookalike}"
+        );
+    }
+    // Ordinary and important list exceptions suppress only the list-layer
+    // suppression; neither becomes a household allow or a fabricated block.
+    for host in ["except.example.", "important.parent.example."] {
+        assert_eq!(shaped(&snapshot, host, RecordType::A), None, "{host}");
+        assert!(
+            !matches!(
+                snapshot.evaluate(&name(host), RecordType::A),
+                FilterOutcome::Block { .. }
+            ),
+            "{host} must not become a block"
+        );
+    }
+}
+
+#[test]
 fn duplicates_and_cross_source_provenance_are_deterministic() {
     const DUPLICATES: &[u8] = b"\
 ||dup.example^$dnsrewrite=192.0.2.1
@@ -392,7 +622,10 @@ fn duplicates_and_cross_source_provenance_are_deterministic() {
         selected.records[0].value,
         DnsRewriteValue::A(Ipv4Addr::new(192, 0, 2, 1))
     );
-    assert_eq!(selected.records[0].line, 1, "first line supplies provenance");
+    assert_eq!(
+        selected.records[0].line, 1,
+        "first line supplies provenance"
+    );
     assert_eq!(selected.records[0].evidence.source_id, "abp");
 
     // Distinct values from two sources are both retained with their own
@@ -451,8 +684,17 @@ fn list_exceptions_suppress_rewrites_without_granting_household_access() {
 @@||sub.other.example^
 ";
     let snapshot = compile(1, &[abp_source("abp", TEXT)], None, &[]).unwrap();
-    for host in ["example.com.", "a.example.com.", "sub.other.example.", "x.sub.other.example."] {
-        assert_eq!(selection(&snapshot, host), None, "{host} rewrite is suppressed");
+    for host in [
+        "example.com.",
+        "a.example.com.",
+        "sub.other.example.",
+        "x.sub.other.example.",
+    ] {
+        assert_eq!(
+            selection(&snapshot, host),
+            None,
+            "{host} rewrite is suppressed"
+        );
         assert!(
             !matches!(
                 snapshot.evaluate(&name(host), RecordType::A),
@@ -519,9 +761,11 @@ fn rewrites_leave_block_and_exception_decisions_unchanged() {
 fn unsupported_and_malformed_rewrites_are_diagnosed_not_silently_applied() {
     const PREFIX: &str = "||clean.test^$dnsrewrite=192.0.2.1\n";
     const CASES: &[&str] = &[
-        "||bad.example^$dnsrewrite=REFUSED\n",
-        "||bad.example^$dnsrewrite=NXDOMAIN\n",
-        "||bad.example^$dnsrewrite=NOERROR;;\n",
+        "||bad.example^$dnsrewrite=SERVFAIL\n",
+        "||bad.example^$dnsrewrite=SERVFAIL;;\n",
+        "||bad.example^$dnsrewrite=NOERROR;\n",
+        "||bad.example^$dnsrewrite=NOERROR;A\n",
+        "||bad.example^$dnsrewrite=NOERROR;;1.2.3.4\n",
         "||bad.example^$dnsrewrite=NOERROR;TXT;hello\n",
         "||bad.example^$dnsrewrite=NOERROR;MX;10 mail.example\n",
         "||bad.example^$dnsrewrite=NOERROR;A;nope\n",
@@ -578,13 +822,7 @@ fn global_rewrite_cap_exactly_at_and_over_budget() {
     .is_ok());
 
     let over = format!("{EXACT}||d.test^$dnsrewrite=192.0.2.4\n");
-    match compile_with_limits(
-        1,
-        &[abp_source("abp", over.as_bytes())],
-        None,
-        &[],
-        &limits,
-    ) {
+    match compile_with_limits(1, &[abp_source("abp", over.as_bytes())], None, &[], &limits) {
         Err(CompileError::Rejected(diagnostics)) => assert!(
             diagnostics
                 .iter()
@@ -599,18 +837,22 @@ fn global_rewrite_cap_exactly_at_and_over_budget() {
     match compile_with_limits(
         1,
         &[
-            abp_source("a", b"||a.test^$dnsrewrite=192.0.2.1\n||b.test^$dnsrewrite=192.0.2.2\n"),
-            abp_source("z", b"||c.test^$dnsrewrite=192.0.2.3\n||d.test^$dnsrewrite=192.0.2.4\n"),
+            abp_source(
+                "a",
+                b"||a.test^$dnsrewrite=192.0.2.1\n||b.test^$dnsrewrite=192.0.2.2\n",
+            ),
+            abp_source(
+                "z",
+                b"||c.test^$dnsrewrite=192.0.2.3\n||d.test^$dnsrewrite=192.0.2.4\n",
+            ),
         ],
         None,
         &[],
         &limits,
     ) {
-        Err(CompileError::Rejected(diagnostics)) => assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.kind == DiagnosticKind::Limit("dns rewrite count".to_owned()))
-        ),
+        Err(CompileError::Rejected(diagnostics)) => assert!(diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Limit("dns rewrite count".to_owned()))),
         _ => panic!("cross-source overflow must be rejected (got Ok)"),
     }
 }

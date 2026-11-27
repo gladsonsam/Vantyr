@@ -1225,3 +1225,222 @@ async fn list_dnsrewrite_survives_reload_and_restart_from_persisted_bytes() {
     );
     restarted.stop().await;
 }
+
+/// Configured suppressions are answer sources on already-allowed names. The
+/// three targets all have local-zone A records, so an rcode with empty sections
+/// proves there was no catalog fallback or upstream fallthrough.
+#[tokio::test]
+async fn list_dnsrewrite_suppression_authoritative_on_udp_tcp_and_qtypes() {
+    let st = fixture("rewrite-suppression");
+    const HOSTS: &str = "other.filter.example\n";
+    const RULES: &str = "\
+||listed.filter.example^$dnsrewrite=NXDOMAIN
+||ads.filter.example^$dnsrewrite=REFUSED
+||target.filter.example^$dnsrewrite=NOERROR;;
+";
+    st.write_lists(HOSTS, RULES);
+    fs::write(&st.config, st.config(2, None)).unwrap();
+    let events = Arc::new(EventQueue::new(128));
+    let server = DnsServer::start_durable_with_events(st.options(Utc::now()), None, events.clone())
+        .await
+        .unwrap();
+
+    let cases: [(&str, ResponseCode, &str); 3] = [
+        (
+            "listed.filter.example.",
+            ResponseCode::NXDomain,
+            "dnsrewrite_nxdomain",
+        ),
+        (
+            "ads.filter.example.",
+            ResponseCode::Refused,
+            "dnsrewrite_refused",
+        ),
+        (
+            "target.filter.example.",
+            ResponseCode::NoError,
+            "dnsrewrite_nodata",
+        ),
+    ];
+    for (host, code, reason) in cases {
+        for tcp in [false, true] {
+            for qtype in [RecordType::A, RecordType::AAAA, RecordType::TXT] {
+                let answer = query_type(&server, tcp, host, qtype, mapped()).await;
+                assert_eq!(
+                    answer.response_code, code,
+                    "{host} {qtype:?} tcp={tcp} answers={:?}",
+                    answer.answers
+                );
+                assert_flags(&answer);
+                assert_eq!(answer.metadata.id, 0x4a21, "original query id");
+                assert!(
+                    answer.answers.is_empty()
+                        && answer.authorities.is_empty()
+                        && answer.additionals.is_empty(),
+                    "{host} suppression must have empty sections: {:?}",
+                    answer.answers
+                );
+            }
+        }
+        let event = final_event(&events, host).await;
+        assert!(event.allow, "policy already allowed {host}");
+        assert!(
+            !event.filter_blocked,
+            "configured suppression is not a block"
+        );
+        assert_eq!(event.reason_code, reason, "{host}");
+        assert!(event.flags.map(|f| f.rd && f.cd).unwrap_or(false));
+        let observed = observation(&server, host);
+        assert!(observed.allow);
+        assert!(!observed.filter_blocked);
+    }
+
+    // A household deny still wins before any suppression is considered, and
+    // its final event must not be mislabelled as a configured suppression.
+    assert_denied(&query(&server, false, "listed.filter.example.", unknown()).await);
+    let drained = events.drain(128);
+    let denial = drained
+        .iter()
+        .find(|event| {
+            event.name == "listed.filter.example" && !event.allow && !event.filter_blocked
+        })
+        .expect("household deny event");
+    assert_eq!(denial.reason_code, "device_profile_deny");
+    assert_ne!(denial.reason_code, "dnsrewrite_nxdomain");
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn suppression_suffix_exception_and_household_denials_stay_authoritative() {
+    let st = fixture("rewrite-suppression-precedence");
+    const RULES: &str = "\
+||suffix.filter.example^$dnsrewrite=NXDOMAIN
+||except.filter.example^$dnsrewrite=REFUSED
+@@||except.filter.example^
+||blocked.filter.example^$dnsrewrite=NXDOMAIN
+||never.filter.example^$dnsrewrite=NXDOMAIN
+";
+    st.write_lists(GOOD_HOSTS, RULES);
+    fs::write(&st.config, st.config(2, None)).unwrap();
+    let events = Arc::new(EventQueue::new(128));
+    let server = DnsServer::start_durable_with_events(st.options(Utc::now()), None, events.clone())
+        .await
+        .unwrap();
+
+    // Suffix matching is still label-boundary only, and inherits the
+    // configured code for subdomains.
+    let inherited = query(&server, false, "www.suffix.filter.example.", mapped()).await;
+    assert_code(&inherited, ResponseCode::NXDomain);
+    assert!(inherited.answers.is_empty());
+    assert_flags(&inherited);
+    assert_eq!(
+        final_event(&events, "www.suffix.filter.example.")
+            .await
+            .reason_code,
+        "dnsrewrite_nxdomain"
+    );
+    let lookalike = query(&server, true, "notsuffix.filter.example.", mapped()).await;
+    assert_allowed(&lookalike);
+    assert_eq!(
+        addresses(&lookalike),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))]
+    );
+
+    // A list exception suppresses the configured suppression without becoming
+    // a household allow; the ordinary catalog answer is returned.
+    let excepted = query(&server, false, "except.filter.example.", mapped()).await;
+    assert_allowed(&excepted);
+    assert_eq!(
+        addresses(&excepted),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+    );
+    assert_ne!(
+        final_event(&events, "except.filter.example.")
+            .await
+            .reason_code,
+        "dnsrewrite_refused"
+    );
+
+    // Hosts blocks, safety/household denies and the restrictive unknown-device
+    // default all outrank a same-owner suppression and keep their own reasons.
+    assert_denied(&query(&server, false, "blocked.filter.example.", mapped()).await);
+    assert!(observation(&server, "blocked.filter.example.").filter_blocked);
+    assert_denied(&query(&server, true, "never.filter.example.", mapped()).await);
+    assert_denied(&query(&server, false, "suffix.filter.example.", unknown()).await);
+    let drained = events.drain(128);
+    for name in [
+        "blocked.filter.example",
+        "never.filter.example",
+        "suffix.filter.example",
+    ] {
+        let event = drained
+            .iter()
+            .find(|event| event.name == name && !event.allow)
+            .unwrap_or_else(|| panic!("no denial event for {name}"));
+        assert_ne!(
+            event.reason_code, "dnsrewrite_nxdomain",
+            "{name} must not be reported as a configured suppression"
+        );
+    }
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn suppression_rules_survive_reload_and_restart_from_persisted_bytes() {
+    let st = fixture("rewrite-suppression-durable");
+    const RULES: &str = "\
+||stable.filter.example^$dnsrewrite=NXDOMAIN
+||nodata-stable.filter.example^$dnsrewrite=NOERROR;;
+||refused-stable.filter.example^$dnsrewrite=REFUSED
+";
+    st.write_lists(GOOD_HOSTS, RULES);
+    fs::write(&st.config, st.config(2, Some(STAMP))).unwrap();
+    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    let first = DnsServer::start_durable(st.options(now)).await.unwrap();
+    let initial = first.status();
+    let original_sha = persisted_sha(&st.disk(), "abp-local");
+    assert_code(
+        &query(&first, false, "stable.filter.example.", mapped()).await,
+        ResponseCode::NXDomain,
+    );
+
+    // Re-applying identical bytes at a new revision keeps filter identity and
+    // generation, and the compiled suppression is unchanged.
+    fs::write(&st.abp, RULES).unwrap();
+    first
+        .reload(st.config(3, Some(STAMP)).as_bytes(), now)
+        .unwrap();
+    let reloaded = first.status();
+    assert_eq!(reloaded.filter_identity, initial.filter_identity);
+    assert_eq!(reloaded.filter_generation, initial.filter_generation);
+    assert_eq!(persisted_sha(&st.disk(), "abp-local"), original_sha);
+    assert_code(
+        &query(&first, true, "stable.filter.example.", mapped()).await,
+        ResponseCode::NXDomain,
+    );
+    first.stop().await;
+
+    // Restart uses the exact persisted bytes after the source file and config
+    // change, so all three configured codes remain effective.
+    fs::write(&st.abp, "||unrelated.example^\n").unwrap();
+    let vanished = st.dir.join("vanished.txt");
+    fs::write(
+        &st.config,
+        st.config_with_sources(99, Some(STAMP), st.sources_with_paths(&st.hosts, &vanished)),
+    )
+    .unwrap();
+    let restarted = DnsServer::start_durable(st.options(now)).await.unwrap();
+    assert_eq!(restarted.status(), reloaded);
+    assert_eq!(persisted_sha(&st.disk(), "abp-local"), original_sha);
+    for (host, code) in [
+        ("stable.filter.example.", ResponseCode::NXDomain),
+        ("nodata-stable.filter.example.", ResponseCode::NoError),
+        ("refused-stable.filter.example.", ResponseCode::Refused),
+    ] {
+        let answer = query(&restarted, false, host, mapped()).await;
+        assert_eq!(answer.response_code, code, "{host}");
+        assert!(answer.answers.is_empty(), "{host}");
+        assert_flags(&answer);
+    }
+    restarted.stop().await;
+}

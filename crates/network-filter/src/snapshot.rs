@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 
 #[cfg(feature = "abp")]
 use crate::abp::{self, AbpEngine, AbpVerdict};
+use crate::canonical;
 #[cfg(feature = "abp")]
 use crate::dns_rewrite::{self, DnsRewriteEngine, DnsRewriteSelection};
-use crate::canonical;
 use crate::hosts::{self, HostsEngine};
 use crate::limits::{Limits, MAX_FIELD_LEN};
 use crate::service::{self, ServiceCatalog, ServiceEngine, ServiceMeta};
@@ -276,7 +276,11 @@ impl FilterSnapshot {
     /// Call `DnsRewriteSelection::records_for` to shape those records for a
     /// query type (`A`, `AAAA`, `CNAME` and `ANY` are operator-rewrite
     /// semantics); a matched owner with no record of that type yields
-    /// `DnsRewriteRecords::MatchedEmpty`, never an ordinary fallback.
+    /// `DnsRewriteRecords::MatchedEmpty`, never an ordinary fallback. A
+    /// configured suppression yields `DnsRewriteRecords::Suppressed` for every
+    /// query type, including types `evaluate` does not inspect. These three
+    /// outcomes (no owner, matched-empty, explicit response code) stay
+    /// distinct through the one selection API.
     ///
     /// No DNS response is built here and no runtime enforcement is claimed.
     /// A list-layer exception (`@@||host^`, including `$important`) suppresses

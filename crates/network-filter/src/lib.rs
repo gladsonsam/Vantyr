@@ -27,15 +27,18 @@
 //!   share a global count/work/reservation budget charged across all sources
 //!   before compilation; the automata engines keep their own lazily allocated
 //!   and partly thread-local caches, so no strict process RSS bound is claimed.
-//! * typed first-slice `$dnsrewrite` rules (typed `NOERROR` A/AAAA/CNAME and
-//!   shorthand IP/hostname forms) -> a thin bounded parser in this crate,
-//!   feature `abp`. The maintained adblock 0.13.6 engine exposes no typed DNS
-//!   rewrite, so these rules are compiled here and never enter the block
-//!   engine. They produce immutable typed record sets held in an owner index;
-//!   selection is by most specific owner, then shaped per query type. This is
-//!   a compiler-only slice: it builds no DNS response, enforces nothing at
-//!   runtime and does not close a capability row. A later thin worker
-//!   integration owns response construction and ordering against policy.
+//! * typed `$dnsrewrite` rules (typed `NOERROR` A/AAAA/CNAME, shorthand
+//!   IP/hostname forms, and explicit `NOERROR`/NODATA, `NXDOMAIN` and
+//!   `REFUSED` suppressions) -> a thin bounded parser in this crate, feature
+//!   `abp`. The maintained adblock 0.13.6 engine exposes no typed DNS rewrite,
+//!   so these rules are compiled here and never enter the block engine. They
+//!   produce immutable typed record sets held in an owner index; selection is
+//!   by most specific owner, then shaped per query type. A suppression owns
+//!   the whole response and is kept distinct from a matched owner with no
+//!   record of the queried type. This is a compiler-only slice: it builds no
+//!   DNS response, enforces nothing at runtime and does not close a capability
+//!   row. A thin worker integration owns response construction and ordering
+//!   against policy.
 //!
 //! A small typed `ServiceCatalog` maps operator-selected service ids to exact
 //! and suffix domain sets. Services are compiled through the same Hickory
@@ -66,16 +69,16 @@ mod dns_rewrite;
 #[cfg(feature = "abp")]
 mod hostname_regex;
 
+#[cfg(feature = "abp")]
+pub use dns_rewrite::{
+    DnsRewrite, DnsRewriteRecords, DnsRewriteSelection, DnsRewriteValue, SuppressionRcode,
+};
 pub use limits::{
     Limits, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_LEN, MAX_DNS_REWRITES, MAX_DOMAINS_PER_SERVICE,
     MAX_FIELD_LEN, MAX_HOSTS_PER_LINE, MAX_LISTS, MAX_NAME_LEN, MAX_REGEX_DFA_BYTES,
     MAX_REGEX_NEST, MAX_REGEX_PATTERN_LEN, MAX_REGEX_PROGRAM_BYTES, MAX_REGEX_RESERVATION_BYTES,
     MAX_REGEX_RULES, MAX_REGEX_WORK_BYTES, MAX_RULES, MAX_RULE_LEN, MAX_SERVICES,
     MAX_TOTAL_SOURCE_BYTES, REGEX_RESERVATION_PER_RULE,
-};
-#[cfg(feature = "abp")]
-pub use dns_rewrite::{
-    DnsRewrite, DnsRewriteRecords, DnsRewriteSelection, DnsRewriteValue,
 };
 pub use service::{ServiceCatalog, ServiceDefinition, ServiceDomain, ServiceMeta};
 pub use snapshot::{compile, compile_with_limits, FilterSnapshot};

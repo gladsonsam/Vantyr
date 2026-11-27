@@ -20,7 +20,10 @@
 //! same snapshot. They are gated by the one policy/filter decision, applied
 //! after SafeSearch and operator exact rewrites, and shaped from the accepted
 //! typed compiler contract. A list CNAME is returned as an alias for the client
-//! to resolve with a follow-up query; no glue is synthesized here.
+//! to resolve with a follow-up query; no glue is synthesized here. A configured
+//! suppression (`NOERROR`/NODATA, `NXDOMAIN` or `REFUSED`) instead returns an
+//! empty answer at the configured header code without consulting an upstream;
+//! it is an answer source, never a household or list denial.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -38,7 +41,9 @@ use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseI
 use hickory_server::zone_handler::{MessageResponse, MessageResponseBuilder};
 use tracing::{debug, warn};
 use uuid::Uuid;
-use vantyr_network_filter::{DnsRewrite, DnsRewriteRecords, DnsRewriteValue, FilterOutcome};
+use vantyr_network_filter::{
+    DnsRewrite, DnsRewriteRecords, DnsRewriteValue, FilterOutcome, SuppressionRcode,
+};
 
 use crate::config::{DenyConfig, RecordSpec};
 use crate::events::{protocol_label, query_type_label, EventQueue, FinalDecision, FlagsDto};
@@ -163,6 +168,31 @@ impl FilteringHandler {
         message
     }
 
+    /// Build a complete suppression response from a configured response code.
+    /// Metadata comes from the request, so the original transaction id and
+    /// RD/CD flags are preserved. Answer, authority and additional sections
+    /// stay empty: no catalog record or upstream answer can leak here.
+    fn suppression_message(request: &Request, code: ResponseCode) -> Message {
+        let mut metadata = Metadata::response_from_request(&request.metadata);
+        metadata.response_code = code;
+        let mut message = Message::new(metadata.id, MessageType::Response, OpCode::Query);
+        message.metadata = metadata;
+        message
+    }
+
+    /// Explicit, bounded observation token for a configured suppression.
+    /// Suppression is an answer source selected AFTER policy allowed the name;
+    /// it is not a household or list denial, so `filter_blocked` remains false
+    /// and `allow` keeps its existing policy-decision meaning. The distinct
+    /// token is what separates it from an ordinary denial in final events.
+    fn suppression_reason(code: SuppressionRcode) -> &'static str {
+        match code {
+            SuppressionRcode::NoError => "dnsrewrite_nodata",
+            SuppressionRcode::NxDomain => "dnsrewrite_nxdomain",
+            SuppressionRcode::Refused => "dnsrewrite_refused",
+        }
+    }
+
     /// Build a complete response for an operator exact rewrite without
     /// consulting the catalog or an upstream. Operator records carry their own
     /// validated TTL and a matched owner with no record of the query type is
@@ -199,27 +229,30 @@ impl FilteringHandler {
     /// qualified with Hickory's maintained name parser and is returned as an
     /// alias only, with no glue lookup or claim of a followed chain.
     fn list_rewrite_message(request: &Request, qname: &Name, records: &[DnsRewrite]) -> Message {
-        Self::records_message(
-            request,
-            qname,
-            records.iter().map(|record| {
-                let rdata = match &record.value {
-                    DnsRewriteValue::A(ip) => RData::A(AData::from(*ip)),
-                    DnsRewriteValue::Aaaa(ip) => RData::AAAA(AaaaData::from(*ip)),
-                    DnsRewriteValue::Cname(target) => {
-                        let fqdn = if target.ends_with('.') {
-                            target.clone()
-                        } else {
-                            format!("{target}.")
-                        };
-                        RData::CNAME(CnameData(
-                            Name::from_str(&fqdn).expect("validated dnsrewrite CNAME target"),
-                        ))
-                    }
-                };
-                (LIST_REWRITE_TTL, rdata)
-            }),
-        )
+        let mut values = Vec::with_capacity(records.len());
+        for record in records {
+            let rdata = match &record.value {
+                DnsRewriteValue::A(ip) => RData::A(AData::from(*ip)),
+                DnsRewriteValue::Aaaa(ip) => RData::AAAA(AaaaData::from(*ip)),
+                DnsRewriteValue::Cname(target) => {
+                    let fqdn = if target.ends_with('.') {
+                        target.clone()
+                    } else {
+                        format!("{target}.")
+                    };
+                    RData::CNAME(CnameData(
+                        Name::from_str(&fqdn).expect("validated dnsrewrite CNAME target"),
+                    ))
+                }
+                // The compiler rejects an owner that mixes a suppression with
+                // address records, and selection returns `Suppressed` instead
+                // of a record set. Skip defensively rather than synthesize an
+                // RR from a code that has no value.
+                DnsRewriteValue::Suppression(_) => continue,
+            };
+            values.push((LIST_REWRITE_TTL, rdata));
+        }
+        Self::records_message(request, qname, values)
     }
 
     /// Build a complete SafeSearch answer from the official CNAME target. The
@@ -631,6 +664,31 @@ impl RequestHandler for FilteringHandler {
                     (
                         Self::records_message(request, &qname, std::iter::empty::<(u32, RData)>()),
                         error_response(request, ResponseCode::NoError),
+                    )
+                }
+                // A configured suppression owns the whole response. It carries
+                // the configured header code and no records at all, so nothing
+                // reaches an upstream and no catalog answer can leak through.
+                // The final observation keeps `allow`/`filter_blocked` from the
+                // policy decision and records only the explicit reason token.
+                DnsRewriteRecords::Suppressed(code) => {
+                    let header = match code {
+                        SuppressionRcode::NoError => ResponseCode::NoError,
+                        SuppressionRcode::NxDomain => ResponseCode::NXDomain,
+                        SuppressionRcode::Refused => ResponseCode::Refused,
+                    };
+                    debug!(
+                        %qname,
+                        owner = %selection.owner,
+                        ?header,
+                        "immutable list dnsrewrite suppression"
+                    );
+                    if let Some(final_decision) = guard.decision.as_mut() {
+                        final_decision.reason_code = Self::suppression_reason(code).to_owned();
+                    }
+                    (
+                        Self::suppression_message(request, header),
+                        error_response(request, header),
                     )
                 }
             }

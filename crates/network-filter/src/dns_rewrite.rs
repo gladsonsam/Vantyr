@@ -1,11 +1,12 @@
 //! Bounded, compiler-only typed DNS rewrite slice for ABP list sources.
 //!
-//! This module parses the first documented `$dnsrewrite` slice: typed `NOERROR`
-//! `A`, `AAAA` and `CNAME` values plus the shorthand IPv4, IPv6 and hostname
-//! forms. It produces immutable typed values and an owner index; it does NOT
-//! build DNS messages, enforce anything at runtime, or claim a capability.
-//! A future thin worker integration owns response construction and ordering
-//! against the household policy.
+//! This module parses the documented `$dnsrewrite` slice: typed `NOERROR`
+//! `A`, `AAAA` and `CNAME` values, the shorthand IPv4, IPv6 and hostname
+//! forms, and the explicit suppression responses `NOERROR`/NODATA,
+//! `NXDOMAIN` and `REFUSED`. It produces immutable typed values and an owner
+//! index; it does NOT build DNS messages, enforce anything at runtime, or
+//! claim a capability. A thin worker integration owns response construction
+//! and ordering against the household policy.
 //!
 //! All host values are canonicalised through the existing Hickory `Name`
 //! parser (ASCII/punycode, lowercase, no trailing dot, no wildcards). Owners
@@ -13,8 +14,11 @@
 //! a label boundary, never a lookalike such as `notexample.com`.
 //!
 //! The grammar uses domain anchors, the `RCODE;RRTYPE;VALUE` form and
-//! shorthands. Zero delimiters select a shorthand; two select the full form.
-//! Keyword, IP and hostname classification is explicit and bounded.
+//! shorthands. Zero delimiters select a shorthand; exactly two select the full
+//! form; one delimiter is a documented syntax error. Suppression is expressed
+//! either as an all-caps response-code keyword shorthand, or as a full form
+//! with empty RR type and value fields (`RCODE;;`). Keyword, IP and hostname
+//! classification is explicit and bounded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -28,9 +32,48 @@ use crate::types::{bounded_rule, CompileError, Diagnostic, DiagnosticKind, Evide
 /// Truthful note attached to every accepted typed rewrite's evidence.
 pub(crate) const DNS_REWRITE_NOTE: &str = "typed dnsrewrite rule from an ABP list source";
 
-/// The typed value of an accepted first-slice DNS rewrite. The response code
-/// is implicitly `NOERROR`; suppression codes and other RR types are diagnosed
-/// as unsupported rather than being given an invented meaning here.
+/// The response codes this slice accepts as explicit suppressions. Other
+/// codes and all other RR types are diagnosed as unsupported instead of being
+/// given an invented meaning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+pub enum SuppressionRcode {
+    /// `NOERROR` with an empty answer (NODATA).
+    NoError,
+    /// `NXDOMAIN` with an empty answer.
+    NxDomain,
+    /// `REFUSED` with an empty answer.
+    Refused,
+}
+
+impl SuppressionRcode {
+    /// Shorthand keywords are all-caps by definition; anything else is left
+    /// to the IP or hostname classification instead of being folded.
+    fn from_keyword(raw: &str) -> Option<Self> {
+        match raw {
+            "NOERROR" => Some(Self::NoError),
+            "NXDOMAIN" => Some(Self::NxDomain),
+            "REFUSED" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+
+    /// The full form names the response code case-insensitively.
+    fn from_field(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("NOERROR") {
+            Some(Self::NoError)
+        } else if raw.eq_ignore_ascii_case("NXDOMAIN") {
+            Some(Self::NxDomain)
+        } else if raw.eq_ignore_ascii_case("REFUSED") {
+            Some(Self::Refused)
+        } else {
+            None
+        }
+    }
+}
+
+/// The typed value of an accepted DNS rewrite. Address values carry an
+/// implicit `NOERROR` response code; a suppression carries an explicit
+/// response code and no records at all.
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum DnsRewriteValue {
     /// `NOERROR;A;<ipv4>` or the IPv4 shorthand.
@@ -40,6 +83,9 @@ pub enum DnsRewriteValue {
     /// `NOERROR;CNAME;<host>` or the hostname shorthand. The target is the
     /// canonical ASCII/punycode presentation without a trailing dot.
     Cname(String),
+    /// An explicit suppression response (`RCODE;;` or the keyword shorthand).
+    /// It owns the whole response for every query type and never falls back.
+    Suppression(SuppressionRcode),
 }
 
 /// One accepted typed rewrite, with bounded provenance for the source line it
@@ -71,11 +117,23 @@ pub struct DnsRewriteSelection {
 impl DnsRewriteSelection {
     /// Shape this owner's records for one query type.
     ///
-    /// `A`, `AAAA` and `CNAME` keep only records of that type. `ANY` is an
-    /// explicit operator-rewrite query: it keeps every distinct record of the
-    /// owner. Any other query type returns `MatchedEmpty`: the owner matched,
-    /// so this is a distinct NODATA outcome and never an ordinary fallback.
+    /// A configured suppression owns the whole response for every query type:
+    /// no address record is shaped and no ordinary fallback is allowed. This
+    /// is a distinct outcome from a matched owner with no record of the
+    /// queried type, which remains `MatchedEmpty`.
+    ///
+    /// Otherwise `A`, `AAAA` and `CNAME` keep only records of that type. `ANY`
+    /// is an explicit operator-rewrite query: it keeps every distinct record
+    /// of the owner. Any other query type returns `MatchedEmpty`: the owner
+    /// matched, so this is a distinct NODATA outcome and never an ordinary
+    /// fallback.
     pub fn records_for(&self, qtype: RecordType) -> DnsRewriteRecords {
+        if let Some(code) = self.records.iter().find_map(|record| match &record.value {
+            DnsRewriteValue::Suppression(code) => Some(*code),
+            _ => None,
+        }) {
+            return DnsRewriteRecords::Suppressed(code);
+        }
         let records = match qtype {
             RecordType::A => self.by_type(|value| matches!(value, DnsRewriteValue::A(_))),
             RecordType::AAAA => self.by_type(|value| matches!(value, DnsRewriteValue::Aaaa(_))),
@@ -110,6 +168,11 @@ pub enum DnsRewriteRecords {
     /// type (NODATA), including when the query type is unsupported by this
     /// compiler slice. This is distinct from no owner matching at all.
     MatchedEmpty,
+    /// The matched owner configured an explicit suppression response code.
+    /// The answer, authority and additional sections are all empty; this
+    /// differs from `MatchedEmpty` because the code was configured, not
+    /// inferred from a missing record for the query type.
+    Suppressed(SuppressionRcode),
 }
 
 /// Lexically validated rule awaiting source attribution in `abp::build`.
@@ -137,15 +200,17 @@ impl DnsRewritePlan {
 
 /// Parse the value of `$dnsrewrite=...` into the first typed slice.
 ///
-/// Upstream splits on `;` with a limit of three: zero delimiters is a
-/// shorthand, one is a syntax error, two is the full `RCODE;RRTYPE;VALUE`
-/// form. Extra delimiters can never be part of an A/AAAA/CNAME value, so they
-/// are diagnosed here instead of being silently absorbed.
+/// The documented grammar splits on `;` with a limit of three: zero
+/// delimiters is a shorthand, one is a syntax error, two is the full
+/// `RCODE;RRTYPE;VALUE` form. Extra delimiters can never be part of an
+/// A/AAAA/CNAME value or a suppression code, so they are diagnosed here
+/// instead of being silently absorbed.
 pub(crate) fn parse_value(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind, String)> {
     if raw.is_empty() {
         return Err((
             DiagnosticKind::Unsupported,
-            "empty dnsrewrite value (NODATA/allowlist form) is not in this slice".to_owned(),
+            "empty dnsrewrite value (allowlist-disable form) is not a configured suppression"
+                .to_owned(),
         ));
     }
     if raw.len() > MAX_RULE_LEN {
@@ -159,7 +224,7 @@ pub(crate) fn parse_value(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind,
         1 => parse_shorthand(raw),
         2 => Err((
             DiagnosticKind::Unsupported,
-            "dnsrewrite needs zero or two ; delimiters".to_owned(),
+            "dnsrewrite needs zero or two ; delimiters, not one".to_owned(),
         )),
         3 => parse_full(parts[0], parts[1], parts[2]),
         _ => Err((
@@ -170,21 +235,29 @@ pub(crate) fn parse_value(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind,
 }
 
 fn parse_shorthand(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind, String)> {
-    // Upstream classifies an all-uppercase ASCII token as a response-code
-    // keyword before trying IP or hostname forms. Those codes are a later
-    // slice, so they are reported honestly rather than becoming a rewrite.
+    // An all-uppercase ASCII token is a response-code keyword: it is checked
+    // before IP or hostname forms, so an uppercase hostname never silently
+    // becomes a CNAME. Only the three configured codes are accepted; every
+    // other keyword is reported honestly rather than becoming a rewrite.
     if raw.bytes().all(|byte| byte.is_ascii_uppercase()) {
-        return Err((
-            DiagnosticKind::Unsupported,
-            format!("dnsrewrite response code {raw} is not in this slice"),
-        ));
+        return match SuppressionRcode::from_keyword(raw) {
+            Some(code) => Ok(DnsRewriteValue::Suppression(code)),
+            None => Err((
+                DiagnosticKind::Unsupported,
+                format!("dnsrewrite response code {raw} is not in this slice"),
+            )),
+        };
     }
     match raw.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => Ok(DnsRewriteValue::A(ip)),
         Ok(IpAddr::V6(ip)) => Ok(DnsRewriteValue::Aaaa(ip)),
         Err(_) => {
-            let target = canonical::canonical_list_name(raw)
-                .map_err(|reason| (DiagnosticKind::Malformed, format!("invalid shorthand CNAME target: {reason}")))?;
+            let target = canonical::canonical_list_name(raw).map_err(|reason| {
+                (
+                    DiagnosticKind::Malformed,
+                    format!("invalid shorthand CNAME target: {reason}"),
+                )
+            })?;
             Ok(DnsRewriteValue::Cname(target))
         }
     }
@@ -195,11 +268,18 @@ fn parse_full(
     rrtype: &str,
     value: &str,
 ) -> Result<DnsRewriteValue, (DiagnosticKind, String)> {
-    if !rcode.eq_ignore_ascii_case("NOERROR") {
-        return Err((
+    let code = SuppressionRcode::from_field(rcode).ok_or_else(|| {
+        (
             DiagnosticKind::Unsupported,
             format!("dnsrewrite response code {rcode} is not in this slice"),
-        ));
+        )
+    })?;
+    // A non-success code replaces the entire response, so the RR type and
+    // value fields carry no meaning and can never become an address rewrite.
+    // `NOERROR;;` is the explicit NODATA form; `NOERROR;A;...` keeps the
+    // existing typed-record handling below.
+    if code != SuppressionRcode::NoError || (rrtype.is_empty() && value.is_empty()) {
+        return Ok(DnsRewriteValue::Suppression(code));
     }
     if rrtype.eq_ignore_ascii_case("A") {
         let ip = value.parse::<Ipv4Addr>().map_err(|_| {
@@ -218,14 +298,13 @@ fn parse_full(
         })?;
         Ok(DnsRewriteValue::Aaaa(ip))
     } else if rrtype.eq_ignore_ascii_case("CNAME") {
-        let target = canonical::canonical_list_name(value)
-            .map_err(|reason| (DiagnosticKind::Malformed, format!("invalid CNAME target: {reason}")))?;
+        let target = canonical::canonical_list_name(value).map_err(|reason| {
+            (
+                DiagnosticKind::Malformed,
+                format!("invalid CNAME target: {reason}"),
+            )
+        })?;
         Ok(DnsRewriteValue::Cname(target))
-    } else if rrtype.is_empty() && value.is_empty() {
-        Err((
-            DiagnosticKind::Unsupported,
-            "NOERROR with an empty RR type and value is not in this slice".to_owned(),
-        ))
     } else {
         Err((
             DiagnosticKind::Unsupported,
@@ -238,10 +317,7 @@ fn parse_full(
 /// label boundaries here means no rule is ever scanned per query: each step
 /// is one bounded index lookup, and lookalikes never reach an owner key.
 fn owner_suffixes(host: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(host).chain(
-        host.match_indices('.')
-            .map(|(index, _)| &host[index + 1..]),
-    )
+    std::iter::once(host).chain(host.match_indices('.').map(|(index, _)| &host[index + 1..]))
 }
 
 /// Immutable compiled rewrite index.
@@ -270,26 +346,35 @@ pub(crate) fn build(
     }
 
     for (owner, rules) in by_owner.iter_mut() {
-        let cname_count = rules
+        let suppression_count = rules
             .iter()
-            .filter(|rule| matches!(rule.value, DnsRewriteValue::Cname(_)))
+            .filter(|rule| matches!(rule.value, DnsRewriteValue::Suppression(_)))
             .count();
-        if cname_count > 0 && cname_count < rules.len() {
-            push_fatal(
-                diagnostics,
-                limits,
-                Diagnostic::new(
-                    &rules[0].evidence.source_id,
-                    rules[0].line,
-                    DiagnosticKind::Malformed,
-                    format!("conflicting dnsrewrite targets for owner {owner}: CNAME and address rules cannot coexist"),
-                ),
-            );
-            return Err(CompileError::Rejected(diagnostics.clone()));
-        }
-        if cname_count > 1 {
-            let distinct: BTreeSet<&DnsRewriteValue> =
-                rules.iter().map(|rule| &rule.value).collect();
+        if suppression_count > 0 {
+            // Combined precedence is not modelled here: a suppression owns
+            // the whole response, so pairing it with address/CNAME records or
+            // with a different response code has no honest ordering. Reject
+            // the candidate explicitly instead of inventing one.
+            if suppression_count != rules.len() {
+                push_fatal(
+                    diagnostics,
+                    limits,
+                    Diagnostic::new(
+                        &rules[0].evidence.source_id,
+                        rules[0].line,
+                        DiagnosticKind::Malformed,
+                        format!("conflicting dnsrewrite targets for owner {owner}: suppression and address/CNAME rules cannot coexist"),
+                    ),
+                );
+                return Err(CompileError::Rejected(diagnostics.clone()));
+            }
+            let distinct: BTreeSet<SuppressionRcode> = rules
+                .iter()
+                .filter_map(|rule| match rule.value {
+                    DnsRewriteValue::Suppression(code) => Some(code),
+                    _ => None,
+                })
+                .collect();
             if distinct.len() > 1 {
                 push_fatal(
                     diagnostics,
@@ -298,10 +383,47 @@ pub(crate) fn build(
                         &rules[0].evidence.source_id,
                         rules[0].line,
                         DiagnosticKind::Malformed,
-                        format!("conflicting dnsrewrite targets for owner {owner}: multiple CNAMEs"),
+                        format!("conflicting dnsrewrite targets for owner {owner}: multiple suppression response codes"),
                     ),
                 );
                 return Err(CompileError::Rejected(diagnostics.clone()));
+            }
+        } else {
+            let cname_count = rules
+                .iter()
+                .filter(|rule| matches!(rule.value, DnsRewriteValue::Cname(_)))
+                .count();
+            if cname_count > 0 && cname_count < rules.len() {
+                push_fatal(
+                    diagnostics,
+                    limits,
+                    Diagnostic::new(
+                        &rules[0].evidence.source_id,
+                        rules[0].line,
+                        DiagnosticKind::Malformed,
+                        format!("conflicting dnsrewrite targets for owner {owner}: CNAME and address rules cannot coexist"),
+                    ),
+                );
+                return Err(CompileError::Rejected(diagnostics.clone()));
+            }
+            if cname_count > 1 {
+                let distinct: BTreeSet<&DnsRewriteValue> =
+                    rules.iter().map(|rule| &rule.value).collect();
+                if distinct.len() > 1 {
+                    push_fatal(
+                        diagnostics,
+                        limits,
+                        Diagnostic::new(
+                            &rules[0].evidence.source_id,
+                            rules[0].line,
+                            DiagnosticKind::Malformed,
+                            format!(
+                                "conflicting dnsrewrite targets for owner {owner}: multiple CNAMEs"
+                            ),
+                        ),
+                    );
+                    return Err(CompileError::Rejected(diagnostics.clone()));
+                }
             }
         }
         // Deterministic selection: source id, then source line. Exact
@@ -385,7 +507,31 @@ mod tests {
             DnsRewriteValue::Cname("xn--bcher-kva.example".to_owned())
         );
         assert_eq!(
-            parse_value("REFUSED").unwrap_err().0,
+            parse_value("REFUSED").unwrap(),
+            DnsRewriteValue::Suppression(SuppressionRcode::Refused)
+        );
+        assert_eq!(
+            parse_value("NXDOMAIN").unwrap(),
+            DnsRewriteValue::Suppression(SuppressionRcode::NxDomain)
+        );
+        assert_eq!(
+            parse_value("NOERROR").unwrap(),
+            DnsRewriteValue::Suppression(SuppressionRcode::NoError)
+        );
+        assert_eq!(
+            parse_value("NXDOMAIN;;").unwrap(),
+            DnsRewriteValue::Suppression(SuppressionRcode::NxDomain)
+        );
+        assert_eq!(
+            parse_value("NOERROR;;").unwrap(),
+            DnsRewriteValue::Suppression(SuppressionRcode::NoError)
+        );
+        assert_eq!(
+            parse_value("NOERROR;A").unwrap_err().0,
+            DiagnosticKind::Unsupported
+        );
+        assert_eq!(
+            parse_value("SERVFAIL").unwrap_err().0,
             DiagnosticKind::Unsupported
         );
         assert_eq!(
