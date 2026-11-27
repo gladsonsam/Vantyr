@@ -173,6 +173,7 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         // silently rewrites operator-local cache controls.
         cache: base.cache.clone(),
         upstream_selection: base.upstream_selection,
+        private_reverse: base.private_reverse.clone(),
         // Admission is an operator-local, restart-fixed listener setting. A
         // controller pull must preserve it exactly so buckets are never reset.
         admission: base.admission.clone(),
@@ -438,6 +439,18 @@ mod tests {
 
         base.default_device_profile = "missing".into();
         assert!(base.validate().is_err());
+    }
+
+    #[test]
+    fn controller_pull_preserves_private_reverse_configuration() {
+        let mut value = serde_json::to_value(base()).unwrap();
+        value["private_reverse"] = serde_json::json!({
+            "target":{"mode":"plain","upstreams":["127.0.0.1:5401"]},
+            "zones":{"10.in-addr.arpa.":{"mode":"empty"}}
+        });
+        let base = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let compiled = compile(&base, &sample_policy()).unwrap();
+        assert_eq!(compiled.private_reverse, base.private_reverse);
     }
 
     #[test]

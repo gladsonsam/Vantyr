@@ -661,7 +661,7 @@ async fn local_reload_then_controller_pull_keeps_the_latest_local_config() {
     // config when a newer controller policy is compiled and applied.
     let mut local = support::test_config(
         0,
-        r#","upstreams":["127.0.0.1:5353"],"deny":{"mode":"refused"},"upstream_selection":{"strategy":"round_robin","concurrency":1}"#,
+        r#","upstreams":["127.0.0.1:5353"],"deny":{"mode":"refused"},"upstream_selection":{"strategy":"round_robin","concurrency":1},"private_reverse":{"enabled":false}"#,
     );
     local = local.replace("\"policy_revision\": 7", "\"policy_revision\": 8");
     local = local.replace("192.0.2.10", "192.0.2.20");
@@ -724,6 +724,10 @@ async fn local_reload_then_controller_pull_keeps_the_latest_local_config() {
     );
     assert_eq!(on_disk["policy"]["config"]["deny"]["mode"], "refused");
     assert_eq!(
+        on_disk["policy"]["config"]["private_reverse"]["enabled"],
+        false
+    );
+    assert_eq!(
         on_disk["policy"]["config"]["upstream_selection"],
         serde_json::json!({"strategy": "round_robin", "concurrency": 1})
     );
@@ -746,6 +750,14 @@ async fn local_reload_then_controller_pull_keeps_the_latest_local_config() {
     server.stop().await;
     let restarted = start_server(&st).await;
     assert_eq!(restarted.revision(), 9);
+    assert!(
+        !restarted
+            .local_config()
+            .private_reverse
+            .as_ref()
+            .unwrap()
+            .enabled
+    );
     assert_eq!(
         serde_json::to_value(restarted.local_config()).unwrap()["upstream_selection"],
         serde_json::json!({"strategy": "round_robin", "concurrency": 1})

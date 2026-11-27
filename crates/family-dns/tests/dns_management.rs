@@ -1974,6 +1974,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     let selection = json!({"strategy": "user_provided_order", "concurrency": 1});
     let mut local: Value = serde_json::from_slice(&dns_config(0, 2)).unwrap();
     local["upstream_selection"] = selection.clone();
+    local["private_reverse"] = json!({"enabled":false});
     fs::write(&st.config, serde_json::to_vec(&local).unwrap()).unwrap();
     fs::write(
         &st.options,
@@ -2044,6 +2045,14 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     assert_eq!(applied.config_version, 7);
     assert_eq!(applied.config.runtime.cache.max_entries, 64);
     assert_eq!(server.local_config().cache.max_entries, 64);
+    assert!(
+        !server
+            .local_config()
+            .private_reverse
+            .as_ref()
+            .unwrap()
+            .enabled
+    );
     assert_eq!(
         serde_json::to_value(server.local_config()).unwrap()["upstream_selection"],
         selection
@@ -2066,6 +2075,14 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     worker.sync_once(&server).await;
     assert_eq!(server.management_state().unwrap(), applied);
     assert_eq!(server.local_config().cache.max_entries, 64);
+    assert!(
+        !server
+            .local_config()
+            .private_reverse
+            .as_ref()
+            .unwrap()
+            .enabled
+    );
     assert_eq!(
         serde_json::to_value(server.local_config()).unwrap()["upstream_selection"],
         selection
@@ -2099,6 +2116,14 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     server.stop_shared().await;
     let restarted = DnsServer::start_durable(durable()).await.unwrap();
     assert_eq!(restarted.local_config().cache.max_entries, 64);
+    assert!(
+        !restarted
+            .local_config()
+            .private_reverse
+            .as_ref()
+            .unwrap()
+            .enabled
+    );
     assert_eq!(
         serde_json::to_value(restarted.local_config()).unwrap()["upstream_selection"],
         selection

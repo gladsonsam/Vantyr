@@ -17,6 +17,10 @@ path = "src/bin/vantyr-dns-bundle-convert.rs"
 name = "vantyr-dns-filter-repair"
 path = "src/bin/vantyr-dns-filter-repair.rs"
 
+[[bin]]
+name = "vantyr-dns-private-reverse-recover"
+path = "src/bin/vantyr-dns-private-reverse-recover.rs"
+
 [dependencies]
 family-policy          = { path = "../family-policy" }
 vantyr-network-runtime = { path = "../network-runtime" }

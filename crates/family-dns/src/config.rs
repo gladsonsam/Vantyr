@@ -29,6 +29,10 @@ use vantyr_network_subscriptions::config::{
 /// Hard cap on the configuration file itself (bytes).
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub const MAX_UPSTREAMS: usize = 8;
+/// Hard bound on zone-by-zone private reverse overrides. The reviewed IANA
+/// snapshot contains exactly 97 origins, so a legitimate map can never exceed
+/// the number of origins an operator could override.
+pub const MAX_PRIVATE_REVERSE_ZONES: usize = 97;
 /// Default per-query upstream concurrency. It matches the maintained resolver's
 /// `num_concurrent_reqs` default and today's worker behaviour, so an omitted
 /// block cannot silently change ordering or fan-out.
@@ -675,6 +679,149 @@ impl RouteTarget {
             Self::Plain { upstreams } => upstreams.len(),
             Self::Encrypted { upstreams } => upstreams.len(),
         }
+    }
+}
+
+/// Privacy-correct handling of the IANA locally-served reverse zones.
+///
+/// `None` (the omitted value) is deliberately the guarded default: every
+/// checked-in reverse origin gets a local empty-zone guard. Serialising an
+/// older bundle leaves the field absent, so its bytes and digest are unchanged,
+/// but a cold start now activates the guard instead of forwarding those names
+/// to a public pool. An explicit `enabled: false` is both the RFC 6303 disable
+/// switch and the operator's deliberate privacy opt-out: it disables guard
+/// registrations and restores ordinary routes (including default and fallback)
+/// for these names. While the guard is active, an ordinary route at or below a
+/// guarded origin is rejected in favour of this explicit block.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateReverseConfig {
+    /// `true` when the block is present but this field is absent. `false` is
+    /// an explicit, deliberate operator opt-out that restores ordinary
+    /// catalog routing (including default and fallback routes) for the
+    /// locally-served names.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Default is `Empty {}`. There is no return-to-root form and no fallback,
+    /// so no guarded name can be returned to the public pool.
+    #[serde(default)]
+    pub target: PrivateReverseTarget,
+
+    /// Bounded zone-by-zone overrides. Keys must be exact checked-in origins,
+    /// never prefixes or ancestors; case-folded duplicates are rejected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zones: BTreeMap<String, PrivateReverseTarget>,
+}
+
+impl Default for PrivateReverseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target: PrivateReverseTarget::Empty {},
+            zones: BTreeMap::new(),
+        }
+    }
+}
+
+/// Closed target set for guarded reverse names. Only the two isolated
+/// forwarder forms of `RouteTarget` are representable; no return-to-root
+/// marker and no fallback field exist, so no code path can return a guarded
+/// name to the public root pool.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PrivateReverseTarget {
+    /// Maintained empty authoritative zone (SOA + NS only). Zero egress.
+    Empty {},
+    /// Operator-chosen plaintext local resolver, IP:port literals only.
+    Plain { upstreams: Vec<String> },
+    /// Operator-chosen verified encrypted local resolver (DoT/DoH/DoQ).
+    Encrypted {
+        upstreams: Vec<EncryptedUpstreamSpec>,
+    },
+}
+
+impl Default for PrivateReverseTarget {
+    fn default() -> Self {
+        Self::Empty {}
+    }
+}
+
+impl PrivateReverseTarget {
+    /// True only for an explicit local forwarder group. `Empty` consumes no
+    /// resolver slice, cache budget or clear-handle entry.
+    pub(crate) fn is_forwarder(&self) -> bool {
+        matches!(self, Self::Plain { .. } | Self::Encrypted { .. })
+    }
+
+    pub(crate) fn upstream_count(&self) -> usize {
+        match self {
+            Self::Empty {} => 0,
+            Self::Plain { upstreams } => upstreams.len(),
+            Self::Encrypted { upstreams } => upstreams.len(),
+        }
+    }
+
+    /// Re-check one group with exactly the root/route helpers, including the
+    /// configured-bind self-loop guard. No parallel upstream policy exists.
+    fn validate(&self, what: &str, bind: &BindConfig) -> Result<()> {
+        if self.is_forwarder() && !(1..=MAX_UPSTREAMS).contains(&self.upstream_count()) {
+            bail!("{what} must contain 1..={MAX_UPSTREAMS} upstreams");
+        }
+        match self {
+            Self::Empty {} => {}
+            Self::Plain { upstreams } => {
+                validate_plaintext_upstreams(upstreams, what, bind)?;
+            }
+            Self::Encrypted { upstreams } => {
+                validate_encrypted_upstreams(upstreams, what, bind)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PrivateReverseConfig {
+    /// Re-check every bound before any socket is bound or a reload candidate
+    /// is published. Target groups are validated even when `enabled == false`:
+    /// a disabled block is inert at runtime but must not hide a malformed or
+    /// self-looping latent configuration.
+    pub(crate) fn validate(&self, bind: &BindConfig) -> Result<()> {
+        self.target.validate("private reverse target", bind)?;
+        if self.zones.len() > MAX_PRIVATE_REVERSE_ZONES {
+            bail!("private_reverse.zones has more than {MAX_PRIVATE_REVERSE_ZONES} entries");
+        }
+        let mut seen = BTreeSet::new();
+        for (origin, target) in &self.zones {
+            if origin.is_empty()
+                || origin.len() > MAX_NAME_LEN
+                || !origin.ends_with('.')
+                || !origin.is_ascii()
+                || origin.contains('*')
+                || origin
+                    .trim_end_matches('.')
+                    .split('.')
+                    .any(|label| label.is_empty() || label.len() > MAX_LABEL_LEN)
+            {
+                bail!("private_reverse zone key '{origin}' must be a wildcard-free, ASCII FQDN");
+            }
+            let name = hickory_server::proto::rr::Name::from_str(origin)
+                .map_err(|_| anyhow::anyhow!("invalid private_reverse zone key '{origin}'"))?;
+            if !crate::private_reverse::is_guarded_origin(&name) {
+                bail!("private_reverse zone key '{origin}' is not a checked-in locally-served reverse origin");
+            }
+            // Exact registry spelling (apart from case), not alternate DNS
+            // escape spellings that could collapse separate map keys later.
+            if !name.to_string().eq_ignore_ascii_case(origin) {
+                bail!("private_reverse zone key must use the literal registry origin spelling");
+            }
+            let folded = origin.to_ascii_lowercase();
+            if !seen.insert(folded) {
+                bail!("private_reverse zone key '{origin}' is duplicated after case folding");
+            }
+            target.validate(&format!("private reverse zone '{origin}'"), bind)?;
+        }
+        Ok(())
     }
 }
 
@@ -1612,6 +1759,12 @@ pub struct Config {
     /// another group and never a retry on a DNS error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_fallback: Option<RouteTarget>,
+    /// Privacy-correct handling of the IANA locally-served reverse zones. An
+    /// omitted block is the guarded default; it is omitted again on
+    /// serialisation so an old bundle round-trips byte-for-byte. A reload may
+    /// change this routing setting, unlike the bind/transport identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_reverse: Option<PrivateReverseConfig>,
     #[serde(default)]
     pub local_zones: BTreeMap<String, Vec<RecordSpec>>,
     /// Exact-owner answer overrides. Unlike `local_zones`, an override does
@@ -1738,6 +1891,14 @@ impl Config {
         validate_encrypted_upstreams(&self.encrypted_upstreams, "encrypted upstream", &self.bind)?;
         validate_plaintext_upstreams(&self.upstreams, "upstream", &self.bind)?;
 
+        // Private reverse groups reuse those exact upstream rules, including
+        // the configured-bind self-loop guard. They are checked even when the
+        // guard is disabled so an invalid latent block cannot be published on
+        // reload.
+        if let Some(private_reverse) = &self.private_reverse {
+            private_reverse.validate(&self.bind)?;
+        }
+
         // Root fallback is allowed only for a plaintext root primary. An
         // encrypted root (or no root at all) is rejected: the returned final
         // NetError cannot prove the provenance of an earlier peer failure, so
@@ -1783,6 +1944,27 @@ impl Config {
                 let zone = origin.to_ascii_lowercase();
                 if folded == zone || folded.ends_with(&format!(".{zone}")) {
                     bail!("upstream route suffix '{suffix}' is inside authoritative local zone {origin}");
+                }
+            }
+            // An ordinary route at or below a locally-served reverse origin
+            // would let a guarded name egress through a public pool. An
+            // omitted block is guarded, so a legacy bundle carrying such a
+            // route stays rejected until recovery is explicit. Only an
+            // explicit `enabled: false` is the deliberate privacy opt-out
+            // that restores ordinary routes here. An ancestor such as
+            // `arpa.` is never at or below a guarded origin and stays
+            // accepted because the more-specific guard wins selection.
+            let guard_active = self
+                .private_reverse
+                .as_ref()
+                .is_none_or(|block| block.enabled);
+            if guard_active {
+                let route_name = hickory_server::proto::rr::Name::from_str(suffix)
+                    .map_err(|_| anyhow::anyhow!("invalid upstream route suffix '{suffix}'"))?;
+                if crate::private_reverse::contains_guarded_name(&route_name) {
+                    // Fixed, actionable text: no suffix, credential or URL is
+                    // interpolated into the diagnostic.
+                    bail!("upstream route conflicts with locally served reverse zones; use private_reverse targets or explicitly disable the guard; persisted bundles require stopped-writer recovery");
                 }
             }
             if route.target.upstream_count() > MAX_UPSTREAMS {
@@ -3689,5 +3871,288 @@ mod tests {
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains("upstream_selection.concurrency"), "{error}");
         }
+    }
+
+    fn with_private_reverse(value: serde_json::Value) -> String {
+        let mut config: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        config["private_reverse"] = value;
+        serde_json::to_string(&config).unwrap()
+    }
+
+    #[test]
+    fn omitted_private_reverse_preserves_old_bundle_bytes_and_defaults() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert!(config.private_reverse.is_none());
+        // The runtime default is the privacy guard, not "no block, no plan".
+        assert!(PrivateReverseConfig::default().enabled);
+        assert_eq!(
+            PrivateReverseConfig::default().target,
+            PrivateReverseTarget::Empty {}
+        );
+        assert!(PrivateReverseConfig::default().zones.is_empty());
+        let bytes = serde_json::to_vec(&config).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("private_reverse"),
+            "an omitted block must not change old bundle bytes"
+        );
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn explicit_private_reverse_block_round_trips_exactly() {
+        let json = with_private_reverse(serde_json::json!({
+            "enabled": true,
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+            "zones": {"10.in-addr.arpa.": {"mode": "empty"}}
+        }));
+        let config = Config::parse(json.as_bytes()).unwrap();
+        let block = config.private_reverse.as_ref().unwrap();
+        assert!(block.enabled);
+        assert!(block.target.is_forwarder());
+        assert_eq!(block.target.upstream_count(), 1);
+        assert_eq!(block.zones.len(), 1);
+        let bytes = serde_json::to_vec(&config).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn private_reverse_target_has_no_default_or_fallback_form() {
+        for bad in [
+            serde_json::json!({"target": {"mode": "default"}}),
+            serde_json::json!({"target": {"mode": "empty", "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}}}),
+            serde_json::json!({"target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"], "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5402"]}}}),
+            serde_json::json!({"target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"], "nope": true}}),
+            serde_json::json!({"unknown": true}),
+            serde_json::json!({"enabled": "false"}),
+        ] {
+            assert!(
+                Config::parse(with_private_reverse(bad.clone()).as_bytes()).is_err(),
+                "invalid private reverse block accepted: {bad}"
+            );
+        }
+        let ok = Config::parse(
+            with_private_reverse(serde_json::json!({
+                "target": {"mode": "empty"},
+                "zones": {"10.in-addr.arpa.": {"mode": "empty"}}
+            }))
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.private_reverse.unwrap().target,
+            PrivateReverseTarget::Empty {}
+        );
+    }
+
+    #[test]
+    fn private_reverse_rejects_unknown_origins_and_duplicate_overrides() {
+        for zones in [
+            serde_json::json!({"example.": {"mode": "empty"}}),
+            serde_json::json!({"in-addr.arpa.": {"mode": "empty"}}),
+            serde_json::json!({"1.10.in-addr.arpa.": {"mode": "empty"}}),
+            serde_json::json!({"10.in-addr.arpa": {"mode": "empty"}}),
+            serde_json::json!({"*.10.in-addr.arpa.": {"mode": "empty"}}),
+            serde_json::json!({"10.IN-ADDR.ARPA.": {"mode": "empty"}, "10.in-addr.arpa.": {"mode": "empty"}}),
+            serde_json::json!({"\\0490.in-addr.arpa.": {"mode": "empty"}}),
+        ] {
+            assert!(
+                Config::parse(with_private_reverse(serde_json::json!({"zones": zones})).as_bytes())
+                    .is_err(),
+                "invalid private reverse zone key accepted: {zones}"
+            );
+        }
+        // Case-insensitive exact origins are accepted, but keys are preserved
+        // verbatim so the durable bundle round-trips byte-for-byte.
+        let config = Config::parse(
+            with_private_reverse(serde_json::json!({
+                "zones": {"10.IN-ADDR.ARPA.": {"mode": "empty"}}
+            }))
+            .as_bytes(),
+        )
+        .unwrap();
+        let zones = config.private_reverse.unwrap().zones;
+        assert!(zones.contains_key("10.IN-ADDR.ARPA."));
+        assert_eq!(zones.len(), 1);
+    }
+
+    #[test]
+    fn all_checked_in_origins_are_accepted_as_zone_keys() {
+        let zones: serde_json::Map<String, serde_json::Value> = crate::private_reverse::origins()
+            .iter()
+            .map(|name| (name.to_string(), serde_json::json!({"mode": "empty"})))
+            .collect();
+        assert_eq!(zones.len(), MAX_PRIVATE_REVERSE_ZONES);
+        let config =
+            Config::parse(with_private_reverse(serde_json::json!({"zones": zones})).as_bytes())
+                .unwrap();
+        assert_eq!(
+            config.private_reverse.unwrap().zones.len(),
+            MAX_PRIVATE_REVERSE_ZONES
+        );
+    }
+
+    #[test]
+    fn private_reverse_upstream_groups_reuse_literal_and_tls_validation() {
+        let good = with_private_reverse(serde_json::json!({
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+            "zones": {"10.in-addr.arpa.": {"mode": "encrypted", "upstreams": [
+                {"scheme": "dot", "bootstrap": "127.0.0.1", "port": 853, "server_name": "dns.example.test"}
+            ]}}
+        }));
+        assert!(Config::parse(good.as_bytes()).is_ok());
+
+        for bad in [
+            serde_json::json!({"target": {"mode": "plain", "upstreams": []}}),
+            serde_json::json!({"target": {"mode": "encrypted", "upstreams": []}}),
+            serde_json::json!({"target": {"mode": "plain", "upstreams": ["not-an-address"]}}),
+            serde_json::json!({"target": {"mode": "plain", "upstreams": ["127.0.0.1:0"]}}),
+            // VALID binds on port 15353, so this is a configured-bind self-loop.
+            serde_json::json!({"target": {"mode": "plain", "upstreams": ["127.0.0.1:15353"]}}),
+            serde_json::json!({"target": {"mode": "encrypted", "upstreams": [
+                {"scheme": "doh", "bootstrap": "not-an-ip", "port": 443, "server_name": "dns.example.test", "path": "/dns-query"}
+            ]}}),
+            serde_json::json!({"zones": {"10.in-addr.arpa.": {"mode": "plain", "upstreams": ["127.0.0.1:15353"]}}}),
+        ] {
+            assert!(
+                Config::parse(with_private_reverse(bad.clone()).as_bytes()).is_err(),
+                "invalid private reverse upstream accepted: {bad}"
+            );
+        }
+
+        let too_many: Vec<String> = (0..MAX_UPSTREAMS + 1)
+            .map(|i| format!("127.0.0.1:{}", 5401 + i))
+            .collect();
+        assert!(Config::parse(
+            with_private_reverse(serde_json::json!({
+                "target": {"mode": "plain", "upstreams": too_many}
+            }))
+            .as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn disabled_private_reverse_still_validates_latent_target_groups() {
+        // `enabled: false` is the deliberate opt-out: it drops guard
+        // registrations and opens ordinary routes, but it never relaxes the
+        // validation of the configuration that would apply if re-enabled.
+        assert!(Config::parse(
+            with_private_reverse(serde_json::json!({
+                "enabled": false,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:15353"]}
+            }))
+            .as_bytes()
+        )
+        .is_err());
+        assert!(Config::parse(
+            with_private_reverse(serde_json::json!({
+                "enabled": false,
+                "zones": {"not-a-guard.": {"mode": "empty"}}
+            }))
+            .as_bytes()
+        )
+        .is_err());
+        let ok = Config::parse(
+            with_private_reverse(serde_json::json!({
+                "enabled": false,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+            }))
+            .as_bytes(),
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn legacy_route_is_rejected_while_guarded_and_accepted_after_explicit_opt_out() {
+        for suffix in [
+            "10.in-addr.arpa.",
+            "1.0.10.in-addr.arpa.",
+            "8.b.d.0.1.0.0.2.ip6.arpa.",
+        ] {
+            let plain = serde_json::json!([{
+                "suffix": suffix,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+            }]);
+            // Old bundle: the field is absent, so the guard is active and the
+            // legacy route must be rejected until recovery is explicit.
+            let omitted = with_routes(None, plain.clone());
+            assert!(Config::parse(omitted.as_bytes()).is_err());
+            let mut guard_on: serde_json::Value = serde_json::from_str(&omitted).unwrap();
+            guard_on["private_reverse"] = serde_json::json!({"enabled": true});
+            assert!(Config::parse(serde_json::to_string(&guard_on).unwrap().as_bytes()).is_err());
+
+            // The deliberate, explicit opt-out restores ordinary routing for
+            // the very same route, including default and fallback forms.
+            let mut opted_out: serde_json::Value = serde_json::from_str(&omitted).unwrap();
+            opted_out["private_reverse"] = serde_json::json!({"enabled": false});
+            assert!(
+                Config::parse(serde_json::to_string(&opted_out).unwrap().as_bytes()).is_ok(),
+                "explicit opt-out must restore the legacy route: {suffix}"
+            );
+
+            let default_route = serde_json::json!([{
+                "suffix": suffix,
+                "target": {"mode": "default"}
+            }]);
+            let mut with_default: serde_json::Value =
+                serde_json::from_str(&with_routes(None, default_route)).unwrap();
+            with_default["private_reverse"] = serde_json::json!({"enabled": false});
+            assert!(
+                Config::parse(serde_json::to_string(&with_default).unwrap().as_bytes()).is_ok(),
+                "opt-out must restore default routes too: {suffix}"
+            );
+
+            let fallback_route = serde_json::json!([{
+                "suffix": suffix,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5402"]}
+            }]);
+            let mut with_fallback: serde_json::Value =
+                serde_json::from_str(&with_routes(None, fallback_route)).unwrap();
+            with_fallback["private_reverse"] = serde_json::json!({"enabled": false});
+            assert!(
+                Config::parse(serde_json::to_string(&with_fallback).unwrap().as_bytes()).is_ok(),
+                "opt-out must restore fallback routes too: {suffix}"
+            );
+        }
+        // Ancestors stay ordinary routes: the more-specific guard wins
+        // longest-suffix selection, and operator local zones are unaffected.
+        for ancestor in ["arpa.", "in-addr.arpa.", "ip6.arpa."] {
+            let routes = serde_json::json!([{
+                "suffix": ancestor,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+            }]);
+            assert!(
+                Config::parse(with_routes(None, routes).as_bytes()).is_ok(),
+                "ancestor route must remain accepted: {ancestor}"
+            );
+        }
+        let zones = serde_json::json!({"lab.example.": []});
+        let ancestor_of_local = serde_json::json!([{
+            "suffix": "example.",
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+        }]);
+        assert!(Config::parse(with_routes(Some(zones), ancestor_of_local).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn route_conflict_error_is_fixed_and_actionable() {
+        let routes = serde_json::json!([{
+            "suffix": "10.in-addr.arpa.",
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+        }]);
+        let error = Config::parse(with_routes(None, routes).as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "upstream route conflicts with locally served reverse zones; use private_reverse targets or explicitly disable the guard; persisted bundles require stopped-writer recovery"
+        );
     }
 }

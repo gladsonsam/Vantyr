@@ -180,7 +180,7 @@ pub(crate) fn partition_cache_budget(total: u64, index: usize, count: usize) -> 
 /// Build one isolated forwarder and register its maintained resolver exactly
 /// once. A `Default {}` marker has no resolver of its own: the caller clones
 /// the root handler into the Catalog at that suffix instead.
-fn build_forwarder(
+pub(crate) fn build_forwarder(
     target: &RouteTarget,
     options: ResolverOpts,
     hosts: Option<Arc<Hosts>>,
@@ -264,6 +264,7 @@ pub(crate) fn build_catalog(
         catalog.upsert(origin.into(), vec![Arc::new(handler)]);
     }
 
+    let private_reverse = crate::private_reverse_runtime::PrivateReversePlan::from_config(config);
     let base_options = resolver_options(&config.cache, &config.upstream_selection);
     let explicit: Vec<&crate::config::RouteSpec> = config
         .upstream_routes
@@ -275,7 +276,8 @@ pub(crate) fn build_catalog(
     // Every ACTUAL resolver gets one slice of the one configured budget. A
     // fallback group is a real resolver; a `Default` alias is not and is
     // excluded from this count exactly as before.
-    let group_count = usize::from(has_root)
+    let group_count = private_reverse.forwarder_count()
+        + usize::from(has_root)
         + usize::from(has_root && root_fallback.is_some())
         + explicit
             .iter()
@@ -347,6 +349,8 @@ pub(crate) fn build_catalog(
             .ok_or_else(|| anyhow::anyhow!("default route requires a root upstream pool"))?;
         catalog.upsert(Name::from_str(&route.suffix)?.into(), vec![handler.clone()]);
     }
+    private_reverse.install(&mut catalog, hosts, &mut cache, &budget, &mut index)?;
+    debug_assert_eq!(index, group_count);
     Ok((catalog, cache))
 }
 
@@ -621,6 +625,20 @@ pub(crate) fn reject_upstream_self_loop(config: &Config, bound: SocketAddr) -> R
             reject_target_self_loop(fallback, bound, &fallback_what)?;
         }
     }
+    if let Some(private) = &config.private_reverse {
+        if let Some(target) = crate::private_reverse_runtime::forwarding_target(&private.target) {
+            reject_target_self_loop(&target, bound, "private reverse target")?;
+        }
+        for (origin, target) in &private.zones {
+            if let Some(target) = crate::private_reverse_runtime::forwarding_target(target) {
+                reject_target_self_loop(
+                    &target,
+                    bound,
+                    &format!("private reverse zone '{origin}'"),
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -760,6 +778,58 @@ mod tests {
         // Root, root fallback, route primary and route fallback all consume a
         // slot; each was built from the same base resolver options.
         assert_eq!(cache.len(), 4);
+    }
+
+    #[test]
+    fn private_reverse_shares_global_pool_and_partitions_actual_resolvers_once() {
+        let config = Config::parse(
+            br#"{
+            "household_id":"11111111-2222-3333-4444-555555555555",
+            "policy_revision":1,
+            "upstreams":["127.0.0.1:5400"],
+            "cache":{"max_entries":17},
+            "upstream_selection":{"strategy":"round_robin","concurrency":1},
+            "private_reverse":{
+                "target":{"mode":"plain","upstreams":["127.0.0.1:5401"]},
+                "zones":{"10.in-addr.arpa.":{"mode":"plain","upstreams":["127.0.0.1:5402"]}}
+            },
+            "profiles":{"restricted":[]},"default_device_profile":"restricted"
+        }"#,
+        )
+        .unwrap();
+        let (_, cache) = build_catalog(&config, None).unwrap();
+        assert_eq!(
+            cache.len(),
+            3,
+            "root plus one shared private pool and one override"
+        );
+        assert_eq!(cache.configured_cache_entries(), 17);
+        for options in cache.resolver_options() {
+            assert_eq!(options.num_concurrent_reqs, 1);
+            assert_eq!(
+                options.server_ordering_strategy,
+                ServerOrderingStrategy::RoundRobin
+            );
+        }
+    }
+
+    #[test]
+    fn private_reverse_actual_bind_self_loop_rejects_every_configured_target() {
+        let mut value = serde_json::json!({
+            "household_id":"11111111-2222-3333-4444-555555555555",
+            "policy_revision":1,
+            "profiles":{"restricted":[]},"default_device_profile":"restricted"
+        });
+        let bound: SocketAddr = "127.0.0.1:5401".parse().unwrap();
+        for private in [
+            serde_json::json!({"target":{"mode":"plain","upstreams":["127.0.0.1:5401"]}}),
+            serde_json::json!({"zones":{"10.in-addr.arpa.":{"mode":"plain","upstreams":["[::ffff:127.0.0.1]:5401"]}}}),
+            serde_json::json!({"enabled":false,"target":{"mode":"plain","upstreams":["127.0.0.1:5401"]}}),
+        ] {
+            value["private_reverse"] = private;
+            let config = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(reject_upstream_self_loop(&config, bound).is_err());
+        }
     }
 
     #[test]

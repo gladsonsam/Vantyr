@@ -189,11 +189,8 @@ fn servfail_message(query: &Message) -> Message {
     response
 }
 
-/// A counted failing peer in one of two honest modes:
-/// `Servfail` replies immediately with a terminal SERVFAIL, so the maintained
-/// pool can move to the next peer within the same bounded lookup; `Silent`
-/// never replies, so its transport timeout is recorded as a failure penalty
-/// for the decayed-SRTT ordering test. Both modes count every received query.
+/// A counted peer that replies immediately with SERVFAIL, allowing the
+/// maintained pool to try another peer within the same bounded lookup.
 struct FailingPeer {
     addr: SocketAddr,
     udp_queries: Arc<AtomicU64>,
@@ -202,7 +199,7 @@ struct FailingPeer {
 }
 
 impl FailingPeer {
-    async fn start(servfail: bool) -> Self {
+    async fn start() -> Self {
         let (udp, tcp, addr) = bind_pair().await;
         let udp_queries = Arc::new(AtomicU64::new(0));
         let tcp_queries = Arc::new(AtomicU64::new(0));
@@ -219,10 +216,8 @@ impl FailingPeer {
                         continue;
                     };
                     counter.fetch_add(1, Ordering::SeqCst);
-                    if servfail {
-                        if let Ok(bytes) = servfail_message(&query).to_vec() {
-                            let _ = udp.send_to(&bytes, peer).await;
-                        }
+                    if let Ok(bytes) = servfail_message(&query).to_vec() {
+                        let _ = udp.send_to(&bytes, peer).await;
                     }
                 }
             })
@@ -230,15 +225,7 @@ impl FailingPeer {
         let tcp_task = {
             let counter = tcp_queries.clone();
             tokio::spawn(async move {
-                let mut held = Vec::new();
                 while let Ok((mut stream, _)) = tcp.accept().await {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    if !servfail {
-                        if held.len() < 32 {
-                            held.push(stream);
-                        }
-                        continue;
-                    }
                     let mut prefix = [0u8; 2];
                     while stream.read_exact(&mut prefix).await.is_ok() {
                         let mut buffer = vec![0u8; u16::from_be_bytes(prefix) as usize];
@@ -248,6 +235,7 @@ impl FailingPeer {
                         let Ok(query) = Message::from_vec(&buffer) else {
                             break;
                         };
+                        counter.fetch_add(1, Ordering::SeqCst);
                         let Ok(bytes) = servfail_message(&query).to_vec() else {
                             break;
                         };
@@ -333,6 +321,7 @@ async fn user_provided_order_with_serial_concurrency_never_fans_out() {
 
 #[tokio::test]
 async fn round_robin_with_serial_concurrency_distributes_every_query() {
+    // Exact phase/counts follow the pinned 0.26.4 pool rotation; revisit on upgrade.
     let first = CountedUpstream::start(Ipv4Addr::new(192, 0, 2, 51)).await;
     let second = CountedUpstream::start(Ipv4Addr::new(192, 0, 2, 52)).await;
     let third = CountedUpstream::start(Ipv4Addr::new(192, 0, 2, 53)).await;
@@ -372,7 +361,7 @@ async fn round_robin_with_serial_concurrency_distributes_every_query() {
 
 #[tokio::test]
 async fn failing_first_peer_recovers_within_the_client_ceiling() {
-    let failing = FailingPeer::start(true).await;
+    let failing = FailingPeer::start().await;
     let good = CountedUpstream::start(Ipv4Addr::new(192, 0, 2, 61)).await;
     let worker = DnsServer::start(
         Config::parse(

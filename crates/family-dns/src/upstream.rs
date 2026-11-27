@@ -68,6 +68,14 @@ impl CacheControl {
             .sum()
     }
 
+    #[cfg(test)]
+    pub(crate) fn resolver_options(&self) -> Vec<&ResolverOpts> {
+        self.resolvers
+            .iter()
+            .map(|resolver| resolver.options())
+            .collect()
+    }
+
     /// Clear every upstream cache in this snapshot. In-flight lookups that
     /// already captured one of these resolvers may repopulate an entry after
     /// this returns; this is a clear, not a flush barrier.

@@ -4,7 +4,7 @@ This queue supplements [the capability catalog](network-dns-capabilities.md).
 Its starting source is `3770e69c4a9201a30b5312cb4f246054fc0a2792`.
 Existing acceptance remains bounded by that catalog's exact evidence. The current batch has bounded runtime evidence below; this is not overall
 acceptance or network deployment.
-Frontend work remains paused. No host routing, trust or traffic changes follow.
+Frontend work is authorized in coordination with the backend owners. No host routing, trust or traffic changes follow.
 
 The delivery objective includes parent-managed network visibility and guided
 network provisioning. Feature rows alone cannot establish that outcome. DNS
@@ -16,8 +16,8 @@ the separate managed inspection and controller-provisioning contracts.
 | Work | State | Ownership and acceptance gate |
 |---|---|---|
 | Client EDNS response correctness | Runtime-tested candidate | Four unchanged-source characterization tests then six corrected UDP/TCP regressions; unsupported options omitted on valid-query response paths while existing DO/header semantics stay intact; no upstream DO/ECS feature claim |
-| Upstream ordering and concurrency | Runtime-tested candidate | Operator-local bounded settings map to maintained public strategies; three serial UDP/TCP tests plus config/controller/management durability regressions. Parallel cancellation, measured latency recovery and encrypted selection remain open |
-| Private reverse-DNS isolation | Missing | Next correctness/privacy batch; private PTR/SOA/NS must not escape to public default forwarders, including explicit route and fallback composition |
+| Upstream ordering and concurrency | Runtime-tested candidate | Operator-local bounded settings map to maintained public strategies; three serial UDP/TCP tests plus config/controller/management durability regressions. Default statistical ordering has option-mapping evidence only; deterministic statistical-ordering wire tests, parallel cancellation, measured latency recovery and encrypted selection remain open |
+| Private reverse-DNS isolation | Runtime-tested candidate | [Selected contract](network-private-reverse-design.md): intentional default guard for old and new bundles, exact registry scope, explicit isolated forwarding, shared budget and operator authority precedence; loopback PTR forwarding override is blocked by the pinned resolver's local synthesis; 18 wire and 11 recovery tests pass within the 426-test component run; independent acceptance pending |
 
 ## Additional inventory contracts
 
@@ -26,7 +26,8 @@ acceptance. They require maintained-library seam review before implementation.
 
 | ID | Contract | Current status | Minimum evidence |
 |---|---|---|---|
-| UP-10 | Private reverse-DNS isolation and explicit local resolver selection | Missing | Counted default upstream sees zero private PTR/SOA/NS traffic; configured private resolver answers; public reverse queries unchanged; durable restart |
+| SUB-08 | SafeSearch provider breadth beyond the current Google/Bing/YouTube catalog | Missing | DuckDuckGo, Ecosia, Pixabay and Yandex each require current official provider contracts, bounded hostname inventories, per-client selection and real query evidence; no invented target |
+| UP-10 | Private reverse-DNS isolation and explicit local resolver selection | Runtime-tested candidate; acceptance pending | Counted default upstream sees zero private PTR/SOA/NS traffic; configured private resolver answers; public reverse queries unchanged; durable restart |
 | UP-11 | Address latency selection distinct from upstream response ordering | Missing | Controlled returned addresses and connection latencies prove chosen address; bounded probe deadline and denied/private target handling |
 | UP-12 | Subdomain-only and unqualified-name routing, parent-side DS selection | Missing | Exact owner versus descendant and DS delegation queries select intended pool without root fallback |
 | CAC-14 | DNS64 synthesis and reverse mapping | Missing | Configured prefix validation, A-to-AAAA synthesis and reverse resolution through maintained engine; native AAAA and policy preserved |
