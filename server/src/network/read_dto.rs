@@ -383,6 +383,11 @@ pub fn build_diff(from: &PolicyVersionView, to: &PolicyVersionView) -> PolicyDif
         b.device_profiles.keys().collect::<Vec<_>>(),
         "device_profile_ids"
     );
+    compare!(
+        a.device_profile_assignments,
+        b.device_profile_assignments,
+        "device_profile_assignments"
+    );
     compare!(a.person_rules, b.person_rules, "person_rules");
     compare!(a.exceptions, b.exceptions, "exceptions");
 
@@ -520,6 +525,58 @@ mod tests {
         assert_eq!(diff.from.revision, 1);
         assert_eq!(diff.to.revision, 7);
         assert_eq!(diff.to.published_at, to.published_at);
+    }
+
+    #[test]
+    fn diff_reports_managed_selection_changes_without_rule_changes() {
+        use vantyr_network_policy::DeviceProfileAssignments;
+
+        let mut from = view(1, "UTC");
+        from.policy.device_profiles =
+            BTreeMap::from([("limited".into(), vec![]), ("school".into(), vec![])]);
+        let mut to = view(2, "UTC");
+        to.policy.device_profiles = from.policy.device_profiles.clone();
+        let device = Uuid::from_u128(1);
+        to.policy.device_profile_assignments = Some(DeviceProfileAssignments {
+            by_device: BTreeMap::from([(device, "school".into())]),
+            fallback_profile: "limited".into(),
+        });
+
+        let assert_change = |from: &PolicyVersionView, to: &PolicyVersionView| {
+            let diff = build_diff(from, to);
+            assert!(diff.content_changed);
+            assert_eq!(diff.counts.changed_settings, 1);
+            assert!(diff.rules.is_empty());
+            assert_eq!(diff.settings[0].field, "device_profile_assignments");
+            assert_eq!(
+                diff.settings[0].before,
+                serde_json::to_value(&from.policy.device_profile_assignments).unwrap()
+            );
+            assert_eq!(
+                diff.settings[0].after,
+                serde_json::to_value(&to.policy.device_profile_assignments).unwrap()
+            );
+        };
+        assert_change(&from, &to);
+        assert_change(&to, &from);
+
+        from.policy.device_profile_assignments = to.policy.device_profile_assignments.clone();
+        assert!(!build_diff(&from, &to).content_changed);
+        to.policy
+            .device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .clear();
+        assert_change(&from, &to);
+
+        from.policy.device_profile_assignments = to.policy.device_profile_assignments.clone();
+        to.policy
+            .device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .fallback_profile = "school".into();
+        assert_change(&from, &to);
     }
 
     #[test]
