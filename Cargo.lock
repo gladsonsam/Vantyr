@@ -7415,6 +7415,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "vantyr-network-block-page",
  "vantyr-network-subscriptions",
  "vantyr-protocol",
  "web-push-native",

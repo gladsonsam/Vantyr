@@ -38,7 +38,13 @@ fn worker_auth_error() -> ApiError {
 /// There is exactly one stored desired shape. An old body without `runtime`
 /// fails strict parsing here rather than being silently upgraded on read.
 fn config_from_row(row: &db::ConfigRow) -> ApiResult<ManagementConfig> {
-    serde_json::from_slice(&row.body).map_err(|e| ApiError::Internal(e.into()))
+    let config: ManagementConfig =
+        serde_json::from_slice(&row.body).map_err(|e| ApiError::Internal(e.into()))?;
+    // Already-stored HTML is validated strictly on every read path. This never
+    // sanitizes, normalizes or repairs: a non-canonical stored value is an
+    // integrity failure and the stored bytes stay untouched.
+    dto::validate_stored_block_page(&config)?;
+    Ok(config)
 }
 
 fn desired_view(row: &db::ConfigRow, config: ManagementConfig) -> DesiredView {
@@ -170,13 +176,20 @@ pub async fn patch(
             dto::PatchOperation::SelectServices { ids } => {
                 config.selected_services = ids;
             }
-            dto::PatchOperation::SetRuntimeSettings { runtime } => {
+            dto::PatchOperation::SetRuntimeSettings { mut runtime } => {
+                // Sanitize the one incoming HTML field before validation and
+                // storage. Only the canonical fixed point reaches the digest.
+                if let Some(html) = runtime.block_page_html.take() {
+                    runtime.block_page_html = Some(dto::canonicalize_block_page_html(&html)?);
+                }
                 dto::validate_runtime_settings(&runtime)?;
                 config.runtime = runtime;
             }
             dto::PatchOperation::ResetRuntimeSettings {} => {
                 // Reset to the ONE current default runtime, not to an older shape.
-                // This unmanages global SafeSearch too: no silent preserve fallback.
+                // This unmanages global SafeSearch and clears block_page_html too:
+                // no silent preserve fallback. Use reset_block_page_html to clear
+                // only the HTML and keep every other runtime field.
                 config.runtime = RuntimeSettingsDto::default();
             }
             dto::PatchOperation::SetSafeSearch { safe_search } => {
@@ -206,6 +219,17 @@ pub async fn patch(
                 // below, so a device deleted from inventory can still be
                 // unmanaged here; no deleted id is required to still exist.
                 config.runtime.device_safe_search.remove(&device_id);
+            }
+            dto::PatchOperation::SetBlockPageHtml { html } => {
+                // Narrow write: sanitize the one new snippet and change nothing
+                // else, including both SafeSearch maps and cache/deny.
+                config.runtime.block_page_html = Some(dto::canonicalize_block_page_html(&html)?);
+            }
+            dto::PatchOperation::ResetBlockPageHtml {} => {
+                // Narrow reset: clear ONLY the HTML. The whole-runtime reset
+                // above clears it along with every other field; this preserves
+                // cache, deny and both SafeSearch maps verbatim.
+                config.runtime.block_page_html = None;
             }
         }
     }

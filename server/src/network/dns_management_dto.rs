@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use uuid::Uuid;
+use vantyr_network_block_page::{
+    canonicalize as canonicalize_snippet, validate_canonical, SnippetError,
+};
 
 use crate::error::{ApiError, ApiResult};
 
@@ -252,6 +255,16 @@ pub struct RuntimeSettingsDto {
     /// grant is created here. Bounded by the worker's `config::MAX_DEVICES`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_safe_search: BTreeMap<Uuid, SafeSearchSettingsDto>,
+    /// Optional operator-supplied HTML snippet for the fixed block page. It is
+    /// appended LAST and omitted when absent, so an unmanaged value preserves
+    /// the pinned canonical bytes, digest and migration bytes exactly.
+    ///
+    /// Incoming values are sanitized with the shared closed policy on the write
+    /// side only; the stored value is always its canonical fixed point. Reads
+    /// validate that fixed point strictly and never repair it. No page body,
+    /// request data or operator-local listener setting lives here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_page_html: Option<String>,
 }
 
 /// The ONLY desired config shape. Canonical bytes are `serde_json::to_vec` of
@@ -308,7 +321,9 @@ pub enum PatchOperation {
         runtime: RuntimeSettingsDto,
     },
     /// Restore the current runtime defaults, retaining the runtime object.
-    /// This clears a managed global SafeSearch along with every other default.
+    /// This clears a managed global SafeSearch and the managed block-page HTML
+    /// along with every other default. Use `reset_block_page_html` to clear only
+    /// the HTML and keep cache, deny and both SafeSearch maps.
     ResetRuntimeSettings {},
     /// Manage ONLY the global SafeSearch policy. Cache, deny, lists and the
     /// catalog are preserved verbatim; no device override or provider address
@@ -335,6 +350,16 @@ pub enum PatchOperation {
     ResetDeviceSafeSearch {
         device_id: Uuid,
     },
+    /// Manage ONLY the optional block-page HTML snippet. Untrusted source is
+    /// sanitized to the shared canonical fixed point before it is stored;
+    /// cache, deny, lists, catalog, global and per-device SafeSearch are
+    /// preserved verbatim.
+    SetBlockPageHtml {
+        html: String,
+    },
+    /// Stop managing the block-page HTML only. Every other runtime field,
+    /// including both SafeSearch maps, is preserved verbatim.
+    ResetBlockPageHtml {},
 }
 
 impl PatchOperation {
@@ -351,6 +376,8 @@ impl PatchOperation {
             Self::ResetSafeSearch {} => "reset_safe_search",
             Self::SetDeviceSafeSearch { .. } => "set_device_safe_search",
             Self::ResetDeviceSafeSearch { .. } => "reset_device_safe_search",
+            Self::SetBlockPageHtml { .. } => "set_block_page_html",
+            Self::ResetBlockPageHtml {} => "reset_block_page_html",
         }
     }
 }
@@ -937,6 +964,40 @@ pub fn canonical_bytes(config: &ManagementConfig) -> ApiResult<Vec<u8>> {
     serde_json::to_vec(config).map_err(|e| ApiError::Internal(e.into()))
 }
 
+/// Sanitize one untrusted operator HTML snippet into the canonical bytes the
+/// server stores and digests. This is the ONLY sanitizing call site and belongs
+/// exclusively on incoming writes (the narrow operation and a whole runtime
+/// replacement). It never touches config bytes already on disk.
+pub fn canonicalize_block_page_html(raw: &str) -> ApiResult<String> {
+    canonicalize_snippet(raw)
+        .map(|canonical| canonical.into_string())
+        .map_err(|error| {
+            bad(match error {
+                SnippetError::Empty => "block_page_html is empty",
+                SnippetError::SourceTooLarge | SnippetError::CanonicalTooLarge => {
+                    "block_page_html exceeds the 4096-byte cap"
+                }
+                SnippetError::NotCanonical => "block_page_html is not a canonical fixed point",
+            })
+        })
+}
+
+/// Strictly validate the snippet already present in a stored config by
+/// re-running the shared policy in memory and requiring exact byte equality.
+/// This never writes, normalizes or repairs: a mismatch is an integrity failure
+/// and the stored bytes stay untouched. The existing void `canonicalize` sort
+/// routine is deliberately not involved.
+pub fn validate_stored_block_page(config: &ManagementConfig) -> ApiResult<()> {
+    if let Some(html) = &config.runtime.block_page_html {
+        validate_canonical(html).map_err(|_| {
+            ApiError::Internal(anyhow::anyhow!(
+                "stored block_page_html failed strict canonical validation"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Validate only the explicitly supported runtime settings. Every other
 /// runtime knob is absent from the DTO (unknown fields are rejected at parse).
 pub fn validate_runtime_settings(settings: &RuntimeSettingsDto) -> ApiResult<()> {
@@ -945,6 +1006,13 @@ pub fn validate_runtime_settings(settings: &RuntimeSettingsDto) -> ApiResult<()>
     }
     if settings.device_safe_search.len() > MAX_DEVICES {
         return Err(bad("too many managed device SafeSearch entries"));
+    }
+    // Strict check for an ALREADY canonical value. Untrusted source is
+    // sanitized by `canonicalize_block_page_html` before it reaches this
+    // validator, so the final bytes stored and digested are a fixed point.
+    if let Some(html) = &settings.block_page_html {
+        validate_canonical(html)
+            .map_err(|_| bad("block_page_html is not a canonical fixed point"))?;
     }
     for (_name, min, max) in [
         (
@@ -1188,6 +1256,7 @@ pub fn validate_worker_status(body: &WorkerStatusBody, now: DateTime<Utc>) -> Ap
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use vantyr_network_block_page::canonicalize as shared_canonicalize;
 
     #[test]
     fn url_policy_rejects_credentials_queries_private_and_viewer_pages() {
@@ -1432,5 +1501,92 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    /// The new optional field is appended last and omitted when unmanaged, so
+    /// the pinned fixture bytes and its digest are unchanged.
+    #[test]
+    fn block_page_html_is_appended_optional_and_preserves_pinned_digest() {
+        let read: Value = serde_json::from_str(include_str!(
+            "../../../tests/network-contracts/dns-management/read.json"
+        ))
+        .unwrap();
+        let config: ManagementConfig = serde_json::from_value(read["config"].clone()).unwrap();
+        assert!(config.runtime.block_page_html.is_none());
+        let bytes = canonical_bytes(&config).unwrap();
+        assert_eq!(
+            digest(&bytes),
+            "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("block_page_html"));
+
+        let mut managed = config.clone();
+        managed.runtime.block_page_html = Some("<p>ok</p>".to_owned());
+        let changed = String::from_utf8(canonical_bytes(&managed).unwrap()).unwrap();
+        assert!(changed.ends_with("\"block_page_html\":\"<p>ok</p>\"}}"));
+        assert_ne!(digest(changed.as_bytes()), digest(&bytes));
+    }
+
+    #[test]
+    fn block_page_html_operations_are_named_and_strict() {
+        let body: PatchBody = serde_json::from_value(json!({
+            "expected_config_version": 1,
+            "operations": [
+                {"op":"set_block_page_html","html":"<p>hello</p>"},
+                {"op":"reset_block_page_html"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(body.operations[0].name(), "set_block_page_html");
+        assert_eq!(body.operations[1].name(), "reset_block_page_html");
+        let PatchOperation::SetBlockPageHtml { html } = &body.operations[0] else {
+            panic!("set operation did not carry the HTML string");
+        };
+        assert_eq!(html, "<p>hello</p>");
+
+        for bad in [
+            json!({"op":"set_block_page_html"}),
+            json!({"op":"set_block_page_html","html":"<p>ok</p>","extra":true}),
+            json!({"op":"set_block_page_html","html":123}),
+            json!({"op":"reset_block_page_html","html":"<p>ok</p>"}),
+            json!({"op":"reset_block_page_html","extra":true}),
+        ] {
+            assert!(
+                serde_json::from_value::<PatchOperation>(bad.clone()).is_err(),
+                "malformed block-page operation accepted: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_page_html_writes_sanitize_and_stored_values_validate_strictly() {
+        let raw = "<h1 onclick=\"bad()\">Blocked<script>alert(1)</script></h1><p class=\"x\">Contact</p>";
+        let canonical = canonicalize_block_page_html(raw).unwrap();
+        // Exact bytes are bound to the shared policy, not to a hardcoded guess.
+        assert_eq!(canonical, shared_canonicalize(raw).unwrap().into_string());
+        assert!(!canonical.contains("script"));
+        assert!(!canonical.contains("onclick"));
+        assert!(!canonical.contains("class"));
+        // A canonical fixed point survives another write-side pass unchanged.
+        assert_eq!(canonicalize_block_page_html(&canonical).unwrap(), canonical);
+
+        let mut runtime = RuntimeSettingsDto::default();
+        runtime.block_page_html = Some(canonical.clone());
+        assert!(validate_runtime_settings(&runtime).is_ok());
+        // Raw source is not a fixed point: strict validation rejects it, which
+        // is why writes must canonicalize before validation and storage.
+        runtime.block_page_html = Some(raw.to_owned());
+        assert!(validate_runtime_settings(&runtime).is_err());
+
+        assert!(canonicalize_block_page_html("   ").is_err());
+        assert!(canonicalize_block_page_html(&"a".repeat(4 * 1024 + 1)).is_err());
+
+        let mut config = ManagementConfig::default();
+        config.runtime.block_page_html = Some(canonical);
+        assert!(validate_stored_block_page(&config).is_ok());
+        config.runtime.block_page_html = Some(raw.to_owned());
+        assert!(validate_stored_block_page(&config).is_err());
+        // Strict validation never repairs the stored bytes.
+        assert_eq!(config.runtime.block_page_html.as_deref(), Some(raw));
     }
 }

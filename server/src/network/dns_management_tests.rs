@@ -2164,3 +2164,358 @@ async fn dns_repair_0086_overflow_fails_atomically(pool: PgPool) {
         before_overflow
     );
 }
+
+// ─── Managed block-page HTML (canonical writes, strict stored reads) ─────────
+
+#[sqlx::test]
+async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields(
+    pool: PgPool,
+) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let gid = create_gateway(&http, hid, "dns").await;
+    let bearer = issue_cred(&http, hid, gid, Some(vec!["read_dns_management"])).await;
+    let path = format!("/api/network/households/{hid}/dns/management");
+    let audit_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch'",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let last_ops = || async {
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch' \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        detail["operations"].clone()
+    };
+
+    let raw = "<h1 onclick=\"bad()\">Blocked<script>alert(1)</script></h1><p class=\"x\">Contact us</p>";
+    // Exact canonical bytes come from the shared policy, not a hardcoded guess.
+    let canonical = vantyr_network_block_page::canonicalize(raw)
+        .unwrap()
+        .into_string();
+    let canonical_value = json!(canonical.clone());
+    // A whole runtime write carries untrusted HTML; a non-default cache/deny
+    // baseline must be preserved verbatim by every later narrow operation.
+    let runtime = json!({
+        "cache": {"enabled": false, "max_entries": 128},
+        "deny": {"mode": "refused"},
+        "block_page_html": raw
+    });
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(
+                0,
+                vec![json!({"op":"set_runtime_settings","runtime":runtime.clone()})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 1);
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["block_page_html"],
+        canonical_value.clone()
+    );
+    let v1_config = body["desired"]["config"].clone();
+    let digest_v1 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    // The digest is over canonical bytes, never the raw untrusted source.
+    let typed: super::dns_management_dto::ManagementConfig =
+        serde_json::from_value(v1_config.clone()).unwrap();
+    assert_eq!(
+        digest_v1,
+        digest(&super::dns_management_dto::canonical_bytes(&typed).unwrap())
+    );
+    // The persisted bytes themselves are the canonical bytes of the config
+    // carrying the shared policy's exact canonicalized snippet.
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_dns_management_config WHERE household_id = $1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut expected = typed.clone();
+    expected.runtime.block_page_html = Some(canonical);
+    assert_eq!(
+        stored,
+        super::dns_management_dto::canonical_bytes(&expected).unwrap()
+    );
+    assert_eq!(last_ops().await, json!(["set_runtime_settings"]));
+
+    // The scoped worker read sees the same canonical bytes and digest.
+    let (code, read) = worker_read_paced(&http, &bearer, hid, gid).await;
+    assert_eq!(code, 200, "{read}");
+    assert_eq!(read["body_sha256"], json!(digest_v1));
+    assert_eq!(
+        read["config"]["runtime"]["block_page_html"],
+        canonical_value
+    );
+
+    // Repeating the same raw source canonicalizes to identical bytes: an honest
+    // no-op with no version bump, no digest change and no extra audit row.
+    let audits_before = audit_count().await;
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(
+                1,
+                vec![json!({"op":"set_runtime_settings","runtime":runtime})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], false);
+    assert_eq!(body["desired"]["config_version"], 1);
+    assert_eq!(body["desired"]["body_sha256"], json!(digest_v1));
+    assert_eq!(audit_count().await, audits_before);
+
+    // Over-cap input is rejected with no version bump.
+    let huge = format!("<p>{}</p>", "a".repeat(5000));
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(
+                1,
+                vec![json!({"op":"set_block_page_html","html":huge})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(audit_count().await, audits_before);
+
+    // A narrow set changes only the HTML and is audited by its exact name.
+    let second_raw = "<p>Second<script>x</script></p>";
+    let second_canonical = vantyr_network_block_page::canonicalize(second_raw)
+        .unwrap()
+        .into_string();
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(
+                1,
+                vec![json!({"op":"set_block_page_html","html":second_raw})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 2);
+    let v2_config = body["desired"]["config"].clone();
+    assert_eq!(
+        v2_config["runtime"]["block_page_html"],
+        json!(second_canonical)
+    );
+    assert_eq!(
+        v2_config["runtime"]["cache"],
+        v1_config["runtime"]["cache"]
+    );
+    assert_eq!(v2_config["runtime"]["deny"], v1_config["runtime"]["deny"]);
+    assert_eq!(v2_config["sources"], v1_config["sources"]);
+    assert_eq!(last_ops().await, json!(["set_block_page_html"]));
+
+    // A narrow reset clears only the HTML, preserving cache/deny verbatim.
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(2, vec![json!({"op":"reset_block_page_html"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["desired"]["config_version"], 3);
+    let v3_config = body["desired"]["config"].clone();
+    assert!(v3_config["runtime"].get("block_page_html").is_none());
+    assert_eq!(
+        v3_config["runtime"]["cache"],
+        v2_config["runtime"]["cache"]
+    );
+    assert_eq!(v3_config["runtime"]["deny"], v2_config["runtime"]["deny"]);
+    assert_eq!(v3_config["sources"], v2_config["sources"]);
+    assert_eq!(last_ops().await, json!(["reset_block_page_html"]));
+
+    // A whole runtime reset clears the field along with every other default.
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(3, vec![json!({"op":"set_block_page_html","html":"<p>third</p>"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(4, vec![json!({"op":"reset_runtime_settings"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body["desired"]["config"]["runtime"]
+        .get("block_page_html")
+        .is_none());
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["cache"]["max_entries"],
+        4096
+    );
+}
+
+#[sqlx::test]
+async fn block_page_html_patch_requires_admin_csrf_and_fresh_cas(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let path = format!("/api/network/households/{hid}/dns/management");
+    let audit_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch'",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(0, vec![json!({"op":"set_block_page_html","html":"<p>ok</p>"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let audits_before = audit_count().await;
+
+    // Stale CAS cannot clear the field.
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(0, vec![json!({"op":"reset_block_page_html"})]),
+        )
+        .await;
+    assert_eq!(code, 409, "{body}");
+
+    // Malformed operations are rejected before any write.
+    for bad in [
+        json!({"op":"set_block_page_html"}),
+        json!({"op":"set_block_page_html","html":"<p>ok</p>","extra":true}),
+        json!({"op":"reset_block_page_html","html":"<p>ok</p>"}),
+    ] {
+        let (code, body) = http.patch(&path, patch_with(1, vec![bad.clone()])).await;
+        assert_eq!(code, 400, "malformed block-page op accepted: {bad} {body}");
+    }
+
+    // Writes are CSRF protected and require a real session.
+    let no_csrf = http
+        .client
+        .patch(format!("{}{}", base, path))
+        .header("cookie", format!("session={}", http.token))
+        .header("content-type", "application/json")
+        .json(&patch_with(
+            1,
+            vec![json!({"op":"reset_block_page_html"})],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status().as_u16(), 403);
+    let no_session = http
+        .client
+        .patch(format!("{}{}", base, path))
+        .header("x-csrf-token", http.csrf.clone())
+        .header("content-type", "application/json")
+        .json(&patch_with(
+            1,
+            vec![json!({"op":"reset_block_page_html"})],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_session.status().as_u16(), 401);
+
+    // A viewer with only events access cannot manage the snippet.
+    let viewer = insert_user(&pool, "viewer", "viewer").await;
+    let (vtoken, vcsrf) = session_for(&pool, viewer, "viewer").await;
+    let viewer_http = Http::new(&base, vtoken, vcsrf);
+    grant(&http, hid, viewer, "network_events").await;
+    assert_eq!(
+        viewer_http
+            .patch(
+                &path,
+                patch_with(1, vec![json!({"op":"reset_block_page_html"})]),
+            )
+            .await
+            .0,
+        403
+    );
+    assert_eq!(audit_count().await, audits_before);
+}
+
+#[sqlx::test]
+async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_repair(
+    pool: PgPool,
+) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let path = format!("/api/network/households/{hid}/dns/management");
+
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(
+                0,
+                vec![json!({"op":"set_block_page_html","html":"<p>canonical</p>"})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+
+    // Simulate an integrity failure in persisted bytes without going through a
+    // management write: the stored HTML is no longer the canonical fixed point.
+    let raw = "<p onclick=\"bad()\">tampered</p>";
+    let before: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_dns_management_config WHERE household_id = $1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut tampered: Value = serde_json::from_slice(&before).unwrap();
+    tampered["runtime"]["block_page_html"] = json!(raw);
+    let bytes = serde_json::to_vec(&tampered).unwrap();
+    sqlx::query(
+        "UPDATE network_dns_management_config SET body = $2 WHERE household_id = $1",
+    )
+    .bind(hid)
+    .bind(&bytes)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Every read path rejects the bad value strictly; nothing rewrites it.
+    assert_eq!(http.get(&path).await.0, 500);
+    let after: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_dns_management_config WHERE household_id = $1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after, bytes);
+}

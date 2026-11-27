@@ -816,6 +816,41 @@ fn patch_with(expect: u64, ops: Vec<Value>) -> Value {
     json!({ "expected_config_version": expect, "operations": ops })
 }
 
+/// Operator-local worker config that enables the fixed block-page listener on
+/// an OS-assigned loopback port. No page body, hostname or request data enters
+/// the worker config: the page is a transport only.
+fn block_page_dns_config(port: u16, revision: u64, published: DateTime<Utc>) -> Vec<u8> {
+    let mut value: Value =
+        serde_json::from_slice(&dns_config(port, revision, published, None)).unwrap();
+    value["sinkhole_page_listener"] = json!({
+        "enabled": true,
+        "bind": { "address": "127.0.0.1", "port": 0 }
+    });
+    serde_json::to_vec(&value).unwrap()
+}
+
+/// Plain HTTP GET to the worker's loopback page socket. The per-request
+/// resolver pins the fixed hostname to the exact socket under test; no host DNS,
+/// browser, port 80 or live provider is involved.
+async fn page_get(addr: SocketAddr) -> (u16, reqwest::header::HeaderMap, String) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(LoopbackResolver(addr)) as Arc<dyn Resolve>)
+        .build()
+        .unwrap();
+    let response = client
+        .get("http://blocked.example/")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.text().await.unwrap();
+    (status, headers, body)
+}
+
 /// Production fetcher/compiler with the single loopback-DNS seam. Rebuilt on
 /// restart from the same fixture so the test exercises rehydration, not a
 /// second first-run bootstrap.
@@ -3402,4 +3437,261 @@ async fn managed_device_safe_search_e2e(pool: PgPool) {
     worker2.shutdown().await;
     recovered.stop_shared().await;
     authoritative.stop().await;
+}
+
+#[sqlx::test]
+async fn managed_block_page_html_e2e(pool: PgPool) {
+    let st = fixture("managed-block-page-html");
+    let published = published_at();
+    let (base, ca_pem, _server_guard) = spawn_server(pool.clone()).await;
+    let (list_base, list_ca, _list_state, _list_guard) = start_list_server().await;
+    let user = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, user, "admin").await;
+    let mgmt_base = base.clone();
+    let http = Http::new(base, &ca_pem, token, csrf);
+    let hid = bootstrap_as(&http, "Block page household").await;
+    let gid = create_gateway(&http, hid).await;
+    let bearer = issue_cred(&http, hid, gid).await;
+    let mgmt_path = format!("/api/network/households/{hid}/dns/management");
+    let audit_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch'",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let last_ops = || async {
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM network_audit \
+             WHERE household_id = $1 AND action = 'network_dns_management_patch' \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        detail["operations"].clone()
+    };
+
+    // Real worker with its operator-local page listener on a loopback socket.
+    let local = block_page_dns_config(0, 2, published);
+    let (server, worker) = start_worker_with_config(
+        &st,
+        hid,
+        gid,
+        published,
+        &list_ca,
+        &mgmt_base,
+        &ca_pem,
+        &bearer,
+        &local,
+    )
+    .await;
+    worker.start(Arc::downgrade(&server));
+    let page_addr = server.sinkhole_page_bound_addr().expect("page listener bound");
+    let builtin = page_get(page_addr).await;
+    assert_eq!(builtin.0, 403, "{}", builtin.2);
+    assert!(
+        builtin
+            .2
+            .contains("This request was blocked by the network policy.")
+    );
+
+    // A non-default cache/deny baseline that every narrow operation preserves.
+    let mut ops = desired_ops(&format!("{list_base}/list"));
+    let preserved = json!({
+        "cache": {"enabled": false, "max_entries": 256},
+        "deny": {"mode": "refused"}
+    });
+    ops.push(json!({"op":"set_runtime_settings","runtime":preserved.clone()}));
+    let (code, body) = http.patch(&mgmt_path, patch_with(0, ops)).await;
+    assert_eq!(code, 200, "{body}");
+    let digest_v1 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    let v1_config = body["desired"]["config"].clone();
+    wait_until(30, "worker applies the baseline config", || {
+        let server = &server;
+        let expected = digest_v1.clone();
+        async move {
+            server
+                .management_state()
+                .is_some_and(|state| state.config_version == 1 && state.digest == expected)
+        }
+    })
+    .await;
+
+    // Narrow write: untrusted HTML is sanitized before storage and delivery.
+    let raw = "<h1 onclick=\"bad()\">Operator notice<script>alert(1)</script></h1><p class=\"x\">Blocked by household policy.</p>";
+    let canonical = vantyr_network_block_page::canonicalize(raw)
+        .unwrap()
+        .into_string();
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(1, vec![json!({"op":"set_block_page_html","html":raw})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 2);
+    let digest_v2 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    let v2_config = body["desired"]["config"].clone();
+    assert_eq!(v2_config["runtime"]["block_page_html"], json!(canonical));
+    assert_eq!(
+        v2_config["runtime"]["cache"],
+        v1_config["runtime"]["cache"]
+    );
+    assert_eq!(v2_config["runtime"]["deny"], v1_config["runtime"]["deny"]);
+    // No new capability claim: worker stays opt-in and nothing is verified.
+    assert_eq!(body["supported"]["worker_consumer"], "opt_in");
+    assert_eq!(body["supported"]["verified"], false);
+    assert_eq!(last_ops().await, json!(["set_block_page_html"]));
+
+    wait_until(30, "worker applies the managed snippet", || {
+        let server = &server;
+        let expected = digest_v2.clone();
+        async move {
+            server
+                .management_state()
+                .is_some_and(|state| state.config_version == 2 && state.digest == expected)
+        }
+    })
+    .await;
+    let applied = server.management_state().unwrap();
+    assert_eq!(
+        applied.config.runtime.block_page_html.as_deref(),
+        Some(canonical.as_str())
+    );
+
+    // The real page socket serves canonical content in the trusted shell over
+    // the SAME bound socket. No request byte or script reaches the response.
+    wait_until(30, "page serves the canonical snippet", || async {
+        let (status, _, body) = page_get(page_addr).await;
+        status == 403 && body.contains("Operator notice") && !body.contains("alert(1)")
+    })
+    .await;
+    let custom = page_get(page_addr).await;
+    assert_eq!(custom.0, 403);
+    assert!(custom.2.starts_with("<!doctype html>"));
+    assert!(custom.2.contains(canonical.as_str()));
+    assert!(!custom.2.contains("onclick"));
+    assert!(!custom.2.contains("<script"));
+    assert!(!custom.2.contains("blocked.example"));
+    assert_eq!(
+        custom.1.get("content-length").unwrap().to_str().unwrap(),
+        custom.2.len().to_string()
+    );
+    assert_eq!(
+        custom.1.get("cache-control").unwrap().to_str().unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        custom
+            .1
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        builtin
+            .1
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    assert!(!custom.1.contains_key("set-cookie"));
+
+    // Durable restart with a changed external config keeps the applied snippet
+    // from the bundle and serves the exact same page bytes.
+    worker.shutdown().await;
+    server.stop_shared().await;
+    fs::write(&st.config, block_page_dns_config(0, 99, published)).unwrap();
+    let recovered = Arc::new(
+        DnsServer::start_durable(DurableOptions {
+            state_path: st.state.clone(),
+            worker_id: WORKER_ID.to_owned(),
+            config_path: Some(st.config.clone()),
+            now: Utc::now(),
+            hooks: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let recovered_state = recovered.management_state().unwrap();
+    assert_eq!(
+        recovered_state.config.runtime.block_page_html.as_deref(),
+        Some(canonical.as_str())
+    );
+    let recovered_addr = recovered.sinkhole_page_bound_addr().unwrap();
+    assert_eq!(page_get(recovered_addr).await.2, custom.2);
+
+    let runtime2 = build_runtime_from_cache(&st);
+    let options2 = ManagementOptions::load(&st.options).unwrap();
+    let client2 = Arc::new(ManagementClient::new(&options2).unwrap());
+    let worker2 = Arc::new(ManagementWorker::new(options2, client2, Some(runtime2)));
+    worker2.start(Arc::downgrade(&recovered));
+
+    // Narrow reset clears only HTML: cache/deny stay authoritative, the page
+    // returns to the fixed neutral body, and the op is audited by exact name.
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(2, vec![json!({"op":"reset_block_page_html"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["desired"]["config_version"], 3);
+    let digest_v3 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
+    let v3 = body["desired"]["config"].clone();
+    assert!(v3["runtime"].get("block_page_html").is_none());
+    assert_eq!(v3["runtime"]["cache"], v1_config["runtime"]["cache"]);
+    assert_eq!(v3["runtime"]["deny"], v1_config["runtime"]["deny"]);
+    assert_eq!(last_ops().await, json!(["reset_block_page_html"]));
+
+    wait_until(30, "worker applies the HTML reset", || {
+        let recovered = &recovered;
+        let expected = digest_v3.clone();
+        async move {
+            recovered.management_state().is_some_and(|state| {
+                state.config_version == 3
+                    && state.digest == expected
+                    && state.config.runtime.block_page_html.is_none()
+            })
+        }
+    })
+    .await;
+    wait_until(30, "page returns to the neutral body", || async {
+        page_get(recovered_addr)
+            .await
+            .2
+            .contains("This request was blocked by the network policy.")
+    })
+    .await;
+    assert_eq!(page_get(recovered_addr).await.2, builtin.2);
+
+    // Repeat is an honest no-op; stale CAS is refused on the same real route.
+    let audits_before = audit_count().await;
+    let (code, body) = http
+        .patch(
+            &mgmt_path,
+            patch_with(3, vec![json!({"op":"reset_block_page_html"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], false);
+    assert_eq!(body["desired"]["body_sha256"], json!(digest_v3));
+    let (code, _) = http
+        .patch(
+            &mgmt_path,
+            patch_with(2, vec![json!({"op":"reset_block_page_html"})]),
+        )
+        .await;
+    assert_eq!(code, 409);
+    assert_eq!(audit_count().await, audits_before);
+
+    worker2.shutdown().await;
+    recovered.stop_shared().await;
 }

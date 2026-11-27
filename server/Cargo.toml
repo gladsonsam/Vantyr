@@ -37,6 +37,9 @@ vantyr-protocol = { path = "../protocol", features = ["ts"] }
 # ── Pure typed family-network policy core (reused, not duplicated) ────────────
 vantyr-network-policy = { package = "family-policy", path = "../crates/family-policy" }
 
+# ── Shared bounded block-page content policy (server write side only) ─────────
+vantyr-network-block-page = { path = "../crates/network-block-page" }
+
 # ── Serialisation ─────────────────────────────────────────────────────────────
 serde      = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
