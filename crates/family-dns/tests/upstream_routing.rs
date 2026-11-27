@@ -543,3 +543,59 @@ async fn encrypted_route_uses_real_ca_and_fails_closed_without_global_fallback()
     worker.stop().await;
     root.stop().await;
 }
+
+#[tokio::test]
+async fn reload_rejects_self_loops_to_actual_dns_and_page_ports_without_writes() {
+    let first = test_config(
+        0,
+        r#", "sinkhole_page_listener": {
+        "enabled": true, "bind": {"address": "127.0.0.1", "port": 0}
+    }"#,
+    );
+    let st = test_state("reload-self-loop", &first);
+    let worker = DnsServer::start_durable(durable(&st)).await.unwrap();
+    let before_status = worker.status();
+    let before_bytes = fs::read(&st.state).unwrap();
+    for bound in [
+        worker.bind_addr(),
+        worker.sinkhole_page_bound_addr().unwrap(),
+    ] {
+        for mode in [
+            "root-plain",
+            "root-mapped",
+            "root-encrypted",
+            "route-plain",
+            "route-encrypted",
+        ] {
+            let mut candidate: Value = serde_json::from_str(&first).unwrap();
+            candidate["policy_revision"] = json!(8);
+            let encrypted = json!([{"scheme": "dot", "bootstrap": "127.0.0.1", "port": bound.port(), "server_name": "dns.example.test"}]);
+            match mode {
+                "root-plain" => candidate["upstreams"] = json!([bound.to_string()]),
+                "root-mapped" => {
+                    candidate["upstreams"] = json!([format!("[::ffff:127.0.0.1]:{}", bound.port())])
+                }
+                "root-encrypted" => candidate["encrypted_upstreams"] = encrypted,
+                "route-plain" => {
+                    candidate["upstream_routes"] = json!([plain_route("priv.test.", bound)])
+                }
+                "route-encrypted" => {
+                    candidate["upstream_routes"] = json!([{"suffix": "priv.test.", "target": {"mode": "encrypted", "upstreams": encrypted}}])
+                }
+                _ => unreachable!(),
+            }
+            let error = worker
+                .reload(&serde_json::to_vec(&candidate).unwrap(), Utc::now())
+                .expect_err("self-loop reload must be rejected before publication");
+            assert!(
+                matches!(&error, family_dns::ReloadError::InvalidConfig(message) if message.contains("points back at the bound listener")),
+                "{mode} targeting {bound}: {error}"
+            );
+            assert_eq!(worker.status(), before_status);
+            assert_eq!(fs::read(&st.state).unwrap(), before_bytes);
+        }
+    }
+    assert_address(worker.bind_addr(), "www.lab.example.", v4(10), false).await;
+    assert_address(worker.bind_addr(), "www.lab.example.", v4(10), true).await;
+    worker.stop().await;
+}

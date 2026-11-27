@@ -167,6 +167,9 @@ pub struct DnsStatus {
 pub struct DnsServer {
     shutdown: CancellationToken,
     bind_addr: SocketAddr,
+    /// Actual addresses acquired at startup, retained for candidate self-loop
+    /// checks even when operator configuration requested ephemeral ports.
+    bound_addrs: Vec<SocketAddr>,
     /// The OS-assigned address of the DoQ UDP socket, captured from
     /// `UdpSocket::local_addr()` at the moment of a successful bind. Never a
     /// caller-supplied address. Used only by `stop_and_wait` to verify that
@@ -535,6 +538,7 @@ impl DnsServer {
             let doh_bound = doh.local_addr()?;
             reject_upstream_self_loop(&config, doh_bound)?;
             reject_duplicate_bind(&bound_addrs, doh_bound)?;
+            bound_addrs.push(doh_bound);
             server.register_https_listener_with_tls_config(
                 doh,
                 Duration::from_secs(TCP_TIMEOUT_SECS),
@@ -584,6 +588,7 @@ impl DnsServer {
         Ok(Self {
             shutdown,
             bind_addr: bound,
+            bound_addrs,
             doq_bound: doq_bound_addr,
             sinkhole_page,
             task: Mutex::new(Some(task)),
@@ -813,6 +818,10 @@ impl DnsServer {
             return Err(InvalidConfig(
                 "candidate belongs to another household".into(),
             ));
+        }
+        for &bound in &self.bound_addrs {
+            reject_upstream_self_loop(config, bound)
+                .map_err(|error| InvalidConfig(error.to_string()))?;
         }
         let highwater = active.state.policy_highwater.max(active.policy.revision);
         if config.policy_revision <= highwater {
