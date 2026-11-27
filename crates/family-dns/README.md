@@ -470,10 +470,13 @@ bundle is authoritative even if the cache or config changed while down.
   no host resolver/DHCP/firewall/CA-trust change. ABP Unicode/IDN rules are
   rejected by the accepted upstream adapter with a diagnostic (hosts-source
   IDNA is supported); no exhaustive service catalog is shipped.
-- Alias inspection covers CNAME and differing-owner A/AAAA answers only.
-  SVCB/HTTPS, DNAME, other redirection mechanisms and TSIG-signed queries are
-  out of scope. RD/CD are preserved on every response path; multiple A/AAAA
-  records per owner are retained.
+- Alias inspection covers CNAME, differing-owner A/AAAA answers and
+  SVCB/HTTPS targets, including AliasMode/ServiceMode root-target handling.
+  SVCB/HTTPS IPv4/IPv6 hints are checked against configured bogus IPs, but
+  clean IPv6 hints are not stripped when IPv6 is disabled. DNAME, other
+  redirection mechanisms and TSIG-signed queries remain out of scope. RD/CD
+  are preserved on every response path; multiple A/AAAA records per owner are
+  retained.
 - The config reader is capped at 64 KiB; all collections and string lengths
   have hard bounds. Non-loopback binds require explicit opt-in and stay
   private.

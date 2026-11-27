@@ -9,12 +9,13 @@
 //! are answered directly with a library-built message. No DNS/TLS wire format
 //! is authored here.
 //!
-//! Scope of alias inspection: only `CNAME` records and `A`/`AAAA` answers at
-//! a different owner are checked. `SVCB`/`HTTPS`, `DNAME` and other alias or
-//! redirection mechanisms are NOT covered in this slice, so this worker makes
-//! no claim that every possible DNS alias form is protected. TSIG-signed
-//! queries are likewise not guaranteed: the capture path does not validate
-//! keys, and signatures are not preserved when an allowed answer is rebuilt.
+//! Scope of alias inspection: `CNAME` records, `A`/`AAAA` answers at a
+//! different owner, and `SVCB`/`HTTPS` targets (both AliasMode and ServiceMode,
+//! including the root-target rules) are checked. `DNAME` and other redirection
+//! mechanisms are NOT covered in this slice, so this worker makes no claim
+//! that every possible DNS alias form is protected. TSIG-signed queries are
+//! likewise not guaranteed: the capture path does not validate keys, and
+//! signatures are not preserved when an allowed answer is rebuilt.
 //!
 //! Immutable list `$dnsrewrite` selections are another answer source in this
 //! same snapshot. They are gated by the one policy/filter decision, applied
@@ -35,7 +36,10 @@ use chrono::Utc;
 use hickory_server::net::runtime::Time;
 use hickory_server::net::NetError;
 use hickory_server::proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
-use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, CNAME as CnameData, TXT};
+use hickory_server::proto::rr::rdata::svcb::{IpHint, SvcParamValue};
+use hickory_server::proto::rr::rdata::{
+    A as AData, AAAA as AaaaData, CNAME as CnameData, SVCB, TXT,
+};
 use hickory_server::proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::proto::serialize::binary::BinEncoder;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
@@ -308,11 +312,44 @@ impl FilteringHandler {
         Ok(message)
     }
 
+    /// Borrow the shared SVCB payload from either SVCB or HTTPS record data.
+    fn svcb(data: &RData) -> Option<&SVCB> {
+        match data {
+            RData::SVCB(svcb) => Some(svcb),
+            RData::HTTPS(https) => Some(&https.0),
+            _ => None,
+        }
+    }
+
+    /// Resolve the name an SVCB/HTTPS record effectively points at. AliasMode
+    /// (priority 0) with a root target means the service is unavailable, so
+    /// there is no name to evaluate. ServiceMode (priority > 0) with a root
+    /// target uses the record owner; that owner is skipped only when it is the
+    /// query name, which has already been evaluated. Non-root targets in both
+    /// modes are evaluated as written.
+    fn svcb_alias_target(svcb: &SVCB, owner: &Name, qname: &Name) -> Option<Name> {
+        if svcb.svc_priority == 0 {
+            if svcb.target_name.is_root() {
+                None
+            } else {
+                Some(svcb.target_name.clone())
+            }
+        } else if svcb.target_name.is_root() {
+            if *owner == *qname {
+                None
+            } else {
+                Some(owner.clone())
+            }
+        } else {
+            Some(svcb.target_name.clone())
+        }
+    }
+
     /// Inspect the answer records for an allowed alias that leads to a denied
-    /// name. Both explicit CNAME targets and A/AAAA owners other than the
-    /// question name are checked, so an alias cannot bypass policy. The failing
-    /// alias decision is returned so the one emitted observation records the
-    /// FINAL decision, not just the original question.
+    /// name. Explicit CNAME targets, A/AAAA owners other than the question
+    /// name and SVCB/HTTPS targets are checked, so an alias cannot bypass
+    /// policy. The failing alias decision is returned so the one emitted
+    /// observation records the FINAL decision, not just the original question.
     fn denied_alias_target(
         snapshot: &RuntimeSnapshot,
         message: &Message,
@@ -324,7 +361,8 @@ impl FilteringHandler {
             let target = match &record.data {
                 RData::CNAME(target) => Some(target.0.clone()),
                 RData::A(_) | RData::AAAA(_) if record.name != *qname => Some(record.name.clone()),
-                _ => None,
+                data => Self::svcb(data)
+                    .and_then(|svcb| Self::svcb_alias_target(svcb, &record.name, qname)),
             };
             if let Some(target) = target {
                 let decision = snapshot.evaluator.evaluate_alias_with_filter(
@@ -345,20 +383,37 @@ impl FilteringHandler {
     }
 
     /// A response containing an operator-listed IP in any section becomes
-    /// NXDOMAIN. NXDOMAIN is emitted through `error_msg`, which emits no
+    /// NXDOMAIN, including an address carried in an SVCB/HTTPS `Ipv4Hint` or
+    /// `Ipv6Hint`. NXDOMAIN is emitted through `error_msg`, which emits no
     /// answer, authority or additional records, so nothing can leak.
     fn bogus_nxdomain_target(message: &Message, bogus: &[IpAddr]) -> Option<String> {
         for section in [&message.answers, &message.authorities, &message.additionals] {
             for record in section {
-                let ip = match &record.data {
-                    RData::A(data) => Some(IpAddr::V4(data.0)),
-                    RData::AAAA(data) => Some(IpAddr::V6(data.0)),
-                    _ => None,
-                };
-                if let Some(ip) = ip {
-                    if bogus.contains(&ip) {
-                        return Some(format!("{} -> {ip}", record.name));
+                let candidate = match &record.data {
+                    RData::A(data) => {
+                        let ip = IpAddr::V4(data.0);
+                        bogus.contains(&ip).then_some(ip)
                     }
+                    RData::AAAA(data) => {
+                        let ip = IpAddr::V6(data.0);
+                        bogus.contains(&ip).then_some(ip)
+                    }
+                    data => Self::svcb(data).and_then(|svcb| {
+                        svcb.svc_params.iter().find_map(|(_, value)| match value {
+                            SvcParamValue::Ipv4Hint(IpHint(ips)) => ips
+                                .iter()
+                                .map(|ip| IpAddr::V4(ip.0))
+                                .find(|ip| bogus.contains(ip)),
+                            SvcParamValue::Ipv6Hint(IpHint(ips)) => ips
+                                .iter()
+                                .map(|ip| IpAddr::V6(ip.0))
+                                .find(|ip| bogus.contains(ip)),
+                            _ => None,
+                        })
+                    }),
+                };
+                if let Some(ip) = candidate {
+                    return Some(format!("{} -> {ip}", record.name));
                 }
             }
         }
@@ -798,5 +853,106 @@ async fn send_error<R: ResponseHandler>(
             warn!(%error, "failed to send error response");
             error_response(request, code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_server::proto::rr::rdata::svcb::SvcParamKey;
+    use hickory_server::proto::rr::rdata::HTTPS;
+    use std::str::FromStr;
+
+    fn hint_record(owner: &Name, v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Record {
+        let mut params = Vec::new();
+        if !v4.is_empty() {
+            params.push((
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(v4.iter().copied().map(AData).collect())),
+            ));
+        }
+        if !v6.is_empty() {
+            params.push((
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(v6.iter().copied().map(AaaaData).collect())),
+            ));
+        }
+        Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::HTTPS(HTTPS(SVCB::new(1, Name::root(), params))),
+        )
+    }
+
+    #[test]
+    fn bogus_hints_in_every_section_are_detected_and_clean_hints_are_not() {
+        let bogus4 = Ipv4Addr::new(192, 0, 2, 66);
+        let bogus6 = Ipv6Addr::from_str("2001:db8::66").unwrap();
+        let clean4 = Ipv4Addr::new(192, 0, 2, 10);
+        let clean6 = Ipv6Addr::from_str("2001:db8::10").unwrap();
+        let bogus = [IpAddr::V4(bogus4), IpAddr::V6(bogus6)];
+        let owner = Name::from_str("hint.test.").unwrap();
+
+        let mut answer = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        answer
+            .answers
+            .push(hint_record(&owner, &[clean4, bogus4], &[clean6]));
+        assert!(FilteringHandler::bogus_nxdomain_target(&answer, &bogus).is_some());
+
+        let mut authority = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        authority
+            .authorities
+            .push(hint_record(&owner, &[], &[clean6, bogus6]));
+        assert!(FilteringHandler::bogus_nxdomain_target(&authority, &bogus).is_some());
+
+        let mut additional = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        additional
+            .additionals
+            .push(hint_record(&owner, &[bogus4], &[clean6]));
+        assert!(FilteringHandler::bogus_nxdomain_target(&additional, &bogus).is_some());
+
+        let mut clean = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        clean
+            .answers
+            .push(hint_record(&owner, &[clean4], &[clean6]));
+        clean.authorities.push(hint_record(&owner, &[], &[clean6]));
+        clean.additionals.push(hint_record(&owner, &[clean4], &[]));
+        assert!(FilteringHandler::bogus_nxdomain_target(&clean, &bogus).is_none());
+    }
+
+    #[test]
+    fn svcb_targets_follow_alias_and_service_mode_root_rules() {
+        let qname = Name::from_str("query.test.").unwrap();
+        let other = Name::from_str("other.test.").unwrap();
+        let root = Name::root();
+
+        // AliasMode with a root target advertises an unavailable service.
+        let alias_root = SVCB::new(0, root.clone(), Vec::new());
+        assert_eq!(
+            FilteringHandler::svcb_alias_target(&alias_root, &other, &qname),
+            None
+        );
+        let alias = SVCB::new(0, other.clone(), Vec::new());
+        assert_eq!(
+            FilteringHandler::svcb_alias_target(&alias, &other, &qname),
+            Some(other.clone())
+        );
+
+        // ServiceMode root means the record owner: skip it only when it is the
+        // already-evaluated query name, otherwise evaluate that owner.
+        let service_root = SVCB::new(1, root.clone(), Vec::new());
+        assert_eq!(
+            FilteringHandler::svcb_alias_target(&service_root, &qname, &qname),
+            None
+        );
+        assert_eq!(
+            FilteringHandler::svcb_alias_target(&service_root, &other, &qname),
+            Some(other.clone())
+        );
+        let service = SVCB::new(1, other.clone(), Vec::new());
+        assert_eq!(
+            FilteringHandler::svcb_alias_target(&service, &other, &qname),
+            Some(other)
+        );
     }
 }

@@ -109,6 +109,8 @@ fn canonicalisation_and_explicit_query_types() {
         RecordType::AAAA,
         RecordType::CNAME,
         RecordType::TXT,
+        RecordType::SVCB,
+        RecordType::HTTPS,
         RecordType::ANY,
     ] {
         assert!(matches!(
@@ -116,13 +118,11 @@ fn canonicalisation_and_explicit_query_types() {
             FilterOutcome::Block { .. }
         ));
     }
-    for qtype in [RecordType::MX, RecordType::HTTPS] {
-        assert_eq!(
-            snapshot.evaluate(&name("bücher.example."), qtype),
-            FilterOutcome::NoMatch,
-            "unsupported query types must not gain list semantics"
-        );
-    }
+    assert_eq!(
+        snapshot.evaluate(&name("bücher.example."), RecordType::MX),
+        FilterOutcome::NoMatch,
+        "unsupported query types must not gain list semantics"
+    );
 }
 
 #[test]
@@ -383,6 +383,8 @@ fn hostname_regex_anchors_case_trailing_dot_and_idna() {
         RecordType::AAAA,
         RecordType::CNAME,
         RecordType::TXT,
+        RecordType::SVCB,
+        RecordType::HTTPS,
         RecordType::ANY,
     ] {
         assert!(matches!(

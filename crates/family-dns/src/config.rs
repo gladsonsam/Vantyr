@@ -1029,7 +1029,8 @@ pub struct CacheConfig {
     #[serde(default)]
     pub use_hosts_file: bool,
     /// Strip A/AAAA answer data (including CNAME glue in the additional
-    /// section). HTTPS/SVCB IPv6 hints are NOT covered by this setting.
+    /// section). HTTPS/SVCB IPv6 hints are NOT stripped by this setting;
+    /// they are only inspected against `bogus_nxdomain_ips`.
     #[serde(default)]
     pub disable_ipv6: bool,
     /// An answer containing one of these IPs becomes NXDOMAIN.

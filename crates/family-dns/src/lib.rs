@@ -7,10 +7,11 @@
 //! zones plus forwarding), while denied queries receive a configured
 //! NXDOMAIN, REFUSED, or sinkhole answer. Operator-configured exact-domain
 //! answer overrides are applied only after a question is allowed. Alias
-//! inspection currently covers CNAME and differing-owner A/AAAA answers;
-//! SVCB/HTTPS, DNAME and other
-//! redirection mechanisms are explicitly out of scope, as are TSIG-signed
-//! queries (keys are not validated and signatures are not preserved).
+//! inspection covers CNAME, differing-owner A/AAAA and SVCB/HTTPS targets;
+//! DNAME and other redirection mechanisms remain out of scope, as do
+//! TSIG-signed queries (keys are not validated and signatures are not
+//! preserved). SVCB/HTTPS IPv6 hints are inspected for configured bogus IPs
+//! but are not stripped when IPv6 is disabled.
 //!
 //! Durable mode is opt-in: an explicit state path and worker id turn on one
 //! atomic config+policy bundle with a preserved original publication time and

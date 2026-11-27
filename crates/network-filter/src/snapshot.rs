@@ -263,7 +263,9 @@ impl FilterSnapshot {
     }
 
     /// Only these query types are evaluated. Others return `NoMatch` and
-    /// must not be given list semantics by a caller.
+    /// must not be given list semantics by a caller. `SVCB`/`HTTPS` join the
+    /// gate so a direct request or an alias target cannot bypass a list; they
+    /// are filter-evaluated only, never given a new rewrite value shape.
     pub fn supported_query_type(qtype: RecordType) -> bool {
         matches!(
             qtype,
@@ -271,6 +273,8 @@ impl FilterSnapshot {
                 | RecordType::AAAA
                 | RecordType::CNAME
                 | RecordType::TXT
+                | RecordType::SVCB
+                | RecordType::HTTPS
                 | RecordType::ANY
         )
     }
