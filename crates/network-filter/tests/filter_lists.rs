@@ -104,13 +104,19 @@ fn canonicalisation_and_explicit_query_types() {
             "{blocked} must canonicalise to a blocked host"
         );
     }
-    for qtype in [RecordType::A, RecordType::AAAA, RecordType::CNAME] {
+    for qtype in [
+        RecordType::A,
+        RecordType::AAAA,
+        RecordType::CNAME,
+        RecordType::TXT,
+        RecordType::ANY,
+    ] {
         assert!(matches!(
             snapshot.evaluate(&name("bücher.example."), qtype),
             FilterOutcome::Block { .. }
         ));
     }
-    for qtype in [RecordType::TXT, RecordType::MX, RecordType::HTTPS] {
+    for qtype in [RecordType::MX, RecordType::HTTPS] {
         assert_eq!(
             snapshot.evaluate(&name("bücher.example."), qtype),
             FilterOutcome::NoMatch,
@@ -372,14 +378,20 @@ fn hostname_regex_anchors_case_trailing_dot_and_idna() {
             "{allowed} must not match an anchored regex or a URL-shaped pattern"
         );
     }
-    for qtype in [RecordType::A, RecordType::AAAA, RecordType::CNAME] {
+    for qtype in [
+        RecordType::A,
+        RecordType::AAAA,
+        RecordType::CNAME,
+        RecordType::TXT,
+        RecordType::ANY,
+    ] {
         assert!(matches!(
             snapshot.evaluate(&name("ads.example."), qtype),
             FilterOutcome::Block { .. }
         ));
     }
     assert_eq!(
-        snapshot.evaluate(&name("ads.example."), RecordType::TXT),
+        snapshot.evaluate(&name("ads.example."), RecordType::MX),
         FilterOutcome::NoMatch,
         "regex rules must not add semantics to unsupported query types"
     );

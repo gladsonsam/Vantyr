@@ -265,7 +265,14 @@ impl FilterSnapshot {
     /// Only these query types are evaluated. Others return `NoMatch` and
     /// must not be given list semantics by a caller.
     pub fn supported_query_type(qtype: RecordType) -> bool {
-        matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+        matches!(
+            qtype,
+            RecordType::A
+                | RecordType::AAAA
+                | RecordType::CNAME
+                | RecordType::TXT
+                | RecordType::ANY
+        )
     }
 
     /// Select the immutable typed record set for a canonical query name. This

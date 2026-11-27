@@ -444,13 +444,13 @@ async fn alias_to_blocked_target_is_denied_and_unsupported_qtypes_are_explicit()
         Some("target.filter.example.")
     );
 
-    // Only A/AAAA/CNAME are evaluated. A TXT question is not given list
-    // semantics by the worker; it follows the ordinary catalog/policy path.
+    // MX remains outside the explicitly supported query types and follows
+    // the ordinary catalog/policy path. TXT and ANY are filtered for rewrites.
     let txt = support::udp_query(
         mapped(),
         server.bind_addr(),
         "blocked.filter.example.",
-        RecordType::TXT,
+        RecordType::MX,
     )
     .await;
     assert_flags(&txt);
@@ -460,7 +460,7 @@ async fn alias_to_blocked_target_is_denied_and_unsupported_qtypes_are_explicit()
         "unsupported qtypes must not be list-blocked"
     );
     let observed = observation(&server, "blocked.filter.example.");
-    assert_eq!(observed.query_type, RecordType::TXT);
+    assert_eq!(observed.query_type, RecordType::MX);
     assert!(!observed.filter_blocked);
     server.stop().await;
 }
@@ -1569,5 +1569,32 @@ async fn txt_list_rewrite_answers_udp_tcp_owner_suffix_and_denials() {
         .await,
     );
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn txt_and_any_rewrites_cannot_bypass_hosts_or_abp_blocks() {
+    let st = fixture("txt-block-precedence");
+    let hosts = format!("{GOOD_HOSTS}\nhost-denied.filter.example\n");
+    let rules = "||abp-denied.filter.example^\n||abp-denied.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n||host-denied.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n";
+    st.write_lists(&hosts, rules);
+    fs::write(&st.config, st.config(2, None)).unwrap();
+    let server = DnsServer::start_durable(st.options(Utc::now()))
+        .await
+        .unwrap();
+    for host in ["abp-denied.filter.example.", "host-denied.filter.example."] {
+        for qtype in [RecordType::TXT, RecordType::ANY] {
+            for tcp in [false, true] {
+                let answer = if tcp {
+                    support::tcp_query(mapped(), server.bind_addr(), host, qtype).await
+                } else {
+                    support::udp_query(mapped(), server.bind_addr(), host, qtype).await
+                };
+                assert_code(&answer, ResponseCode::NXDomain);
+                assert!(answer.answers.is_empty());
+                assert!(observation(&server, host).filter_blocked);
+            }
+        }
+    }
     server.stop().await;
 }
