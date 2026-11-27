@@ -88,28 +88,34 @@ Rejected with a bounded diagnostic (never silently matched):
 An orphan `@@` exception must be accompanied by a matching block rule for
 upstream to report it. Diagnostics say so; nothing is fabricated.
 
-#### Typed `$dnsrewrite` (first slice, compiler only)
+#### Typed `$dnsrewrite` (bounded compiler slice)
 
 The maintained `adblock` 0.13.6 engine exposes no typed DNS rewrite, so this
-first slice uses a thin bounded parser instead of inventing an upstream
-meaning. It accepts only:
+slice uses a thin bounded parser instead of inventing an upstream
+meaning. It accepts:
 
 - `||host^$dnsrewrite=NOERROR;A;192.0.2.1` and the IPv4 shorthand
   `||host^$dnsrewrite=192.0.2.1` -> typed A;
 - `||host^$dnsrewrite=NOERROR;AAAA;2001:db8::1` and the IPv6 shorthand
   `||host^$dnsrewrite=2001:db8::1` -> typed AAAA;
 - `||host^$dnsrewrite=NOERROR;CNAME;target.example` and the hostname shorthand
-  `||host^$dnsrewrite=target.example` -> typed CNAME.
+  `||host^$dnsrewrite=target.example` -> typed CNAME;
+- `||host^$dnsrewrite=NOERROR;TXT;text` -> one literal TXT character string,
+  including an empty string. Quotes, backslashes, spaces, semicolons, SPF CIDRs
+  and URLs are content, without zone-file escaping or segment interpretation;
+- `NOERROR`/`NOERROR;;` (NODATA), `NXDOMAIN`/`NXDOMAIN;;`, and
+  `REFUSED`/`REFUSED;;` -> configured empty suppression responses.
 
 `||host^` has the documented domain-and-subdomain meaning: it matches that
 owner and every subdomain at a label boundary, never a lookalike such as
 `notexample.com`. Owners and CNAME targets go through the same Hickory
 canonicalisation as other list names (ASCII/punycode, lowercase, no trailing
-dot), and single-label owners are rejected as too broad. The shorthand keyword
-and full-form response codes (`REFUSED`, `NXDOMAIN`, ...), `NOERROR;;`, other
-RR types (MX/TXT/PTR/SRV/SVCB/HTTPS/...), wrong type/value pairs, combined
+dot), and single-label owners are rejected as too broad. The rewrite option
+value (including its `NOERROR;TXT;` prefix) is bounded to 200 bytes; control
+characters are rejected in TXT and Hickory validates its character string.
+Other response codes, RR types (MX/PTR/SRV/SVCB/HTTPS/...), wrong type/value pairs, combined
 modifiers (`client`, `ctag`, `dnstype`, `important`, `badfilter`, ...), rewrite
-exceptions (`@@...$dnsrewrite`), wildcards and one-delimiter values are all
+exceptions (`@@...$dnsrewrite`), commas in TXT values, wildcards and one-delimiter values are all
 diagnosed explicitly; none is silently matched or turned into a block.
 
 Accepted rewrites never enter the block engines: a rewrite rule alone yields
@@ -246,7 +252,7 @@ then call `compile`; publish the resulting snapshot only on `Ok`.
   construction and ordering against household policy (the compiler slice above
   makes no runtime or capability claim);
 - full ABP syntax, further modifiers and context-dependent rule selection;
-  response-code rewrites, suppression forms and RR types beyond A/AAAA/CNAME;
+  further response codes and RR types beyond A/AAAA/CNAME/TXT;
 - exhaustive service catalogs and live feeds.
 
 ## Tests

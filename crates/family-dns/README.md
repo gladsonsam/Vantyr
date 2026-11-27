@@ -179,7 +179,8 @@ config; the validated list **bytes** never live in that config:
   after policy allowed it, so an `@@` `AllowException` is *list-layer only* and
   can never override a baseline, stale/core or household deny. Blocks apply to
   the initial question and to supported CNAME/differing-owner A/AAAA alias
-  targets; only A/AAAA/CNAME are evaluated.
+  targets. Question filtering covers A/AAAA/CNAME/TXT/ANY so synthesized TXT
+  and ANY rewrite answers cannot bypass hosts, ABP or selected-service blocks.
 - Observations carry source id, list/service kind and an upstream rule only
   when the backend exposes one. Hickory lookups expose no matched entry, so no
   per-line hosts evidence is fabricated. `source_url` is attribution metadata
