@@ -21,6 +21,7 @@
 
 pub mod events;
 pub mod persistence;
+pub mod proxy_control;
 
 pub use events::{
     EventError, EventQueue, EventQueueConfig, HARD_MAX_BYTES, HARD_MAX_EVENTS,

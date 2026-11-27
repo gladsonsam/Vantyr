@@ -1099,3 +1099,172 @@ async fn managed_rollback_and_desired_repin_revalidate_inventory(pool: PgPool) {
     assert_eq!(list["count"].as_u64().unwrap(), 5);
     handle.abort();
 }
+
+// Source-only 0091 regressions: direct runtime rows below are storage fixtures,
+// not runtime endpoint, authorization, application or coverage evidence.
+struct RuntimePolicyServerGuard(JoinHandle<()>);
+impl Drop for RuntimePolicyServerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn seed_runtime_policy_pin(pool: &PgPool, hid: Uuid, gid: Uuid, revision: i64) {
+    let digest: String = sqlx::query_scalar(
+        "SELECT body_sha256 FROM network_policies WHERE household_id = $1 AND revision = $2",
+    )
+    .bind(hid)
+    .bind(revision)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_proxy_runtime_desired
+         (household_id, gateway_id, revision, generation, enabled,
+          policy_revision, policy_sha256, inspection_mode, desired_sha256,
+          updated_at, valid_until)
+         VALUES ($1, $2, 1, $3, TRUE, $4, $5, 'off', $6, NOW(), NOW() + INTERVAL '1 day')",
+    )
+    .bind(hid)
+    .bind(gid)
+    .bind(Uuid::new_v4())
+    .bind(revision)
+    .bind(digest)
+    .bind("a".repeat(64))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test]
+async fn runtime_policy_pin_survives_history_cap_without_pinning_other_households(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let _server = RuntimePolicyServerGuard(handle);
+    let owner = insert_user(&pool, "runtime-policy-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "runtime-policy-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Runtime pins").await;
+    let other_hid = create_household(&admin, "Other runtime pins").await;
+    let gid = create_gateway(&admin, hid, "proxy", "Runtime worker").await;
+    let other_gid = create_gateway(&admin, other_hid, "proxy", "Other worker").await;
+    for household in [hid, other_hid] {
+        assert_eq!(publish(&admin, household, policy_body()).await.0, 200);
+        assert_eq!(publish(&admin, household, policy_body()).await.0, 200);
+    }
+    // Revision 1 is a real runtime FK pin in this household. Revision 2 is
+    // pinned ONLY in the other household and must not preserve our revision 2.
+    seed_runtime_policy_pin(&pool, hid, gid, 1).await;
+    seed_runtime_policy_pin(&pool, other_hid, other_gid, 2).await;
+    let mut current = 2_i64;
+    for _ in 0..super::policy_dto::MAX_POLICY_HISTORY + 6 {
+        let (status, body) = publish(&admin, hid, policy_body()).await;
+        assert_eq!(
+            status, 200,
+            "publish must coexist with the runtime policy FK"
+        );
+        current = body["revision"].as_i64().unwrap();
+    }
+    let rows = super::policy_db::list_versions(&pool, hid, 1000, 0)
+        .await
+        .unwrap();
+    assert!(rows.iter().any(|row| row.revision == 1));
+    assert!(!rows.iter().any(|row| row.revision == 2));
+    assert!(rows.len() <= super::policy_dto::MAX_POLICY_HISTORY as usize + 1);
+    assert!(current - 1 > super::policy_dto::MAX_POLICY_HISTORY);
+    let (status, body) = admin
+        .post(
+            &format!("/api/network/households/{hid}/policies/rollback"),
+            json!({"source_revision": 1, "expected_revision": current}),
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "rollback must retain its runtime-pinned source"
+    );
+    assert_eq!(body["revision"].as_i64(), Some(current + 1));
+    let (status, body) = publish(&admin, hid, policy_body()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["revision"].as_i64(), Some(current + 2));
+}
+
+#[sqlx::test]
+async fn runtime_epoch_schema_rejects_each_partially_missing_last_report_field(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let _server = RuntimePolicyServerGuard(handle);
+    let owner = insert_user(&pool, "runtime-epoch-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "runtime-epoch-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Epoch shape").await;
+    let gid = create_gateway(&admin, hid, "proxy", "Epoch worker").await;
+    // Heartbeat scope is sufficient for a credential FK storage fixture; this
+    // does not issue or implicitly grant either new runtime command.
+    let (credential_id, _token) = issue(&admin, hid, gid, json!({"commands": ["heartbeat"]})).await;
+    let generation = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO network_proxy_runtime_desired
+         (household_id, gateway_id, revision, generation, enabled, inspection_mode,
+          desired_sha256, updated_at, valid_until)
+         VALUES ($1, $2, 1, $3, FALSE, 'off', $4, NOW(), NOW() + INTERVAL '1 day')",
+    )
+    .bind(hid)
+    .bind(gid)
+    .bind(generation)
+    .bind("a".repeat(64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let received: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let report_id = Uuid::new_v4();
+    let expiry = received + ChronoDuration::seconds(10);
+    let cases = [
+        (
+            Some(1_i64),
+            Some(report_id),
+            Some(received),
+            Some(expiry),
+            true,
+        ),
+        (None, Some(report_id), Some(received), Some(expiry), false),
+        (Some(1), None, Some(received), Some(expiry), false),
+        (Some(1), Some(report_id), None, Some(expiry), false),
+        (Some(1), Some(report_id), Some(received), None, false),
+        (None, None, None, None, true),
+    ];
+    for (highest, last_id, last_received, last_expiry, valid) in cases {
+        let mut tx = pool.begin().await.unwrap();
+        let result = sqlx::query(
+            "INSERT INTO network_proxy_runtime_epochs
+             (household_id, gateway_id, credential_id, worker_instance_id,
+              desired_generation, report_epoch, issued_at, lease_expires_at,
+              highest_sequence, last_report_id, last_received_at, last_effective_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '30 seconds',
+                     $7, $8, $9, $10)",
+        )
+        .bind(hid)
+        .bind(gid)
+        .bind(credential_id)
+        .bind(Uuid::new_v4())
+        .bind(generation)
+        .bind(Uuid::new_v4())
+        .bind(highest)
+        .bind(last_id)
+        .bind(last_received)
+        .bind(last_expiry)
+        .execute(&mut *tx)
+        .await;
+        if valid {
+            assert!(
+                result.is_ok(),
+                "complete and wholly empty last-report groups are valid"
+            );
+        } else {
+            let error = result.unwrap_err();
+            let code = error.as_database_error().and_then(|error| error.code());
+            assert_eq!(code.as_deref(), Some("23514"));
+        }
+        tx.rollback().await.unwrap();
+    }
+}

@@ -26,6 +26,15 @@ reachability checks, configuration and recovery while keeping device trust
 enrollment an explicit technical prerequisite. Parents should not manage CA
 files manually. Controller API authentication and device trust are separate.
 
+The pure runtime-control contract and reserved 0091 schema now have a bounded
+foundation: closed desired/report types, scoped epoch/replay rules and policy-pin
+pruning support. Independent source review findings were corrected; 16 focused
+unit cases, two private-PG schema/pruning cases and strict runtime-crate lint
+passed, with final root projection checks documented in the continuation.
+Authenticated runtime service transactions, full-policy delivery, generation
+shutdown/join, health/coverage and device trust remain separate requirements.
+There is no runtime endpoint or automatic scope grant in this foundation.
+
 ## Feature register
 
 | ID | Priority | Requirement | Baseline state and implementation | Required acceptance evidence |

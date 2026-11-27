@@ -119,6 +119,11 @@ pub async fn prune_history_on_conn(
           AND p.revision NOT IN (
               SELECT revision FROM network_gateway_desired_policy WHERE household_id = $1
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM network_proxy_runtime_desired runtime
+              WHERE runtime.household_id = p.household_id
+                AND runtime.policy_revision = p.revision
+          )
           AND p.revision <> (
               SELECT MAX(revision) FROM network_policies WHERE household_id = $1
           )
