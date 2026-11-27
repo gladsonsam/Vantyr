@@ -201,14 +201,11 @@ impl ManagementWorker {
             let previous_baseline = applied
                 .as_ref()
                 .and_then(|state| state.captured_local_safe_search.clone());
-            let captured_local_safe_search = match &desired.runtime.safe_search {
-                Some(_) => Some(
-                    previous_baseline
-                        .clone()
-                        .unwrap_or_else(|| local.safe_search.clone()),
-                ),
-                None => None,
-            };
+            let captured_local_safe_search = desired.runtime.safe_search.as_ref().map(|_| {
+                previous_baseline
+                    .clone()
+                    .unwrap_or_else(|| local.safe_search.clone())
+            });
             let combined = merge_config(&local, desired)?;
             combined
                 .validate("managed")
