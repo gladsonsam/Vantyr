@@ -87,6 +87,8 @@ mod dns_management_tests;
 #[cfg(test)]
 mod enroll_tests;
 #[cfg(test)]
+mod frontend_contract_tests;
+#[cfg(test)]
 mod gateway_retention_tests;
 #[cfg(test)]
 mod gateway_tests;
