@@ -191,17 +191,21 @@ config; the validated list **bytes** never live in that config:
   material under the updates mutex, so a local filter change cannot be
   reverted to the startup filter by a later pull.
 
-## Verified encrypted upstreams (DoT / DoH)
+## Verified encrypted upstreams (DoT / DoH / DoQ)
 
 A small `encrypted_upstreams` config array sits beside the existing literal
-UDP/TCP `upstreams`. Each entry declares `scheme` (`dot` or `doh`), an IP-literal
-`bootstrap`, optional `port` (default 853 / 443), the certificate `server_name`,
-an optional bounded `ca_pem`, and for DoH an explicit `path`. Mixing plaintext
-and encrypted upstreams is rejected; an encrypted route never adds a plaintext
-or system resolver, never uses opportunistic encryption, and has no fallback.
+UDP/TCP `upstreams`. Each entry declares `scheme` (`dot`, `doh` or `doq`), an
+IP-literal `bootstrap`, optional `port` (default 853 for DoT/DoQ, 443 for DoH),
+the certificate `server_name`, an optional bounded `ca_pem`, and for DoH an
+explicit `path`. DoQ has no path: the maintained Hickory QUIC client selects the
+single `doq` ALPN from the shared rustls config and negotiates TLS 1.3 through
+the library, with no early data and no custom verifier. Mixing plaintext and
+encrypted upstreams is rejected; an encrypted route never adds a plaintext or
+system resolver, never uses opportunistic encryption, and has no fallback.
 The bootstrap is a literal address so the verification hostname is never
 resolved a second time; for DoT the name is used for verification (SNI is
-disabled upstream), for DoH it is also the TLS SNI with HTTP/2 ALPN.
+disabled upstream), for DoH it is also the TLS SNI with HTTP/2 ALPN, and for DoQ
+it is the rustls certificate verification identity.
 
 Trust is WebPKI roots plus the operator's explicit CA material, verified by
 maintained rustls/Hickory code. All configured `ca_pem` values are pooled across
@@ -213,7 +217,7 @@ URLs, hostnames, zero ports, self-loops (including mapped IPs), malformed CA
 material and oversized values are rejected before any listener binds. The
 settings live in the one durable bundle, are preserved by controller pulls and
 local reloads, and are recompiled unchanged after restart. Per-domain routing,
-fallback, and DoQ/H3 or DNSCrypt **upstreams** are not part of this slice.
+fallback, and H3 or DNSCrypt **upstreams** are not part of this slice.
 
 ## Explicit DNS-over-QUIC server listener
 

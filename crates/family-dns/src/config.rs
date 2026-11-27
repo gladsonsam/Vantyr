@@ -517,7 +517,8 @@ impl MatchSpec {
 
 /// One verified encrypted upstream. The bootstrap address is a literal IP so
 /// no second uncontrolled lookup can redirect the connection; `server_name`
-/// is the certificate verification identity (on-wire SNI only for DoH).
+/// is the certificate verification identity (on-wire SNI only for DoH; for
+/// DoQ it is verified by rustls against the maintained quinn client config).
 /// `ca_pem` is optional bounded PEM material for an explicit local CA.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "scheme", rename_all = "snake_case", deny_unknown_fields)]
@@ -539,28 +540,47 @@ pub enum EncryptedUpstreamSpec {
         #[serde(default)]
         ca_pem: Option<String>,
     },
+    /// DNS-over-QUIC upstream. It has no HTTP path: the maintained Hickory
+    /// QUIC client selects the single `doq` ALPN from the shared rustls config,
+    /// and `server_name` is the certificate verification identity. The bootstrap
+    /// stays a literal IP so this independently supplied name is never resolved
+    /// a second time.
+    Doq {
+        bootstrap: String,
+        #[serde(default)]
+        port: Option<u16>,
+        server_name: String,
+        #[serde(default)]
+        ca_pem: Option<String>,
+    },
 }
 
 impl EncryptedUpstreamSpec {
     pub fn bootstrap(&self) -> &str {
         match self {
-            Self::Dot { bootstrap, .. } | Self::Doh { bootstrap, .. } => bootstrap,
+            Self::Dot { bootstrap, .. }
+            | Self::Doh { bootstrap, .. }
+            | Self::Doq { bootstrap, .. } => bootstrap,
         }
     }
     pub fn port(&self) -> u16 {
         match self {
-            Self::Dot { port, .. } => port.unwrap_or(853),
+            Self::Dot { port, .. } | Self::Doq { port, .. } => port.unwrap_or(853),
             Self::Doh { port, .. } => port.unwrap_or(443),
         }
     }
     pub fn server_name(&self) -> &str {
         match self {
-            Self::Dot { server_name, .. } | Self::Doh { server_name, .. } => server_name,
+            Self::Dot { server_name, .. }
+            | Self::Doh { server_name, .. }
+            | Self::Doq { server_name, .. } => server_name,
         }
     }
     pub fn ca_pem(&self) -> Option<&str> {
         match self {
-            Self::Dot { ca_pem, .. } | Self::Doh { ca_pem, .. } => ca_pem.as_deref(),
+            Self::Dot { ca_pem, .. } | Self::Doh { ca_pem, .. } | Self::Doq { ca_pem, .. } => {
+                ca_pem.as_deref()
+            }
         }
     }
     /// Scheme label used in diagnostics (never echoes the bootstrap value).
@@ -568,6 +588,7 @@ impl EncryptedUpstreamSpec {
         match self {
             Self::Dot { .. } => "dot",
             Self::Doh { .. } => "doh",
+            Self::Doq { .. } => "doq",
         }
     }
 }
@@ -1803,7 +1824,8 @@ impl Config {
         if doq.bind.port != 0 {
             if let Some(dot) = &self.dot_listener {
                 if dot.enabled && dot.bind.port == doq.bind.port {
-                    let dot_ip = normalize_ip(parsed_ip(&dot.bind.address, "DoT listener address")?);
+                    let dot_ip =
+                        normalize_ip(parsed_ip(&dot.bind.address, "DoT listener address")?);
                     if dot_ip == canonical {
                         bail!("DoQ listener must use a different port from the DoT listener");
                     }
@@ -1811,7 +1833,8 @@ impl Config {
             }
             if let Some(doh) = &self.doh_listener {
                 if doh.enabled && doh.bind.port == doq.bind.port {
-                    let doh_ip = normalize_ip(parsed_ip(&doh.bind.address, "DoH listener address")?);
+                    let doh_ip =
+                        normalize_ip(parsed_ip(&doh.bind.address, "DoH listener address")?);
                     if doh_ip == canonical {
                         bail!("DoQ listener must use a different port from the DoH listener");
                     }

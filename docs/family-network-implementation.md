@@ -668,5 +668,8 @@ No substantive UI or Supabase changes were made in this step.
   operator CA entries form a shared trust pool across encrypted endpoints;
   per-endpoint CA isolation is not provided and the README states this limit.
   Lock inspection confirms only `h2 0.4.21` is newly added, with no existing
-  version/checksum changes. DoQ/H3/DNSCrypt, routing, fallback and encrypted
-  inbound listeners remain separate open requirements.
+  version/checksum changes. At that acceptance DoQ/H3/DNSCrypt, routing, fallback
+  and encrypted inbound listeners remained separate open requirements. A later
+  bounded slice added verified DoQ upstreams through the same maintained Hickory
+  resolver, rustls trust construction and shared cache/clear path; DNSCrypt/H3,
+  fallback and per-domain routing are still missing.

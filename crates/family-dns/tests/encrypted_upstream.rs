@@ -1,13 +1,15 @@
-//! Verified encrypted UPSTREAM DoT/DoH against real local TLS servers with a
-//! generated CA. All worker transport/security paths are production code;
-//! only the mock resolvers are local test fixtures. No encrypted listener,
-//! plaintext fallback, system resolver or live provider is used.
+//! Verified encrypted UPSTREAM DoT/DoH/DoQ against real local TLS/QUIC servers
+//! with a generated CA. All worker transport/security paths are production
+//! code; only the mock resolvers, config/state paths and generated material are
+//! local fixtures. The DoQ cases reuse the accepted production DoQ listener as
+//! the mock upstream. The worker under test creates no encrypted listener and
+//! uses no plaintext fallback, system resolver or live provider.
 
 mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use family_dns::{Config, DnsServer, DurableOptions, SyncCapability, MAX_CA_PEM_BYTES};
 use hickory_server::net::runtime::TokioRuntimeProvider;
+use hickory_server::proto::op::{MessageType, OpCode, Query};
 use hickory_server::proto::rr::rdata::A as AData;
 use hickory_server::proto::rr::{Name, RData, Record, RecordSet, RecordType, RrKey};
 use hickory_server::server::Server;
@@ -25,17 +28,22 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsage
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use serde_json::json;
-use support::{assert_code, assert_flags, udp_query, HOUSEHOLD};
+use support::{assert_code, assert_flags, tcp_query, udp_query, HOUSEHOLD};
 
 const WORKER: &str = "dns-encrypted-worker";
 const STAMP: &str = "2026-11-26T10:00:00Z";
 const ANSWER: &str = "192.0.2.77";
+/// Upper bound for the production DoQ release gate used by the mock upstreams.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct Cert {
     ca_pem: String,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
+    /// PEM forms for the production listener's protected material custody.
+    cert_pem: String,
+    key_pem: String,
 }
 
 fn cert_for(names: &[&str]) -> Cert {
@@ -54,6 +62,8 @@ fn cert_for(names: &[&str]) -> Cert {
         ca_pem: ca_cert.pem(),
         cert_der: leaf.der().as_ref().to_vec(),
         key_der: leaf_key.serialize_der(),
+        cert_pem: leaf.pem(),
+        key_pem: leaf_key.serialize_pem(),
     }
 }
 
@@ -240,6 +250,92 @@ fn doh_spec(port: u16, name: &str, path: &str, ca: Option<&str>) -> serde_json::
     value
 }
 
+fn doq_spec(port: u16, name: &str, ca: Option<&str>) -> serde_json::Value {
+    let mut value = json!({
+        "scheme": "doq",
+        "bootstrap": "127.0.0.1",
+        "port": port,
+        "server_name": name
+    });
+    if let Some(ca) = ca {
+        value["ca_pem"] = json!(ca);
+    }
+    value
+}
+
+/// Two reserved loopback ports so the mock upstream's plaintext and QUIC
+/// listeners cannot collide with each other or with the worker's ephemeral bind.
+fn two_free_ports() -> (u16, u16) {
+    let a = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let b = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    (
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    )
+}
+
+/// Protected generated material for the accepted production DoQ listener used
+/// as the mock upstream. No host trust store or public address is touched.
+fn write_upstream_material(st: &Fixture, cert: &Cert) -> (String, String) {
+    let cert_path = st.dir.join("upstream.pem");
+    let key_path = st.dir.join("upstream.key");
+    fs::write(&cert_path, &cert.cert_pem).unwrap();
+    fs::write(&key_path, &cert.key_pem).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (
+        cert_path.to_str().unwrap().to_owned(),
+        key_path.to_str().unwrap().to_owned(),
+    )
+}
+
+/// The mock upstream is the accepted production DoQ listener answering the same
+/// `app.secure.example.` A question from its local zone. Its policy allows the
+/// worker's loopback QUIC source, and it has no plaintext upstream of its own.
+fn doq_upstream_config(plain_port: u16, doq_port: u16, cert_path: &str, key_path: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "household_id": HOUSEHOLD,
+        "policy_published_at": STAMP,
+        "policy_revision": 2,
+        "bind": { "address": "127.0.0.1", "port": plain_port },
+        "deny": { "mode": "nxdomain" },
+        "local_zones": { "secure.example.": [
+            { "type": "a", "name": "app.secure.example.", "ttl": 60, "addr": ANSWER }
+        ]},
+        "profiles": {
+            "adult": [{ "effect": "allow", "match": { "type": "suffix", "value": "example" }, "reason": "upstream allow" }],
+            "restricted": [{ "effect": "deny", "match": { "type": "any" }, "reason": "default deny" }]
+        },
+        "default_device_profile": "restricted",
+        "devices": [{
+            "id": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+            "default_profile": "adult",
+            "source_ips": ["127.0.0.1"]
+        }],
+        "doq_listener": {
+            "enabled": true,
+            "bind": { "address": "127.0.0.1", "port": doq_port },
+            "cert_path": cert_path,
+            "key_path": key_path
+        }
+    }))
+    .unwrap()
+}
+
+async fn spawn_doq_upstream(st: &Fixture, cert: &Cert) -> (u16, DnsServer) {
+    let (cert_path, key_path) = write_upstream_material(st, cert);
+    let (plain_port, doq_port) = two_free_ports();
+    let cfg = Config::parse(&doq_upstream_config(
+        plain_port, doq_port, &cert_path, &key_path,
+    ))
+    .unwrap();
+    let server = DnsServer::start(cfg).await.unwrap();
+    (doq_port, server)
+}
+
 async fn answer(server: &DnsServer) -> hickory_server::proto::op::Message {
     udp_query(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
@@ -248,6 +344,37 @@ async fn answer(server: &DnsServer) -> hickory_server::proto::op::Message {
         RecordType::A,
     )
     .await
+}
+
+/// Hickory's maintained QUIC client runs its own bounded 5s handshake timeout
+/// before a dead upstream surfaces as ServFail. This helper allows for that
+/// without changing the shared 6s socket deadline used by the rest of the
+/// suite; it is only used by cases that expect a verification/handshake failure.
+async fn answer_after_quic_handshake_deadline(
+    server: &DnsServer,
+) -> hickory_server::proto::op::Message {
+    let mut query =
+        hickory_server::proto::op::Message::new(0x4a21, MessageType::Query, OpCode::Query);
+    query.metadata.recursion_desired = true;
+    query.metadata.checking_disabled = true;
+    query.add_query(Query::query(
+        Name::from_str("app.secure.example.").unwrap(),
+        RecordType::A,
+    ));
+    let client =
+        tokio::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0))
+            .await
+            .unwrap();
+    client
+        .send_to(&query.to_vec().unwrap(), server.bind_addr())
+        .await
+        .unwrap();
+    let mut buffer = vec![0u8; 4096];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(15), client.recv_from(&mut buffer))
+        .await
+        .expect("slow UDP query timed out")
+        .unwrap();
+    hickory_server::proto::op::Message::from_vec(&buffer[..len]).unwrap()
 }
 
 fn assert_answered(message: &hickory_server::proto::op::Message) {
@@ -524,4 +651,345 @@ async fn encrypted_upstream_uses_the_shared_cache_settings_and_clear_handle() {
     let failed = answer(&server).await;
     assert_code(&failed, hickory_server::proto::op::ResponseCode::ServFail);
     server.stop().await;
+}
+
+/// A DoQ upstream uses the accepted production DoQ listener as its mock server.
+/// The certificate name is deliberately unresolvable: the literal bootstrap is
+/// the only address contacted, and the name exists solely for verification.
+#[tokio::test]
+async fn doq_trusted_ca_answers_on_udp_and_tcp_with_unresolvable_verified_name() {
+    let name = "no-such-host.invalid";
+    let cert = cert_for(&[name]);
+    let st = fixture("doq-ok");
+    let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
+    fs::write(
+        &st.config,
+        config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem))),
+    )
+    .unwrap();
+    let worker = DnsServer::start(Config::parse(&fs::read(&st.config).unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert_answered(&answer(&worker).await);
+    let tcp = tcp_query(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        worker.bind_addr(),
+        "app.secure.example.",
+        RecordType::A,
+    )
+    .await;
+    assert_answered(&tcp);
+    worker.stop().await;
+    upstream
+        .stop_and_wait(RELEASE_TIMEOUT)
+        .await
+        .expect("owned mock DoQ endpoint must be released");
+}
+
+/// Wrong CA, missing CA and wrong verification name all fail closed. No second
+/// resolver, plaintext listener or system fallback is configured for this route.
+#[tokio::test]
+async fn doq_rejects_wrong_ca_missing_ca_and_wrong_name() {
+    let name = "dns.example.test";
+    let cert = cert_for(&[name]);
+    let st = fixture("doq-verify");
+    let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
+    let unrelated = cert_for(&["unrelated.invalid"]).ca_pem;
+    let cases = [
+        doq_spec(doq_port, name, Some(&unrelated)),
+        doq_spec(doq_port, name, None),
+        doq_spec(doq_port, "other.example.test", Some(&cert.ca_pem)),
+    ];
+    for (index, spec) in cases.into_iter().enumerate() {
+        let worker = DnsServer::start(Config::parse(&config(0, 2, spec)).unwrap())
+            .await
+            .unwrap();
+        let message = answer(&worker).await;
+        assert!(
+            message.response_code != hickory_server::proto::op::ResponseCode::NoError
+                || message.answers.is_empty(),
+            "case {index} must not accept an unverified DoQ upstream"
+        );
+        worker.stop().await;
+    }
+    upstream
+        .stop_and_wait(RELEASE_TIMEOUT)
+        .await
+        .expect("owned mock DoQ endpoint must be released");
+}
+
+/// Even when a plaintext DNS responder is listening at the literal bootstrap,
+/// a DoQ route that cannot complete its verified handshake never falls back to
+/// it. The bogus plaintext answer is never returned; the query fails closed.
+#[tokio::test]
+async fn doq_verification_failure_never_falls_back_to_plaintext_udp() {
+    let plaintext = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = plaintext.local_addr().unwrap().port();
+    plaintext
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_reader = stop.clone();
+    let responder = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while !stop_reader.load(Ordering::SeqCst) {
+            let (len, peer) = match plaintext.recv_from(&mut buf) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            // QUIC Initial packets do not decode as DNS messages and are
+            // ignored. Only a genuine plaintext DNS query gets a bogus answer.
+            let Ok(query) = hickory_server::proto::op::Message::from_vec(&buf[..len]) else {
+                continue;
+            };
+            let mut response = query.into_response();
+            response.add_answer(Record::from_rdata(
+                Name::from_str("app.secure.example.").unwrap(),
+                60,
+                RData::A(AData::from(Ipv4Addr::new(203, 0, 113, 9))),
+            ));
+            if let Ok(bytes) = response.to_vec() {
+                let _ = plaintext.send_to(&bytes, peer);
+            }
+        }
+    });
+
+    let ca = cert_for(&["dns.example.test"]).ca_pem;
+    let worker = DnsServer::start(
+        Config::parse(&config(0, 2, doq_spec(port, "dns.example.test", Some(&ca)))).unwrap(),
+    )
+    .await
+    .unwrap();
+    let message = answer_after_quic_handshake_deadline(&worker).await;
+    assert!(
+        message.response_code != hickory_server::proto::op::ResponseCode::NoError
+            || !message.answers.iter().any(|record| matches!(
+                &record.data,
+                RData::A(AData(ip)) if ip.to_string() == "203.0.113.9"
+            )),
+        "a failed DoQ handshake must not consume a plaintext UDP answer"
+    );
+    worker.stop().await;
+    stop.store(true, Ordering::SeqCst);
+    responder.join().unwrap();
+}
+
+/// The same immutable worker policy allows one loopback source and denies
+/// another, over both UDP and TCP, while every allowed answer travels through
+/// the one verified DoQ route.
+#[tokio::test]
+async fn doq_allow_and_deny_through_udp_and_tcp_client_worker() {
+    let name = "dns.example.test";
+    let cert = cert_for(&[name]);
+    let st = fixture("doq-policy");
+    let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
+    fs::write(
+        &st.config,
+        config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem))),
+    )
+    .unwrap();
+    let worker = DnsServer::start(Config::parse(&fs::read(&st.config).unwrap()).unwrap())
+        .await
+        .unwrap();
+
+    let allowed_source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let denied_source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+    for (source, transport) in [(allowed_source, "udp"), (allowed_source, "tcp")] {
+        let message = if transport == "udp" {
+            udp_query(
+                source,
+                worker.bind_addr(),
+                "app.secure.example.",
+                RecordType::A,
+            )
+            .await
+        } else {
+            tcp_query(
+                source,
+                worker.bind_addr(),
+                "app.secure.example.",
+                RecordType::A,
+            )
+            .await
+        };
+        assert_answered(&message);
+        assert_flags(&message);
+    }
+    for (source, transport) in [(denied_source, "udp"), (denied_source, "tcp")] {
+        let message = if transport == "udp" {
+            udp_query(
+                source,
+                worker.bind_addr(),
+                "app.secure.example.",
+                RecordType::A,
+            )
+            .await
+        } else {
+            tcp_query(
+                source,
+                worker.bind_addr(),
+                "app.secure.example.",
+                RecordType::A,
+            )
+            .await
+        };
+        assert_code(&message, hickory_server::proto::op::ResponseCode::NXDomain);
+        assert_flags(&message);
+    }
+    worker.stop().await;
+    upstream
+        .stop_and_wait(RELEASE_TIMEOUT)
+        .await
+        .expect("owned mock DoQ endpoint must be released");
+}
+
+/// The DoQ route is compiled through the SAME maintained resolver cache and the
+/// SAME `CacheControl` handle as DoT/DoH: stopping the only upstream leaves a
+/// warm cache answer, and clearing that cache makes the next query fail closed.
+#[tokio::test]
+async fn doq_route_uses_the_shared_cache_settings_and_clear_handle() {
+    let name = "dns.example.test";
+    let cert = cert_for(&[name]);
+    let st = fixture("doq-cache");
+    let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
+    let mut candidate: serde_json::Value =
+        serde_json::from_slice(&config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem))))
+            .unwrap();
+    candidate["cache"] = json!({ "max_entries": 16, "positive_max_ttl_secs": 45 });
+    fs::write(&st.config, serde_json::to_vec(&candidate).unwrap()).unwrap();
+    let worker = DnsServer::start(Config::parse(&fs::read(&st.config).unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert_answered(&answer(&worker).await);
+
+    upstream
+        .stop_and_wait(RELEASE_TIMEOUT)
+        .await
+        .expect("owned mock DoQ endpoint must be released");
+    assert_answered(&answer(&worker).await);
+
+    let before = worker.status();
+    worker.clear_cache();
+    assert_eq!(worker.status(), before, "clear must not bump any version");
+    let failed = answer_after_quic_handshake_deadline(&worker).await;
+    assert_code(&failed, hickory_server::proto::op::ResponseCode::ServFail);
+    worker.stop().await;
+}
+
+/// Rejected reloads and controller pulls leave the persisted DoQ route intact.
+#[tokio::test]
+async fn doq_failed_reload_and_controller_pull_keep_the_route() {
+    let name = "dns.example.test";
+    let cert = cert_for(&[name]);
+    let st = fixture("doq-reload");
+    let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
+    let valid = config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem)));
+    fs::write(&st.config, &valid).unwrap();
+    let server = DnsServer::start_durable(options(&st, STAMP.parse().unwrap()))
+        .await
+        .unwrap();
+    assert_answered(&answer(&server).await);
+
+    let bad = config(0, 3, doq_spec(doq_port, name, Some("not-a-ca")));
+    assert!(server.reload(&bad, Utc::now()).is_err());
+    assert_answered(&answer(&server).await);
+
+    let mut local = server.local_config();
+    local.policy_revision = 4;
+    let policy = local.policy_at(STAMP.parse().unwrap());
+    assert!(matches!(
+        server.apply_controller_policy(&policy, Utc::now()).unwrap(),
+        SyncCapability::AppliedLocally { revision: 4 }
+    ));
+    assert_answered(&answer(&server).await);
+    server.stop().await;
+    upstream
+        .stop_and_wait(RELEASE_TIMEOUT)
+        .await
+        .expect("owned mock DoQ endpoint must be released");
+}
+
+/// A durable DoQ route survives an external config that has changed to a
+/// plaintext upstream; the single bundle remains authoritative with its
+/// original publication time and revision.
+#[tokio::test]
+async fn doq_durable_restart_keeps_route_after_external_config_change() {
+    let name = "dns.example.test";
+    let cert = cert_for(&[name]);
+    let st = fixture("doq-restart");
+    let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
+    let valid = config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem)));
+    fs::write(&st.config, &valid).unwrap();
+    let server = DnsServer::start_durable(options(&st, STAMP.parse().unwrap()))
+        .await
+        .unwrap();
+    assert_answered(&answer(&server).await);
+    server.stop().await;
+
+    fs::write(
+        &st.config,
+        serde_json::to_vec(&json!({
+            "household_id": HOUSEHOLD,
+            "policy_revision": 99,
+            "bind": { "address": "127.0.0.1", "port": 0 },
+            "upstreams": ["127.0.0.1:5353"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let restarted = DnsServer::start_durable(options(&st, Utc::now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.published_at(),
+        STAMP.parse::<DateTime<Utc>>().unwrap()
+    );
+    assert_eq!(restarted.revision(), 2);
+    assert_answered(&answer(&restarted).await);
+    restarted.stop().await;
+    upstream
+        .stop_and_wait(RELEASE_TIMEOUT)
+        .await
+        .expect("owned mock DoQ endpoint must be released");
+}
+
+/// Malformed DoQ fields, oversized CA material, a bad verification name and a
+/// mapped self-loop are all rejected before any listener is bound.
+#[tokio::test]
+async fn doq_malformed_fields_and_mapped_self_loop_are_rejected() {
+    let rejects = |spec: serde_json::Value| {
+        let doc = json!({
+            "household_id": HOUSEHOLD,
+            "policy_revision": 2,
+            "encrypted_upstreams": [spec]
+        });
+        Config::parse(serde_json::to_vec(&doc).unwrap().as_slice()).is_err()
+    };
+
+    // DoQ has no HTTP path; `deny_unknown_fields` rejects one.
+    assert!(rejects(json!({
+        "scheme": "doq", "bootstrap": "127.0.0.1", "port": 853,
+        "server_name": "dns.example.test", "path": "/dns-query"
+    })));
+    assert!(rejects(doq_spec(0, "dns.example.test", None)));
+    assert!(rejects(doq_spec(853, "bad name.invalid", None)));
+    assert!(rejects(doq_spec(
+        853,
+        "dns.example.test",
+        Some(&"x".repeat(MAX_CA_PEM_BYTES + 1))
+    )));
+    assert!(rejects(json!({
+        "scheme": "doq", "bootstrap": "https://example.invalid@1.2.3.4",
+        "server_name": "dns.example.test"
+    })));
+
+    let mut mapped = doq_spec(15400, "dns.example.test", None);
+    mapped["bootstrap"] = json!("::ffff:127.0.0.1");
+    let self_loop = json!({
+        "household_id": HOUSEHOLD,
+        "policy_revision": 2,
+        "bind": { "address": "127.0.0.1", "port": 15400 },
+        "encrypted_upstreams": [mapped]
+    });
+    assert!(Config::parse(serde_json::to_vec(&self_loop).unwrap().as_slice()).is_err());
 }

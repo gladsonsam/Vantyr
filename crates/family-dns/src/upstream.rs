@@ -1,9 +1,11 @@
-//! Verified encrypted UPSTREAM transports (DoT / DoH) and bounded plaintext
-//! forwarding, built on the pinned Hickory resolver. There is no encrypted
-//! listener, no fallback to plaintext or system resolvers, no opportunistic
-//! encryption and no custom wire/TLS code: only NameServerConfig and a
-//! maintained rustls client config, with a thin ZoneHandler that forwards
-//! through a Resolver built with explicit options.
+//! Verified encrypted UPSTREAM transports (DoT / DoH / DoQ) and bounded
+//! plaintext forwarding, built on the pinned Hickory resolver. This module owns
+//! ONLY THE UPSTREAM/FORWARDING SIDE: the encrypted SERVER listeners (DoT/DoH/
+//! DoQ) are prepared and registered elsewhere from the same protected
+//! certificate custody. There is no fallback to plaintext or system resolvers,
+//! no opportunistic encryption and no custom wire/TLS code: only
+//! NameServerConfig and a maintained rustls client config, with a thin
+//! ZoneHandler that forwards through a Resolver built with explicit options.
 //!
 //! Both plaintext and encrypted paths use the SAME `ResolverOpts` (cache size,
 //! TTL bounds, hosts-file mode) and both register their resolver with one
@@ -214,7 +216,7 @@ impl ZoneHandler for PlaintextZoneHandler {
     }
 }
 
-/// A root-zone forwarder over verified DoT/DoH name servers only.
+/// A root-zone forwarder over verified DoT/DoH/DoQ name servers only.
 pub(crate) struct EncryptedZoneHandler {
     resolver: Resolver<TokioRuntimeProvider>,
     origin: LowerName,
@@ -243,6 +245,9 @@ impl EncryptedZoneHandler {
                 EncryptedUpstreamSpec::Doh { path, .. } => {
                     NameServerConfig::https(ip, name, Some(Arc::from(path.as_str())))
                 }
+                // Thin maintained mapping only: Hickory's QUIC client uses the
+                // shared rustls verifier and selects the `doq` ALPN itself.
+                EncryptedUpstreamSpec::Doq { .. } => NameServerConfig::quic(ip, name),
             };
             server.connections[0].port = spec.port();
             servers.push(server);
@@ -260,7 +265,10 @@ impl EncryptedZoneHandler {
 }
 
 /// WebPKI roots plus any operator-supplied CA, with normal rustls name and
-/// chain verification. Empty/unparseable CA material fails closed here.
+/// chain verification. Empty/unparseable CA material fails closed here. The
+/// same config feeds DoT/DoH/DoQ; the maintained transports select their own
+/// ALPN (single `doq` for QUIC), QUIC negotiates TLS 1.3 in the library, and no
+/// insecure verifier or early-data flag is set here.
 fn client_config(specs: &[EncryptedUpstreamSpec]) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
