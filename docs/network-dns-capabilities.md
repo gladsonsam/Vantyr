@@ -63,7 +63,7 @@ written for a `Missing` row.
 | UP-06 | Timeout, concurrency and genuine health/selection modes (parallel, fastest, load-balanced) | `PartialRuntime` | [runtime.rs](../crates/family-dns/src/runtime.rs) fixed 2s timeout, 2 concurrent requests, no health weighting | Three upstreams, one failing; each mode selects correctly and recovers after health returns |
 | UP-07 | Upstream test endpoint reporting OK/error per upstream including timeout | `Missing` | none | Endpoint reports per-upstream result without leaking credentials |
 | UP-08 | Trusted-proxy real-client extraction for encrypted client transports | `Missing` | none | Trusted proxy maps device profile from real client IP; untrusted header ignored |
-| UP-09 | Upstream self-loop rejection after ephemeral port assignment | `AcceptedRuntime` | [runtime.rs](../crates/family-dns/src/runtime.rs), [functional.rs](../crates/family-dns/tests/functional.rs) | Upstream pointing back at bound listener rejected before start |
+| UP-09 | Upstream self-loop rejection after ephemeral port assignment | `AcceptedRuntime` | [runtime.rs](../crates/family-dns/src/runtime.rs), [server.rs](../crates/family-dns/src/server.rs); startup and reload check root and route pools against every actual listener address through `0458fea7` | Upstream pointing back at a bound listener is rejected before start or reload publication; durable bytes/counters remain unchanged |
 
 ## C. Cache, DNSSEC options and response shaping
 
