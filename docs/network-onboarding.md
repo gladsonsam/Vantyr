@@ -54,8 +54,12 @@ Mobile companion applications remain deferred.
   hostname and expiry validation tests; no verification bypass.
 - [x] End-to-end Proxy inspection using the accepted signer, with scoped
   no-inspection exceptions and safe failure behavior.
-- [ ] Authenticated enrollment service using the existing identity provider;
-  single-use scoped grants bind device, person assertion, expiry and purpose.
+- [x] Existing OIDC-backed BYOD registration/binding and purpose-bound single-use
+  `dns_setup`/`proxy_setup` grant/session service. These are authenticated receipts,
+  not delivered setup packages, installed client trust or traffic verification.
+- [ ] Extend that service with managed public trust material, device provisioning
+  and independently tested setup/coverage verification; do not create a second
+  identity authority or equate grant consumption with installation.
 - [ ] Reversible Windows/Linux provisioning via distinct opt-in permissions and
   setup packages. DNS-only devices need neither an inspection CA nor an agent.
 - [ ] Verification canaries distinguish saved, reported, applied and verified;
@@ -78,18 +82,21 @@ must remain usable without a controller integration. Credentials and live
 controller testing are not available yet; initial acceptance uses documented
 API contracts and isolated simulated controllers.
 
-- [ ] Discover application version, site scope and supported API capabilities
+- [x] Discover application version, site scope and supported API capabilities
   through the official versioned Network API; distinguish missing permissions,
   unsupported operations and unavailable controllers.
-- [ ] Import bounded network/client observations, including IPv4/IPv6 and VLAN
+- [x] Import bounded network/client observations, including IPv4/IPv6 and VLAN
   context, without treating MAC/IP associations as authenticated person identity.
-- [ ] Build a deterministic setup plan for explicitly selected networks. Include
+- [x] Build a deterministic setup plan for explicitly selected networks. Include
   current values, proposed DNS settings, dependencies, conflicts, verification
   steps and restoration values. Preserve split DNS and unrelated settings.
-- [ ] Detect gateway-managed, switch-managed and externally managed networks;
+- [x] Detect gateway-managed, switch-managed and externally managed networks;
   report manual steps when the installed API does not support a requested change.
-- [ ] Exercise preview, stale-plan rejection, idempotency, verification and
+- [x] Exercise preview, stale-plan rejection, idempotency, verification and
   conflict-aware rollback against simulated controllers before live testing.
+  This acceptance is the bounded read-only/pure-planner/in-memory foundation
+  through `c371c377`, with 25 tests and scoped clippy reported in the integration
+  acceptance record; it is not a live write or parent orchestration contract.
 - [ ] Add explicitly authorized controller writes only for supported operations;
   never assume creating a network, changing VLANs or changing firewall policy is
   necessary to enable DNS. Router DHCP remains the DHCP service.
