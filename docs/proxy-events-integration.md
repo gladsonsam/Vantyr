@@ -117,7 +117,9 @@ uncertainty; later exact-container absence checks independently confirmed
 removal and separate confirmations preserve the original reports.
 
 All-target server compilation and strict lint passed on this candidate.
-These tests use disposable PostgreSQL 16 and real HTTP; they do not establish
+Root integrated the reviewed slice as `1baf5af2` (source `6204bc86`). Combined
+server/DNS all-target strict lint passed on the assembled source. These read
+APIs are accepted for frontend wiring; the actual uploader remains required.
+The tests use disposable PostgreSQL 16 and real HTTP; they do not establish
 live controller configuration, OS trust enrollment, actual worker upload,
-complete visibility, or production throughput. Frontend readiness requires
-the root integration review, not this document's presence.
+complete visibility, or production throughput.
