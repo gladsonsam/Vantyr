@@ -40,8 +40,8 @@ files manually. Controller API authentication and device trust are separate.
 | PX-08 | P0 | Shutdown and process ownership | Bounded: Unix SIGTERM/SIGINT handlers installed before bind, explicit library stop, refresh task aborted/joined on startup failure and shutdown | Real process SIGTERM/Ctrl-C exits normally, no accepts after stop, no orphan refresh on startup error |
 | PX-09 | P0 | Opt-in inspected TLS | Bounded: named credential scope, dedicated protected CA, normal upstream roots/name/validity, exact SAN/SNI, no opaque fallback | Bad CA/name/leaf/SNI fails closed; default stays opaque; no ambient key logging |
 | PX-10 | P0 | Inner inspected authority integrity | Bounded: exact host/port and HTTPS scheme, one valid Host, URI agreement, nested CONNECT rejection; IPv6 parser unit coverage only | Valid explicit port and IPv6, wrong host/port/scheme/duplicate Host and nested CONNECT cannot send origin HTTP |
-| PX-11 | P1 | HTTP metadata and diagnostics | Partial: static errors and tracing; no complete transaction event pipeline | Bounded secret-free events, request outcome and terminal body/tunnel outcome distinguished, dropped-event counters |
-| PX-12 | P1 | Scoped history and statistics | Missing proxy data-plane ingestion/read contract; credential/session lists are not traffic history | Retention, household isolation, unknown identity and incomplete history, counters reconcile with controlled requests |
+| PX-11 | P1 | HTTP metadata and diagnostics | Partial: bounded volatile observations and accepted server intake; actual worker upload and terminal transfer outcomes remain open | Bounded secret-free events, request outcome and terminal body/tunnel outcome distinguished, dropped-event counters |
+| PX-12 | P1 | Scoped history and statistics | Bounded server intake/history/stats and actual frontend-module HTTP checks accepted; actual worker uploader remains required | Retention, household isolation, unknown identity and incomplete history, counters reconcile with controlled requests |
 | PX-13 | P1 | Health, readiness and coverage evidence | Missing worker health/coverage endpoint; API truthfully reports unverified | Liveness distinct from authority freshness/readiness; independent canary and no-worker paths never claim coverage |
 | PX-14 | P1 | Configuration reload and acknowledgement | Partial: private bounded startup config; central credentials refresh separately, no worker config hot reload | Validate entire candidate, publish atomically or preserve prior config, explicit delivered/applied revision and failure reason |
 | PX-15 | P1 | Restart and credential authority recovery | Partial: config reloads on restart; central snapshot is memory-only and stale/unreachable authority denies | Kill/restart, malformed config, unavailable/recovered authority, no bootstrap fallback or reuse of consumed evidence |
@@ -70,10 +70,10 @@ files manually. Controller API authentication and device trust are separate.
 | PX-38 | P2 | Resolver configuration and diagnostics | Partial: maintained system resolver or injected test resolver, approved pinned destinations; no worker resolver configuration/status contract | Explicit resolver bootstrap/trust/timeout/cache controls and failure recovery without unchecked lookup fallback |
 | PX-39 | P2 | Complete forwarding interoperability | Partial: maintained framing and basic method forwarding; conditional/range/Expect/informational/trailer and pipelining contracts not exhaustively accepted | Actual socket interop cases, exact forwarded payload/headers, cancellation and unambiguous terminal framing; no unsafe request replay |
 | PX-40 | P0 | Per-request inspected URL policy | Partial: shared host/path rules evaluate every decrypted request; central credential/device/assignment freshness and captured evidence are rechecked; full policy publication/pull and independent live session revocation remain open | Each decrypted request uses exact validated origin/path and current applicable scoped policy; blocked URL never reaches origin; revoked/stale session denies |
-| PX-41 | P1 | Useful, privacy-preserving inspected URL evidence | Missing data-plane event delivery | Method/origin/path and policy outcome; redact query values by default, exclude auth/cookie headers and bodies; bounded retention/drop counts, household/current-identity isolation |
+| PX-41 | P1 | Useful, privacy-preserving inspected URL evidence | Partial: privacy-bounded server intake and volatile worker producer accepted; composed uploader remains unrun | Method/origin/path and policy outcome; redact query values by default, exclude auth/cookie headers and bodies; bounded retention/drop counts, household/current-identity isolation |
 | PX-42 | P1 | Managed device trust enrollment and recovery | Partial: protected CA/signing primitives; no accepted automated device enrollment/control contract | Device-specific authenticated enrollment, public trust material only, explicit OS/platform support and acknowledgement, renewal/revocation/reinstall recovery without parent CA-file operations |
 | PX-43 | P0 | Honest inspection coverage and unsupported apps | Missing full coverage diagnostics | Distinguish observed decrypted HTTP, opaque exceptions, pinned/unsupported clients, QUIC/encrypted DNS/direct bypasses and unavailable workers; never infer all traffic visible |
-| PX-44 | P1 | Controller-assisted network provisioning | Partial: `network-unifi` has read-only discovery, pure planner and mock executor; real write adapter missing | Official supported endpoint/schema, API key custody, exact selected network, preserved unrelated fields/split DNS, TLS-verified mock controller, readiness and conflict-aware rollback |
+| PX-44 | P1 | Controller-assisted network provisioning | Bounded adapter: verified-TLS writes, discovery-only scope and guarded recovery passed 78 tests; durable server orchestration remains candidate | Official supported endpoint/schema, API key custody, exact selected network, preserved unrelated fields/split DNS, TLS-verified mock controller, readiness and conflict-aware rollback |
 | PX-45 | P1 | One-operation provisioning orchestration | Missing durable backend plan/apply/verify/recover lifecycle | Capability preflight, explicit scope, port53/IPv6/reachability, stale-plan rejection, idempotency, bounded audit and rollback; only supported controller fields, separate device trust workflow |
 
 ### Supported controller setup seam
@@ -231,10 +231,10 @@ PostgreSQL/HTTP tests and one corrected affected PostgreSQL/HTTP test passed in
 separate authorized gates; this was not one green 21-test invocation. All-target
 server check and strict lint passed. Two runner cleanup checks were uncertain;
 separate later exact-container checks confirmed removal without rewriting those
-reports. Root integration review still governs frontend readiness. Worker upload,
+reports. The read API is accepted for frontend wiring; actual frontend modules passed 47 assertions across 54 dashboard HTTP calls plus two synthetic reporter uploads. Worker upload,
 queue/restart reconciliation and full runtime status/control are still required.
 
-The controller candidate implements a normally verified TLS PUT transport and
+The accepted controller adapter implements a normally verified TLS PUT transport and
 single-network guarded apply/verify/rollback. Only documented DNS override and
 gateway DHCP discovery fields may change. Unsupported shapes fail closed;
 external edits and unacknowledged writes can yield uncertain outcomes rather
@@ -242,7 +242,7 @@ than automatic compensation. Static discovery content contains no credentials
 or trust material and is advisory. Durable secret custody, controller operation
 APIs, PAC delivery, managed device trust provisioning/renewal/recovery and actual
 device reports remain required. Controller authentication is separate from
-device trust. No live controller or host configuration has been changed.
+device trust. The adapter passed 78 tests across six targets and strict all-target lint; assembled server/adapter strict lint also passed. An unrelated external edit between the last read and the full PUT can be overwritten without detection; this is not controller CAS. No live controller or host configuration has been changed.
 
 Shared policy publication must eventually carry HTTP-only and person/exception
 rules losslessly through the same engine, with coherent device-profile
@@ -252,6 +252,4 @@ not final completion. Full parent workflow and coverage are unaccepted.
 Validation must use the single shared lease/lock, existing target directories,
 `CARGO_INCREMENTAL=0`, `--locked`, and sufficient free disk. Server commands
 also require `SQLX_OFFLINE=true`; database tests require a separately approved
-disposable database gate. The separate controller candidate has not run under authorized Rust/database
-validation; its parser formatting and source reviews do not replace execution
-evidence.
+disposable database gate. Adapter execution used owned loopback TLS fixtures, not a live controller or server database. Main custody/setup and reporting composition candidates still require their own review and runtime gates.

@@ -1,10 +1,20 @@
 # Vantyr Network — optional UniFi controller integration (adapter foundation)
 
-Status: **foundation slice only**. Read-only discovery against the official
-versioned Network API, a pure setup planner and an in-memory mock executor are
-implemented and tested. No live controller, credentials or write operation is
-part of this slice. The native DNS and Proxy workers remain usable without a
-controller integration.
+Status: **bounded adapter accepted; parent setup orchestration pending**.
+Read-only discovery, pure planning and verified-TLS single-network guarded
+apply/verify/rollback are implemented. Root integrated the adapter as `e7153bf9`
+(source `07319315`): 78 tests across six targets and strict all-target lint
+passed, followed by assembled server/adapter strict lint. Tests used owned
+loopback TLS fixtures. Durable credential custody, saved operations, public
+setup APIs and device trust remain separate candidates. No live controller
+write was performed. The native workers remain usable without this integration.
+
+Apply uses pre/post reads rather than an atomic controller CAS. An unrelated
+external edit between the final read and full PUT can be overwritten without
+detection. Unacknowledged writes require explicit verification and guarded
+recovery; the adapter does not retry or compensate blindly. The remaining
+foundation descriptions below are historical architecture context; current
+adapter behavior and evidence are detailed in the crate README.
 
 Scope boundary: no DHCP server, RADIUS/EAP, router reboot, VLAN/SSID/firewall
 creation, CA installation, frontend messaging or person-identity claim. An IP
