@@ -445,8 +445,9 @@ fn validate(line: &str) -> Result<Accepted, (DiagnosticKind, String)> {
 /// Validate the first typed `$dnsrewrite` slice. This ruleset is intentionally
 /// narrow: the maintained adblock engine exposes no typed DNS rewrite, so the
 /// bounded parser here is the authority and combined/context modifiers,
-/// rewrite exceptions, wildcards, response codes and other RR types are
-/// reported honestly instead of being given invented meanings.
+/// rewrite exceptions, wildcards, unsupported response codes and other RR
+/// types are diagnosed rather than given invented meanings. NOERROR,
+/// NXDOMAIN and REFUSED whole-response rules are supported explicitly.
 fn validate_rewrite(
     rule: &str,
     pattern: &str,
