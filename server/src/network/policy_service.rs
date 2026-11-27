@@ -22,7 +22,22 @@ use super::policy_dto::{
     DesiredPolicy, DesiredPolicyBody, PolicyDraft, PolicyReadResponse, PublishResponse,
     RollbackBody, POLICY_SCHEMA_VERSION,
 };
-use super::{db, gateway_auth, policy_db, policy_dto};
+use super::policy_stored::decode_stored_policy;
+use super::{authz, db, gateway_auth, policy_db, policy_dto};
+
+/// Recheck management authority after acquiring the household lock: an HTTP
+/// guard can become stale while queued behind an administrator revocation.
+async fn require_admin_on_conn(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    actor: Uuid,
+) -> ApiResult<()> {
+    if authz::has_grant_on_conn(conn, actor, household_id, authz::NetworkGrant::Admin).await? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden())
+    }
+}
 
 fn worker_auth_error() -> ApiError {
     ApiError::Status(
@@ -35,56 +50,46 @@ fn scoped_not_found() -> ApiError {
     ApiError::not_found("gateway not found in this household")
 }
 
-/// Decode stored bytes through the current typed draft validator. Never use
-/// a partly decoded or corrupted head to decide that managed selection is off.
-fn checked_stored_policy(
-    stored: &[u8],
-    schema_version: i32,
-    stored_published_at: DateTime<Utc>,
-    checksum: &str,
-    household_id: Uuid,
-    revision: i64,
-) -> ApiResult<Policy> {
-    if schema_version != POLICY_SCHEMA_VERSION || stored.len() > policy_dto::MAX_POLICY_BYTES {
-        return Err(ApiError::conflict("unsupported stored policy body"));
-    }
-    let policy: Policy = serde_json::from_slice(stored)
-        .map_err(|_| ApiError::conflict("stored policy body is invalid"))?;
-    if policy.household_id != household_id
-        || policy.revision != revision as u64
-        || policy.published_at.timestamp_micros() != stored_published_at.timestamp_micros()
-    {
-        return Err(ApiError::conflict("stored policy metadata mismatch"));
-    }
-    let draft = PolicyDraft {
-        baseline: policy.baseline.clone(),
-        device_profiles: policy.device_profiles.clone(),
-        person_rules: policy.person_rules.clone(),
-        exceptions: policy.exceptions.clone(),
-        default_effect: policy.default_effect,
-        timezone: policy.timezone.clone(),
-        stale_after_secs: policy.stale_after_secs,
-        event_retention_secs: policy.event_retention_secs,
-        expected_revision: None,
-        device_profile_assignments: policy.device_profile_assignments.clone(),
-    };
-    let checked = build_policy(draft, household_id, policy.revision, policy.published_at)
-        .map_err(|_| ApiError::conflict("stored policy content is unsupported"))?;
-    let canonical = canonical_bytes(&checked)?;
-    if canonical != stored || digest(&canonical) != checksum {
-        return Err(ApiError::conflict("stored policy integrity mismatch"));
-    }
-    Ok(checked)
-}
-
 /// Deletion guard called inside the existing household-locked transaction.
 /// Check every current/desired-pinned body before trusting any assignment key;
 /// corrupted or partly decoded JSON must never look like an unassigned device.
 /// Stream one bounded policy body at a time rather than buffering all pins.
+#[derive(Clone, Copy)]
+enum PolicyInventorySubject {
+    Device(Uuid),
+    Person(Uuid),
+}
+
 pub(super) async fn require_device_unreferenced_in_policies_on_conn(
     tx: &mut sqlx::PgConnection,
     household_id: Uuid,
     device_id: Uuid,
+) -> ApiResult<()> {
+    require_inventory_unreferenced_in_policies_on_conn(
+        tx,
+        household_id,
+        PolicyInventorySubject::Device(device_id),
+    )
+    .await
+}
+
+pub(super) async fn require_person_unreferenced_in_policies_on_conn(
+    tx: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    person_id: Uuid,
+) -> ApiResult<()> {
+    require_inventory_unreferenced_in_policies_on_conn(
+        tx,
+        household_id,
+        PolicyInventorySubject::Person(person_id),
+    )
+    .await
+}
+
+async fn require_inventory_unreferenced_in_policies_on_conn(
+    tx: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    subject: PolicyInventorySubject,
 ) -> ApiResult<()> {
     let mut rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, DateTime<Utc>, String)>(
         "SELECT p.revision, p.body, p.schema_version, p.published_at, p.body_sha256 \
@@ -98,7 +103,7 @@ pub(super) async fn require_device_unreferenced_in_policies_on_conn(
     .fetch(&mut *tx);
     let mut referenced = false;
     while let Some((revision, bytes, schema, published_at, checksum)) = rows.try_next().await? {
-        let policy = checked_stored_policy(
+        let policy = decode_stored_policy(
             &bytes,
             schema,
             published_at,
@@ -106,15 +111,29 @@ pub(super) async fn require_device_unreferenced_in_policies_on_conn(
             household_id,
             revision,
         )?;
-        referenced |= policy
-            .device_profile_assignments
-            .as_ref()
-            .is_some_and(|assignments| assignments.by_device.contains_key(&device_id));
+        referenced |= match subject {
+            PolicyInventorySubject::Device(device_id) => {
+                policy.device_profile_assignments.as_ref()
+                    .is_some_and(|assignments| assignments.by_device.contains_key(&device_id))
+                    || policy.exceptions.iter().any(|exception| match &exception.scope {
+                        vantyr_network_policy::ExceptionScope::Device(id) => *id == device_id,
+                        vantyr_network_policy::ExceptionScope::DeviceAction { device_id: id, .. } => *id == device_id,
+                        vantyr_network_policy::ExceptionScope::Person(_) => false,
+                    })
+            }
+            PolicyInventorySubject::Person(person_id) => {
+                policy.person_rules.contains_key(&person_id)
+                    || policy.exceptions.iter().any(|exception| exception.approver == person_id
+                        || matches!(&exception.scope, vantyr_network_policy::ExceptionScope::Person(id) if *id == person_id))
+            }
+        };
     }
     if referenced {
-        return Err(ApiError::conflict(
-            "device has current or desired policy profile assignments; unassign and update desired policies first",
-        ));
+        let reason = match subject {
+            PolicyInventorySubject::Device(_) => "device has current or desired policy references; detach or unassign and update desired policies first",
+            PolicyInventorySubject::Person(_) => "person has current or desired policy references; detach or remove rules and update desired policies first",
+        };
+        return Err(ApiError::conflict(reason));
     }
     Ok(())
 }
@@ -122,20 +141,20 @@ pub(super) async fn require_device_unreferenced_in_policies_on_conn(
 /// Is the current head revision server-managed? Read under the caller's
 /// household lock so the transition decision sees the same snapshot as CAS.
 /// A missing or malformed head is a conflict, never a silent legacy fallback.
-async fn current_managed_on_conn(
+async fn current_policy_shape_on_conn(
     tx: &mut sqlx::PgConnection,
     household_id: Uuid,
     current: i64,
-) -> ApiResult<bool> {
+) -> ApiResult<Option<Policy>> {
     if current <= 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let Some((stored, schema_version, published_at, checksum)) =
         policy_db::policy_body_on_conn(&mut *tx, household_id, current).await?
     else {
         return Err(ApiError::conflict("current policy revision vanished"));
     };
-    let policy = checked_stored_policy(
+    let policy = decode_stored_policy(
         &stored,
         schema_version,
         published_at,
@@ -143,7 +162,170 @@ async fn current_managed_on_conn(
         household_id,
         current,
     )?;
-    Ok(policy.device_profile_assignments.is_some())
+    Ok(Some(policy))
+}
+
+/// Collect every policy state this transaction inspects before consuming a
+/// single ordered origin plan. Desired bodies can be streamed: only bounded
+/// immutable ledger coordinates and selected origin ids are retained.
+async fn prepare_origin_plan(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    policies: &[&Policy],
+    include_all_desired: bool,
+) -> ApiResult<super::policy_approvals_service::TransactionOriginPlan> {
+    let mut plan =
+        super::policy_approvals_service::TransactionOriginPlan::new(conn, household_id, None)
+            .await?;
+    for policy in policies {
+        plan.include_policy(policy)?;
+    }
+    if include_all_desired {
+        let mut rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, DateTime<Utc>, String)>(
+            "SELECT DISTINCT p.revision,p.body,p.schema_version,p.published_at,p.body_sha256 FROM network_policies p JOIN network_gateway_desired_policy d ON d.household_id=p.household_id AND d.revision=p.revision WHERE p.household_id=$1 ORDER BY p.revision",
+        ).bind(household_id).fetch(&mut *conn);
+        while let Some((revision, bytes, schema, published, checksum)) = rows.try_next().await? {
+            let policy =
+                decode_stored_policy(&bytes, schema, published, &checksum, household_id, revision)?;
+            plan.include_policy(&policy)?;
+        }
+    }
+    Ok(plan)
+}
+
+async fn load_stored_policy_on_conn(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    revision: i64,
+) -> ApiResult<Policy> {
+    let (bytes, schema, published, checksum) =
+        policy_db::policy_body_on_conn(conn, household_id, revision)
+            .await?
+            .ok_or_else(|| ApiError::not_found("policy revision not found in this household"))?;
+    decode_stored_policy(&bytes, schema, published, &checksum, household_id, revision)
+}
+
+fn check_worker_credential(
+    credential: &gateway_db::AuthCredential,
+    secret: &str,
+    now: DateTime<Utc>,
+) -> ApiResult<()> {
+    if !gateway_auth::verify_secret(secret, &credential.secret_hash)
+        || credential.revoked_at.is_some()
+        || credential.gateway_revoked_at.is_some()
+        || !credential.gateway_enabled
+        || credential.expires_at <= now
+        || credential.audience != gateway_auth::AUDIENCE
+        || !credential
+            .allowed_commands
+            .iter()
+            .any(|command| command == gateway_auth::COMMAND_READ_POLICY)
+    {
+        return Err(worker_auth_error());
+    }
+    Ok(())
+}
+
+fn has_protected_layers(policy: &Policy) -> bool {
+    use vantyr_network_policy::RuleMatcher;
+    !policy.person_rules.is_empty()
+        || !policy.exceptions.is_empty()
+        || policy
+            .baseline
+            .iter()
+            .chain(policy.device_profiles.values().flatten())
+            .chain(policy.person_rules.values().flatten())
+            .chain(
+                policy
+                    .exceptions
+                    .iter()
+                    .flat_map(|exception| &exception.rules),
+            )
+            .any(|rule| {
+                matches!(
+                    rule.matcher,
+                    RuleMatcher::HttpPathExact { .. } | RuleMatcher::HttpPathPrefix { .. }
+                )
+            })
+}
+
+fn require_protected_layer_cas(
+    current: Option<&Policy>,
+    candidate: &Policy,
+    expected_revision: Option<u64>,
+) -> ApiResult<()> {
+    if expected_revision.is_some_and(|revision| !valid_revision(revision)) {
+        return Err(ApiError::bad_request(
+            "expected_revision is outside its bound",
+        ));
+    }
+    let revision = current.map_or(0, |policy| policy.revision);
+    if let Some(expected) = expected_revision {
+        if expected != revision {
+            return Err(ApiError::conflict("expected revision is stale"));
+        }
+    }
+    if revision > 0
+        && (current.is_some_and(has_protected_layers) || has_protected_layers(candidate))
+        && expected_revision != Some(revision)
+    {
+        return Err(ApiError::conflict(
+            "expected_revision is required for protected policy layers",
+        ));
+    }
+    Ok(())
+}
+
+/// Generic publication may edit permanent person rules explicitly but cannot
+/// mint, detach, reorder or rewrite exception grants. Only the dedicated
+/// approval operations change the exact current exception list.
+pub(super) fn enforce_protected_layer_transition(
+    current: Option<&Policy>,
+    candidate: &Policy,
+    person_rules_present: bool,
+    exceptions_present: bool,
+    expected_revision: Option<u64>,
+) -> ApiResult<()> {
+    require_protected_layer_cas(current, candidate, expected_revision)?;
+    if current.is_some_and(|policy| !policy.person_rules.is_empty()) && !person_rules_present {
+        return Err(ApiError::conflict(
+            "person_rules must be explicitly carried or cleared",
+        ));
+    }
+    if current.is_some_and(|policy| !policy.exceptions.is_empty()) && !exceptions_present {
+        return Err(ApiError::conflict(
+            "exceptions must carry the exact current approvals; use approve, revoke or detach",
+        ));
+    }
+    let unchanged_exceptions = match current {
+        Some(policy) => policy.exceptions == candidate.exceptions,
+        None => candidate.exceptions.is_empty(),
+    };
+    if !unchanged_exceptions {
+        return Err(ApiError::conflict(
+            "generic publication cannot change exceptions; use dedicated approve, revoke or detach",
+        ));
+    }
+    Ok(())
+}
+
+/// A selected historical body is preserved whole. It may carry additional
+/// still-authorized historical approvals, but cannot drop or change a current
+/// approval. Every selected reference still requires separate ledger proof.
+pub(super) fn enforce_historical_exception_transition(
+    current: &Policy,
+    source: &Policy,
+    expected_revision: Option<u64>,
+) -> ApiResult<()> {
+    require_protected_layer_cas(Some(current), source, expected_revision)?;
+    if current
+        .exceptions
+        .iter()
+        .any(|exception| !source.exceptions.contains(exception))
+    {
+        return Err(ApiError::conflict("selected source drops current exception approvals; use dedicated revoke or detach first"));
+    }
+    Ok(())
 }
 
 /// State machine for managed assignments across publish and rollback.
@@ -184,7 +366,7 @@ fn enforce_assignment_transition(
 /// transaction so CAS and the target check see the same household snapshot.
 /// Runtime SQL is used instead of an offline `query!` macro so this slice needs
 /// no new `.sqlx` metadata.
-async fn validate_assignment_devices_on_conn(
+pub(super) async fn validate_assignment_devices_on_conn(
     tx: &mut sqlx::PgConnection,
     household_id: Uuid,
     policy: &Policy,
@@ -226,13 +408,30 @@ pub async fn publish(
     // here is only a validation probe; the stored revision is allocated under
     // the household lock. The token is never accepted as a revision to store.
     let expected_revision = draft.expected_revision;
+    let person_rules_present = draft.person_rules.is_present();
+    let exceptions_present = draft.exceptions.is_present();
     let incoming_managed = draft.device_profile_assignments.is_some();
     let mut policy = build_policy(draft, household_id, 1, now)?;
 
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, household_id).await?;
+    // Existence only; keep the exact publisher alive before origin/downstream locks.
+    crate::auth::users::db::users::live_policy_publisher_on_conn(&mut tx, actor)
+        .await?
+        .ok_or_else(ApiError::forbidden)?;
+    require_admin_on_conn(&mut tx, household_id, actor).await?;
     let current = policy_db::current_revision_on_conn(&mut tx, household_id).await?;
-    let current_managed = current_managed_on_conn(&mut tx, household_id, current).await?;
+    let head = current_policy_shape_on_conn(&mut tx, household_id, current).await?;
+    enforce_protected_layer_transition(
+        head.as_ref(),
+        &policy,
+        person_rules_present,
+        exceptions_present,
+        expected_revision,
+    )?;
+    let current_managed = head
+        .as_ref()
+        .is_some_and(|policy| policy.device_profile_assignments.is_some());
     enforce_assignment_transition(
         current,
         current_managed,
@@ -243,11 +442,17 @@ pub async fn publish(
         .checked_add(1)
         .ok_or_else(|| ApiError::conflict("policy revision counter exhausted"))?;
     policy.revision = revision as u64;
+    let mut participants = vec![&policy];
+    if let Some(head) = &head {
+        participants.push(head);
+    }
+    let plan = prepare_origin_plan(&mut tx, household_id, &participants, false).await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    let locks = plan.lock(&mut tx, now).await?;
+    super::policy_approvals_service::validate_references_on_conn(&mut tx, &policy, &locks, now)
+        .await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
     policy.published_at = now;
-    // The final candidate is checked while the household lock and CAS guard
-    // it: profile references are already validated by build_policy, and every
-    // device target must still exist in this household's inventory.
-    validate_assignment_devices_on_conn(&mut tx, household_id, &policy).await?;
     let bytes = canonical_bytes(&policy)?;
     if bytes.len() > policy_dto::MAX_POLICY_BYTES {
         return Err(ApiError::bad_request("canonical policy exceeds 64 KiB"));
@@ -267,6 +472,7 @@ pub async fn publish(
     )
     .await?;
     policy_db::prune_history_on_conn(&mut tx, household_id, policy_dto::MAX_POLICY_HISTORY).await?;
+    super::policy_approvals_service::validate_survivor_time_on_conn(&mut tx, &policy, now).await?;
     tx.commit().await?;
     Ok(PublishResponse {
         revision: revision as u64,
@@ -301,6 +507,11 @@ pub async fn rollback(
 
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, household_id).await?;
+    // Existence only; keep the exact publisher alive before origin/downstream locks.
+    crate::auth::users::db::users::live_policy_publisher_on_conn(&mut tx, actor)
+        .await?
+        .ok_or_else(ApiError::forbidden)?;
+    require_admin_on_conn(&mut tx, household_id, actor).await?;
     if !policy_db::policy_exists_on_conn(&mut tx, household_id, source).await? {
         return Err(ApiError::not_found(
             "policy revision not found in this household",
@@ -315,7 +526,7 @@ pub async fn rollback(
             "policy revision not found in this household",
         ));
     };
-    let mut policy = checked_stored_policy(
+    let mut policy = decode_stored_policy(
         &stored,
         schema_version,
         published_at,
@@ -324,7 +535,11 @@ pub async fn rollback(
         source,
     )?;
 
-    let current_managed = current_managed_on_conn(&mut tx, household_id, current).await?;
+    let head = current_policy_shape_on_conn(&mut tx, household_id, current)
+        .await?
+        .ok_or_else(|| ApiError::conflict("policy head is unavailable"))?;
+    enforce_historical_exception_transition(&head, &policy, body.expected_revision)?;
+    let current_managed = head.device_profile_assignments.is_some();
     let incoming_managed = policy.device_profile_assignments.is_some();
     // Managed head -> source without managed assignments would silently restore
     // local profile selection; that needs a separate explicit disable contract.
@@ -340,11 +555,17 @@ pub async fn rollback(
         .ok_or_else(|| ApiError::conflict("policy revision counter exhausted"))?;
     policy.revision = revision as u64;
     policy.published_at = now;
-    // Rollback never resurrects unverifiable grants.
-    policy.person_rules.clear();
-    policy.exceptions.clear();
+    // Preserve the selected source exactly. Once authorized publication is
+    // enabled, ledger/inventory revalidation must reject stale approvals;
+    // silently stripping person or exception layers is not a rollback.
     validate_device_profile_assignments(&policy)?;
-    validate_assignment_devices_on_conn(&mut tx, household_id, &policy).await?;
+    let plan = prepare_origin_plan(&mut tx, household_id, &[&head, &policy], false).await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    let locks = plan.lock(&mut tx, now).await?;
+    super::policy_approvals_service::validate_references_on_conn(&mut tx, &policy, &locks, now)
+        .await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    policy.published_at = now;
     let bytes = canonical_bytes(&policy)?;
     if bytes.len() > policy_dto::MAX_POLICY_BYTES {
         return Err(ApiError::bad_request("canonical policy exceeds 64 KiB"));
@@ -364,11 +585,184 @@ pub async fn rollback(
     )
     .await?;
     policy_db::prune_history_on_conn(&mut tx, household_id, policy_dto::MAX_POLICY_HISTORY).await?;
+    super::policy_approvals_service::validate_survivor_time_on_conn(&mut tx, &policy, now).await?;
     tx.commit().await?;
     Ok(PublishResponse {
         revision: revision as u64,
         body_sha256: checksum,
         status: "saved",
+    })
+}
+
+/// Names of changed content fields, excluding server-owned revision/time.
+/// Values are never echoed in the response or audit trail.
+fn changed_policy_fields(before: &Policy, after: &Policy) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    macro_rules! compare {
+        ($field:ident) => {
+            if before.$field != after.$field {
+                changed.push(stringify!($field));
+            }
+        };
+    }
+    compare!(baseline);
+    compare!(device_profiles);
+    compare!(person_rules);
+    compare!(exceptions);
+    compare!(default_effect);
+    compare!(timezone);
+    compare!(stale_after_secs);
+    compare!(event_retention_secs);
+    compare!(device_profile_assignments);
+    changed
+}
+
+/// An affirmative management action, never inferred from omission or JSON null.
+/// Current-source disable changes only the assignment map; a historical source
+/// must already be legacy None and is an explicit full rollback of that content.
+/// Desired pins are deliberately unchanged, so saved does not mean delivered.
+pub async fn disable_device_profiles(
+    pool: &PgPool,
+    actor: Uuid,
+    household_id: Uuid,
+    body: policy_dto::DisableDeviceProfilesBody,
+    now: DateTime<Utc>,
+) -> ApiResult<policy_dto::DisableDeviceProfilesResponse> {
+    if !valid_revision(body.expected_revision) || !valid_revision(body.source_revision) {
+        return Err(ApiError::bad_request(
+            "policy revision is outside its bound",
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    db::lock_household(&mut tx, household_id).await?;
+    // Existence only; keep the exact publisher alive before origin/downstream locks.
+    crate::auth::users::db::users::live_policy_publisher_on_conn(&mut tx, actor)
+        .await?
+        .ok_or_else(ApiError::forbidden)?;
+    require_admin_on_conn(&mut tx, household_id, actor).await?;
+    let current = policy_db::current_revision_on_conn(&mut tx, household_id).await?;
+    if current != body.expected_revision as i64 {
+        return Err(ApiError::conflict("policy revision changed"));
+    }
+    let Some((bytes, schema, published_at, checksum)) =
+        policy_db::policy_body_on_conn(&mut tx, household_id, current).await?
+    else {
+        return Err(ApiError::conflict("managed policy head is unavailable"));
+    };
+    let head = decode_stored_policy(
+        &bytes,
+        schema,
+        published_at,
+        &checksum,
+        household_id,
+        current,
+    )?;
+    if head.device_profile_assignments.is_none() {
+        return Err(ApiError::conflict(
+            "managed device profile selection is already disabled",
+        ));
+    }
+    let source = body.source_revision as i64;
+    let (mut candidate, operation) = if source == current {
+        (head.clone(), "disable_current")
+    } else {
+        let Some((bytes, schema, published_at, checksum)) =
+            policy_db::policy_body_on_conn(&mut tx, household_id, source).await?
+        else {
+            return Err(ApiError::not_found(
+                "policy revision not found in this household",
+            ));
+        };
+        let policy = decode_stored_policy(
+            &bytes,
+            schema,
+            published_at,
+            &checksum,
+            household_id,
+            source,
+        )?;
+        if policy.device_profile_assignments.is_some() {
+            return Err(ApiError::conflict(
+                "historical disable source must use legacy profile selection",
+            ));
+        }
+        (policy, "rollback_legacy")
+    };
+    enforce_historical_exception_transition(&head, &candidate, Some(body.expected_revision))?;
+    candidate.device_profile_assignments = None;
+    let changed_fields = changed_policy_fields(&head, &candidate);
+    let revision = current
+        .checked_add(1)
+        .ok_or_else(|| ApiError::conflict("policy revision counter exhausted"))?;
+    candidate.revision = revision as u64;
+    candidate.published_at = now;
+    // The typed source has passed full validation. Preserve all chosen content;
+    // never clear person rules, change exception dates or silently strip grants.
+    validate_device_profile_assignments(&candidate)?;
+    let plan = prepare_origin_plan(&mut tx, household_id, &[&head, &candidate], true).await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    let locks = plan.lock(&mut tx, now).await?;
+    super::policy_approvals_service::validate_references_on_conn(&mut tx, &candidate, &locks, now)
+        .await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    candidate.published_at = now;
+    let bytes = canonical_bytes(&candidate)?;
+    if bytes.len() > policy_dto::MAX_POLICY_BYTES {
+        return Err(ApiError::bad_request("canonical policy exceeds 64 KiB"));
+    }
+    let checksum = digest(&bytes);
+    // Classify as the existing derived rollback kind and retain source lineage;
+    // the HTTP audit operation distinguishes affirmative selection disable.
+    policy_db::insert_policy(
+        &mut tx,
+        household_id,
+        revision,
+        POLICY_SCHEMA_VERSION,
+        &bytes,
+        &checksum,
+        "rollback",
+        Some(source),
+        now,
+        actor,
+    )
+    .await?;
+    let mut gateways_still_pinned_to_managed = Vec::new();
+    let mut pins = sqlx::query_as::<_, (Uuid, i64, Vec<u8>, i32, DateTime<Utc>, String)>(
+        "SELECT d.gateway_id, p.revision, p.body, p.schema_version, p.published_at, p.body_sha256 \
+         FROM network_gateway_desired_policy d JOIN network_policies p \
+         ON p.household_id = d.household_id AND p.revision = d.revision \
+         WHERE d.household_id = $1 ORDER BY d.gateway_id",
+    )
+    .bind(household_id)
+    .fetch(&mut *tx);
+    while let Some((gateway, pinned_revision, bytes, schema, published_at, checksum)) =
+        pins.try_next().await?
+    {
+        let pinned = decode_stored_policy(
+            &bytes,
+            schema,
+            published_at,
+            &checksum,
+            household_id,
+            pinned_revision,
+        )?;
+        if pinned.device_profile_assignments.is_some() {
+            gateways_still_pinned_to_managed.push(gateway);
+        }
+    }
+    drop(pins);
+    policy_db::prune_history_on_conn(&mut tx, household_id, policy_dto::MAX_POLICY_HISTORY).await?;
+    super::policy_approvals_service::validate_survivor_time_on_conn(&mut tx, &candidate, now)
+        .await?;
+    tx.commit().await?;
+    Ok(policy_dto::DisableDeviceProfilesResponse {
+        revision: revision as u64,
+        body_sha256: checksum,
+        status: "saved",
+        source_revision: body.source_revision,
+        operation,
+        changed_fields,
+        gateways_still_pinned_to_managed,
     })
 }
 
@@ -386,49 +780,63 @@ pub async fn set_desired(
         return Err(ApiError::bad_request("revision is outside its bound"));
     }
     let mut tx = pool.begin().await?;
-    // Global h -> g lock order, then the policy row is read in the same tx.
-    if !gateway_db::lock_household_and_gateway(&mut tx, household_id, gateway_id).await? {
-        return Err(scoped_not_found());
-    }
-    let Some(kind) =
-        gateway_db::active_gateway_kind_on_conn(&mut tx, household_id, gateway_id).await?
-    else {
-        return Err(scoped_not_found());
-    };
-    let revision = body.revision as i64;
-    // Re-pinning an old revision is not a blind pointer write. Validate the
-    // full typed stored policy, its schema/digest/canonical bytes and every
-    // managed device against current inventory before it can become desired.
-    // Otherwise a deleted device could be revived by pinning an old policy.
-    let Some((stored, schema_version, published_at, checksum)) =
-        policy_db::policy_body_on_conn(&mut tx, household_id, revision).await?
-    else {
-        return Err(ApiError::not_found(
-            "policy revision not found in this household",
-        ));
-    };
-    let policy = checked_stored_policy(
-        &stored,
-        schema_version,
-        published_at,
-        &checksum,
-        household_id,
-        revision,
-    )?;
+    db::lock_household(&mut tx, household_id).await?;
+    require_admin_on_conn(&mut tx, household_id, actor).await?;
+    let kind = gateway_db::active_gateway_kind_on_conn(&mut tx, household_id, gateway_id)
+        .await?
+        .ok_or_else(scoped_not_found)?;
+    let policy = load_stored_policy_on_conn(&mut tx, household_id, body.revision as i64).await?;
     let current = policy_db::current_revision_on_conn(&mut tx, household_id).await?;
-    if current_managed_on_conn(&mut tx, household_id, current).await?
+    let head = current_policy_shape_on_conn(&mut tx, household_id, current).await?;
+    if head
+        .as_ref()
+        .is_some_and(|policy| policy.device_profile_assignments.is_some())
         && policy.device_profile_assignments.is_none()
     {
         return Err(ApiError::conflict(
             "managed device-profile assignments cannot be disabled by selecting a legacy revision",
         ));
     }
-    validate_device_profile_assignments(&policy)?;
-    validate_assignment_devices_on_conn(&mut tx, household_id, &policy).await?;
-    policy_db::upsert_desired(&mut tx, household_id, gateway_id, &kind, revision, actor).await?;
+    let old_desired = policy_db::get_desired_on_conn(&mut tx, household_id, gateway_id).await?;
+    let old_policy = if let Some(old) = old_desired {
+        Some(load_stored_policy_on_conn(&mut tx, household_id, old.revision).await?)
+    } else {
+        None
+    };
+    let mut participants = vec![&policy];
+    if let Some(head) = &head {
+        participants.push(head);
+    }
+    if let Some(old) = &old_policy {
+        participants.push(old);
+    }
+    let plan = prepare_origin_plan(&mut tx, household_id, &participants, false).await?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, Utc::now()).await?;
+    let locks = plan.lock(&mut tx, now).await?;
+    if !gateway_db::lock_gateway_on_conn(&mut tx, household_id, gateway_id).await?
+        || gateway_db::active_gateway_kind_on_conn(&mut tx, household_id, gateway_id)
+            .await?
+            .as_deref()
+            != Some(kind.as_str())
+    {
+        return Err(scoped_not_found());
+    }
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    super::policy_approvals_service::validate_references_on_conn(&mut tx, &policy, &locks, now)
+        .await?;
+    policy_db::upsert_desired(
+        &mut tx,
+        household_id,
+        gateway_id,
+        &kind,
+        body.revision as i64,
+        actor,
+    )
+    .await?;
     let desired = policy_db::get_desired_on_conn(&mut tx, household_id, gateway_id)
         .await?
         .ok_or_else(scoped_not_found)?;
+    super::policy_approvals_service::validate_survivor_time_on_conn(&mut tx, &policy, now).await?;
     tx.commit().await?;
     Ok(desired)
 }
@@ -449,12 +857,15 @@ pub async fn read_policy(
         return Err(worker_auth_error());
     }
     let kind = super::gateway_dto::normalize_kind(&body.kind).map_err(|_| worker_auth_error())?;
-
     let mut tx = pool.begin().await?;
-    if !gateway_db::lock_household_and_gateway(&mut tx, body.household_id, body.gateway_id).await? {
-        return Err(worker_auth_error());
+    match db::lock_household(&mut tx, body.household_id).await {
+        Ok(_) => {}
+        Err(sqlx::Error::RowNotFound) => return Err(worker_auth_error()),
+        Err(error) => return Err(error.into()),
     }
-    let Some(cred) = gateway_db::auth_credential_scoped(
+    // Authenticate before touching dashboard origins. This nonlocking peek is
+    // only preflight; it cannot authorize the final response or mark usage.
+    let peek = gateway_db::peek_auth_credential_scoped(
         &mut tx,
         credential_id,
         body.household_id,
@@ -462,56 +873,95 @@ pub async fn read_policy(
         &kind,
     )
     .await?
-    else {
-        return Err(worker_auth_error());
-    };
-    if !gateway_auth::verify_secret(secret, &cred.secret_hash) {
-        return Err(worker_auth_error());
-    }
-    if cred.revoked_at.is_some()
-        || cred.gateway_revoked_at.is_some()
-        || !cred.gateway_enabled
-        || cred.expires_at <= now
-        || cred.audience != gateway_auth::AUDIENCE
-        || !cred
-            .allowed_commands
-            .iter()
-            .any(|c| c == gateway_auth::COMMAND_READ_POLICY)
-    {
-        return Err(worker_auth_error());
-    }
-    gateway_db::mark_credential_used(&mut tx, cred.id).await?;
-
-    let Some(desired) =
-        policy_db::get_desired_on_conn(&mut tx, cred.household_id, cred.gateway_id).await?
-    else {
-        return Err(ApiError::not_found(
-            "no policy assigned to this gateway in this household",
-        ));
-    };
+    .ok_or_else(worker_auth_error)?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    check_worker_credential(&peek, secret, now)?;
+    let desired = policy_db::get_desired_on_conn(&mut tx, body.household_id, body.gateway_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found("no policy assigned to this gateway in this household")
+        })?;
     if desired.kind != kind {
         return Err(worker_auth_error());
     }
-    let Some((stored, schema_version, _db_published_at, body_sha256)) =
-        policy_db::policy_body_on_conn(&mut tx, cred.household_id, desired.revision).await?
-    else {
-        return Err(ApiError::not_found(
-            "no policy assigned to this gateway in this household",
-        ));
-    };
-    if schema_version != POLICY_SCHEMA_VERSION {
-        return Err(ApiError::not_found("unsupported stored policy schema"));
+    let (stored, schema_version, db_published_at, body_sha256) =
+        policy_db::policy_body_on_conn(&mut tx, body.household_id, desired.revision)
+            .await?
+            .ok_or_else(|| {
+                ApiError::not_found("no policy assigned to this gateway in this household")
+            })?;
+    let policy = decode_stored_policy(
+        &stored,
+        schema_version,
+        db_published_at,
+        &body_sha256,
+        body.household_id,
+        desired.revision,
+    )?;
+    let current = policy_db::current_revision_on_conn(&mut tx, body.household_id).await?;
+    let head = current_policy_shape_on_conn(&mut tx, body.household_id, current).await?;
+    let mut participants = vec![&policy];
+    if let Some(head) = &head {
+        participants.push(head);
     }
-    let policy: vantyr_network_policy::Policy =
-        serde_json::from_slice(&stored).map_err(|e| ApiError::Internal(e.into()))?;
-    if policy.household_id != cred.household_id || policy.revision != desired.revision as u64 {
-        return Err(ApiError::not_found(
-            "no policy assigned to this gateway in this household",
+    let plan = prepare_origin_plan(&mut tx, body.household_id, &participants, false).await?;
+    let locks = plan.lock(&mut tx, now).await?;
+    if !gateway_db::lock_gateway_on_conn(&mut tx, body.household_id, body.gateway_id).await? {
+        return Err(worker_auth_error());
+    }
+    let credential = gateway_db::auth_credential_scoped(
+        &mut tx,
+        credential_id,
+        body.household_id,
+        body.gateway_id,
+        &kind,
+    )
+    .await?
+    .ok_or_else(worker_auth_error)?;
+    let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    check_worker_credential(&credential, secret, now)?;
+    let actual_desired =
+        policy_db::get_desired_on_conn(&mut tx, body.household_id, body.gateway_id)
+            .await?
+            .ok_or_else(worker_auth_error)?;
+    if actual_desired.kind != kind || actual_desired.revision != desired.revision {
+        return Err(ApiError::conflict(
+            "desired policy changed during verification",
+        ));
+    }
+    super::policy_approvals_service::validate_references_on_conn(&mut tx, &policy, &locks, now)
+        .await?;
+    // Reference checks can themselves wait; credential expiry needs a final
+    // database clock as well, rather than trusting the earlier auth timestamp.
+    let final_now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    check_worker_credential(&credential, secret, final_now)?;
+    if policy
+        .exceptions
+        .iter()
+        .any(|exception| !exception.valid_at(final_now))
+    {
+        return Err(ApiError::conflict(
+            "policy approval expired during verification",
+        ));
+    }
+    // Usage is the last mutation, but its UPDATE may itself wait. Validate
+    // both independent authority windows against ONE post-mutation DB clock;
+    // any invalidity rolls the usage write back with the transaction.
+    gateway_db::mark_credential_used(&mut tx, credential.id).await?;
+    let final_now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
+    check_worker_credential(&credential, secret, final_now)?;
+    if policy
+        .exceptions
+        .iter()
+        .any(|exception| !exception.valid_at(final_now))
+    {
+        return Err(ApiError::conflict(
+            "policy approval expired during verification",
         ));
     }
     tx.commit().await?;
     Ok(PolicyReadResponse {
-        gateway_id: cred.gateway_id,
+        gateway_id: credential.gateway_id,
         revision: policy.revision,
         original_published_at: policy.published_at,
         schema_version,
@@ -539,7 +989,7 @@ mod managed_storage_tests {
         let bytes = canonical_bytes(&policy).unwrap();
         let checksum = digest(&bytes);
         let db_time = DateTime::<Utc>::from_timestamp_micros(now.timestamp_micros()).unwrap();
-        let round_trip = checked_stored_policy(
+        let round_trip = decode_stored_policy(
             &bytes,
             POLICY_SCHEMA_VERSION,
             db_time,
@@ -553,10 +1003,10 @@ mod managed_storage_tests {
             "database precision must not freshen or rewrite policy age"
         );
         assert!(
-            checked_stored_policy(&bytes, POLICY_SCHEMA_VERSION, now, &checksum, household, 1)
+            decode_stored_policy(&bytes, POLICY_SCHEMA_VERSION, now, &checksum, household, 1)
                 .is_ok()
         );
-        assert!(checked_stored_policy(
+        assert!(decode_stored_policy(
             &bytes,
             POLICY_SCHEMA_VERSION,
             now,
@@ -566,10 +1016,10 @@ mod managed_storage_tests {
         )
         .is_err());
         assert!(
-            checked_stored_policy(&bytes, POLICY_SCHEMA_VERSION, now, &checksum, household, 2)
+            decode_stored_policy(&bytes, POLICY_SCHEMA_VERSION, now, &checksum, household, 2)
                 .is_err()
         );
-        assert!(checked_stored_policy(
+        assert!(decode_stored_policy(
             &bytes,
             POLICY_SCHEMA_VERSION,
             now,
@@ -584,7 +1034,7 @@ mod managed_storage_tests {
             .unwrap()
             .remove("device_profile_assignments");
         let truncated = serde_json::to_vec(&truncated).unwrap();
-        assert!(checked_stored_policy(
+        assert!(decode_stored_policy(
             &truncated,
             POLICY_SCHEMA_VERSION,
             now,
@@ -596,7 +1046,7 @@ mod managed_storage_tests {
         let mut unknown = serde_json::to_value(&policy).unwrap();
         unknown["unrecognized_contract"] = serde_json::json!({"allow":true});
         let unknown = serde_json::to_vec(&unknown).unwrap();
-        assert!(checked_stored_policy(
+        assert!(decode_stored_policy(
             &unknown,
             POLICY_SCHEMA_VERSION,
             now,

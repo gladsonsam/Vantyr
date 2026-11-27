@@ -51,17 +51,54 @@ pub fn valid_revision(value: u64) -> bool {
 
 // ─── Requests ────────────────────────────────────────────────────────────────
 
+/// Presence of a server-only publication field. Missing is distinct from an
+/// explicit empty collection; a present JSON null is rejected by T's normal
+/// deserializer. This wrapper is never part of stored shared Policy bytes.
+#[derive(Debug)]
+pub struct PolicyField<T>(Option<T>);
+
+impl<T> Default for PolicyField<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> PolicyField<T> {
+    pub fn present(value: T) -> Self {
+        Self(Some(value))
+    }
+    pub fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+    pub fn into_value(self) -> Option<T> {
+        self.0
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PolicyField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::present)
+    }
+}
+
+fn deserialize_person_rules_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PolicyField<std::collections::BTreeMap<PersonId, Vec<Rule>>>, D::Error> {
+    vantyr_network_policy::deserialize_unique_btree_map(deserializer).map(PolicyField::present)
+}
+
 /// The policy content a scoped admin may submit. `expected_revision` is an
 /// optimistic-concurrency token, not a revision to accept from the caller.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyDraft {
     pub baseline: Vec<Rule>,
+    #[serde(deserialize_with = "vantyr_network_policy::deserialize_unique_btree_map")]
     pub device_profiles: std::collections::BTreeMap<String, Vec<Rule>>,
+    #[serde(default, deserialize_with = "deserialize_person_rules_field")]
+    pub person_rules: PolicyField<std::collections::BTreeMap<PersonId, Vec<Rule>>>,
     #[serde(default)]
-    pub person_rules: std::collections::BTreeMap<PersonId, Vec<Rule>>,
-    #[serde(default)]
-    pub exceptions: Vec<Exception>,
+    pub exceptions: PolicyField<Vec<Exception>>,
     pub default_effect: Effect,
     pub timezone: String,
     pub stale_after_secs: u64,
@@ -91,6 +128,29 @@ pub struct DesiredPolicyBody {
     pub revision: u64,
 }
 
+/// The single accepted intent for the explicit disable operation. Any other
+/// string is a request error, never a mode switch on an existing endpoint.
+#[derive(Debug, Deserialize)]
+pub enum DisableDeviceProfilesIntent {
+    #[serde(rename = "disable_managed_device_profile_selection")]
+    DisableManagedDeviceProfileSelection,
+}
+
+/// Explicit, closed request to turn off server-managed device-profile
+/// selection. Both revisions are REQUIRED: there is no omitted/null token and
+/// no implicit fallback. An unknown field, a missing field or an out-of-range
+/// number is rejected before any database work.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisableDeviceProfilesBody {
+    /// Optimistic-concurrency token for the current head revision.
+    pub expected_revision: u64,
+    /// Revision whose content is used: the current head for an assignment-only
+    /// edit, or a historical legacy (unmanaged) revision for a full restore.
+    pub source_revision: u64,
+    pub intent: DisableDeviceProfilesIntent,
+}
+
 /// Worker read request. The secret is only in the bearer header, never here.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +170,24 @@ pub struct PublishResponse {
     pub body_sha256: String,
     /// A saved proposal is not applied anywhere; no applied/enforced flag.
     pub status: &'static str,
+}
+
+/// Result of an explicit disable. Every field is audit-worthy provenance:
+/// which source was used, what changed, and which pins were left untouched.
+/// Nothing here claims the policy was applied or enforced on any worker.
+#[derive(Debug, Serialize)]
+pub struct DisableDeviceProfilesResponse {
+    pub revision: u64,
+    pub body_sha256: String,
+    /// A saved proposal is not applied anywhere; no applied/enforced flag.
+    pub status: &'static str,
+    pub source_revision: u64,
+    pub operation: &'static str,
+    /// Canonical field names whose values changed relative to the current head.
+    pub changed_fields: Vec<&'static str>,
+    /// Gateways whose desired pin still points at a managed revision. Pins are
+    /// never rewritten by the disable: selection changes only on explicit repin.
+    pub gateways_still_pinned_to_managed: Vec<Uuid>,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -211,11 +289,13 @@ fn validate_matcher(matcher: &RuleMatcher) -> ApiResult<()> {
         // are refused explicitly rather than stored/silently ignored.
         RuleMatcher::Category(_) => Err(reject("category matchers are not supported")),
         RuleMatcher::Any => Err(reject("any matchers are not supported")),
-        // Worker URL rules are not yet part of this management publication
-        // contract. Reject explicitly until typed delivery is implemented.
-        RuleMatcher::HttpPathExact { .. } | RuleMatcher::HttpPathPrefix { .. } => Err(reject(
-            "HTTP path matchers are not yet supported by this publication API",
-        )),
+        RuleMatcher::HttpPathExact { host, path } | RuleMatcher::HttpPathPrefix { host, path } => {
+            // Policy canonicalization is distinct from observation privacy.
+            // Accept exact canonical bytes only, never rewrite a policy rule.
+            vantyr_network_policy::http_policy::validate_canonical_http_host(host)
+                .map_err(reject)?;
+            vantyr_network_policy::http_policy::validate_canonical_http_path(path).map_err(reject)
+        }
     }
 }
 
@@ -242,7 +322,7 @@ fn validate_schedule(schedule: &vantyr_network_policy::Schedule) -> ApiResult<()
     Ok(())
 }
 
-fn validate_rule(
+pub(super) fn validate_rule(
     rule: &Rule,
     baseline_only_deny: bool,
     seen_ids: &mut BTreeSet<String>,
@@ -271,14 +351,59 @@ pub fn build_policy(
     revision: u64,
     published_at: DateTime<Utc>,
 ) -> ApiResult<Policy> {
+    build_policy_inner(draft, household_id, revision, published_at, false)
+}
+
+/// Structural reconstruction for server-authorized or already-stored content.
+/// This does not authorize a grant: the service must check inventory and every
+/// approval ledger reference under the household lock before writing/serving.
+pub(super) fn build_authorized_policy(
+    draft: PolicyDraft,
+    household_id: Uuid,
+    revision: u64,
+    published_at: DateTime<Utc>,
+) -> ApiResult<Policy> {
+    build_policy_inner(draft, household_id, revision, published_at, true)
+}
+
+fn build_policy_inner(
+    draft: PolicyDraft,
+    household_id: Uuid,
+    revision: u64,
+    published_at: DateTime<Utc>,
+    authorized_layers: bool,
+) -> ApiResult<Policy> {
+    let person_rules = draft.person_rules.into_value().unwrap_or_default();
+    let exceptions = draft.exceptions.into_value().unwrap_or_default();
     if draft.default_effect != Effect::Deny {
         return Err(reject("the household default effect must be deny"));
     }
-    if !draft.person_rules.is_empty() || !draft.exceptions.is_empty() {
-        // No verified-session integration exists in this slice, so any grant
-        // carried by these fields cannot be proven. Refuse the payload whole.
+    if !authorized_layers && (!person_rules.is_empty() || !exceptions.is_empty()) {
+        // Ordinary publication remains closed until the authenticated
+        // approval/ledger checks are wired and reviewed on every consumer.
+        // A caller-supplied person or exception record is not authority.
         return Err(reject(
             "person rules and exceptions are not supported in this slice",
+        ));
+    }
+    if !authorized_layers
+        && draft
+            .baseline
+            .iter()
+            .chain(draft.device_profiles.values().flatten())
+            .chain(person_rules.values().flatten())
+            .chain(exceptions.iter().flat_map(|exception| &exception.rules))
+            .any(|rule| {
+                matches!(
+                    &rule.matcher,
+                    RuleMatcher::HttpPathExact { .. } | RuleMatcher::HttpPathPrefix { .. }
+                )
+            })
+    {
+        // Keep the ordinary public HTTP publication guard in place. The
+        // authenticated/internal path reuses the shared canonical validator.
+        return Err(reject(
+            "HTTP path matchers are not yet supported by this publication API",
         ));
     }
     if draft.timezone.is_empty()
@@ -322,14 +447,56 @@ pub fn build_policy(
         }
     }
 
+    if person_rules.len() > 256 || exceptions.len() > 64 {
+        return Err(reject("too many person rule sets or exceptions"));
+    }
+    for (person, rules) in &person_rules {
+        if person.is_nil() || rules.len() > MAX_RULES_PER_PROFILE {
+            return Err(reject("invalid person rule set"));
+        }
+        total_rules = total_rules.saturating_add(rules.len());
+        for rule in rules {
+            validate_rule(rule, false, &mut seen_ids)?;
+        }
+    }
+    let mut exception_ids = BTreeSet::new();
+    for exception in &exceptions {
+        bounded_id(&exception.id, "exception id must be bounded and non-blank")?;
+        let subject = match &exception.scope {
+            vantyr_network_policy::ExceptionScope::Device(id)
+            | vantyr_network_policy::ExceptionScope::Person(id) => *id,
+            vantyr_network_policy::ExceptionScope::DeviceAction { device_id, .. } => *device_id,
+        };
+        if !exception_ids.insert(exception.id.clone())
+            || exception.approver.is_nil()
+            || subject.is_nil()
+            || exception.rules.is_empty()
+            || exception.rules.len() > MAX_RULES_PER_PROFILE
+            || exception.approved_at >= exception.expires_at
+            || exception
+                .revoked_at
+                .is_some_and(|at| at < exception.approved_at)
+        {
+            return Err(reject("invalid exception structure"));
+        }
+        total_rules = total_rules.saturating_add(exception.rules.len());
+        for rule in &exception.rules {
+            validate_rule(rule, false, &mut seen_ids)?;
+        }
+    }
+    if total_rules > MAX_RULES {
+        return Err(reject("policy contains too many rules"));
+    }
+
     let policy = Policy {
         household_id,
         revision,
         baseline: draft.baseline,
         device_profiles: draft.device_profiles,
-        // Explicitly empty: never inferred from a caller payload.
-        person_rules: std::collections::BTreeMap::new(),
-        exceptions: Vec::new(),
+        // Public drafts still reject these layers above. Only an internal
+        // reconstruction can carry them, with service authority checks.
+        person_rules,
+        exceptions,
         default_effect: Effect::Deny,
         timezone: draft.timezone,
         stale_after_secs: draft.stale_after_secs,
@@ -378,8 +545,8 @@ mod tests {
         PolicyDraft {
             baseline: vec![],
             device_profiles: std::collections::BTreeMap::new(),
-            person_rules: std::collections::BTreeMap::new(),
-            exceptions: vec![],
+            person_rules: PolicyField::present(std::collections::BTreeMap::new()),
+            exceptions: PolicyField::present(vec![]),
             default_effect: Effect::Deny,
             timezone: "Australia/Sydney".into(),
             stale_after_secs: 3600,
@@ -464,7 +631,7 @@ mod tests {
         // A non-empty person rule payload is refused, never silently ignored.
         let mut d = draft();
         let person = Uuid::new_v4();
-        d.person_rules.insert(person, vec![]);
+        d.person_rules = PolicyField::present(std::collections::BTreeMap::from([(person, vec![])]));
         assert!(build_policy(d, Uuid::new_v4(), 1, Utc::now()).is_err());
     }
 
@@ -592,5 +759,123 @@ mod tests {
         }))
         .unwrap();
         assert!(assignment.by_device.is_empty());
+    }
+
+    #[test]
+    fn disable_body_requires_both_revisions_and_the_exact_intent() {
+        let valid = serde_json::json!({
+            "expected_revision": 3u64,
+            "source_revision": 2u64,
+            "intent": "disable_managed_device_profile_selection"
+        });
+        let parsed: DisableDeviceProfilesBody = serde_json::from_value(valid).unwrap();
+        assert_eq!(parsed.expected_revision, 3);
+        assert_eq!(parsed.source_revision, 2);
+        assert!(matches!(
+            parsed.intent,
+            DisableDeviceProfilesIntent::DisableManagedDeviceProfileSelection
+        ));
+
+        // Wrong or near-miss intent strings, missing required numbers, an
+        // unknown field, nulls and out-of-range/negative numbers are all 400s.
+        let rejected = [
+            serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"enable"}),
+            serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"disable_managed_device_profile"}),
+            serde_json::json!({"expected_revision":3,"source_revision":2}),
+            serde_json::json!({"expected_revision":3,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"disable_managed_device_profile_selection","force":true}),
+            serde_json::json!({"expected_revision":null,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"expected_revision":0,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"expected_revision":-1,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"expected_revision":3,"source_revision":"2","intent":"disable_managed_device_profile_selection"}),
+        ];
+        for value in rejected {
+            assert!(
+                serde_json::from_value::<DisableDeviceProfilesBody>(value.clone()).is_err(),
+                "closed DTO accepted {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn disable_response_carries_provenance_without_applied_claims() {
+        let gateway = Uuid::new_v4();
+        let response = DisableDeviceProfilesResponse {
+            revision: 4,
+            body_sha256: "a".repeat(64),
+            status: "saved",
+            source_revision: 2,
+            operation: "disable_current",
+            changed_fields: vec!["device_profile_assignments"],
+            gateways_still_pinned_to_managed: vec![gateway],
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["revision"], 4);
+        assert_eq!(value["source_revision"], 2);
+        assert_eq!(value["status"], "saved");
+        assert_eq!(value["operation"], "disable_current");
+        assert_eq!(value["changed_fields"][0], "device_profile_assignments");
+        assert_eq!(
+            value["gateways_still_pinned_to_managed"][0],
+            gateway.to_string()
+        );
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "body_sha256",
+                "changed_fields",
+                "gateways_still_pinned_to_managed",
+                "operation",
+                "revision",
+                "source_revision",
+                "status",
+            ]
+        );
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(!text.contains("applied"));
+        assert!(!text.contains("enforced"));
+    }
+    #[test]
+    fn draft_rejects_duplicate_policy_maps_and_uuid_aliases() {
+        let base = serde_json::json!({
+            "baseline":[], "device_profiles":{}, "default_effect":"deny",
+            "timezone":"UTC", "stale_after_secs":3600, "event_retention_secs":3600
+        });
+        let control: PolicyDraft = serde_json::from_value(base.clone()).unwrap();
+        assert!(!control.person_rules.is_present());
+        let deny = serde_json::to_string(&vec![rule(
+            "deny",
+            Effect::Deny,
+            RuleMatcher::HostExact("blocked.example".into()),
+        )])
+        .unwrap();
+        let id = Uuid::parse_str("abcdefab-cdef-4abc-8def-abcdefabcdef").unwrap();
+        let canonical = id.to_string();
+        let alias = id.simple().to_string();
+        let cases = [
+            ("device_profiles", format!("{{\"unused\":{deny},\"unused\":[]}}")),
+            ("person_rules", format!("{{\"{canonical}\":{deny},\"{alias}\":[]}}")),
+            ("device_profile_assignments", format!("{{\"by_device\":{{\"{canonical}\":\"family\",\"{alias}\":\"other\"}},\"fallback_profile\":\"family\"}}")),
+        ];
+        for (field, raw) in cases {
+            let mut content = base.clone();
+            content.as_object_mut().unwrap().remove(field);
+            let mut wire = serde_json::to_string(&content).unwrap();
+            wire.pop();
+            wire.push_str(&format!(",\"{field}\":{raw}}}"));
+            let error = serde_json::from_str::<PolicyDraft>(&wire).unwrap_err();
+            assert!(
+                error.to_string().contains("duplicate policy map key"),
+                "{error}"
+            );
+        }
     }
 }

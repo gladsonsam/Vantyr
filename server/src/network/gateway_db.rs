@@ -291,6 +291,16 @@ pub async fn lock_household_and_gateway(
     if household.is_none() {
         return Ok(false);
     }
+    lock_gateway_on_conn(conn, household_id, gateway_id).await
+}
+
+/// The caller already holds the household lock and any required ordered
+/// dashboard-origin locks. Preserves the gateway-before-credential order.
+pub async fn lock_gateway_on_conn(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    gateway_id: Uuid,
+) -> sqlx::Result<bool> {
     let gateway: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM network_gateways WHERE household_id = $1 AND id = $2 FOR UPDATE",
     )
@@ -311,8 +321,34 @@ pub async fn auth_credential_scoped(
     gateway_id: Uuid,
     kind: &str,
 ) -> sqlx::Result<Option<AuthCredential>> {
-    sqlx::query_as::<_, AuthCredential>(
-        r"
+    credential_scoped_on_conn(conn, credential_id, household_id, gateway_id, kind, true).await
+}
+
+/// Authentication preflight only, under the household lock. This lookup takes
+/// NO row locks and must never authorize a final return or cached authority.
+/// After ordered origin/gateway locks, callers repeat the locked lookup and
+/// actual secret/scope/revocation/expiry checks using the post-wait DB clock.
+pub async fn peek_auth_credential_scoped(
+    conn: &mut PgConnection,
+    credential_id: Uuid,
+    household_id: Uuid,
+    gateway_id: Uuid,
+    kind: &str,
+) -> sqlx::Result<Option<AuthCredential>> {
+    credential_scoped_on_conn(conn, credential_id, household_id, gateway_id, kind, false).await
+}
+
+async fn credential_scoped_on_conn(
+    conn: &mut PgConnection,
+    credential_id: Uuid,
+    household_id: Uuid,
+    gateway_id: Uuid,
+    kind: &str,
+    lock: bool,
+) -> sqlx::Result<Option<AuthCredential>> {
+    macro_rules! credential_select {
+        () => {
+            r"
         SELECT c.id, c.household_id, c.gateway_id, c.audience,
                c.allowed_commands, c.secret_hash, c.expires_at, c.revoked_at,
                g.enabled AS gateway_enabled, g.revoked_at AS gateway_revoked_at
@@ -320,15 +356,22 @@ pub async fn auth_credential_scoped(
         JOIN network_gateways g
           ON g.id = c.gateway_id AND g.household_id = c.household_id AND g.kind = c.kind
         WHERE c.id = $1 AND c.household_id = $2 AND c.gateway_id = $3 AND c.kind = $4
-        FOR UPDATE OF c
-        ",
-    )
-    .bind(credential_id)
-    .bind(household_id)
-    .bind(gateway_id)
-    .bind(kind)
-    .fetch_optional(conn)
-    .await
+    "
+        };
+    }
+    // Both choices are compile-time SQL literals built from the same base.
+    let statement: &'static str = if lock {
+        concat!(credential_select!(), " FOR UPDATE OF c")
+    } else {
+        credential_select!()
+    };
+    sqlx::query_as::<_, AuthCredential>(statement)
+        .bind(credential_id)
+        .bind(household_id)
+        .bind(gateway_id)
+        .bind(kind)
+        .fetch_optional(conn)
+        .await
 }
 
 pub async fn mark_credential_used(

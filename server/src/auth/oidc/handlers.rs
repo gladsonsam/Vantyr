@@ -351,18 +351,21 @@ pub async fn oidc_callback(
                     .or(email.clone())
                     .unwrap_or_else(|| format!("oidc-{}", &subject[..subject.len().min(12)]));
                 let random_pw = uuid::Uuid::new_v4().to_string();
-                let dname = name.clone().unwrap_or_default();
-                match crate::auth::users::service::create_user(
+                match crate::auth::users::service::provision_oidc_user(
                     &state.db,
+                    &issuer,
+                    &subject,
                     &uname,
                     &random_pw,
                     &role,
-                    dname.trim(),
+                    preferred_username.as_deref(),
+                    email.as_deref(),
+                    name.as_deref(),
                 )
                 .await
                 {
                     Ok(uid) => uid,
-                    Err(e) => return crate::error::internal_error(e),
+                    Err(e) => return e.into_response(),
                 }
             }
             Err(e) => return crate::error::internal_error(e),
@@ -372,7 +375,7 @@ pub async fn oidc_callback(
     // Roles are assigned on first provision; afterwards admins can manage roles
     // in-app without OIDC groups forcing them back to viewer/operator.
 
-    let _ = db::identities::dashboard_identity_upsert(
+    if let Err(e) = db::identities::dashboard_identity_refresh(
         &state.db,
         &issuer,
         &subject,
@@ -381,7 +384,10 @@ pub async fn oidc_callback(
         email.as_deref(),
         name.as_deref(),
     )
-    .await;
+    .await
+    {
+        return crate::error::internal_error(e);
+    }
 
     // Create a dashboard session cookie like local login.
     let token_plain = uuid::Uuid::new_v4().to_string();

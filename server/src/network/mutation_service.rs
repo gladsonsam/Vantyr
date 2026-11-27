@@ -162,38 +162,35 @@ pub async fn patch_gateway(
     })
 }
 
-macro_rules! delete_mutator {
-    ($name:ident, $locker:ident, $refs:expr, $deleter:ident, $missing:expr) => {
-        pub async fn $name(
-            pool: &PgPool,
-            user_id: Uuid,
-            household_id: Uuid,
-            id: Uuid,
-        ) -> ApiResult<()> {
-            let mut tx = pool.begin().await?;
-            db::lock_household(&mut tx, household_id).await?;
-            require_admin_conn(&mut tx, user_id, household_id).await?;
-            if !mutation_db::$locker(&mut tx, household_id, id).await? {
-                return Err(scoped_not_found($missing));
-            }
-            let refs = $refs(&mut tx, household_id, id).await?;
-            if let Some(reason) = refs.reason() {
-                return Err(ApiError::conflict(reason));
-            }
-            mutation_db::$deleter(&mut tx, household_id, id).await?;
-            tx.commit().await?;
-            Ok(())
-        }
-    };
+pub async fn delete_person(
+    pool: &PgPool,
+    user_id: Uuid,
+    household_id: Uuid,
+    id: Uuid,
+) -> ApiResult<()> {
+    let mut tx = pool.begin().await?;
+    db::lock_household(&mut tx, household_id).await?;
+    require_admin_conn(&mut tx, user_id, household_id).await?;
+    if !mutation_db::person_for_delete_on_conn(&mut tx, household_id, id).await? {
+        return Err(scoped_not_found("person not found in this household"));
+    }
+    super::policy_service::require_person_unreferenced_in_policies_on_conn(
+        &mut tx,
+        household_id,
+        id,
+    )
+    .await?;
+    if let Some(reason) = mutation_db::person_refs_on_conn(&mut tx, household_id, id)
+        .await?
+        .reason()
+    {
+        return Err(ApiError::conflict(reason));
+    }
+    mutation_db::delete_person_on_conn(&mut tx, household_id, id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
-delete_mutator!(
-    delete_person,
-    person_for_delete_on_conn,
-    mutation_db::person_refs_on_conn,
-    delete_person_on_conn,
-    "person not found in this household"
-);
 pub async fn delete_device(
     pool: &PgPool,
     user_id: Uuid,

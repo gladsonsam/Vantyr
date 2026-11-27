@@ -117,3 +117,23 @@ pub async fn dashboard_identity_link(
     .await?;
     Ok(())
 }
+
+/// Existing OIDC login refreshes metadata only; it never rebinds an issuer/subject
+/// or recreates a mapping removed by account deletion. A missing exact mapping
+/// aborts login. First provisioning links atomically in the lifecycle service.
+#[allow(clippy::too_many_arguments)]
+pub async fn dashboard_identity_refresh(
+    pool: &PgPool,
+    issuer: &str,
+    subject: &str,
+    user_id: Uuid,
+    preferred_username: Option<&str>,
+    email: Option<&str>,
+    name: Option<&str>,
+) -> Result<()> {
+    let changed = sqlx::query("UPDATE dashboard_identities SET preferred_username=$4,email=$5,name=$6,last_login_at=NOW() WHERE issuer=$1 AND subject=$2 AND user_id=$3")
+        .bind(issuer).bind(subject).bind(user_id).bind(preferred_username).bind(email).bind(name)
+        .execute(pool).await?.rows_affected();
+    anyhow::ensure!(changed == 1, "OIDC mapping is no longer current");
+    Ok(())
+}

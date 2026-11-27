@@ -67,6 +67,13 @@ mod network_alert_match;
 #[cfg(test)]
 mod network_alert_match_tests;
 mod policy_api;
+mod policy_approval_authority;
+mod policy_approval_payload;
+mod policy_approvals_api;
+mod policy_approvals_db;
+mod policy_approvals_dto;
+mod policy_approvals_service;
+mod policy_stored;
 mod policy_db;
 mod policy_dto;
 mod policy_service;
@@ -366,3 +373,36 @@ fn policy_routes() -> Router<Arc<AppState>> {
         )
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
 }
+
+#[cfg(test)]
+mod policy_approvals_contract_tests;
+
+#[cfg(test)]
+mod policy_approvals_storage_tests;
+
+#[cfg(test)]
+mod policy_approvals_service_tests;
+
+#[cfg(test)]
+mod policy_publication_transition_tests;
+
+#[cfg(test)]
+mod policy_inventory_authority_tests;
+
+#[cfg(test)]
+mod policy_delivery_tests;
+
+#[cfg(test)]
+mod policy_delivery_lifecycle_tests;
+
+#[cfg(test)]
+mod policy_delivery_consumer_tests;
+
+#[cfg(test)]
+mod policy_publisher_service_tests;
+
+#[cfg(test)]
+mod policy_delivery_proxy_consumer_tests;
+
+#[cfg(test)]
+mod policy_delivery_account_invalidation_tests;

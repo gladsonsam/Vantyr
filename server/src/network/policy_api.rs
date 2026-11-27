@@ -26,7 +26,9 @@ use crate::state::AppState;
 
 use super::gateway_api::audit_worker;
 use super::gateway_db;
-use super::policy_dto::{DesiredPolicyBody, PolicyDraft, ReadPolicyBody, RollbackBody};
+use super::policy_dto::{
+    DesiredPolicyBody, DisableDeviceProfilesBody, PolicyDraft, ReadPolicyBody, RollbackBody,
+};
 use super::{api, authz, policy_db, policy_service};
 
 // ─── Admin: versioned policy ─────────────────────────────────────────────────
@@ -90,6 +92,44 @@ pub async fn policies_rollback(
             "revision": result.revision,
             "body_sha256": result.body_sha256,
             "status": result.status
+        }),
+    )
+    .await;
+    Ok(Json(json!(result)))
+}
+
+/// Explicit disable of managed device-profile selection. The request is a
+/// closed DTO: a wrong intent, an unknown field or a missing/out-of-range
+/// revision is a typed 400 rather than an extractor 422. The service decides
+/// whether the source is the current head (assignment-only edit) or a legacy
+/// historical revision (explicit full restore); pins are never rewritten.
+pub async fn disable_device_profiles(
+    Path(hid): Path<Uuid>,
+    State(s): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    body: Result<Json<DisableDeviceProfilesBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    authz::require_network_admin(&s.db, user.user_id, hid).await?;
+    let body = body
+        .map_err(|_| {
+            ApiError::bad_request("invalid or unsupported disable-device-profiles fields")
+        })?
+        .0;
+    let result =
+        policy_service::disable_device_profiles(&s.db, user.user_id, hid, body, Utc::now()).await?;
+    api::audit_network(
+        &s,
+        &user,
+        audit_ip(&headers, addr).as_deref(),
+        hid,
+        "network_policy_disable_device_profiles",
+        json!({
+            "revision": result.revision,
+            "source_revision": result.source_revision,
+            "operation": result.operation,
+            "changed_fields": result.changed_fields,
         }),
     )
     .await;

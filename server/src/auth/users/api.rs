@@ -95,8 +95,9 @@ pub async fn users_create(
     let display_name = normalize_profile_display_name(body.display_name.as_deref().unwrap_or(""))
         .map_err(ApiError::bad_request)?;
     let ip = audit_ip(&headers, addr);
-    let new_id = service::create_user(
+    let new_id = service::create_user_as_admin(
         &s.db,
+        user.user_id,
         body.username.trim(),
         &body.password,
         &role,
@@ -345,32 +346,16 @@ pub async fn user_set_role(
 ) -> ApiResult<Json<Value>> {
     let role = normalize_role(Some(body.role)).map_err(ApiError::bad_request)?;
 
-    // Safety: do not allow demoting the last remaining admin.
-    if role != "admin" {
-        let is_target_admin = db::users::dashboard_user_is_admin(&s.db, id)
-            .await
-            .unwrap_or(false);
-        if is_target_admin {
-            let admin_count = db::users::dashboard_admin_count(&s.db).await.unwrap_or(0);
-            if admin_count <= 1 {
-                return Err(ApiError::bad_request("Cannot demote the last admin user"));
-            }
-        }
-    }
-
     let ip = audit_ip(&headers, addr);
-    db::users::dashboard_user_set_role(&s.db, id, &role).await?;
-    // Force re-login so the new role takes effect immediately on existing sessions.
-    let revoked = db::sessions::dashboard_sessions_delete_for_user(&s.db, id)
-        .await
-        .unwrap_or(0);
+    let summary = service::set_role(&s.db, user.user_id, id, &role).await?;
+    let revoked = summary.sessions_revoked;
     audit::insert_audit_log_traced(
         &s.db,
         user.username.as_str(),
         None,
         "user_set_role",
         "ok",
-        &serde_json::json!({ "user_id": id, "role": role, "sessions_revoked": revoked }),
+        &serde_json::json!({ "user_id": id, "role": role, "sessions_revoked": revoked, "lifecycle": summary }),
         ip.as_deref(),
     )
     .await;
@@ -384,30 +369,15 @@ pub async fn user_delete(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> ApiResult<Json<Value>> {
-    if id == user.user_id {
-        return Err(ApiError::bad_request("cannot delete your own user"));
-    }
-
-    // Safety: do not allow deleting the last remaining admin.
-    let is_target_admin = db::users::dashboard_user_is_admin(&s.db, id)
-        .await
-        .unwrap_or(false);
-    if is_target_admin {
-        let admin_count = db::users::dashboard_admin_count(&s.db).await.unwrap_or(0);
-        if admin_count <= 1 {
-            return Err(ApiError::bad_request("Cannot delete the last admin user"));
-        }
-    }
-
     let ip = audit_ip(&headers, addr);
-    db::users::dashboard_user_delete(&s.db, id).await?;
+    let summary = service::delete_user(&s.db, user.user_id, id).await?;
     audit::insert_audit_log_traced(
         &s.db,
         user.username.as_str(),
         None,
         "user_delete",
         "ok",
-        &serde_json::json!({ "user_id": id }),
+        &serde_json::json!({ "user_id": id, "lifecycle": summary }),
         ip.as_deref(),
     )
     .await;

@@ -4,7 +4,7 @@
 //! the worker routes at the top level, exactly like `app::router`.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::middleware::from_fn_with_state;
 use axum::Router;
@@ -259,6 +259,69 @@ fn read_body(hid: Uuid, gid: Uuid, kind: &str) -> Value {
 
 fn draft_from(value: Value) -> PolicyDraft {
     serde_json::from_value(value).expect("test body is a valid typed draft")
+}
+
+// ─── Explicit disable helpers ────────────────────────────────────────────────
+
+fn disable_body(source_revision: u64, expected_revision: u64) -> Value {
+    json!({
+        "expected_revision": expected_revision,
+        "source_revision": source_revision,
+        "intent": "disable_managed_device_profile_selection"
+    })
+}
+
+async fn disable(http: &Http, hid: Uuid, body: Value) -> (u16, Value) {
+    http.post(
+        &format!("/api/network/households/{hid}/policies/disable-device-profiles"),
+        body,
+    )
+    .await
+}
+
+async fn stored_policy(pool: &PgPool, hid: Uuid, revision: i64) -> vantyr_network_policy::Policy {
+    let bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_policies WHERE household_id = $1 AND revision = $2",
+    )
+    .bind(hid)
+    .bind(revision)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn audit_count(pool: &PgPool, hid: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*)::bigint FROM network_audit WHERE household_id = $1")
+        .bind(hid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn policy_count(pool: &PgPool, hid: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*)::bigint FROM network_policies WHERE household_id = $1")
+        .bind(hid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A distinct legacy body so a historical disable has visibly different
+/// content from the managed head (not just a different assignment block).
+fn distinct_legacy_body() -> Value {
+    let mut body = policy_body();
+    body["baseline"][0]["id"] = json!("legacy-baseline-only");
+    body["baseline"][0]["reason"] = json!("legacy safety baseline");
+    body["timezone"] = json!("UTC");
+    body["device_profiles"]["legacy-profile"] = json!([{
+        "id": "legacy-deny",
+        "effect": "deny",
+        "matcher": { "domain_suffix": "legacy.example" },
+        "schedule": null,
+        "reason": "legacy profile"
+    }]);
+    body
 }
 
 // ─── Managed device-profile assignments ──────────────────────────────────────
@@ -1097,6 +1160,678 @@ async fn managed_rollback_and_desired_repin_revalidate_inventory(pool: PgPool) {
         .get(&format!("/api/network/households/{hid}/policies"))
         .await;
     assert_eq!(list["count"].as_u64().unwrap(), 5);
+    handle.abort();
+}
+
+// ─── Explicit disable of managed device-profile selection ────────────────────
+
+#[sqlx::test]
+async fn disable_current_head_preserves_other_layers_digest_and_changed_fields(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "disable-device").await;
+
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
+    let mut managed = managed_body(by_device_json(&[(device, "kids")]), "family");
+    managed["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, managed).await.0, 200);
+
+    let audits_before = audit_count(&pool, hid).await;
+    let (status, body) = disable(&admin, hid, disable_body(2, 2)).await;
+    assert_eq!(status, 200, "disable failed: {body}");
+    assert_eq!(body["revision"], 3);
+    assert_eq!(body["source_revision"], 2);
+    assert_eq!(body["status"], "saved");
+    assert_eq!(body["operation"], "disable_current");
+    assert_eq!(
+        body["changed_fields"],
+        json!(["device_profile_assignments"])
+    );
+    assert_eq!(body["gateways_still_pinned_to_managed"], json!([]));
+    let text = serde_json::to_string(&body).unwrap();
+    assert!(
+        !text.contains("applied"),
+        "disable claims application: {text}"
+    );
+    assert!(
+        !text.contains("enforced"),
+        "disable claims enforcement: {text}"
+    );
+
+    // ONLY the assignment block changes: every other layer is carried over.
+    let head = stored_policy(&pool, hid, 3).await;
+    let source = stored_policy(&pool, hid, 2).await;
+    assert!(head.device_profile_assignments.is_none());
+    assert_eq!(head.baseline, source.baseline);
+    assert_eq!(head.device_profiles, source.device_profiles);
+    assert_eq!(head.person_rules, source.person_rules);
+    assert_eq!(head.exceptions, source.exceptions);
+    assert_eq!(head.default_effect, source.default_effect);
+    assert_eq!(head.timezone, source.timezone);
+    assert_eq!(head.stale_after_secs, source.stale_after_secs);
+    assert_eq!(head.event_retention_secs, source.event_retention_secs);
+    let canonical = super::policy_dto::canonical_bytes(&head).unwrap();
+    assert_eq!(
+        body["body_sha256"],
+        crate::auth::secrets::sha256_hex_bytes(&canonical)
+    );
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_policies WHERE household_id = $1 AND revision = 3",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored, canonical,
+        "response digest is of the exact stored bytes"
+    );
+    assert_eq!(policy_count(&pool, hid).await, 3);
+
+    // The provenance fields are exactly what gets audited, plus the revision.
+    assert_eq!(audit_count(&pool, hid).await, audits_before + 1);
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM network_audit WHERE household_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["revision"], 3);
+    assert_eq!(detail["source_revision"], 2);
+    assert_eq!(detail["operation"], "disable_current");
+    assert_eq!(detail["changed_fields"][0], "device_profile_assignments");
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn disable_historical_legacy_source_restores_full_content(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "rollback-source-device").await;
+
+    // rev1 is visibly different legacy content (None assignments); rev2 is
+    // managed and is the current head.
+    let mut legacy = distinct_legacy_body();
+    legacy["expected_revision"] = Value::Null;
+    assert_eq!(publish(&admin, hid, legacy).await.0, 200);
+    let mut managed = managed_body(by_device_json(&[(device, "kids")]), "family");
+    managed["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, managed).await.0, 200);
+    let (gid, worker) = assign_and_read(&admin, &base, hid, 2).await;
+
+    let audits_before = audit_count(&pool, hid).await;
+    let (status, body) = disable(&admin, hid, disable_body(1, 2)).await;
+    assert_eq!(status, 200, "legacy restore failed: {body}");
+    assert_eq!(body["revision"], 3);
+    assert_eq!(body["source_revision"], 1);
+    assert_eq!(body["status"], "saved");
+    assert_eq!(body["operation"], "rollback_legacy");
+
+    // A historical source is an explicit full restore, so more than the
+    // assignment field changed and the new content matches the source.
+    let changed = body["changed_fields"].as_array().unwrap();
+    assert!(
+        changed.len() > 1,
+        "full restore must report changed fields: {body}"
+    );
+    for field in ["device_profile_assignments", "baseline", "timezone"] {
+        assert!(
+            changed.iter().any(|v| v.as_str() == Some(field)),
+            "changed_fields omitted {field}: {body}"
+        );
+    }
+    let restored = stored_policy(&pool, hid, 3).await;
+    let source = stored_policy(&pool, hid, 1).await;
+    assert!(restored.device_profile_assignments.is_none());
+    assert_eq!(restored.baseline, source.baseline);
+    assert_eq!(restored.device_profiles, source.device_profiles);
+    assert_eq!(restored.person_rules, source.person_rules);
+    assert_eq!(restored.exceptions, source.exceptions);
+    assert_eq!(restored.timezone, source.timezone);
+    assert_eq!(restored.stale_after_secs, source.stale_after_secs);
+    assert_eq!(restored.event_retention_secs, source.event_retention_secs);
+    let canonical = super::policy_dto::canonical_bytes(&restored).unwrap();
+    assert_eq!(
+        body["body_sha256"],
+        crate::auth::secrets::sha256_hex_bytes(&canonical)
+    );
+    assert_eq!(policy_count(&pool, hid).await, 3);
+    assert_eq!(audit_count(&pool, hid).await, audits_before + 1);
+
+    // Pins are not rewritten by the restore.
+    let (_, desired) = admin
+        .get(&format!(
+            "/api/network/households/{hid}/gateways/{gid}/desired-policy"
+        ))
+        .await;
+    assert_eq!(desired["desired"]["revision"], 2);
+    let (status, read) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(status, 200);
+    assert_eq!(read["revision"], 2);
+    assert_eq!(
+        read["policy"]["device_profile_assignments"]["by_device"][device.to_string()],
+        "kids"
+    );
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn disable_rejects_bad_requests_without_writes_or_audit(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "reject-device").await;
+
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
+    let mut managed = managed_body(by_device_json(&[(device, "kids")]), "family");
+    managed["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, managed).await.0, 200);
+
+    let count_before = policy_count(&pool, hid).await;
+    let audits_before = audit_count(&pool, hid).await;
+    let intent = "disable_managed_device_profile_selection";
+    let malformed = [
+        json!({"expected_revision":2,"source_revision":2,"intent":"enable"}),
+        json!({"expected_revision":2,"source_revision":2,"intent":"disable"}),
+        json!({"expected_revision":2,"source_revision":2}),
+        json!({"source_revision":2,"intent":intent}),
+        json!({"expected_revision":2,"intent":intent}),
+        json!({"expected_revision":2,"source_revision":2,"intent":intent,"force":true}),
+        json!({"expected_revision":null,"source_revision":2,"intent":intent}),
+        json!({"expected_revision":0,"source_revision":2,"intent":intent}),
+        json!({"expected_revision":-1,"source_revision":2,"intent":intent}),
+        json!({"expected_revision":2,"source_revision":0,"intent":intent}),
+        json!({"expected_revision":u64::MAX,"source_revision":2,"intent":intent}),
+        json!({"expected_revision":2,"source_revision":"2","intent":intent}),
+    ];
+    for body in malformed {
+        let (status, response) = disable(&admin, hid, body.clone()).await;
+        assert_eq!(
+            status, 400,
+            "malformed disable accepted: {body} -> {response}"
+        );
+    }
+    // Unknown and foreign sources are scoped 404; a stale CAS is a 409.
+    assert_eq!(disable(&admin, hid, disable_body(999, 2)).await.0, 404);
+    assert_eq!(disable(&admin, hid, disable_body(2, 1)).await.0, 409);
+    let foreign_hid = create_household(&admin, "ForeignRevisions").await;
+    for _ in 0..3 {
+        assert_eq!(publish(&admin, foreign_hid, policy_body()).await.0, 200);
+    }
+    // Revision 3 exists only in the other household: never a source here.
+    assert_eq!(disable(&admin, hid, disable_body(3, 2)).await.0, 404);
+    assert_eq!(policy_count(&pool, hid).await, count_before);
+    assert_eq!(audit_count(&pool, hid).await, audits_before);
+
+    // A legacy-only head has nothing to disable: 409, still one revision.
+    let legacy_hid = create_household(&admin, "LegacyOnly").await;
+    assert_eq!(publish(&admin, legacy_hid, policy_body()).await.0, 200);
+    assert_eq!(disable(&admin, legacy_hid, disable_body(1, 1)).await.0, 409);
+    assert_eq!(policy_count(&pool, legacy_hid).await, 1);
+
+    // A historical source that is itself managed is never a disable target.
+    let managed_hid = create_household(&admin, "ManagedOnly").await;
+    let managed_device = create_device(&admin, managed_hid, "managed-source").await;
+    let mut first = managed_body(by_device_json(&[(managed_device, "kids")]), "family");
+    first["expected_revision"] = Value::Null;
+    assert_eq!(publish(&admin, managed_hid, first).await.0, 200);
+    let mut second = managed_body(by_device_json(&[(managed_device, "kids")]), "family");
+    second["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, managed_hid, second).await.0, 200);
+    assert_eq!(
+        disable(&admin, managed_hid, disable_body(1, 2)).await.0,
+        409
+    );
+    assert_eq!(policy_count(&pool, managed_hid).await, 2);
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn legacy_publish_omission_and_null_still_conflict_under_managed_head(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "no-downgrade-device").await;
+
+    let mut managed = managed_body(by_device_json(&[(device, "kids")]), "family");
+    managed["expected_revision"] = Value::Null;
+    assert_eq!(publish(&admin, hid, managed).await.0, 200);
+    let audits_before = audit_count(&pool, hid).await;
+
+    // The old downgrade guards are untouched by the new explicit route.
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 409);
+    let mut nulled = policy_body();
+    nulled["device_profile_assignments"] = Value::Null;
+    assert_eq!(publish(&admin, hid, nulled).await.0, 409);
+    assert_eq!(policy_count(&pool, hid).await, 1);
+    assert_eq!(audit_count(&pool, hid).await, audits_before);
+
+    // Only the explicit disable can clear the assignment block.
+    let (status, body) = disable(&admin, hid, disable_body(1, 1)).await;
+    assert_eq!(status, 200, "explicit disable failed: {body}");
+    assert_eq!(body["revision"], 2);
+    assert!(stored_policy(&pool, hid, 2)
+        .await
+        .device_profile_assignments
+        .is_none());
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn gateways_keep_old_managed_selection_until_explicit_repin(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "pin-device").await;
+
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
+    let mut managed = managed_body(by_device_json(&[(device, "kids")]), "family");
+    managed["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, managed).await.0, 200);
+    let (gid, worker) = assign_and_read(&admin, &base, hid, 2).await;
+    let desired_path = format!("/api/network/households/{hid}/gateways/{gid}/desired-policy");
+
+    let (status, body) = disable(&admin, hid, disable_body(2, 2)).await;
+    assert_eq!(status, 200, "disable failed: {body}");
+    assert!(body["gateways_still_pinned_to_managed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(&gid.to_string())));
+
+    // The pin is untouched, so the worker keeps the old managed body: no
+    // automatic profile fallback and no unrequested repin.
+    let (_, desired) = admin.get(&desired_path).await;
+    assert_eq!(desired["desired"]["revision"], 2);
+    let (status, read) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(status, 200);
+    assert_eq!(read["revision"], 2);
+    assert_eq!(
+        read["policy"]["device_profile_assignments"]["by_device"][device.to_string()],
+        "kids"
+    );
+
+    // Selection changes only when the admin explicitly repins the new head.
+    assert_eq!(
+        admin.put(&desired_path, json!({ "revision": 3 })).await.0,
+        200
+    );
+    let (status, read) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(status, 200);
+    assert_eq!(read["revision"], 3);
+    assert!(read["policy"].get("device_profile_assignments").is_none());
+    let text = serde_json::to_string(&read).unwrap();
+    assert!(!text.contains("applied"));
+    assert!(!text.contains("enforced"));
+    handle.abort();
+}
+
+// ─── Authorization recheck under the household lock ──────────────────────────
+
+#[sqlx::test]
+async fn admin_revoked_while_publish_waits_for_household_lock_is_denied(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let mut first = policy_body();
+    first["expected_revision"] = Value::Null;
+    assert_eq!(publish(&admin, hid, first).await.0, 200);
+
+    let audits_before = audit_count(&pool, hid).await;
+    let count_before = policy_count(&pool, hid).await;
+
+    // Hold the household row lock from an external transaction. The queued
+    // publish has already passed the HTTP guard, so only a post-lock grant
+    // recheck can observe the revocation committed below.
+    let mut tx = pool.begin().await.unwrap();
+    super::db::lock_household(&mut tx, hid).await.unwrap();
+
+    let queued = tokio::spawn(async move {
+        let mut next = policy_body();
+        next["expected_revision"] = json!(1);
+        admin
+            .post(&format!("/api/network/households/{hid}/policies"), next)
+            .await
+    });
+
+    // Wait until the request is demonstrably blocked on the row lock, so the
+    // revoke cannot race ahead of the pre-lock authorization check.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut observed = false;
+    while Instant::now() < deadline {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND wait_event_type = 'Lock' \
+             AND query LIKE '%network_households%FOR UPDATE%')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked {
+            observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(observed, "publish never reached the household lock");
+
+    sqlx::query(
+        "DELETE FROM network_grants \
+         WHERE household_id = $1 AND user_id = $2 AND grant_name = 'network_admin'",
+    )
+    .bind(hid)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), queued)
+        .await
+        .expect("queued publish did not finish")
+        .expect("queued publish task panicked");
+    assert_eq!(status, 403, "revoked admin still published: {body}");
+    assert_eq!(policy_count(&pool, hid).await, count_before);
+    assert_eq!(audit_count(&pool, hid).await, audits_before);
+    let max: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(revision), 0)::bigint FROM network_policies WHERE household_id = $1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(max, 1, "no new policy body was committed");
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn raw_duplicate_profile_draft_is_rejected_without_policy_or_audit_write(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let actor = insert_user(&pool, "duplicate-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, actor, "duplicate-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Duplicate map home").await;
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
+    let before_count = policy_count(&pool, hid).await;
+    let before_audit = audit_count(&pool, hid).await;
+    let mut body = policy_body();
+    let profiles = body
+        .as_object_mut()
+        .unwrap()
+        .remove("device_profiles")
+        .unwrap();
+    let deny = serde_json::to_string(&profiles["family"]).unwrap();
+    body["expected_revision"] = json!(1);
+    let mut raw = serde_json::to_string(&body).unwrap();
+    raw.pop();
+    raw.push_str(&format!(
+        ",\"device_profiles\":{{\"family\":{deny},\"family\":[]}}}}"
+    ));
+    let response = admin
+        .client
+        .post(format!("{base}/api/network/households/{hid}/policies"))
+        .header("cookie", format!("session={}", admin.token))
+        .header("x-csrf-token", &admin.csrf)
+        .header("content-type", "application/json")
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert_eq!(policy_count(&pool, hid).await, before_count);
+    assert_eq!(audit_count(&pool, hid).await, before_audit);
+    handle.abort();
+}
+
+// These fixtures exercise conservative inventory deletion only. They insert a
+// structurally valid immutable policy using the maintained storage primitive;
+// they do not claim a public policy was authorized or an exception was granted.
+async fn store_inventory_reference_fixture(
+    pool: &PgPool,
+    actor: Uuid,
+    hid: Uuid,
+    revision: u64,
+    body: Value,
+) -> Vec<u8> {
+    let now = Utc::now();
+    let policy =
+        super::policy_dto::build_authorized_policy(draft_from(body), hid, revision, now).unwrap();
+    let bytes = super::policy_dto::canonical_bytes(&policy).unwrap();
+    let checksum = super::policy_dto::digest(&bytes);
+    let mut tx = pool.begin().await.unwrap();
+    super::db::lock_household(&mut tx, hid).await.unwrap();
+    super::policy_db::insert_policy(
+        &mut tx,
+        hid,
+        revision as i64,
+        super::policy_dto::POLICY_SCHEMA_VERSION,
+        &bytes,
+        &checksum,
+        "publish",
+        None,
+        now,
+        actor,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    bytes
+}
+
+async fn inventory_reference_person(admin: &Http, hid: Uuid, label: &str) -> Uuid {
+    let (status, body) = admin
+        .post(
+            &format!("/api/network/households/{hid}/persons"),
+            json!({"display_name": label}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+#[sqlx::test]
+async fn person_policy_references_block_delete_until_current_and_desired_move(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "person-reference-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "person-reference-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Person reference home").await;
+    let person = inventory_reference_person(&admin, hid, "Referenced person").await;
+    let gid = create_gateway(&admin, hid, "dns", "Reference pin").await;
+    let mut body = policy_body();
+    let mut rule = body["device_profiles"]["family"][0].clone();
+    rule["id"] = json!("person-specific-reference");
+    body["person_rules"][person.to_string()] = json!([rule]);
+    let original = store_inventory_reference_fixture(&pool, owner, hid, 1, body).await;
+    let path = format!("/api/network/households/{hid}/persons/{person}");
+    let audits = audit_count(&pool, hid).await;
+    assert_eq!(admin.delete(&path).await.0, 409);
+    assert_eq!(audit_count(&pool, hid).await, audits);
+
+    store_inventory_reference_fixture(&pool, owner, hid, 2, policy_body()).await;
+    let mut tx = pool.begin().await.unwrap();
+    super::db::lock_household(&mut tx, hid).await.unwrap();
+    super::policy_db::upsert_desired(&mut tx, hid, gid, "dns", 1, owner)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        admin.delete(&path).await.0,
+        409,
+        "older desired pin remains authoritative"
+    );
+    assert_eq!(audit_count(&pool, hid).await, audits);
+    let mut tx = pool.begin().await.unwrap();
+    super::db::lock_household(&mut tx, hid).await.unwrap();
+    super::policy_db::upsert_desired(&mut tx, hid, gid, "dns", 2, owner)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(admin.delete(&path).await.0, 200);
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_policies WHERE household_id=$1 AND revision=1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored, original,
+        "deletion must not rewrite historical bodies"
+    );
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn exception_device_scope_and_approver_references_conservatively_block_delete(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "exception-reference-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "exception-reference-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Exception reference home").await;
+    let approver = inventory_reference_person(&admin, hid, "Referenced approver").await;
+    let device = create_device(&admin, hid, "exception-reference-device").await;
+    let now = Utc::now();
+    let mut body = policy_body();
+    body["exceptions"] = json!([{
+        "id":Uuid::new_v4().to_string(), "approver":approver, "approved_at":now,
+        "scope":{"device_action":{"device_id":device,"action":"dns"}},
+        "rules":[{"id":"exception-device-reference","effect":"deny",
+            "matcher":{"domain_suffix":"restricted.example"},"schedule":null,"reason":"reference fixture"}],
+        "expires_at":now+ChronoDuration::minutes(5), "revoked_at":null
+    }]);
+    let original = store_inventory_reference_fixture(&pool, owner, hid, 1, body).await;
+    let audits = audit_count(&pool, hid).await;
+    assert_eq!(
+        admin
+            .delete(&format!("/api/network/households/{hid}/devices/{device}"))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        admin
+            .delete(&format!("/api/network/households/{hid}/persons/{approver}"))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(audit_count(&pool, hid).await, audits);
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT body FROM network_policies WHERE household_id=$1 AND revision=1",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, original);
+    handle.abort();
+}
+
+/// The usage UPDATE is the final mutation and can itself wait. A credential
+/// that expires in that wait must not deliver policy or retain last_used_at.
+#[sqlx::test]
+async fn worker_read_rechecks_credential_after_usage_wait_and_rolls_usage_back(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "usage-wait-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "usage-wait-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Usage wait").await;
+    let gid = create_gateway(&admin, hid, "dns", "DNS").await;
+    let (cid, bearer) = issue(&admin, hid, gid, json!({"commands": ["read_policy"]})).await;
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
+    assert_eq!(
+        admin
+            .put(
+                &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+                json!({"revision": 1}),
+            )
+            .await
+            .0,
+        200,
+    );
+    let before_used: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM network_gateway_credentials WHERE id = $1")
+            .bind(cid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // Test-only trigger blocks only the usage mutation, after all ordinary
+    // authentication/reference checks. Production tables/authority are unchanged.
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_wait_policy_usage() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(723841009); RETURN NEW; END $$;
+         CREATE TRIGGER test_wait_policy_usage BEFORE UPDATE OF last_used_at
+         ON network_gateway_credentials FOR EACH ROW EXECUTE FUNCTION test_wait_policy_usage();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(723841009)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let expires_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE network_gateway_credentials SET issued_at = clock_timestamp() - interval '1 hour',
+         expires_at = clock_timestamp() + interval '3 seconds' WHERE id = $1 RETURNING expires_at",
+    )
+    .bind(cid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let worker = Worker::new(&base, bearer);
+    let read = tokio::spawn(async move { worker.read(read_body(hid, gid, "dns")).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                 AND wait_event = 'advisory' AND query LIKE 'UPDATE network_gateway_credentials SET last_used_at%')",
+            ).fetch_one(&pool).await.unwrap();
+            if waiting { break; }
+            assert!(!read.is_finished(), "read ended before reaching usage wait");
+            tokio::task::yield_now().await;
+        }
+        loop {
+            let now: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&pool).await.unwrap();
+            if now >= expires_at { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("usage wait/expiry not observed within bound");
+    blocker.commit().await.unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, 401);
+    let after_used: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM network_gateway_credentials WHERE id = $1")
+            .bind(cid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_used, before_used);
+    let desired: i64 = sqlx::query_scalar(
+        "SELECT revision FROM network_gateway_desired_policy WHERE household_id = $1 AND gateway_id = $2",
+    ).bind(hid).bind(gid).fetch_one(&pool).await.unwrap();
+    assert_eq!(desired, 1);
     handle.abort();
 }
 

@@ -53,6 +53,24 @@ fn bounds(params: &PageParams) -> ApiResult<(i64, i64)> {
     Ok((params.limit, params.offset))
 }
 
+/// Household-locked transaction prefix for inventory writes. The HTTP guard
+/// above the handler can go stale while the request waits behind a concurrent
+/// grant revocation, so Admin authority is re-checked as the first statement
+/// after the household row lock. All later authority/reference reads and the
+/// write join this transaction; the caller commits only after the write.
+async fn admin_locked_tx(
+    s: &AppState,
+    household_id: Uuid,
+    actor: Uuid,
+) -> ApiResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = s.db.begin().await?;
+    db::lock_household(&mut tx, household_id).await?;
+    if !authz::has_grant_on_conn(&mut tx, actor, household_id, authz::NetworkGrant::Admin).await? {
+        return Err(ApiError::forbidden());
+    }
+    Ok(tx)
+}
+
 // ─── Bootstrap / households ──────────────────────────────────────────────────
 
 /// One-time, admin-only creation of the single default household and the
@@ -246,8 +264,9 @@ pub async fn device_create(
         "device_type",
     )
     .map_err(ApiError::bad_request)?;
-    let id = match db::insert_device(
-        &s.db,
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    let id = match db::insert_device_on_conn(
+        &mut tx,
         hid,
         &key,
         &label,
@@ -264,6 +283,7 @@ pub async fn device_create(
         }
         Err(e) => return Err(e.into()),
     };
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -307,8 +327,9 @@ pub async fn device_patch(
         })
         .transpose()
         .map_err(ApiError::bad_request)?;
-    if !db::update_device(
-        &s.db,
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    if !db::update_device_on_conn(
+        &mut tx,
         hid,
         did,
         label.as_deref(),
@@ -319,6 +340,7 @@ pub async fn device_patch(
     {
         return Err(ApiError::not_found("device not found in this household"));
     }
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -354,14 +376,15 @@ pub async fn assignment_create(
     Json(body): Json<dto::CreateAssignmentBody>,
 ) -> ApiResult<Json<Value>> {
     authz::require_network_admin(&s.db, user.user_id, hid).await?;
-    if !db::person_in_household(&s.db, hid, body.person_id).await? {
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    if !db::person_in_household_on_conn(&mut tx, hid, body.person_id).await? {
         return Err(ApiError::not_found("person not found in this household"));
     }
-    if !db::device_in_household(&s.db, hid, body.device_id).await? {
+    if !db::device_in_household_on_conn(&mut tx, hid, body.device_id).await? {
         return Err(ApiError::not_found("device not found in this household"));
     }
     if let Some(agent_id) = body.agent_id {
-        if !db::agent_enrolled_in_household(&s.db, hid, agent_id).await? {
+        if !db::agent_enrolled_in_household_on_conn(&mut tx, hid, agent_id).await? {
             return Err(ApiError::bad_request(
                 "agent is not enrolled in this household",
             ));
@@ -371,8 +394,8 @@ pub async fn assignment_create(
         .map_err(ApiError::bad_request)?;
     let note =
         dto::normalize_optional_text(&body.note, "note", 1000).map_err(ApiError::bad_request)?;
-    let id = db::insert_assignment(
-        &s.db,
+    let id = db::insert_assignment_on_conn(
+        &mut tx,
         hid,
         body.person_id,
         body.device_id,
@@ -383,6 +406,7 @@ pub async fn assignment_create(
     )
     .await
     .map_err(inventory_write_error)?;
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -411,8 +435,9 @@ pub async fn assignment_patch(
     {
         return Err(ApiError::bad_request("No fields to update"));
     }
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
     if let Some(Some(agent_id)) = body.agent_id {
-        if !db::agent_enrolled_in_household(&s.db, hid, agent_id).await? {
+        if !db::agent_enrolled_in_household_on_conn(&mut tx, hid, agent_id).await? {
             return Err(ApiError::bad_request(
                 "agent is not enrolled in this household",
             ));
@@ -433,8 +458,8 @@ pub async fn assignment_patch(
         .map_err(ApiError::bad_request)?;
     let note = dto::normalize_note_patch(&body.note).map_err(ApiError::bad_request)?;
     let note_refs = note.as_ref().map(|n| n.as_deref());
-    if !db::update_assignment(
-        &s.db,
+    if !db::update_assignment_on_conn(
+        &mut tx,
         hid,
         aid,
         body.agent_id,
@@ -449,6 +474,7 @@ pub async fn assignment_patch(
             "assignment not found in this household",
         ));
     }
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -515,18 +541,19 @@ pub async fn connection_create(
     Json(body): Json<dto::CreateConnectionBody>,
 ) -> ApiResult<Json<Value>> {
     authz::require_network_admin(&s.db, user.user_id, hid).await?;
-    if !db::device_in_household(&s.db, hid, body.device_id).await? {
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    if !db::device_in_household_on_conn(&mut tx, hid, body.device_id).await? {
         return Err(ApiError::not_found("device not found in this household"));
     }
     if let Some(assignment_id) = body.assignment_id {
-        if !db::assignment_in_household(&s.db, hid, assignment_id).await? {
+        if !db::assignment_in_household_on_conn(&mut tx, hid, assignment_id).await? {
             return Err(ApiError::not_found(
                 "assignment not found in this household",
             ));
         }
     }
     if let Some(agent_id) = body.enrolled_agent_id {
-        if !db::agent_enrolled_in_household(&s.db, hid, agent_id).await? {
+        if !db::agent_enrolled_in_household_on_conn(&mut tx, hid, agent_id).await? {
             return Err(ApiError::bad_request(
                 "agent is not enrolled in this household",
             ));
@@ -544,8 +571,8 @@ pub async fn connection_create(
     let caps_json = Value::Array(capabilities.into_iter().map(Value::String).collect());
     let note =
         dto::normalize_optional_text(&body.note, "note", 1000).map_err(ApiError::bad_request)?;
-    let id = db::insert_connection(
-        &s.db,
+    let id = db::insert_connection_on_conn(
+        &mut tx,
         hid,
         body.device_id,
         body.assignment_id,
@@ -561,6 +588,7 @@ pub async fn connection_create(
     )
     .await
     .map_err(inventory_write_error)?;
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -594,8 +622,9 @@ pub async fn connection_patch(
     {
         return Err(ApiError::bad_request("No fields to update"));
     }
-    validate_optional_link(&s, hid, body.assignment_id, true).await?;
-    validate_optional_link(&s, hid, body.enrolled_agent_id, false).await?;
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    validate_optional_link(&mut tx, hid, body.assignment_id, true).await?;
+    validate_optional_link(&mut tx, hid, body.enrolled_agent_id, false).await?;
     let provenance = body
         .provenance
         .as_deref()
@@ -633,8 +662,8 @@ pub async fn connection_patch(
         .map_err(ApiError::bad_request)?;
     let note = dto::normalize_note_patch(&body.note).map_err(ApiError::bad_request)?;
     let note_refs = note.as_ref().map(|n| n.as_deref());
-    if !db::update_connection(
-        &s.db,
+    if !db::update_connection_on_conn(
+        &mut tx,
         hid,
         cid,
         body.assignment_id,
@@ -654,6 +683,7 @@ pub async fn connection_patch(
             "connection not found in this household",
         ));
     }
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -669,7 +699,7 @@ pub async fn connection_patch(
 /// Validate a tri-state optional link before a PATCH. `assignment` selects the
 /// in-scope assignment check; otherwise the in-scope enrolled-agent check.
 async fn validate_optional_link(
-    s: &AppState,
+    conn: &mut sqlx::PgConnection,
     hid: Uuid,
     value: Option<Option<Uuid>>,
     assignment: bool,
@@ -678,9 +708,9 @@ async fn validate_optional_link(
         return Ok(());
     };
     let ok = if assignment {
-        db::assignment_in_household(&s.db, hid, id).await?
+        db::assignment_in_household_on_conn(conn, hid, id).await?
     } else {
-        db::agent_enrolled_in_household(&s.db, hid, id).await?
+        db::agent_enrolled_in_household_on_conn(conn, hid, id).await?
     };
     if ok {
         Ok(())
@@ -708,14 +738,16 @@ pub async fn enrollment_create(
     Json(body): Json<dto::EnrollAgentBody>,
 ) -> ApiResult<Json<Value>> {
     authz::require_network_admin(&s.db, user.user_id, hid).await?;
-    if !db::agent_exists(&s.db, body.agent_id).await? {
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    if !db::agent_exists_on_conn(&mut tx, body.agent_id).await? {
         return Err(ApiError::not_found("agent not found"));
     }
-    if !db::insert_enrollment(&s.db, hid, body.agent_id, user.user_id).await? {
+    if !db::insert_enrollment_on_conn(&mut tx, hid, body.agent_id, user.user_id).await? {
         return Err(ApiError::conflict(
             "agent is already enrolled in a household",
         ));
     }
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -781,10 +813,12 @@ pub async fn grant_create(
             "grant must be network_admin, network_events or network_enroll",
         ));
     };
-    if !db::dashboard_user_exists(&s.db, body.user_id).await? {
+    let mut tx = admin_locked_tx(&s, hid, user.user_id).await?;
+    if !db::dashboard_user_exists_on_conn(&mut tx, body.user_id).await? {
         return Err(ApiError::not_found("dashboard user not found"));
     }
-    let created = db::insert_grant(&s.db, hid, body.user_id, grant, user.user_id).await?;
+    let created = db::insert_grant_on_conn(&mut tx, hid, body.user_id, grant, user.user_id).await?;
+    tx.commit().await?;
     audit_network(
         &s,
         &user,
@@ -810,7 +844,7 @@ pub async fn grant_delete(
             "grant must be network_admin, network_events or network_enroll",
         ));
     };
-    if !service::revoke_grant(&s.db, hid, uid, grant).await? {
+    if !service::revoke_grant(&s.db, hid, user.user_id, uid, grant).await? {
         return Err(ApiError::not_found("grant not found"));
     }
     audit_network(

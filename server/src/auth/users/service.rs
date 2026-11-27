@@ -9,7 +9,9 @@ use super::db::totp::UnusedRecoveryCode;
 use super::db::{totp, users};
 use crate::auth::secrets::{hash_dashboard_password, verify_dashboard_password};
 
-/// Create a dashboard user, storing an Argon2 hash of `password_plain`.
+/// Fixture constructor only. Production creation uses authenticated admin,
+/// authoritative bootstrap, or verified OIDC provisioning entry points below.
+#[cfg(test)]
 pub async fn create_user(
     pool: &PgPool,
     username: &str,
@@ -18,7 +20,68 @@ pub async fn create_user(
     display_name: &str,
 ) -> Result<Uuid> {
     let hash = hash_dashboard_password(password_plain)?;
-    users::dashboard_user_create(pool, username, &hash, role, display_name).await
+    super::db::lifecycle::fixture_create(pool, username, &hash, role, display_name)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
+}
+
+pub(crate) async fn create_user_as_admin(
+    pool: &PgPool,
+    actor: Uuid,
+    username: &str,
+    password_plain: &str,
+    role: &str,
+    display_name: &str,
+) -> crate::error::ApiResult<Uuid> {
+    let hash = hash_dashboard_password(password_plain)?;
+    super::db::lifecycle::create(pool, actor, username, &hash, role, display_name).await
+}
+
+pub(crate) async fn set_role(
+    pool: &PgPool,
+    actor: Uuid,
+    target: Uuid,
+    role: &str,
+) -> crate::error::ApiResult<super::db::lifecycle::ChangeSummary> {
+    super::db::lifecycle::change(pool, actor, target, Some(role)).await
+}
+
+pub(crate) async fn delete_user(
+    pool: &PgPool,
+    actor: Uuid,
+    target: Uuid,
+) -> crate::error::ApiResult<super::db::lifecycle::ChangeSummary> {
+    super::db::lifecycle::change(pool, actor, target, None).await
+}
+
+/// Called only after the callback has verified the external token/nonce.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn provision_oidc_user(
+    pool: &PgPool,
+    issuer: &str,
+    subject: &str,
+    username: &str,
+    password_plain: &str,
+    role: &str,
+    preferred_username: Option<&str>,
+    email: Option<&str>,
+    name: Option<&str>,
+) -> crate::error::ApiResult<Uuid> {
+    let hash = hash_dashboard_password(password_plain)?;
+    super::db::lifecycle::provision(
+        pool,
+        super::db::lifecycle::ProvisionIdentity {
+            issuer,
+            subject,
+            username,
+            password_hash: &hash,
+            role,
+            preferred_username,
+            email,
+            name,
+        },
+    )
+    .await
 }
 
 /// Replace a user's password with an Argon2 hash of `password_plain`.
@@ -32,12 +95,11 @@ pub async fn bootstrap_default_admin(
     pool: &PgPool,
     username: &str,
     password_plain: &str,
-) -> Result<()> {
-    if users::dashboard_user_count(pool).await? > 0 {
-        return Ok(());
-    }
-    create_user(pool, username, password_plain, "admin", "").await?;
-    Ok(())
+) -> Result<bool> {
+    let hash = hash_dashboard_password(password_plain)?;
+    super::db::lifecycle::bootstrap(pool, username, &hash)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
 /// Id of the first unused recovery code that matches `code`.

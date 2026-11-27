@@ -3,7 +3,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -41,6 +41,31 @@ pub async fn dashboard_user_is_admin(pool: &PgPool, user_id: Uuid) -> Result<boo
             .fetch_optional(pool)
             .await?;
     Ok(v.as_deref() == Some("admin"))
+}
+
+/// Retain the exact live publisher until the caller's transaction completes.
+/// Call after ALL household locks and BEFORE any dashboard-origin or downstream
+/// locks. `None` is an authorization denial, never permission to publish with a
+/// missing actor or NULL attribution. This proves existence only: callers must
+/// also recheck grants and any required exact-origin authority in this transaction.
+///
+/// Historical policy attribution deliberately has no live-user FK. Acquiring
+/// this lock only at INSERT time would violate the authority lock order.
+pub async fn live_policy_publisher_on_conn(
+    conn: &mut PgConnection,
+    actor: Uuid,
+) -> sqlx::Result<Option<Uuid>> {
+    if !conn.is_in_transaction() {
+        return Err(sqlx::Error::Protocol(
+            "Live policy publisher requires a transaction".into(),
+        ));
+    }
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM dashboard_users WHERE id = $1 FOR KEY SHARE",
+    )
+    .bind(actor)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 /// Returns `(username, display_icon)` when the row exists.

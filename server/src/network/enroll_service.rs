@@ -85,6 +85,9 @@ pub async fn map_binding(
 ) -> ApiResult<Uuid> {
     let mut tx = pool.begin().await?;
     enroll_db::lock_household(&mut tx, household_id).await?;
+    if !super::authz::has_grant_on_conn(&mut tx, actor, household_id, NetworkGrant::Admin).await? {
+        return Err(ApiError::forbidden());
+    }
     if !enroll_db::person_in_household_on_conn(&mut tx, household_id, person_id).await? {
         return Err(ApiError::not_found("person not found in this household"));
     }
@@ -103,6 +106,14 @@ pub async fn map_binding(
         enroll_db::upsert_binding_on_conn(&mut tx, household_id, user_id, person_id, actor).await?;
     if let Some(old) = existing {
         let now = Utc::now();
+        super::policy_approvals_db::revoke_for_binding_on_conn(
+            &mut tx,
+            household_id,
+            old.id,
+            actor,
+            now,
+        )
+        .await?;
         // Generation changed: close everything bound to the old principal
         // before the new generation can be used.
         enroll_db::revoke_grants_for_binding_on_conn(&mut tx, household_id, old.id, now).await?;
@@ -127,10 +138,14 @@ pub async fn map_binding(
 pub async fn revoke_binding(
     pool: &PgPool,
     household_id: Uuid,
+    actor: Uuid,
     binding_id: Uuid,
 ) -> ApiResult<bool> {
     let mut tx = pool.begin().await?;
     enroll_db::lock_household(&mut tx, household_id).await?;
+    if !super::authz::has_grant_on_conn(&mut tx, actor, household_id, NetworkGrant::Admin).await? {
+        return Err(ApiError::forbidden());
+    }
     let Some(binding) = enroll_db::binding_by_id_on_conn(&mut tx, household_id, binding_id).await?
     else {
         return Err(ApiError::not_found("principal binding not found"));
@@ -139,6 +154,14 @@ pub async fn revoke_binding(
         return Ok(false);
     }
     let now = Utc::now();
+    super::policy_approvals_db::revoke_for_binding_on_conn(
+        &mut tx,
+        household_id,
+        binding_id,
+        actor,
+        now,
+    )
+    .await?;
     enroll_db::revoke_grants_for_binding_on_conn(&mut tx, household_id, binding_id, now).await?;
     enroll_db::end_sessions_for_binding_on_conn(
         &mut tx,

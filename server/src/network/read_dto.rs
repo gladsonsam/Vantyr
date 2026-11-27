@@ -20,7 +20,7 @@ use vantyr_network_policy::{Policy, Rule};
 use crate::error::{ApiError, ApiResult};
 
 use super::dto::NetworkAudit;
-use super::policy_dto::{valid_revision, MAX_POLICY_BYTES, POLICY_SCHEMA_VERSION};
+use crate::network::policy_dto::valid_revision;
 
 /// Hard cap on rule changes returned by one diff. A policy is already bounded
 /// to 256 rules on each side, so 512 covers every possible added/removed/
@@ -284,21 +284,21 @@ fn unreadable() -> ApiError {
     ApiError::not_found("policy revision is not readable in this household")
 }
 
-/// Check schema, bounds, digest and model self-consistency before serving a
-/// stored body. Anything inconsistent is an honest 404, never an accepted
-/// policy: malformed stored data is not silently served as if it were valid.
+/// Decode a stored body through the one shared canonical structural decoder,
+/// then project it into the dashboard view. Anything inconsistent stays an
+/// honest 404, never an accepted policy: malformed stored data is not silently
+/// served as if it were valid. The decoder is structural only, so historical
+/// exceptions are readable here without live approval checks.
 pub fn decode_stored(row: &StoredPolicyRow) -> ApiResult<PolicyVersionView> {
-    if row.schema_version != POLICY_SCHEMA_VERSION
-        || row.body.is_empty()
-        || row.body.len() > MAX_POLICY_BYTES
-        || super::policy_dto::digest(&row.body) != row.body_sha256
-    {
-        return Err(unreadable());
-    }
-    let policy: Policy = serde_json::from_slice(&row.body).map_err(|_| unreadable())?;
-    if policy.household_id != row.household_id || policy.revision != row.revision as u64 {
-        return Err(unreadable());
-    }
+    let policy = super::policy_stored::decode_stored_policy(
+        &row.body,
+        row.schema_version,
+        row.published_at,
+        &row.body_sha256,
+        row.household_id,
+        row.revision,
+    )
+    .map_err(|_| unreadable())?;
     Ok(PolicyVersionView {
         household_id: row.household_id,
         revision: row.revision as u64,
@@ -480,6 +480,7 @@ pub fn build_diff(from: &PolicyVersionView, to: &PolicyVersionView) -> PolicyDif
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::policy_dto::POLICY_SCHEMA_VERSION;
     use chrono::TimeZone;
     use vantyr_network_policy::{Effect, RuleMatcher};
 
@@ -730,5 +731,139 @@ mod tests {
             to_revision: Some("2".into()),
         };
         assert_eq!(params.revisions().unwrap(), (1, 2));
+    }
+
+    #[test]
+    fn decode_stored_maps_every_inconsistency_to_unreadable() {
+        use crate::network::policy_dto::{
+            build_policy, canonical_bytes, digest, PolicyDraft, PolicyField,
+        };
+
+        let hid = Uuid::new_v4();
+        let published = Utc.timestamp_opt(0, 0).unwrap();
+        let draft = PolicyDraft {
+            baseline: vec![],
+            device_profiles: BTreeMap::new(),
+            person_rules: PolicyField::present(BTreeMap::new()),
+            exceptions: PolicyField::present(vec![]),
+            default_effect: Effect::Deny,
+            timezone: "UTC".into(),
+            stale_after_secs: 3600,
+            event_retention_secs: 86400,
+            expected_revision: None,
+            device_profile_assignments: None,
+        };
+        let policy = build_policy(draft, hid, 1, published).unwrap();
+        let body = canonical_bytes(&policy).unwrap();
+        let mut row = StoredPolicyRow {
+            household_id: hid,
+            revision: 1,
+            schema_version: POLICY_SCHEMA_VERSION,
+            source_kind: "publish".into(),
+            rolled_back_from_revision: None,
+            published_at: published,
+            published_by: None,
+            body_sha256: digest(&body),
+            body,
+        };
+        assert!(decode_stored(&row).is_ok());
+
+        let unreadable = |result: ApiResult<PolicyVersionView>| {
+            assert!(matches!(
+                result,
+                Err(ApiError::NotFound(message))
+                    if message == "policy revision is not readable in this household"
+            ));
+        };
+
+        let good_digest = row.body_sha256.clone();
+        let good_body = row.body.clone();
+
+        row.body_sha256 = "incorrect".into();
+        unreadable(decode_stored(&row));
+        row.body_sha256 = good_digest;
+
+        row.body.push(b' ');
+        unreadable(decode_stored(&row));
+        row.body = good_body;
+
+        row.household_id = Uuid::new_v4();
+        unreadable(decode_stored(&row));
+        row.household_id = hid;
+
+        row.revision = 2;
+        unreadable(decode_stored(&row));
+        row.revision = 1;
+
+        row.published_at = published + chrono::Duration::microseconds(1);
+        unreadable(decode_stored(&row));
+        row.published_at = published;
+
+        row.schema_version = POLICY_SCHEMA_VERSION + 1;
+        unreadable(decode_stored(&row));
+    }
+
+    #[test]
+    fn decode_stored_reads_a_historical_exception_without_live_approval() {
+        use crate::network::policy_dto::{
+            build_authorized_policy, canonical_bytes, digest, PolicyDraft, PolicyField,
+        };
+        use chrono::Duration;
+        use vantyr_network_policy::{Exception, ExceptionScope};
+
+        let hid = Uuid::new_v4();
+        let published = Utc::now() - Duration::days(365);
+        let draft = PolicyDraft {
+            baseline: vec![],
+            device_profiles: BTreeMap::new(),
+            person_rules: PolicyField::present(BTreeMap::new()),
+            exceptions: PolicyField::present(vec![Exception {
+                id: "old-exception".into(),
+                approver: Uuid::new_v4(),
+                approved_at: published - Duration::hours(2),
+                scope: ExceptionScope::Person(Uuid::new_v4()),
+                rules: vec![Rule {
+                    id: "old-allow".into(),
+                    effect: Effect::Allow,
+                    matcher: RuleMatcher::DomainSuffix("old.example".into()),
+                    schedule: None,
+                    reason: String::new(),
+                }],
+                expires_at: published - Duration::hours(1),
+                revoked_at: None,
+            }]),
+            default_effect: Effect::Deny,
+            timezone: "UTC".into(),
+            stale_after_secs: 3600,
+            event_retention_secs: 86400,
+            expected_revision: None,
+            device_profile_assignments: None,
+        };
+        let policy = build_authorized_policy(draft, hid, 9, published).unwrap();
+        assert!(!policy.exceptions[0].valid_at(Utc::now()));
+        let body = canonical_bytes(&policy).unwrap();
+        let row = StoredPolicyRow {
+            household_id: hid,
+            revision: 9,
+            schema_version: POLICY_SCHEMA_VERSION,
+            source_kind: "publish".into(),
+            rolled_back_from_revision: None,
+            published_at: published,
+            published_by: None,
+            body_sha256: digest(&body),
+            body,
+        };
+
+        let view = decode_stored(&row).unwrap();
+        assert_eq!(view.revision, 9);
+        assert_eq!(view.body_bytes, row.body.len());
+        assert_eq!(view.policy.exceptions.len(), 1);
+        assert_eq!(view.policy.exceptions[0].id, "old-exception");
+        assert_eq!(view.policy.device_profile_assignments, None);
+
+        // Provenance-only differences never become a content change.
+        let mut to = decode_stored(&row).unwrap();
+        to.published_at = Utc::now();
+        assert!(!build_diff(&view, &to).content_changed);
     }
 }

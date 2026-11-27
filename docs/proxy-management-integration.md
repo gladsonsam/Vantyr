@@ -24,6 +24,18 @@ lint. The isolated worker passed all 99 tests and strict all-target lint;
 independent source reviews found no blockers. No household routing, trust installation,
 frontend delivery or coverage verification is claimed.
 
+The account and policy-authority integration now preserves historical publisher
+UUIDs while requiring a live publisher for every new revision. Account creation,
+role changes and deletion use the coordinated transaction protocol; deleting the
+last live household network administrator is rejected until another exists.
+Policy history remains inspectable after its live authority expires or is
+revoked; worker delivery requires current exact-origin/approval authority.
+The assembled projection passed compilation and 193 unique selected cases across
+a 192-pass run with one setup timeout plus a separate affected-case pass.
+Approval and managed-disable routes remain unmounted and protected public
+publication remains closed. These results do not establish dynamic worker
+application or installed device trust.
+
 ## Current API
 
 All household routes below have prefix

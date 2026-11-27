@@ -75,11 +75,15 @@ pub async fn create_household(
 pub async fn revoke_grant(
     pool: &PgPool,
     household_id: Uuid,
+    actor: Uuid,
     user_id: Uuid,
     grant: NetworkGrant,
 ) -> ApiResult<bool> {
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, household_id).await?;
+    if !super::authz::has_grant_on_conn(&mut tx, actor, household_id, NetworkGrant::Admin).await? {
+        return Err(ApiError::forbidden());
+    }
     if grant == NetworkGrant::Admin
         && db::grant_is_admin(&mut tx, household_id, user_id).await?
         && db::count_admins(&mut tx, household_id).await? <= 1
@@ -89,6 +93,16 @@ pub async fn revoke_grant(
         ));
     }
     let removed = db::delete_grant_on_conn(&mut tx, household_id, user_id, grant).await?;
+    if removed && matches!(grant, NetworkGrant::Admin | NetworkGrant::Enroll) {
+        super::policy_approvals_db::revoke_for_actor_on_conn(
+            &mut tx,
+            household_id,
+            user_id,
+            actor,
+            chrono::Utc::now(),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(removed)
 }

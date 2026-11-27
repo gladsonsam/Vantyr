@@ -82,7 +82,7 @@ pub async fn binding_delete(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> ApiResult<Json<Value>> {
     authz::require_network_admin(&s.db, user.user_id, hid).await?;
-    if !enroll_service::revoke_binding(&s.db, hid, bid).await? {
+    if !enroll_service::revoke_binding(&s.db, hid, user.user_id, bid).await? {
         return Err(ApiError::not_found("principal binding not found"));
     }
     super::api::audit_network(
