@@ -225,7 +225,15 @@ pub async fn evidence_issue(
     body: Result<Json<EvidenceBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let body = body.map_err(reject_json)?.0;
-    let outcome = proxy_service::issue_evidence(&s.db, hid, user.user_id, body, Utc::now()).await?;
+    let outcome = proxy_service::issue_evidence(
+        &s.db,
+        hid,
+        user.user_id,
+        user.dashboard_session_id,
+        body,
+        Utc::now(),
+    )
+    .await?;
     api::audit_network(
         &s,
         &user,

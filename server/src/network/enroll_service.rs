@@ -2,8 +2,9 @@
 //!
 //! Every mutator opens ONE transaction and locks the household row first, so a
 //! binding revoke, device end, grant consume and session end for the same
-//! household cannot interleave. The exact lock order after that prefix is
-//! binding -> grant -> device enrollment -> session: the consume path reads
+//! household cannot interleave. Dashboard origins are first precollected and
+//! SHARE-locked by ascending id. Only then binding -> grant -> enrollment ->
+//! session rows are locked: the consume path reads
 //! and locks the grant before its device enrollment and the target session.
 //! No plaintext secret, digest or person/device claim is logged here.
 //!
@@ -254,6 +255,19 @@ pub async fn self_register_device(
 
 // ─── One-time grants ─────────────────────────────────────────────────────────
 
+async fn database_now(conn: &mut PgConnection) -> sqlx::Result<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(conn)
+        .await
+}
+
+fn oidc_required() -> ApiError {
+    ApiError::status(
+        StatusCode::FORBIDDEN,
+        "fresh validated OIDC session required",
+    )
+}
+
 #[derive(Debug)]
 pub struct GrantOutcome {
     pub grant_id: Uuid,
@@ -272,12 +286,22 @@ pub async fn issue_grant(
     pool: &PgPool,
     household_id: Uuid,
     user_id: Uuid,
+    dashboard_session_id: Option<i64>,
     device_id: Uuid,
     purpose: &'static str,
     ttl_secs: i64,
 ) -> ApiResult<GrantOutcome> {
     let mut tx = pool.begin().await?;
     enroll_db::lock_household(&mut tx, household_id).await?;
+    let dashboard_session_id = dashboard_session_id.ok_or_else(oidc_required)?;
+    crate::auth::users::db::sessions::live_oidc_origin_on_conn(
+        &mut tx,
+        dashboard_session_id,
+        user_id,
+        Utc::now(),
+    )
+    .await?
+    .ok_or_else(oidc_required)?;
     require_enroll_grant_on_conn(&mut tx, household_id, user_id).await?;
     let Some(binding) = enroll_db::active_binding_on_conn(&mut tx, household_id, user_id).await?
     else {
@@ -293,8 +317,20 @@ pub async fn issue_grant(
     if enrollment.generation != binding.generation {
         return Err(ApiError::forbidden());
     }
-    let now = Utc::now();
-    let expires_at = now + ChronoDuration::seconds(ttl_secs);
+    let now = database_now(&mut tx).await?;
+    let origin = crate::auth::users::db::sessions::live_oidc_origin_on_conn(
+        &mut tx,
+        dashboard_session_id,
+        user_id,
+        now,
+    )
+    .await?
+    .ok_or_else(oidc_required)?;
+    let now = database_now(&mut tx).await?;
+    let expires_at = (now + ChronoDuration::seconds(ttl_secs)).min(origin.expires_at);
+    if expires_at <= now {
+        return Err(oidc_required());
+    }
     let secret = enroll_auth::new_secret();
     let grant_id = enroll_db::insert_grant_on_conn(
         &mut tx,
@@ -303,10 +339,12 @@ pub async fn issue_grant(
         enrollment.id,
         device_id,
         user_id,
+        origin.session_id,
         binding.person_id,
         binding.generation,
         purpose,
         &enroll_auth::hash_secret(&secret),
+        now,
         expires_at,
     )
     .await?;
@@ -344,6 +382,12 @@ pub struct SessionOutcome {
     pub expires_at: DateTime<Utc>,
 }
 
+struct ConsumeOrigins {
+    request_id: i64,
+    previous_session: Option<(Uuid, Option<i64>, Uuid)>,
+    previous_live_until: Option<DateTime<Utc>>,
+}
+
 type ConsumeFailure = (ApiError, AttemptOutcome, Option<Uuid>);
 
 fn failed(err: ApiError, code: AttemptOutcome, binding: Option<Uuid>) -> ConsumeFailure {
@@ -370,12 +414,14 @@ async fn consume_inner(
     conn: &mut PgConnection,
     household_id: Uuid,
     user_id: Uuid,
+    origins: &ConsumeOrigins,
     grant_id: Uuid,
     provided: &Secret,
     purpose: &'static str,
     device_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<SessionOutcome, ConsumeFailure> {
+    let dashboard_session_id = origins.request_id;
     if let Err(e) = require_enroll_grant_on_conn(conn, household_id, user_id).await {
         return Err((e, AttemptOutcome::WrongScope, None));
     }
@@ -414,6 +460,13 @@ async fn consume_inner(
 
     // Scope checks: no secret comparison until the caller, device and purpose
     // all match the grant. All failures here keep the grant consumable.
+    if grant.dashboard_session_id != Some(dashboard_session_id) {
+        return Err(failed(
+            oidc_required(),
+            AttemptOutcome::WrongScope,
+            Some(binding.id),
+        ));
+    }
     if grant.dashboard_user != user_id || grant.binding_id != binding.id {
         return Err(consume_denied(Some(binding.id)));
     }
@@ -518,20 +571,77 @@ async fn consume_inner(
         ));
     }
 
-    // Conservative concurrent-device policy: one live session per device. An
-    // already-expired row is closed here so a new verified person can start.
-    if let Some(live) =
-        enroll_db::live_session_for_device_on_conn(conn, household_id, grant.device_id)
-            .await
-            .map_err(|e| {
-                failed(
-                    ApiError::Internal(e.into()),
-                    AttemptOutcome::SessionConflict,
-                    Some(binding.id),
-                )
-            })?
+    // Lock the existing slot only AFTER all roots were prelocked. Never look
+    // up and acquire an older dashboard origin behind these downstream locks.
+    let live = enroll_db::live_session_for_device_on_conn(conn, household_id, grant.device_id)
+        .await
+        .map_err(|e| {
+            failed(
+                ApiError::Internal(e.into()),
+                AttemptOutcome::SessionConflict,
+                Some(binding.id),
+            )
+        })?;
+    if live.as_ref().map(|row| (row.id, row.dashboard_session_id))
+        != origins.previous_session.as_ref().map(|row| (row.0, row.1))
     {
-        if live.ended_at.is_none() && live.expires_at > now {
+        return Err(failed(
+            ApiError::conflict("device session authority changed"),
+            AttemptOutcome::SessionConflict,
+            Some(binding.id),
+        ));
+    }
+
+    // A separate DB clock statement AFTER binding/grant/enrollment/session lock
+    // waits governs grant validity, current-session validity and issuance time.
+    let now = database_now(conn).await.map_err(|e| {
+        failed(
+            ApiError::Internal(e.into()),
+            AttemptOutcome::Expired,
+            Some(binding.id),
+        )
+    })?;
+    let origin = crate::auth::users::db::sessions::live_oidc_origin_on_conn(
+        conn,
+        dashboard_session_id,
+        user_id,
+        now,
+    )
+    .await
+    .map_err(|e| {
+        failed(
+            ApiError::Internal(e.into()),
+            AttemptOutcome::WrongScope,
+            Some(binding.id),
+        )
+    })?
+    .ok_or_else(|| {
+        failed(
+            oidc_required(),
+            AttemptOutcome::WrongScope,
+            Some(binding.id),
+        )
+    })?;
+    let now = database_now(conn).await.map_err(|e| {
+        failed(
+            ApiError::Internal(e.into()),
+            AttemptOutcome::Expired,
+            Some(binding.id),
+        )
+    })?;
+    if grant.expires_at <= now || origin.expires_at <= now {
+        return Err(failed(
+            oidc_required(),
+            AttemptOutcome::Expired,
+            Some(binding.id),
+        ));
+    }
+    let mut prior_to_end = None;
+    if let Some(live) = live {
+        let previous_origin_is_live = origins
+            .previous_live_until
+            .is_some_and(|expiry| expiry > now);
+        if live.ended_at.is_none() && live.expires_at > now && previous_origin_is_live {
             return Err(failed(
                 ApiError::conflict("an active session already exists on this device"),
                 AttemptOutcome::SessionConflict,
@@ -539,18 +649,11 @@ async fn consume_inner(
             ));
         }
         if live.ended_at.is_none() {
-            enroll_db::end_session_on_conn(conn, household_id, live.id, now, EndReason::Expired)
-                .await
-                .map_err(|e| {
-                    failed(
-                        ApiError::Internal(e.into()),
-                        AttemptOutcome::SessionConflict,
-                        Some(binding.id),
-                    )
-                })?;
+            prior_to_end = Some(live.id);
         }
     }
-
+    let session_expires_at =
+        (now + ChronoDuration::seconds(enroll_auth::MAX_SESSION_SECS)).min(origin.expires_at);
     let consumed = enroll_db::consume_grant_on_conn(conn, household_id, grant_id, now)
         .await
         .map_err(|e| {
@@ -570,17 +673,31 @@ async fn consume_inner(
             Some(binding.id),
         ));
     }
+    if let Some(prior_id) = prior_to_end {
+        // A valid grant has now been consumed in this transaction. Only close
+        // the historical row; never change its origin/person or reuse its id.
+        enroll_db::end_session_on_conn(conn, household_id, prior_id, now, EndReason::Expired)
+            .await
+            .map_err(|e| {
+                failed(
+                    ApiError::Internal(e.into()),
+                    AttemptOutcome::SessionConflict,
+                    Some(binding.id),
+                )
+            })?;
+    }
     let session_id = enroll_db::insert_session_on_conn(
         conn,
         household_id,
         binding.id,
         grant.device_id,
         grant.dashboard_user,
+        origin.session_id,
         grant.person_id,
         grant.generation,
         grant.purpose.as_str(),
         now,
-        now + ChronoDuration::seconds(enroll_auth::MAX_SESSION_SECS),
+        session_expires_at,
     )
     .await
     .map_err(|e| {
@@ -597,27 +714,65 @@ async fn consume_inner(
         purpose,
         verification_method: VERIFICATION_OIDC,
         verified_at: now,
-        expires_at: now + ChronoDuration::seconds(enroll_auth::MAX_SESSION_SECS),
+        expires_at: session_expires_at,
     })
 }
 
+#[allow(clippy::too_many_arguments)] // One household transaction; exact cookie origin is explicit.
 pub async fn consume_grant(
     pool: &PgPool,
     household_id: Uuid,
     user_id: Uuid,
+    dashboard_session_id: Option<i64>,
     grant_id: Uuid,
     provided: Secret,
     purpose: &'static str,
     device_id: Uuid,
 ) -> ApiResult<SessionOutcome> {
-    let now = Utc::now();
     let cfg = AttemptRetention::from_env().clamped();
     let mut tx = pool.begin().await?;
     enroll_db::lock_household(&mut tx, household_id).await?;
+    let dashboard_session_id = dashboard_session_id.ok_or_else(oidc_required)?;
+    let previous_session =
+        enroll_db::session_origin_for_device_on_conn(&mut tx, household_id, device_id).await?;
+    let mut roots = vec![(dashboard_session_id, user_id)];
+    if let Some((_, Some(id), owner)) = previous_session.as_ref() {
+        roots.push((*id, *owner));
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    let mut request_live = false;
+    let mut previous_live_until = None;
+    for (id, owner) in roots {
+        let checked_at = database_now(&mut tx).await?;
+        let origin = crate::auth::users::db::sessions::live_oidc_origin_on_conn(
+            &mut tx, id, owner, checked_at,
+        )
+        .await?;
+        if (id, owner) == (dashboard_session_id, user_id) {
+            request_live = origin.is_some();
+        }
+        if previous_session
+            .as_ref()
+            .is_some_and(|row| row.1 == Some(id) && row.2 == owner)
+        {
+            previous_live_until = origin.as_ref().map(|row| row.expires_at);
+        }
+    }
+    if !request_live {
+        return Err(oidc_required());
+    }
+    let origins = ConsumeOrigins {
+        request_id: dashboard_session_id,
+        previous_session,
+        previous_live_until,
+    };
+    let now = database_now(&mut tx).await?;
     match consume_inner(
         &mut tx,
         household_id,
         user_id,
+        &origins,
         grant_id,
         &provided,
         purpose,

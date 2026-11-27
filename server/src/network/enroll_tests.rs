@@ -54,6 +54,28 @@ async fn session_for(pool: &PgPool, user_id: Uuid, label: &str) -> (String, Stri
     (token, csrf)
 }
 
+/// Consumer integration fixture using the same dedicated origin constructor
+/// as the verified callback. This is not a signed-provider/callback proof;
+/// that protocol boundary has a separate root-owned acceptance gate.
+async fn oidc_session_for(pool: &PgPool, user_id: Uuid, label: &str) -> (String, String) {
+    let token = format!("oidc-origin-{label}-{}", Uuid::new_v4());
+    let csrf = format!("oidc-csrf-{label}");
+    let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
+    crate::auth::users::db::sessions::dashboard_oidc_session_create(
+        pool,
+        &hash,
+        user_id,
+        Utc::now() + ChronoDuration::hours(1),
+        None,
+        &csrf,
+        "https://oidc.fixture.invalid/",
+        &format!("fixture-subject-{user_id}"),
+    )
+    .await
+    .unwrap();
+    (token, csrf)
+}
+
 async fn spawn_router(pool: PgPool) -> (String, JoinHandle<()>, Arc<AppState>) {
     let state = crate::test_support::app_state(pool);
     let api = Router::new()
@@ -164,7 +186,7 @@ async fn setup(pool: &PgPool) -> Fixture {
     let other_hid = Uuid::parse_str(body["household_id"].as_str().unwrap()).unwrap();
 
     let user_id = insert_user(pool, "byod-user", "viewer").await;
-    let (ut, uc) = session_for(pool, user_id, "user").await;
+    let (ut, uc) = oidc_session_for(pool, user_id, "user").await;
     let user = Http::new(base, ut, uc);
     let (status, body) = admin
         .post(
@@ -1264,10 +1286,18 @@ async fn grant_revoked_between_api_auth_and_lock_blocks_all_self_mutators(pool: 
     .await
     .unwrap();
 
+    let origin_dashboard_session: Option<i64> = sqlx::query_scalar(
+        "SELECT dashboard_session_id FROM network_enrollment_grants WHERE household_id = $1 AND id = $2",
+    ).bind(f.hid).bind(grant_id).fetch_one(&pool).await.unwrap();
+    assert!(
+        origin_dashboard_session.is_some(),
+        "positive fixture must have an exact dashboard origin"
+    );
     let issue_err = crate::network::enroll_service::issue_grant(
         &pool,
         f.hid,
         f.user_id,
+        origin_dashboard_session,
         f.device_id,
         "proxy_setup",
         60,
@@ -1293,6 +1323,7 @@ async fn grant_revoked_between_api_auth_and_lock_blocks_all_self_mutators(pool: 
         &pool,
         f.hid,
         f.user_id,
+        origin_dashboard_session,
         grant_id,
         enroll_auth::parse_provided_secret(&secret).unwrap(),
         "proxy_setup",
@@ -1665,4 +1696,559 @@ async fn device_authorization_list_is_paginated_and_live_cap_is_enforced(pool: P
         )
         .await;
     assert_eq!(status, 409, "admin preauthorization respects the live cap");
+}
+
+#[sqlx::test]
+async fn local_and_unknown_dashboard_sessions_cannot_create_verified_enrollment(pool: PgPool) {
+    let f = setup(&pool).await;
+    // A legacy unknown origin and an actual local-provenance cookie remain
+    // ordinary authenticated sessions, never verified-person origins.
+    let unknown_token = format!("unknown-origin-negative-{}", Uuid::new_v4());
+    let unknown_csrf = format!("unknown-origin-csrf-{}", Uuid::new_v4());
+    let unknown_hash = crate::auth::secrets::sha256_hex_bytes(unknown_token.as_bytes());
+    sqlx::query(
+        "INSERT INTO dashboard_sessions (token_sha256_hex, user_id, expires_at, csrf_token) VALUES ($1, $2, $3, $4)",
+    ).bind(&unknown_hash).bind(f.user_id).bind(Utc::now() + ChronoDuration::hours(1))
+        .bind(&unknown_csrf).execute(&pool).await.unwrap();
+    let method: String = sqlx::query_scalar(
+        "SELECT authentication_method FROM dashboard_sessions WHERE token_sha256_hex = $1",
+    )
+    .bind(&unknown_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "unknown");
+    let unknown = Http::new(f.user.base.clone(), unknown_token, unknown_csrf);
+    let (local_token, local_csrf) = session_for(&pool, f.user_id, "local-negative").await;
+    let local = Http::new(f.user.base.clone(), local_token, local_csrf);
+    let snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM network_enrollment_grants WHERE household_id = $1), (SELECT COUNT(*) FROM network_verified_sessions WHERE household_id = $1), (SELECT COUNT(*) FROM network_audit WHERE household_id = $1)",
+        ).bind(f.hid).fetch_one(&pool).await.unwrap()
+    };
+    let before = snapshot().await;
+    for http in [&unknown, &local] {
+        // Ordinary authenticated scoped inventory access is unchanged.
+        assert_eq!(http.get(&devices_path(f.hid)).await.0, 200);
+        let (status, body) = http
+            .post(
+                &format!("/api/network/households/{}/enroll/grants", f.hid),
+                json!({"device_id":f.device_id,"purpose":"proxy_setup","expires_in_secs":60}),
+            )
+            .await;
+        assert_eq!(status, 403, "unverified session was promoted: {body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("fresh validated OIDC session required"));
+        assert_eq!(
+            snapshot().await,
+            before,
+            "denial must not mint grants, sessions or audit success"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn enrollment_grant_pins_exact_cookie_and_cannot_use_same_user_relogin(pool: PgPool) {
+    let f = setup(&pool).await;
+    let (grant, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+    let original_cookie_hash = crate::auth::secrets::sha256_hex_bytes(f.user.token.as_bytes());
+    let original_origin: i64 =
+        sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1")
+            .bind(original_cookie_hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let pinned: Option<i64> = sqlx::query_scalar(
+        "SELECT dashboard_session_id FROM network_enrollment_grants WHERE household_id = $1 AND id = $2",
+    ).bind(f.hid).bind(grant).fetch_one(&pool).await.unwrap();
+    assert_eq!(pinned, Some(original_origin));
+    let (token, csrf) = oidc_session_for(&pool, f.user_id, "later-login").await;
+    let later = Http::new(f.user.base.clone(), token, csrf);
+    let (status, denied) = consume(&later, f.hid, grant, &secret, "proxy_setup", f.device_id).await;
+    assert_eq!(
+        status, 403,
+        "same-user new login substituted for pinned origin: {denied}"
+    );
+    let consumed: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT consumed_at FROM network_enrollment_grants WHERE household_id = $1 AND id = $2",
+    )
+    .bind(f.hid)
+    .bind(grant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(consumed.is_none(), "wrong origin must not burn the receipt");
+    let (status, accepted) =
+        consume(&f.user, f.hid, grant, &secret, "proxy_setup", f.device_id).await;
+    assert_eq!(
+        status, 200,
+        "original live origin must still consume: {accepted}"
+    );
+    let session = Uuid::parse_str(accepted["session_id"].as_str().unwrap()).unwrap();
+    let session_origin: Option<i64> = sqlx::query_scalar(
+        "SELECT dashboard_session_id FROM network_verified_sessions WHERE household_id = $1 AND id = $2",
+    ).bind(f.hid).bind(session).fetch_one(&pool).await.unwrap();
+    assert_eq!(session_origin, Some(original_origin));
+}
+
+#[sqlx::test]
+async fn enrollment_grant_and_verified_session_cannot_outlive_dashboard_origin(pool: PgPool) {
+    let f = setup(&pool).await;
+    let token = format!("short-oidc-origin-{}", Uuid::new_v4());
+    let csrf = format!("short-origin-csrf-{}", Uuid::new_v4());
+    let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
+    crate::auth::users::db::sessions::dashboard_oidc_session_create(
+        &pool,
+        &hash,
+        f.user_id,
+        Utc::now() + ChronoDuration::seconds(30),
+        None,
+        &csrf,
+        "https://oidc.fixture.invalid/",
+        &format!("fixture-subject-{}", f.user_id),
+    )
+    .await
+    .unwrap();
+    let origin: (i64, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT id, expires_at FROM dashboard_sessions WHERE token_sha256_hex = $1")
+            .bind(hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let short = Http::new(f.user.base.clone(), token, csrf);
+    let (grant, secret, issued) = issue(&short, f.hid, f.device_id, "proxy_setup", 600).await;
+    assert_eq!(
+        issued["expires_at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap(),
+        origin.1
+    );
+    let (status, accepted) =
+        consume(&short, f.hid, grant, &secret, "proxy_setup", f.device_id).await;
+    assert_eq!(status, 200, "fresh bounded origin failed: {accepted}");
+    assert_eq!(
+        accepted["expires_at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap(),
+        origin.1
+    );
+    let session = Uuid::parse_str(accepted["session_id"].as_str().unwrap()).unwrap();
+    let stored: (Option<i64>, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT dashboard_session_id, expires_at FROM network_verified_sessions WHERE household_id = $1 AND id = $2",
+    ).bind(f.hid).bind(session).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, (Some(origin.0), origin.1));
+}
+
+#[sqlx::test]
+async fn legacy_null_grant_origin_is_not_promoted_by_a_fresh_oidc_cookie(pool: PgPool) {
+    let f = setup(&pool).await;
+    let (grant, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+    // Simulate an old nullable origin receipt, not an actual migration test.
+    // The label and the same user are deliberately insufficient authority.
+    sqlx::query("UPDATE network_enrollment_grants SET dashboard_session_id = NULL WHERE household_id = $1 AND id = $2")
+        .bind(f.hid).bind(grant).execute(&pool).await.unwrap();
+    let (status, denied) =
+        consume(&f.user, f.hid, grant, &secret, "proxy_setup", f.device_id).await;
+    assert_eq!(status, 403, "legacy receipt was upgraded: {denied}");
+    let retained: (Option<i64>, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+        "SELECT dashboard_session_id, consumed_at FROM network_enrollment_grants WHERE household_id = $1 AND id = $2",
+    ).bind(f.hid).bind(grant).fetch_one(&pool).await.unwrap();
+    assert_eq!(retained, (None, None));
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM network_verified_sessions WHERE household_id = $1",
+    )
+    .bind(f.hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sessions, 0);
+}
+
+#[sqlx::test]
+async fn enrollment_issue_rechecks_origin_expiry_after_downstream_lock_wait(pool: PgPool) {
+    let f = setup(&pool).await;
+    let token = format!("expiring-oidc-origin-{}", Uuid::new_v4());
+    let csrf = format!("expiring-csrf-{}", Uuid::new_v4());
+    let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
+    crate::auth::users::db::sessions::dashboard_oidc_session_create(
+        &pool,
+        &hash,
+        f.user_id,
+        Utc::now() + ChronoDuration::seconds(5),
+        None,
+        &csrf,
+        "https://oidc.fixture.invalid/",
+        &format!("fixture-subject-{}", f.user_id),
+    )
+    .await
+    .unwrap();
+    let short = Http::new(f.user.base.clone(), token, csrf);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM network_enrollment_grants WHERE household_id = $1",
+    )
+    .bind(f.hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT id FROM network_principal_bindings WHERE household_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(f.hid)
+    .bind(f.binding_id)
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let hid = f.hid;
+    let device_id = f.device_id;
+    let queued = tokio::spawn(async move {
+        short
+            .post(
+                &format!("/api/network/households/{hid}/enroll/grants"),
+                json!({"device_id":device_id,"purpose":"proxy_setup","expires_in_secs":600}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query LIKE '%network_principal_bindings%FOR UPDATE%')",
+            ).fetch_one(&pool).await.unwrap();
+            if blocked { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("request never reached the downstream binding lock");
+    // Real elapsed time, no clock mutation or expiry extension.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    held.commit().await.unwrap();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), queued)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status, 403,
+        "expired origin survived downstream wait: {body}"
+    );
+    let after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM network_enrollment_grants WHERE household_id = $1",
+    )
+    .bind(f.hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+}
+
+#[sqlx::test]
+async fn deleting_exact_dashboard_origin_nulls_receipt_and_later_login_cannot_revive_it(
+    pool: PgPool,
+) {
+    let f = setup(&pool).await;
+    let (grant, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+    let hash = crate::auth::secrets::sha256_hex_bytes(f.user.token.as_bytes());
+    // Same exact-cookie deletion primitive as logout. This is consumer/FK
+    // evidence, not a substitute for root's full callback/logout HTTP gate.
+    crate::auth::users::db::sessions::dashboard_session_delete(&pool, &hash)
+        .await
+        .unwrap();
+    let pinned: Option<i64> = sqlx::query_scalar("SELECT dashboard_session_id FROM network_enrollment_grants WHERE household_id = $1 AND id = $2")
+        .bind(f.hid).bind(grant).fetch_one(&pool).await.unwrap();
+    assert!(pinned.is_none());
+    let (token, csrf) = oidc_session_for(&pool, f.user_id, "post-logout").await;
+    let new_login = Http::new(f.user.base.clone(), token, csrf);
+    let (status, body) = consume(
+        &new_login,
+        f.hid,
+        grant,
+        &secret,
+        "proxy_setup",
+        f.device_id,
+    )
+    .await;
+    assert_eq!(status, 403, "fresh login revived a deleted origin: {body}");
+    let consumed: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT consumed_at FROM network_enrollment_grants WHERE household_id = $1 AND id = $2",
+    )
+    .bind(f.hid)
+    .bind(grant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(consumed.is_none());
+}
+
+async fn verified_session_json(pool: &PgPool, id: Uuid) -> Value {
+    sqlx::query_scalar("SELECT to_jsonb(vs) FROM network_verified_sessions vs WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn replace_invalid_prior_origin(pool: PgPool, invalid: &str) {
+    let f = setup(&pool).await;
+    let (grant, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+    let (status, first) = consume(&f.user, f.hid, grant, &secret, "proxy_setup", f.device_id).await;
+    assert_eq!(status, 200);
+    let prior_id = Uuid::parse_str(first["session_id"].as_str().unwrap()).unwrap();
+    let prior = verified_session_json(&pool, prior_id).await;
+    let origin_id = prior["dashboard_session_id"].as_i64().unwrap();
+    match invalid {
+        "null" => {
+            sqlx::query(
+                "UPDATE network_verified_sessions SET dashboard_session_id = NULL WHERE id = $1",
+            )
+            .bind(prior_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        "logout" => {
+            crate::auth::users::db::sessions::dashboard_session_delete(
+                &pool,
+                &crate::auth::secrets::sha256_hex_bytes(f.user.token.as_bytes()),
+            )
+            .await
+            .unwrap();
+        }
+        "expired" => {
+            sqlx::query("UPDATE dashboard_sessions SET expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+                .bind(origin_id).execute(&pool).await.unwrap();
+        }
+        "local" | "unknown" => {
+            let token = format!("prior-{invalid}-{}", Uuid::new_v4());
+            let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
+            if invalid == "local" {
+                crate::auth::users::db::sessions::dashboard_session_create(
+                    &pool,
+                    &hash,
+                    f.user_id,
+                    Utc::now() + ChronoDuration::hours(1),
+                    None,
+                    "local-fixture-csrf",
+                )
+                .await
+                .unwrap();
+            } else {
+                sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token) VALUES ($1,$2,clock_timestamp()+INTERVAL '1 hour','unknown-fixture-csrf')")
+                    .bind(&hash).bind(f.user_id).execute(&pool).await.unwrap();
+            }
+            let forged_id: i64 =
+                sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1")
+                    .bind(hash)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            sqlx::query(
+                "UPDATE network_verified_sessions SET dashboard_session_id = $2 WHERE id = $1",
+            )
+            .bind(prior_id)
+            .bind(forged_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        _ => unreachable!(),
+    }
+    let historical_before = verified_session_json(&pool, prior_id).await;
+    let (token, csrf) = oidc_session_for(&pool, f.user_id, "replacement").await;
+    let new_http = Http::new(f.user.base.clone(), token, csrf);
+    let (fresh_grant, fresh_secret, _) =
+        issue(&new_http, f.hid, f.device_id, "proxy_setup", 600).await;
+    let (status, current) = consume(
+        &new_http,
+        f.hid,
+        fresh_grant,
+        &fresh_secret,
+        "proxy_setup",
+        f.device_id,
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "invalid historical origin must not monopolize the live slot"
+    );
+    let current_id = Uuid::parse_str(current["session_id"].as_str().unwrap()).unwrap();
+    assert_ne!(current_id, prior_id);
+    let mut historical_after = verified_session_json(&pool, prior_id).await;
+    assert!(!historical_after["ended_at"].is_null());
+    assert_eq!(historical_after["end_reason"], "expired");
+    let mut expected = historical_before;
+    for field in ["ended_at", "end_reason"] {
+        historical_after.as_object_mut().unwrap().remove(field);
+        expected.as_object_mut().unwrap().remove(field);
+    }
+    assert_eq!(
+        historical_after, expected,
+        "retirement must not rebind or revive history"
+    );
+    let new_row = verified_session_json(&pool, current_id).await;
+    assert!(new_row["ended_at"].is_null());
+    assert!(!new_row["dashboard_session_id"].is_null());
+}
+
+#[sqlx::test]
+async fn fresh_enrollment_retires_null_origin_slot_without_rebinding_history(pool: PgPool) {
+    replace_invalid_prior_origin(pool, "null").await;
+}
+#[sqlx::test]
+async fn fresh_enrollment_retires_logged_out_origin_slot_without_rebinding_history(pool: PgPool) {
+    replace_invalid_prior_origin(pool, "logout").await;
+}
+#[sqlx::test]
+async fn fresh_enrollment_retires_expired_origin_slot_without_rebinding_history(pool: PgPool) {
+    replace_invalid_prior_origin(pool, "expired").await;
+}
+#[sqlx::test]
+async fn fresh_enrollment_retires_local_origin_slot_without_rebinding_history(pool: PgPool) {
+    replace_invalid_prior_origin(pool, "local").await;
+}
+#[sqlx::test]
+async fn fresh_enrollment_retires_unknown_origin_slot_without_rebinding_history(pool: PgPool) {
+    replace_invalid_prior_origin(pool, "unknown").await;
+}
+
+#[sqlx::test]
+async fn fresh_enrollment_preserves_live_other_origin_conflict_and_history(pool: PgPool) {
+    let f = setup(&pool).await;
+    let (grant, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+    let (status, first) = consume(&f.user, f.hid, grant, &secret, "proxy_setup", f.device_id).await;
+    assert_eq!(status, 200);
+    let prior_id = Uuid::parse_str(first["session_id"].as_str().unwrap()).unwrap();
+    let before = verified_session_json(&pool, prior_id).await;
+    let (token, csrf) = oidc_session_for(&pool, f.user_id, "other-live-origin").await;
+    let other = Http::new(f.user.base.clone(), token, csrf);
+    let (fresh_grant, fresh_secret, _) =
+        issue(&other, f.hid, f.device_id, "proxy_setup", 600).await;
+    assert_eq!(
+        consume(
+            &other,
+            f.hid,
+            fresh_grant,
+            &fresh_secret,
+            "proxy_setup",
+            f.device_id
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(verified_session_json(&pool, prior_id).await, before);
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT consumed_at IS NULL FROM network_enrollment_grants WHERE id = $1",
+    )
+    .bind(fresh_grant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(untouched);
+}
+
+async fn expired_grant_after_downstream_wait(pool: PgPool, wait_on_session: bool) {
+    let f = setup(&pool).await;
+    let prior_id = if wait_on_session {
+        let (g, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+        let (status, row) = consume(&f.user, f.hid, g, &secret, "proxy_setup", f.device_id).await;
+        assert_eq!(status, 200);
+        let id = Uuid::parse_str(row["session_id"].as_str().unwrap()).unwrap();
+        sqlx::query(
+            "UPDATE network_verified_sessions SET dashboard_session_id = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        Some(id)
+    } else {
+        None
+    };
+    let history_before = if let Some(id) = prior_id {
+        Some(verified_session_json(&pool, id).await)
+    } else {
+        None
+    };
+    let (grant_id, secret, _) = issue(&f.user, f.hid, f.device_id, "proxy_setup", 600).await;
+    sqlx::query("UPDATE network_enrollment_grants SET expires_at = clock_timestamp() + INTERVAL '5 seconds' WHERE id = $1")
+        .bind(grant_id).execute(&pool).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    if let Some(id) = prior_id {
+        sqlx::query("SELECT id FROM network_verified_sessions WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query("SELECT id FROM network_principal_bindings WHERE id = $1 FOR UPDATE")
+            .bind(f.binding_id)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+    }
+    let pattern = if wait_on_session {
+        "%network_verified_sessions%FOR UPDATE%"
+    } else {
+        "%network_principal_bindings%FOR UPDATE%"
+    };
+    let ((status, _), ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(consume(&f.user, f.hid, grant_id, &secret, "proxy_setup", f.device_id), async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE $2)")
+                        .bind(blocker_pid).bind(pattern).fetch_one(&pool).await.unwrap();
+                    if blocked { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                loop {
+                    let expired: bool = sqlx::query_scalar("SELECT expires_at <= clock_timestamp() FROM network_enrollment_grants WHERE id=$1")
+                        .bind(grant_id).fetch_one(&pool).await.unwrap();
+                    if expired { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            blocker.commit().await.unwrap();
+        })
+    }).await.unwrap();
+    assert_eq!(status, 403);
+    let unconsumed: bool =
+        sqlx::query_scalar("SELECT consumed_at IS NULL FROM network_enrollment_grants WHERE id=$1")
+            .bind(grant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(unconsumed);
+    if let (Some(id), Some(before)) = (prior_id, history_before) {
+        assert_eq!(
+            verified_session_json(&pool, id).await,
+            before,
+            "expired grant cannot even retire the historical slot"
+        );
+    } else {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM network_verified_sessions WHERE household_id=$1",
+        )
+        .bind(f.hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[sqlx::test]
+async fn expired_grant_after_binding_wait_is_unconsumed_and_creates_no_session(pool: PgPool) {
+    expired_grant_after_downstream_wait(pool, false).await;
+}
+#[sqlx::test]
+async fn expired_grant_after_session_wait_does_not_retire_history_or_create_session(pool: PgPool) {
+    expired_grant_after_downstream_wait(pool, true).await;
 }

@@ -107,6 +107,7 @@ pub async fn issue_credential(
 
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, household_id).await?;
+    let now = now.max(Utc::now());
     require_admin_on_conn(&mut tx, household_id, actor).await?;
     if !enroll_db::person_in_household_on_conn(&mut tx, household_id, body.person_id).await? {
         return Err(ApiError::not_found("person not found in this household"));
@@ -201,7 +202,18 @@ pub async fn issue_credential(
     let id = proxy_auth::new_id();
     let secret = proxy_auth::new_secret();
     let hash = proxy_auth::hash_secret(&secret);
-    let expires_at = now + ChronoDuration::seconds(ttl_secs);
+    // All dependent locks/queries have completed. The authoritative clock is
+    // the database clock read in a separate statement after those waits.
+    let checked_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let now = now.max(checked_at);
+    let expires_at = (now + ChronoDuration::seconds(ttl_secs)).min(session.expires_at);
+    if expires_at <= now {
+        return Err(ApiError::conflict(
+            "the originating OIDC sign-in has expired",
+        ));
+    }
     proxy_db::insert_credential_on_conn(
         &mut tx,
         id,
@@ -342,6 +354,7 @@ pub async fn issue_evidence(
     pool: &PgPool,
     household_id: Uuid,
     user_id: Uuid,
+    dashboard_session_id: Option<i64>,
     body: EvidenceBody,
     now: DateTime<Utc>,
 ) -> ApiResult<EvidenceOutcome> {
@@ -357,7 +370,27 @@ pub async fn issue_evidence(
 
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, household_id).await?;
+    let now = now.max(Utc::now());
     require_enroll_on_conn(&mut tx, household_id, user_id).await?;
+    let dashboard_session_id = dashboard_session_id
+        .ok_or_else(|| ApiError::conflict("a live OIDC sign-in is required"))?;
+    let origin = crate::auth::users::db::sessions::live_oidc_origin_on_conn(
+        &mut tx,
+        dashboard_session_id,
+        user_id,
+        now,
+    )
+    .await?
+    .ok_or_else(|| ApiError::conflict("a live OIDC sign-in is required"))?;
+    // Resolve without taking downstream locks, then reject a different cookie
+    // even if it belongs to the same dashboard user. No origin substitution.
+    let pinned =
+        proxy_db::credential_dashboard_origin_on_conn(&mut tx, household_id, body.credential_id)
+            .await?
+            .ok_or_else(|| ApiError::conflict("the originating OIDC sign-in is gone"))?;
+    if pinned != (origin.session_id, user_id) {
+        return Err(ApiError::conflict("use the exact originating OIDC sign-in"));
+    }
     let binding = enroll_db::active_binding_on_conn(&mut tx, household_id, user_id)
         .await?
         .ok_or_else(ApiError::forbidden)?;
@@ -413,10 +446,12 @@ pub async fn issue_evidence(
     // Re-read the EXACT originating sign-in, never "any live session" for the
     // person and device. This also compares the session generation with the
     // credential/binding generation.
-    let session = proxy_db::origin_session_by_id_on_conn(&mut tx, household_id, origin_session_id)
-        .await?
-        .ok_or_else(|| ApiError::conflict("the originating OIDC sign-in is gone"))?;
-    if session.ended_at.is_some()
+    let session =
+        proxy_db::origin_session_by_id_on_conn(&mut tx, household_id, origin_session_id, now)
+            .await?
+            .ok_or_else(|| ApiError::conflict("the originating OIDC sign-in is gone"))?;
+    if session.dashboard_session_id != Some(dashboard_session_id)
+        || session.ended_at.is_some()
         || session.expires_at <= now
         || session.person_id != credential.person_id
         || session.device_id != credential.device_id
@@ -462,9 +497,14 @@ pub async fn issue_evidence(
         ));
     }
 
+    let checked_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let now = now.max(checked_at);
     let expires_at = [
         credential.expires_at,
         session.expires_at,
+        origin.expires_at,
         now + ChronoDuration::seconds(proxy_auth::MAX_EVIDENCE_SECS),
     ]
     .into_iter()
@@ -577,6 +617,7 @@ pub async fn worker_sync(
     if !gateway_db::lock_household_and_gateway(&mut tx, body.household_id, body.gateway_id).await? {
         return Err(worker_auth_error());
     }
+    let now = now.max(Utc::now());
     authorize_proxy_worker_on_conn(&mut tx, bearer, &body, now).await?;
     // Send only the bounded CURRENT-admission cohort. Expired/revoked/historical
     // rows are omitted on purpose: the worker replaces its whole local set. An
@@ -625,6 +666,7 @@ pub async fn worker_introspect(
     {
         return Err(worker_auth_error());
     }
+    let now = now.max(Utc::now());
     authorize_proxy_worker_on_conn(&mut tx, bearer, &sync_body, now).await?;
     let digest = proxy_auth::hash_bytes(body.evidence.as_bytes());
     let proof = proxy_db::consume_evidence_on_conn(&mut tx, sync_body.household_id, &digest, now)

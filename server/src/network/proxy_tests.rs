@@ -125,6 +125,27 @@ async fn session_for(pool: &PgPool, user_id: Uuid, label: &str) -> (String, Stri
     (token, csrf)
 }
 
+/// Trusted downstream-origin fixture, not a production OIDC callback proof.
+/// Administrative sessions above remain ordinary local logins.
+async fn oidc_session_for(pool: &PgPool, user_id: Uuid) -> (String, String) {
+    let token = format!("proxy-oidc-tok-{}", Uuid::new_v4());
+    let csrf = format!("proxy-oidc-csrf-{}", Uuid::new_v4());
+    let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
+    crate::auth::users::db::sessions::dashboard_oidc_session_create(
+        pool,
+        &hash,
+        user_id,
+        Utc::now() + ChronoDuration::hours(1),
+        None,
+        &csrf,
+        "https://proxy-fixture-idp.example.test",
+        "proxy-fixture-user",
+    )
+    .await
+    .unwrap();
+    (token, csrf)
+}
+
 async fn spawn_router(pool: PgPool) -> (String, JoinHandle<()>) {
     let state = crate::test_support::app_state(pool);
     let api = Router::new()
@@ -251,7 +272,7 @@ async fn setup(pool: &PgPool) -> Fixture {
     let other_hid = Uuid::parse_str(body["household_id"].as_str().unwrap()).unwrap();
 
     let user_id = insert_user(pool, "proxy-user", "viewer").await;
-    let (ut, uc) = session_for(pool, user_id, "user").await;
+    let (ut, uc) = oidc_session_for(pool, user_id).await;
     let user = Http::new(&base, ut, uc);
     assert_eq!(
         admin

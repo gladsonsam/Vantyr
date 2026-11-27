@@ -231,8 +231,16 @@ pub async fn grant_request(
         .map_err(|()| ApiError::bad_request("purpose is not in the enrollment allowlist"))?;
     let ttl = enroll_auth::normalize_grant_secs(body.expires_in_secs)
         .map_err(|()| ApiError::bad_request("expires_in_secs must be between 60 and 600"))?;
-    let outcome =
-        enroll_service::issue_grant(&s.db, hid, user.user_id, body.device_id, purpose, ttl).await?;
+    let outcome = enroll_service::issue_grant(
+        &s.db,
+        hid,
+        user.user_id,
+        user.dashboard_session_id,
+        body.device_id,
+        purpose,
+        ttl,
+    )
+    .await?;
     super::api::audit_network(
         &s,
         &user,
@@ -293,6 +301,7 @@ pub async fn grant_consume(
         &s.db,
         hid,
         user.user_id,
+        user.dashboard_session_id,
         body.grant_id,
         provided,
         purpose,

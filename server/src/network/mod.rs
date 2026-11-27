@@ -105,6 +105,8 @@ mod policy_tests;
 #[cfg(test)]
 mod proxy_e2e_tests;
 #[cfg(test)]
+mod proxy_origin_tests;
+#[cfg(test)]
 mod proxy_events_tests;
 #[cfg(test)]
 mod proxy_tests;

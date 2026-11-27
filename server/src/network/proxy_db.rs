@@ -5,9 +5,13 @@
 //! is consumed under that same lock, so concurrent introspections cannot both
 //! accept one receipt. No secret, digest or person value is logged here.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+use crate::auth::users::db::sessions::live_oidc_origin_on_conn;
 
 use super::proxy_dto::{CredentialRow, EvidenceProof, SessionRow, WorkerCredentialRow};
 
@@ -15,6 +19,24 @@ use super::proxy_dto::{CredentialRow, EvidenceProof, SessionRow, WorkerCredentia
 /// match the server-side live issuance cap; exceeding it fails the whole sync
 /// rather than silently dropping live authority.
 const MAX_WORKER_SYNC_CREDENTIALS: i64 = 256;
+
+/// Safe bound on how many pinned ROOT origin refs one availability check may
+/// resolve. A verified session is already bounded to one live row per device;
+/// exceeding this bound fails closed instead of scanning without limit.
+const MAX_ORIGIN_CANDIDATES: i64 = MAX_WORKER_SYNC_CREDENTIALS + 1;
+
+/// Check a captured effective expiry AFTER any preceding row-lock wait.
+async fn expiry_live_on_conn(
+    conn: &mut PgConnection,
+    expires_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT $1::timestamptz > GREATEST($2::timestamptz, clock_timestamp())")
+        .bind(expires_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+}
 
 /// The exact live OIDC-backed verified session that authorised issuance. The
 /// row id is pinned durably: a later sign-in for the same person and device,
@@ -27,6 +49,10 @@ pub struct OidcSession {
     pub person_id: Uuid,
     pub device_id: Uuid,
     pub generation: i64,
+    /// The exact ROOT dashboard session that authorised this network session.
+    /// `Some(id)` on every live row returned here; legacy NULL origins deny
+    /// closed and are never reconstructed from a label or a later sign-in.
+    pub dashboard_session_id: Option<i64>,
     pub expires_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
 }
@@ -67,6 +93,11 @@ pub async fn device_scope_on_conn(
 /// The most recent non-ended, unexpired OIDC session for this person + device.
 /// Returns the exact row so the caller can pin it; it is never reduced to a
 /// generation that a later sign-in could also satisfy.
+///
+/// Lock order: caller household lock -> ROOT dashboard session FOR SHARE
+/// (`live_oidc_origin_on_conn`) -> network row FOR UPDATE, never the reverse.
+/// A plain, unlocked peek resolves the pinned root ref first so no network row
+/// is locked before the root (a concurrent logout can SET NULL that ref).
 pub async fn live_oidc_session_on_conn(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -74,30 +105,16 @@ pub async fn live_oidc_session_on_conn(
     device_id: Uuid,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<OidcSession>> {
-    #[allow(clippy::type_complexity)]
-    let row = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            Uuid,
-            Uuid,
-            Uuid,
-            Uuid,
-            i64,
-            DateTime<Utc>,
-            Option<DateTime<Utc>>,
-        ),
-    >(
+    let peek = sqlx::query_as::<_, (Uuid, i64, Uuid)>(
         r"
-        SELECT id, binding_id, dashboard_user, person_id,
-               device_id, generation, expires_at, ended_at
+        SELECT id, dashboard_session_id, dashboard_user
         FROM network_verified_sessions
         WHERE household_id = $1 AND person_id = $2 AND device_id = $3
           AND verification_method = 'oidc_session'
           AND ended_at IS NULL AND expires_at > $4
-        ORDER BY verified_at DESC
+          AND dashboard_session_id IS NOT NULL
+        ORDER BY verified_at DESC, id DESC
         LIMIT 1
-        FOR UPDATE
         ",
     )
     .bind(household_id)
@@ -106,37 +123,16 @@ pub async fn live_oidc_session_on_conn(
     .bind(now)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            binding_id,
-            dashboard_user,
-            person_id,
-            device_id,
-            generation,
-            expires_at,
-            ended_at,
-        )| OidcSession {
-            id,
-            binding_id,
-            dashboard_user,
-            person_id,
-            device_id,
-            generation,
-            expires_at,
-            ended_at,
-        },
-    ))
-}
-
-/// Re-read the EXACT pinned verified session, never "any live session" for the
-/// same person/device. An ended or superseded origin is returned as-is so the
-/// caller denies; a later login has a different id and cannot revive it.
-pub async fn origin_session_by_id_on_conn(
-    conn: &mut PgConnection,
-    household_id: Uuid,
-    session_id: Uuid,
-) -> sqlx::Result<Option<OidcSession>> {
+    let Some((session_id, dashboard_session_id, dashboard_user)) = peek else {
+        return Ok(None);
+    };
+    // Exact live validated OIDC root, FOR SHARE, before any network row lock.
+    if live_oidc_origin_on_conn(&mut *conn, dashboard_session_id, dashboard_user, now)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
     #[allow(clippy::type_complexity)]
     let row = sqlx::query_as::<
         _,
@@ -147,22 +143,45 @@ pub async fn origin_session_by_id_on_conn(
             Uuid,
             Uuid,
             i64,
+            i64,
             DateTime<Utc>,
             Option<DateTime<Utc>>,
         ),
     >(
         r"
-        SELECT id, binding_id, dashboard_user, person_id,
-               device_id, generation, expires_at, ended_at
-        FROM network_verified_sessions
-        WHERE household_id = $1 AND id = $2 AND verification_method = 'oidc_session'
-        FOR UPDATE
+        SELECT vs.id, vs.binding_id, vs.dashboard_user, vs.person_id,
+               vs.device_id, vs.generation, vs.dashboard_session_id,
+               LEAST(vs.expires_at, ds.expires_at) AS expires_at, vs.ended_at
+        FROM network_verified_sessions vs
+        JOIN dashboard_sessions ds
+          ON ds.id = vs.dashboard_session_id AND ds.user_id = vs.dashboard_user
+        WHERE vs.household_id = $1 AND vs.id = $2
+          AND vs.dashboard_session_id = $3
+          AND vs.person_id = $4 AND vs.device_id = $5
+          AND vs.verification_method = 'oidc_session'
+          AND vs.ended_at IS NULL AND vs.expires_at > GREATEST($6, clock_timestamp())
+          AND ds.authentication_method = 'oidc'
+          AND ds.oidc_issuer IS NOT NULL AND ds.oidc_subject IS NOT NULL
+          AND ds.authenticated_at IS NOT NULL
+          AND ds.expires_at > GREATEST($6, clock_timestamp())
+        FOR UPDATE OF vs
         ",
     )
     .bind(household_id)
     .bind(session_id)
+    .bind(dashboard_session_id)
+    .bind(person_id)
+    .bind(device_id)
+    .bind(now)
     .fetch_optional(&mut *conn)
     .await?;
+    // The network row lock may itself have waited after the root check.
+    // Re-read the database clock in a separate statement after that wait.
+    if let Some(row) = row.as_ref() {
+        if !expiry_live_on_conn(conn, row.7, now).await? {
+            return Ok(None);
+        }
+    }
     Ok(row.map(
         |(
             id,
@@ -171,6 +190,7 @@ pub async fn origin_session_by_id_on_conn(
             person_id,
             device_id,
             generation,
+            dashboard_session_id,
             expires_at,
             ended_at,
         )| OidcSession {
@@ -180,6 +200,113 @@ pub async fn origin_session_by_id_on_conn(
             person_id,
             device_id,
             generation,
+            dashboard_session_id: Some(dashboard_session_id),
+            expires_at,
+            ended_at,
+        },
+    ))
+}
+
+/// Re-read the EXACT pinned verified session, never "any live session" for the
+/// same person/device. Returns None for a NULL/local/unknown/deleted/expired
+/// ROOT origin; a later login of the same user has a different id and cannot
+/// revive the pinned row. Same lock order as `live_oidc_session_on_conn`: root
+/// FOR SHARE before this network row FOR UPDATE.
+pub async fn origin_session_by_id_on_conn(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    session_id: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<OidcSession>> {
+    let peek = sqlx::query_as::<_, (i64, Uuid)>(
+        r"
+        SELECT dashboard_session_id, dashboard_user
+        FROM network_verified_sessions
+        WHERE household_id = $1 AND id = $2
+          AND verification_method = 'oidc_session'
+          AND ended_at IS NULL AND expires_at > $3
+          AND dashboard_session_id IS NOT NULL
+        ",
+    )
+    .bind(household_id)
+    .bind(session_id)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((dashboard_session_id, dashboard_user)) = peek else {
+        return Ok(None);
+    };
+    if live_oidc_origin_on_conn(&mut *conn, dashboard_session_id, dashboard_user, now)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    #[allow(clippy::type_complexity)]
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            Uuid,
+            Uuid,
+            Uuid,
+            i64,
+            i64,
+            DateTime<Utc>,
+            Option<DateTime<Utc>>,
+        ),
+    >(
+        r"
+        SELECT vs.id, vs.binding_id, vs.dashboard_user, vs.person_id,
+               vs.device_id, vs.generation, vs.dashboard_session_id,
+               LEAST(vs.expires_at, ds.expires_at) AS expires_at, vs.ended_at
+        FROM network_verified_sessions vs
+        JOIN dashboard_sessions ds
+          ON ds.id = vs.dashboard_session_id AND ds.user_id = vs.dashboard_user
+        WHERE vs.household_id = $1 AND vs.id = $2
+          AND vs.dashboard_session_id = $3
+          AND vs.verification_method = 'oidc_session'
+          AND vs.ended_at IS NULL AND vs.expires_at > GREATEST($4, clock_timestamp())
+          AND ds.authentication_method = 'oidc'
+          AND ds.oidc_issuer IS NOT NULL AND ds.oidc_subject IS NOT NULL
+          AND ds.authenticated_at IS NOT NULL
+          AND ds.expires_at > GREATEST($4, clock_timestamp())
+        FOR UPDATE OF vs
+        ",
+    )
+    .bind(household_id)
+    .bind(session_id)
+    .bind(dashboard_session_id)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await?;
+    // The network row lock may itself have waited after the root check.
+    // Re-read the database clock in a separate statement after that wait.
+    if let Some(row) = row.as_ref() {
+        if !expiry_live_on_conn(conn, row.7, now).await? {
+            return Ok(None);
+        }
+    }
+    Ok(row.map(
+        |(
+            id,
+            binding_id,
+            dashboard_user,
+            person_id,
+            device_id,
+            generation,
+            dashboard_session_id,
+            expires_at,
+            ended_at,
+        )| OidcSession {
+            id,
+            binding_id,
+            dashboard_user,
+            person_id,
+            device_id,
+            generation,
+            dashboard_session_id: Some(dashboard_session_id),
             expires_at,
             ended_at,
         },
@@ -281,21 +408,45 @@ pub async fn active_assignment_on_conn(
     .await
 }
 
-/// Safe availability metadata: whether any OIDC-backed sign-in exists in this
-/// household right now. It does not assert DNS/proxy enforcement or coverage.
+/// Safe availability metadata: whether any genuinely OIDC-backed sign-in
+/// exists in this household right now. It does not assert DNS/proxy enforcement
+/// or coverage, and it never trusts the network row's `oidc_session` label.
 pub async fn any_live_oidc_session(pool: &PgPool, household_id: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(
+    // Bounded transaction: household lock -> bounded plain peek of pinned root
+    // refs -> ROOT FOR SHARE via the helper. No network row lock, no unbounded
+    // scan; a bound breach fails closed rather than claiming availability.
+    let mut tx = pool.begin().await?;
+    super::db::lock_household(&mut tx, household_id).await?;
+    let candidates = sqlx::query_as::<_, (i64, Uuid, DateTime<Utc>)>(
         r"
-        SELECT EXISTS (
-            SELECT 1 FROM network_verified_sessions
-            WHERE household_id = $1 AND verification_method = 'oidc_session'
-              AND ended_at IS NULL AND expires_at > NOW()
-        )
+        SELECT vs.dashboard_session_id, vs.dashboard_user, vs.expires_at
+        FROM network_verified_sessions vs
+        WHERE vs.household_id = $1
+          AND vs.verification_method = 'oidc_session'
+          AND vs.ended_at IS NULL AND vs.expires_at > NOW()
+          AND vs.dashboard_session_id IS NOT NULL
+        ORDER BY vs.dashboard_session_id
+        LIMIT $2
         ",
     )
     .bind(household_id)
-    .fetch_one(pool)
-    .await
+    .bind(MAX_ORIGIN_CANDIDATES)
+    .fetch_all(&mut *tx)
+    .await?;
+    if candidates.len() as i64 >= MAX_ORIGIN_CANDIDATES {
+        return Ok(false);
+    }
+    let now = Utc::now();
+    for (dashboard_session_id, dashboard_user, session_expires_at) in candidates {
+        if live_oidc_origin_on_conn(&mut tx, dashboard_session_id, dashboard_user, now)
+            .await?
+            .is_some()
+            && expiry_live_on_conn(&mut tx, session_expires_at, now).await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Read-only display projection of an explicitly resolved same-household
@@ -323,23 +474,79 @@ pub async fn latest_oidc_session_for_person_on_conn(
     person_id: Uuid,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<(Uuid, i64)>> {
-    sqlx::query_as::<_, (Uuid, i64)>(
+    // Peek a bounded newest-first set, then prelock ALL candidate origins in
+    // ascending order before any network row. An invalid newer origin must not
+    // hide a valid older one, nor make selection acquire roots out of order.
+    let candidates = sqlx::query_as::<_, (Uuid, i64, Uuid)>(
         r"
-        SELECT device_id, generation
+        SELECT id, dashboard_session_id, dashboard_user
         FROM network_verified_sessions
         WHERE household_id = $1 AND person_id = $2
           AND verification_method = 'oidc_session'
-          AND ended_at IS NULL AND expires_at > $3
-        ORDER BY verified_at DESC
-        LIMIT 1
-        FOR UPDATE
+          AND ended_at IS NULL AND expires_at > GREATEST($3, clock_timestamp())
+          AND dashboard_session_id IS NOT NULL
+        ORDER BY verified_at DESC, id DESC
+        LIMIT $4
         ",
     )
     .bind(household_id)
     .bind(person_id)
     .bind(now)
-    .fetch_optional(&mut *conn)
-    .await
+    .bind(MAX_ORIGIN_CANDIDATES)
+    .fetch_all(&mut *conn)
+    .await?;
+    if candidates.len() as i64 >= MAX_ORIGIN_CANDIDATES {
+        return Ok(None);
+    }
+    let origins: BTreeSet<_> = candidates
+        .iter()
+        .map(|(_, id, owner)| (*id, *owner))
+        .collect();
+    let mut live_origins = BTreeSet::new();
+    for (id, owner) in origins {
+        if live_oidc_origin_on_conn(&mut *conn, id, owner, now)
+            .await?
+            .is_some()
+        {
+            live_origins.insert((id, owner));
+        }
+    }
+    for (session_id, dashboard_session_id, dashboard_user) in candidates {
+        if !live_origins.contains(&(dashboard_session_id, dashboard_user)) {
+            continue;
+        }
+        let row = sqlx::query_as::<_, (Uuid, i64, DateTime<Utc>)>(
+            r"
+            SELECT vs.device_id, vs.generation, LEAST(vs.expires_at, ds.expires_at)
+            FROM network_verified_sessions vs
+            JOIN dashboard_sessions ds
+              ON ds.id = vs.dashboard_session_id AND ds.user_id = vs.dashboard_user
+            WHERE vs.household_id = $1 AND vs.id = $2
+              AND vs.person_id = $3
+              AND vs.dashboard_session_id = $4
+              AND vs.verification_method = 'oidc_session'
+              AND vs.ended_at IS NULL AND vs.expires_at > GREATEST($5, clock_timestamp())
+              AND ds.authentication_method = 'oidc'
+              AND ds.oidc_issuer IS NOT NULL AND ds.oidc_subject IS NOT NULL
+              AND ds.authenticated_at IS NOT NULL
+              AND LEAST(vs.expires_at, ds.expires_at) > GREATEST($5, clock_timestamp())
+            FOR UPDATE OF vs
+            ",
+        )
+        .bind(household_id)
+        .bind(session_id)
+        .bind(person_id)
+        .bind(dashboard_session_id)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((device_id, generation, expires_at)) = row {
+            if expiry_live_on_conn(conn, expires_at, now).await? {
+                return Ok(Some((device_id, generation)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)] // one locked insert, all bound fields
@@ -464,6 +671,33 @@ pub async fn credential_for_evidence_on_conn(
             device_enrollment_id,
         },
     ))
+}
+
+/// Plain (NO row lock) resolution of a credential's pinned network origin to
+/// its ROOT dashboard session id and owner. The evidence service calls this
+/// after locking the REQUEST origin via the root helper and compares the exact
+/// pair BEFORE taking any credential/binding lock, so a mismatched request
+/// never locks a different origin session. NULL legacy refs deny closed.
+pub async fn credential_dashboard_origin_on_conn(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    credential_id: Uuid,
+) -> sqlx::Result<Option<(i64, Uuid)>> {
+    sqlx::query_as::<_, (i64, Uuid)>(
+        r"
+        SELECT vs.dashboard_session_id, vs.dashboard_user
+        FROM network_proxy_credentials c
+        JOIN network_verified_sessions vs
+          ON vs.id = c.origin_session_id AND vs.household_id = c.household_id
+        WHERE c.household_id = $1 AND c.id = $2
+          AND c.origin_session_id IS NOT NULL
+          AND vs.dashboard_session_id IS NOT NULL
+        ",
+    )
+    .bind(household_id)
+    .bind(credential_id)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 pub async fn credential_in_scope(
@@ -792,14 +1026,56 @@ pub async fn worker_credentials_on_conn(
     now: DateTime<Utc>,
     max_rows: i64,
 ) -> sqlx::Result<Vec<WorkerCredentialRow>> {
+    // Bounded, unlocked peek of the candidate ROOT origin refs for the current
+    // cohort, sorted by root id so the FOR SHARE locks below cannot deadlock.
+    let candidate_cap = max_rows + 1;
+    let candidates = sqlx::query_as::<_, (i64, Uuid)>(
+        r"
+        SELECT DISTINCT vs.dashboard_session_id, vs.dashboard_user
+        FROM network_proxy_credentials c
+        JOIN network_verified_sessions vs
+          ON vs.id = c.origin_session_id AND vs.household_id = c.household_id
+        WHERE c.household_id = $1
+          AND c.revoked_at IS NULL AND c.expires_at > $2
+          AND c.origin_session_id IS NOT NULL
+          AND vs.ended_at IS NULL AND vs.expires_at > $2
+          AND vs.dashboard_session_id IS NOT NULL
+        ORDER BY vs.dashboard_session_id
+        LIMIT $3
+        ",
+    )
+    .bind(household_id)
+    .bind(now)
+    .bind(candidate_cap)
+    .fetch_all(&mut *conn)
+    .await?;
+    if candidates.len() as i64 > max_rows {
+        // Never truncate live authority to fit the bound: fail the WHOLE sync.
+        return Err(sqlx::Error::Protocol(
+            "proxy credential origin candidate bound exceeded".into(),
+        ));
+    }
+    let mut valid_origins = Vec::with_capacity(candidates.len());
+    for (dashboard_session_id, dashboard_user) in candidates {
+        if live_oidc_origin_on_conn(&mut *conn, dashboard_session_id, dashboard_user, now)
+            .await?
+            .is_some()
+        {
+            valid_origins.push(dashboard_session_id);
+        }
+    }
     sqlx::query_as::<_, WorkerCredentialRow>(
         r"
         SELECT c.id, c.household_id, c.device_id, c.secret_hash,
                c.binding_generation, c.household_kind, c.scopes,
-               c.created_at AS issued_at, c.expires_at, c.revoked_at
+               c.created_at AS issued_at,
+               LEAST(c.expires_at, vs.expires_at, ds.expires_at) AS expires_at,
+               c.revoked_at
         FROM network_proxy_credentials c
         JOIN network_verified_sessions vs
           ON vs.id = c.origin_session_id AND vs.household_id = c.household_id
+        JOIN dashboard_sessions ds
+          ON ds.id = vs.dashboard_session_id AND ds.user_id = vs.dashboard_user
         JOIN network_principal_bindings b
           ON b.id = c.binding_id AND b.household_id = c.household_id
         JOIN network_device_enrollments de
@@ -807,12 +1083,19 @@ pub async fn worker_credentials_on_conn(
         JOIN network_devices d
           ON d.id = c.device_id AND d.household_id = c.household_id
         WHERE c.household_id = $1
-          AND c.revoked_at IS NULL AND c.expires_at > $2
-          AND vs.ended_at IS NULL AND vs.expires_at > $2
+          AND c.revoked_at IS NULL AND c.expires_at > GREATEST($2, clock_timestamp())
+          AND c.origin_session_id IS NOT NULL
+          AND vs.ended_at IS NULL AND vs.expires_at > GREATEST($2, clock_timestamp())
+              AND vs.dashboard_session_id IS NOT NULL
+              AND vs.dashboard_session_id = ANY($3)
               AND vs.person_id = c.person_id AND vs.device_id = c.device_id
               AND vs.generation = c.binding_generation
               AND vs.binding_id = c.binding_id
               AND vs.verification_method = 'oidc_session'
+          AND ds.authentication_method = 'oidc'
+              AND ds.oidc_issuer IS NOT NULL AND ds.oidc_subject IS NOT NULL
+              AND ds.authenticated_at IS NOT NULL
+              AND ds.expires_at > GREATEST($2, clock_timestamp())
           AND b.dashboard_user = vs.dashboard_user
           AND b.active AND b.generation = c.binding_generation
               AND b.person_id = c.person_id
@@ -827,11 +1110,12 @@ pub async fn worker_credentials_on_conn(
                 AND a.role IN ('owner', 'administrator', 'member', 'guest', 'managed')
           )
         ORDER BY c.created_at DESC, c.id DESC
-        LIMIT $3
+        LIMIT $4
         ",
     )
     .bind(household_id)
     .bind(now)
+    .bind(valid_origins)
     .bind(max_rows + 1)
     .fetch_all(&mut *conn)
     .await
@@ -907,6 +1191,38 @@ pub async fn consume_evidence_on_conn(
     digest: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<EvidenceProof>> {
+    // Plain peek: receipt -> its PINNED network session -> ROOT origin ref.
+    // No row lock is taken here, so the root FOR SHARE below is always acquired
+    // before any network/evidence lock and a concurrent logout cannot deadlock.
+    let peek = sqlx::query_as::<_, (Uuid, i64, Uuid)>(
+        r"
+        SELECT e.origin_session_id, vs.dashboard_session_id, vs.dashboard_user
+        FROM network_proxy_session_evidence e
+        JOIN network_verified_sessions vs
+          ON vs.id = e.origin_session_id AND vs.household_id = e.household_id
+        WHERE e.household_id = $1 AND e.digest = $2
+          AND e.revoked_at IS NULL AND e.consumed_at IS NULL
+          AND e.issued_at <= $3 AND e.expires_at > $3
+          AND e.origin_session_id IS NOT NULL
+          AND vs.dashboard_session_id IS NOT NULL
+        ",
+    )
+    .bind(household_id)
+    .bind(digest)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((origin_session_id, dashboard_session_id, dashboard_user)) = peek else {
+        return Ok(None);
+    };
+    // Exact live validated OIDC root, FOR SHARE, before the receipt FOR UPDATE.
+    // An expired/local/unknown/deleted root denies without consuming.
+    if live_oidc_origin_on_conn(&mut *conn, dashboard_session_id, dashboard_user, now)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
     #[allow(clippy::type_complexity)]
     let row = sqlx::query_as::<
         _,
@@ -925,12 +1241,15 @@ pub async fn consume_evidence_on_conn(
     >(
         r"
         SELECT e.session_id, e.household_id, e.credential_id, e.device_id, e.person_id,
-               e.binding_generation, e.household_kind, e.command, e.issued_at, e.expires_at
+               e.binding_generation, e.household_kind, e.command, e.issued_at,
+               LEAST(e.expires_at, c.expires_at, vs.expires_at, ds.expires_at) AS expires_at
         FROM network_proxy_session_evidence e
         JOIN network_proxy_credentials c
           ON c.id = e.credential_id AND c.household_id = e.household_id
         JOIN network_verified_sessions vs
           ON vs.id = e.origin_session_id AND vs.household_id = e.household_id
+        JOIN dashboard_sessions ds
+          ON ds.id = vs.dashboard_session_id AND ds.user_id = vs.dashboard_user
         JOIN network_principal_bindings b
           ON b.id = e.binding_id AND b.household_id = e.household_id
         JOIN network_device_enrollments de
@@ -939,9 +1258,10 @@ pub async fn consume_evidence_on_conn(
           ON d.id = e.device_id AND d.household_id = e.household_id
         WHERE e.household_id = $1 AND e.digest = $2
           AND e.revoked_at IS NULL AND e.consumed_at IS NULL
-          AND e.issued_at <= $3 AND e.expires_at > $3
+          AND e.issued_at <= $3 AND e.expires_at > GREATEST($3, clock_timestamp())
+          AND e.origin_session_id = $4
           -- Owning credential is still current and still owns this receipt.
-          AND c.revoked_at IS NULL AND c.expires_at > $3
+          AND c.revoked_at IS NULL AND c.expires_at > GREATEST($3, clock_timestamp())
           AND c.origin_session_id = e.origin_session_id
           AND c.binding_id = e.binding_id
           AND c.device_enrollment_id = e.device_enrollment_id
@@ -950,11 +1270,19 @@ pub async fn consume_evidence_on_conn(
           AND c.household_kind = e.household_kind
           AND e.command = ANY(c.scopes)
           -- EXACT originating sign-in: a later login has a different id.
-          AND vs.ended_at IS NULL AND vs.expires_at > $3
+          AND vs.ended_at IS NULL AND vs.expires_at > GREATEST($3, clock_timestamp())
+          AND vs.dashboard_session_id IS NOT NULL
+          AND vs.dashboard_session_id = $5
           AND vs.person_id = e.person_id AND vs.device_id = e.device_id
           AND vs.generation = e.binding_generation
           AND vs.binding_id = e.binding_id
           AND vs.verification_method = 'oidc_session'
+          -- EXACT live ROOT origin, not the network row's `oidc_session` label.
+          AND ds.id = vs.dashboard_session_id AND ds.user_id = vs.dashboard_user
+          AND ds.authentication_method = 'oidc'
+          AND ds.oidc_issuer IS NOT NULL AND ds.oidc_subject IS NOT NULL
+          AND ds.authenticated_at IS NOT NULL
+          AND ds.expires_at > GREATEST($3, clock_timestamp())
           AND b.dashboard_user = vs.dashboard_user
           -- Current principal binding and generation, not a same-person proxy.
           AND b.active AND b.generation = e.binding_generation
@@ -976,16 +1304,22 @@ pub async fn consume_evidence_on_conn(
     .bind(household_id)
     .bind(digest)
     .bind(now)
+    .bind(origin_session_id)
+    .bind(dashboard_session_id)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
         return Ok(None);
     };
+    if !expiry_live_on_conn(conn, row.9, now).await? {
+        return Ok(None);
+    }
     let updated = sqlx::query(
         r"
         UPDATE network_proxy_session_evidence
         SET consumed_at = $3
         WHERE household_id = $1 AND session_id = $2 AND consumed_at IS NULL
+          AND expires_at > GREATEST($3, clock_timestamp())
         ",
     )
     .bind(household_id)

@@ -34,6 +34,7 @@ pub struct DeviceEnrollmentRec {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct GrantRec {
+    pub dashboard_session_id: Option<i64>,
     pub binding_id: Uuid,
     pub device_enrollment_id: Uuid,
     pub device_id: Uuid,
@@ -50,6 +51,7 @@ pub struct GrantRec {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SessionRec {
+    pub dashboard_session_id: Option<i64>,
     pub id: Uuid,
     pub expires_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -273,7 +275,7 @@ pub async fn grant_on_conn(
         r"
         SELECT binding_id, device_enrollment_id, device_id, dashboard_user, person_id,
                generation, purpose, verification_method, secret_hash, expires_at,
-               consumed_at, revoked_at
+               consumed_at, revoked_at, dashboard_session_id
         FROM network_enrollment_grants
         WHERE household_id = $1 AND id = $2
         FOR UPDATE
@@ -285,6 +287,23 @@ pub async fn grant_on_conn(
     .await
 }
 
+/// Plain bounded coordinate lookup while the caller holds the household lock.
+/// Used ONLY to prelock all dashboard origins in ascending order before any
+/// downstream row lock. It is not an authorization decision.
+pub async fn session_origin_for_device_on_conn(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    device_id: Uuid,
+) -> sqlx::Result<Option<(Uuid, Option<i64>, Uuid)>> {
+    sqlx::query_as(
+        "SELECT id, dashboard_session_id, dashboard_user FROM network_verified_sessions WHERE household_id = $1 AND device_id = $2 AND ended_at IS NULL",
+    )
+    .bind(household_id)
+    .bind(device_id)
+    .fetch_optional(conn)
+    .await
+}
+
 pub async fn live_session_for_device_on_conn(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -292,7 +311,7 @@ pub async fn live_session_for_device_on_conn(
 ) -> sqlx::Result<Option<SessionRec>> {
     sqlx::query_as::<_, SessionRec>(
         r"
-        SELECT id, expires_at, ended_at
+        SELECT id, expires_at, ended_at, dashboard_session_id
         FROM network_verified_sessions
         WHERE household_id = $1 AND device_id = $2 AND ended_at IS NULL
         FOR UPDATE
@@ -521,18 +540,20 @@ pub async fn insert_grant_on_conn(
     device_enrollment_id: Uuid,
     device_id: Uuid,
     user_id: Uuid,
+    dashboard_session_id: i64,
     person_id: Uuid,
     generation: i64,
     purpose: &str,
     secret_hash: &str,
+    issued_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
 ) -> sqlx::Result<Uuid> {
     sqlx::query_scalar::<_, Uuid>(
         r"
         INSERT INTO network_enrollment_grants
             (household_id, binding_id, device_enrollment_id, device_id, dashboard_user,
-             person_id, generation, purpose, verification_method, secret_hash, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'oidc_session', $9, $10)
+             person_id, generation, purpose, verification_method, secret_hash, expires_at, dashboard_session_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'oidc_session', $9, $10, $11, $12)
         RETURNING id
         ",
     )
@@ -546,6 +567,8 @@ pub async fn insert_grant_on_conn(
     .bind(purpose)
     .bind(secret_hash)
     .bind(expires_at)
+    .bind(dashboard_session_id)
+    .bind(issued_at)
     .fetch_one(conn)
     .await
 }
@@ -560,6 +583,7 @@ pub async fn consume_grant_on_conn(
         r"
         UPDATE network_enrollment_grants SET consumed_at = $3
         WHERE household_id = $1 AND id = $2 AND consumed_at IS NULL AND revoked_at IS NULL
+          AND expires_at > GREATEST($3, clock_timestamp())
         ",
     )
     .bind(household_id)
@@ -597,6 +621,7 @@ pub async fn insert_session_on_conn(
     binding_id: Uuid,
     device_id: Uuid,
     user_id: Uuid,
+    dashboard_session_id: i64,
     person_id: Uuid,
     generation: i64,
     purpose: &str,
@@ -607,8 +632,8 @@ pub async fn insert_session_on_conn(
         r"
         INSERT INTO network_verified_sessions
             (household_id, binding_id, device_id, dashboard_user, person_id, generation,
-             purpose, verification_method, verified_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'oidc_session', $8, $9)
+             purpose, verification_method, verified_at, expires_at, dashboard_session_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'oidc_session', $8, $9, $10)
         RETURNING id
         ",
     )
@@ -621,6 +646,7 @@ pub async fn insert_session_on_conn(
     .bind(purpose)
     .bind(verified_at)
     .bind(expires_at)
+    .bind(dashboard_session_id)
     .fetch_one(conn)
     .await
 }
