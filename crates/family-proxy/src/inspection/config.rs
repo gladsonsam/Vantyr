@@ -16,7 +16,7 @@ use std::str::FromStr;
 
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vantyr_network_pki::signer::MAX_LEAF_VALID_SECS;
 use vantyr_network_pki::DEFAULT_CA_NAME;
@@ -50,7 +50,7 @@ fn default_handshake_timeout_secs() -> u64 {
 }
 
 /// One narrow, expiring, client-scoped permission to keep a CONNECT opaque.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectionException {
     /// Exact canonical host. No wildcard, no suffix, no IP range.
@@ -64,7 +64,7 @@ pub struct InspectionException {
 }
 
 /// All inspection settings. Every field is validated before a listener binds.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectionConfig {
     /// Default `false`. Nothing is inspected unless an operator opts in.

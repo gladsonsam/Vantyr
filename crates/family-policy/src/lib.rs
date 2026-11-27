@@ -5,6 +5,7 @@
 //! workers consume it; it never consumes them.
 
 pub mod eval;
+pub mod http_policy;
 pub mod model;
 pub mod store;
 

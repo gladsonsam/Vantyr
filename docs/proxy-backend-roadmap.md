@@ -35,6 +35,22 @@ Authenticated runtime service transactions, full-policy delivery, generation
 shutdown/join, health/coverage and device trust remain separate requirements.
 There is no runtime endpoint or automatic scope grant in this foundation.
 
+## Complete typed policy configuration carry
+
+The worker Config now carries an optional complete typed Policy and preserves
+its original publication timestamp through parse, validation and policy_at.
+Legacy None serialization omits the member and retains its 64 KiB raw limit;
+Some uses a 128 KiB raw envelope with independent 64 KiB canonical-policy and
+local-configuration limits. Duplicate typed maps, invalid rule layers and
+unknown schedule timezones are rejected before use. Shared canonical HTTP
+validation uses the maintained worker URI adapters.
+
+Root validation passed all 220 tests across 11 targets in one two-crate run,
+plus strict all-target Clippy. This includes 14 carry tests and two URI contract
+tests. No server delivery writer, live approval resolver, generation shutdown,
+trust installation or public protected-policy publication follows from Config
+carry. Those interfaces remain required acceptance work.
+
 ## Feature register
 
 | ID | Priority | Requirement | Baseline state and implementation | Required acceptance evidence |

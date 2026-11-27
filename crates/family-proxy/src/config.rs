@@ -18,17 +18,24 @@ use std::str::FromStr;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use family_policy::{
-    Capability, Device, DeviceId, DeviceKind, DeviceProfileAssignments, Effect, HouseholdId,
-    Policy, Rule, RuleMatcher,
+    http_policy::{validate_canonical_http_host, validate_canonical_http_path},
+    Capability, Device, DeviceId, DeviceKind, DeviceProfileAssignments, Effect, Exception,
+    ExceptionScope, HouseholdId, Policy, Rule, RuleMatcher, Schedule,
 };
 use rama::net::uri::Uri;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::inspection::InspectionConfig;
 
-/// Hard cap on the configuration file itself (bytes).
+/// Hard cap on a legacy (no published policy) configuration file, and on each
+/// half of a configuration that carries a published policy (bytes).
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+/// Hard cap on the raw outer document, including the optional carried policy.
+/// A published policy and an ordinary local config each get their own 64 KiB
+/// budget, so the outer document may be up to 128 KiB (plus a one-byte read
+/// peek). Both halves at their maximum need not fit together and are rejected.
+pub const MAX_OUTER_CONFIG_BYTES: usize = 2 * MAX_CONFIG_BYTES;
 pub const MAX_CLIENTS: usize = 64;
 pub const MAX_DEVICES: usize = 256;
 pub const MAX_PROFILES: usize = 64;
@@ -41,6 +48,13 @@ pub const MAX_NAME_LEN: usize = 253;
 pub const MAX_PATH_LEN: usize = 2048;
 pub const MAX_REASON_LEN: usize = 256;
 pub const MAX_TIMEZONE_LEN: usize = 64;
+/// Bounds applied only to a carried controller policy. They mirror the DNS
+/// worker's validated bounds; the shared managed-map cap is used directly.
+pub const MAX_ID_LEN: usize = 64;
+pub const MAX_PERSON_RULES: usize = MAX_DEVICES;
+pub const MAX_RULES_PER_PERSON: usize = MAX_RULES_PER_PROFILE;
+pub const MAX_EXCEPTIONS: usize = 64;
+pub const MAX_RULES_PER_EXCEPTION: usize = MAX_RULES_PER_PROFILE;
 pub const MAX_CONNECTIONS: usize = 4096;
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 pub const MIN_HEADER_BYTES: usize = 8192;
@@ -118,7 +132,7 @@ fn default_capabilities() -> BTreeSet<Capability> {
 
 /// Explicit listener settings. The default is a high loopback port; a
 /// non-loopback bind needs an explicit opt-in and is never public.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindConfig {
     #[serde(default = "default_bind_address")]
@@ -153,7 +167,7 @@ impl BindConfig {
 /// domain syntax. HTTP path variants are host-scoped and accepted only as bare
 /// canonical paths; the adapter supplies the request path in the same byte
 /// form at evaluation time. There is no external list parser or category feed.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSpec {
     pub effect: Effect,
@@ -163,7 +177,7 @@ pub struct RuleSpec {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatchSpec {
     Exact { value: String },
@@ -175,7 +189,7 @@ pub enum MatchSpec {
 /// A device is selected by the credential that authenticated. Source IPs are
 /// deliberately not part of this record: an address is weak association and
 /// never identifies a person or a current session.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceConfig {
     pub id: String,
@@ -221,7 +235,7 @@ impl fmt::Debug for ClientConfig {
 /// exception for local tests or explicitly approved private services; it is
 /// not a global "allow private". Without a pin, only a domain may be dialled
 /// and every resolved address is checked.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationConfig {
     pub host: String,
@@ -232,7 +246,7 @@ pub struct DestinationConfig {
 
 /// Bounded resource settings. Timeouts and the idle budget bound a tunnel
 /// even where a hard byte cap would be awkward for an opaque TLS stream.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     #[serde(default = "default_max_connections")]
@@ -312,8 +326,15 @@ pub struct Config {
     /// previous local device-default semantics and canonical policy bytes.
     /// `Some` is carried into the built policy losslessly; the shared engine,
     /// not this worker, applies the selector at the device rule layer.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_profile_assignments: Option<DeviceProfileAssignments>,
+    /// OPTIONAL controller-published typed policy. `None` preserves the exact
+    /// previous local-only semantics, canonical bytes and 64 KiB config bound.
+    /// `Some` is the single policy authority: `policy_at` returns it verbatim,
+    /// including its original `published_at`, so a restart can never freshen a
+    /// stale policy. There is no dynamic pull, delivery or applied claim here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_policy: Option<Policy>,
 }
 
 impl Config {
@@ -331,30 +352,44 @@ impl Config {
         let file = File::open(path)?;
         let mut bytes = Vec::new();
         let read = file
-            .take(MAX_CONFIG_BYTES as u64 + 1)
+            .take(MAX_OUTER_CONFIG_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if read > MAX_CONFIG_BYTES {
-            bail!("configuration exceeds {MAX_CONFIG_BYTES} bytes");
+        if read > MAX_OUTER_CONFIG_BYTES {
+            bail!("configuration exceeds {MAX_OUTER_CONFIG_BYTES} bytes");
         }
         Self::parse(&bytes)
     }
 
     /// Parse and validate an in-memory JSON document.
+    ///
+    /// The raw document may be up to `MAX_OUTER_CONFIG_BYTES`. A config without
+    /// a published policy keeps the exact old 64 KiB bound. With a published
+    /// policy, the canonical serialized policy and the local config with the
+    /// policy removed are each bounded to 64 KiB separately; the raw outer
+    /// document (including whitespace and key overhead) is still bounded to
+    /// 128 KiB, so both halves at their maximum together are rejected.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_CONFIG_BYTES {
+        if bytes.len() > MAX_OUTER_CONFIG_BYTES {
             bail!(
-                "configuration is {} bytes; limit is {MAX_CONFIG_BYTES}",
+                "configuration is {} bytes; limit is {MAX_OUTER_CONFIG_BYTES}",
                 bytes.len()
             );
         }
         let config: Self = serde_json::from_slice(bytes)?;
+        // One structural gate for both parsed and programmatic configs.
         config.validate()?;
+        if config.published_policy.is_none() && bytes.len() > MAX_CONFIG_BYTES {
+            bail!(
+                "legacy configuration is {} bytes; limit is {MAX_CONFIG_BYTES}",
+                bytes.len()
+            );
+        }
         Ok(config)
     }
 
     /// Re-check every bound. Safe to call again after programmatic mutation.
     pub fn validate(&self) -> Result<()> {
-        HouseholdId::from_str(&self.household_id)
+        let household = HouseholdId::from_str(&self.household_id)
             .map_err(|_| anyhow::anyhow!("household_id is not a UUID"))?;
         if self.policy_revision == 0 {
             bail!("policy_revision must be greater than zero");
@@ -364,6 +399,41 @@ impl Config {
         }
         if !(1..=30 * 24 * 60 * 60).contains(&self.stale_after_secs) {
             bail!("stale_after_secs is out of range");
+        }
+
+        // A carried policy is the single authority. It is validated as a whole
+        // before any local rule is built, and the outer local fields may not
+        // quietly describe a different policy (a second authority).
+        if let Some(policy) = &self.published_policy {
+            validate_carried_policy(policy)?;
+            if policy.household_id != household {
+                bail!("published_policy household_id differs from the config");
+            }
+            if policy.revision != self.policy_revision {
+                bail!("published_policy revision differs from the config");
+            }
+            if policy.timezone != self.timezone {
+                bail!("published_policy timezone differs from the config");
+            }
+            if policy.stale_after_secs != self.stale_after_secs {
+                bail!("published_policy stale_after_secs differs from the config");
+            }
+            // Retention and default effect belong to the carried authority;
+            // never substitute the previous local builder's constants.
+            // There is no local baseline field and no capability field on the
+            // shared Policy, so those two comparisons are vacuous here. The
+            // conservative boundary is that no local rule-bearing data remains:
+            // every local profile must have an empty rule list.
+            if self.profiles.values().any(|rules| !rules.is_empty()) {
+                bail!("published_policy is the sole authority: local profiles must be empty");
+            }
+            // A duplicate explicit map is allowed only when it is byte-equal to
+            // the carried one. There is no merge and no inferred identity.
+            if let Some(local) = &self.device_profile_assignments {
+                if policy.device_profile_assignments.as_ref() != Some(local) {
+                    bail!("device_profile_assignments conflicts with the carried policy");
+                }
+            }
         }
 
         let bind_ip = normalize_ip(
@@ -418,8 +488,8 @@ impl Config {
         }
         if self.default_device_profile.is_empty()
             || self.default_device_profile.len() > MAX_LABEL_LEN
-            || (self.device_profile_assignments.is_none()
-                && !self.profiles.contains_key(&self.default_device_profile))
+            || (self.effective_device_profile_assignments().is_none()
+                && !self.known_profile(&self.default_device_profile))
         {
             bail!("default_device_profile is invalid or not defined");
         }
@@ -436,8 +506,8 @@ impl Config {
             }
             if device.default_profile.is_empty()
                 || device.default_profile.len() > MAX_LABEL_LEN
-                || (self.device_profile_assignments.is_none()
-                    && !self.profiles.contains_key(&device.default_profile))
+                || (self.effective_device_profile_assignments().is_none()
+                    && !self.known_profile(&device.default_profile))
             {
                 bail!("device {} uses an undefined profile", device.id);
             }
@@ -482,8 +552,8 @@ impl Config {
             if let Some(profile) = &client.profile {
                 if profile.is_empty()
                     || profile.len() > MAX_LABEL_LEN
-                    || (self.device_profile_assignments.is_none()
-                        && !self.profiles.contains_key(profile))
+                    || (self.effective_device_profile_assignments().is_none()
+                        && !self.known_profile(profile))
                 {
                     bail!("client {} uses an invalid or undefined profile", client.id);
                 }
@@ -533,7 +603,7 @@ impl Config {
         // against household inventory; this worker never creates identities
         // from extra map entries. An unknown local source uses the declared
         // restrictive fallback through the shared selector.
-        if self.device_profile_assignments.is_some() {
+        if self.effective_device_profile_assignments().is_some() {
             self.policy(DateTime::<Utc>::UNIX_EPOCH)
                 .validate_device_profile_assignments()
                 .map_err(|msg| anyhow::anyhow!("device_profile_assignments: {msg}"))?;
@@ -543,7 +613,43 @@ impl Config {
         // out of inspection; they can never introduce one.
         self.inspection
             .validate_with_devices(&inspection_client_ids, &device_ids, &approved)?;
+
+        if let Some(policy) = &self.published_policy {
+            enforce_serialized_budget(policy, MAX_CONFIG_BYTES)?;
+            enforce_serialized_budget(
+                &ConfigBudget {
+                    config: self,
+                    include_policy: false,
+                },
+                MAX_CONFIG_BYTES,
+            )?;
+            enforce_serialized_budget(
+                &ConfigBudget {
+                    config: self,
+                    include_policy: true,
+                },
+                MAX_OUTER_CONFIG_BYTES,
+            )?;
+        }
         Ok(())
+    }
+
+    /// A profile name is known in the local templates for a legacy config, or
+    /// in the carried policy when one is present. A managed map bypasses only
+    /// this membership check, never the bounded name syntax.
+    fn effective_device_profile_assignments(&self) -> Option<&DeviceProfileAssignments> {
+        self.published_policy
+            .as_ref()
+            .map_or(self.device_profile_assignments.as_ref(), |policy| {
+                policy.device_profile_assignments.as_ref()
+            })
+    }
+
+    fn known_profile(&self, name: &str) -> bool {
+        match &self.published_policy {
+            Some(policy) => policy.device_profiles.contains_key(name),
+            None => self.profiles.contains_key(name),
+        }
     }
 
     fn validate_limits(&self) -> Result<()> {
@@ -569,10 +675,22 @@ impl Config {
         Ok(())
     }
 
-    /// Build the fail-closed policy consumed by the evaluator. There are no
-    /// sessions, assignments, person rules or exceptions: a proxy credential
-    /// selects a device default, never a person.
+    /// Build the fail-closed policy consumed by the evaluator. With no carried
+    /// policy this is the previous local-only build; with one it delegates to
+    /// `policy_at` and never freshens the carried publication time.
     pub fn policy(&self, now: DateTime<Utc>) -> Policy {
+        self.policy_at(now)
+    }
+
+    /// Return the exact policy consumed by the shared evaluator. `None` builds
+    /// the previous local policy with `now` as its publication time. `Some`
+    /// returns the carried policy verbatim (a clone), including its original
+    /// `published_at`, so a restart or reload can never make a stale policy look
+    /// freshly published. There is no dynamic pull, delivery or applied claim.
+    pub fn policy_at(&self, now: DateTime<Utc>) -> Policy {
+        if let Some(policy) = &self.published_policy {
+            return policy.clone();
+        }
         let device_profiles = self
             .profiles
             .iter()
@@ -798,6 +916,303 @@ fn is_public_address(ip: IpAddr) -> bool {
                 || (first & 0xffc0) == 0xfe80)
         }
     }
+}
+
+// Bounded JSON measurement uses the maintained serde serializer.
+struct SizeBudget {
+    remaining: usize,
+}
+impl std::io::Write for SizeBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(std::io::Error::other("configuration byte budget exceeded"));
+        }
+        self.remaining -= bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn enforce_serialized_budget(value: &impl Serialize, limit: usize) -> Result<()> {
+    serde_json::to_writer(SizeBudget { remaining: limit }, value)
+        .map_err(|_| anyhow::anyhow!("configuration exceeds its canonical byte budget"))
+}
+
+// Private borrowed views write only into SizeBudget, which retains no bytes.
+// Config/ClientConfig remain non-Serialize, preventing accidental credential
+// responses/logging. Keep this inventory aligned with local Config fields.
+struct ClientBudget<'a>(&'a ClientConfig);
+impl Serialize for ClientBudget<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.0.id)?;
+        map.serialize_entry("label", &self.0.label)?;
+        map.serialize_entry("token", &self.0.token)?;
+        map.serialize_entry("device_id", &self.0.device_id)?;
+        map.serialize_entry("profile", &self.0.profile)?;
+        map.end()
+    }
+}
+struct ClientsBudget<'a>(&'a [ClientConfig]);
+impl Serialize for ClientsBudget<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for client in self.0 {
+            sequence.serialize_element(&ClientBudget(client))?;
+        }
+        sequence.end()
+    }
+}
+struct ConfigBudget<'a> {
+    config: &'a Config,
+    include_policy: bool,
+}
+impl Serialize for ConfigBudget<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let c = self.config;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("household_id", &c.household_id)?;
+        map.serialize_entry("policy_revision", &c.policy_revision)?;
+        map.serialize_entry("timezone", &c.timezone)?;
+        map.serialize_entry("stale_after_secs", &c.stale_after_secs)?;
+        map.serialize_entry("bind", &c.bind)?;
+        map.serialize_entry("limits", &c.limits)?;
+        map.serialize_entry("clients", &ClientsBudget(&c.clients))?;
+        map.serialize_entry("devices", &c.devices)?;
+        map.serialize_entry("profiles", &c.profiles)?;
+        map.serialize_entry("default_device_profile", &c.default_device_profile)?;
+        map.serialize_entry("destinations", &c.destinations)?;
+        map.serialize_entry("inspection", &c.inspection)?;
+        if let Some(assignments) = &c.device_profile_assignments {
+            map.serialize_entry("device_profile_assignments", assignments)?;
+        }
+        if self.include_policy {
+            if let Some(policy) = &c.published_policy {
+                map.serialize_entry("published_policy", policy)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// Validate a carried controller policy without rewriting any of its bytes.
+/// Only shape, bounds and time ordering are checked: the mere presence of a
+/// person rule, exception or approver is never an identity or authority claim.
+/// The shared HTTP helpers are used directly, so canonical bytes are required
+/// and export secret-marker restrictions are deliberately NOT applied here.
+fn validate_carried_policy(policy: &Policy) -> Result<()> {
+    if policy.household_id.is_nil() {
+        bail!("published_policy household_id is the nil UUID");
+    }
+    if policy.revision == 0 {
+        bail!("published_policy revision must be greater than zero");
+    }
+    if policy.published_at > Utc::now() + chrono::Duration::seconds(60) {
+        bail!("published_policy published_at exceeds the permitted 60-second skew");
+    }
+    let max_retention = family_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS;
+    if !(1..=max_retention).contains(&policy.event_retention_secs) {
+        bail!("published_policy event_retention_secs is out of range");
+    }
+    if policy.timezone.is_empty()
+        || policy.timezone.len() > MAX_TIMEZONE_LEN
+        || !family_policy::eval::is_valid_timezone(&policy.timezone)
+    {
+        bail!("published_policy timezone is out of bounds");
+    }
+    if policy.stale_after_secs == 0 || policy.stale_after_secs > 30 * 24 * 60 * 60 {
+        bail!("published_policy stale_after_secs is out of range");
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    if policy.baseline.len() > MAX_RULES_PER_PROFILE {
+        bail!("published_policy baseline exceeds {MAX_RULES_PER_PROFILE} rules");
+    }
+    for rule in &policy.baseline {
+        validate_carried_rule(rule, "baseline", true, &mut seen_ids)?;
+    }
+
+    if policy.device_profiles.is_empty() || policy.device_profiles.len() > MAX_PROFILES {
+        bail!("published_policy profiles must contain 1..={MAX_PROFILES} entries");
+    }
+    for (profile, rules) in &policy.device_profiles {
+        if profile.is_empty() || profile.len() > MAX_LABEL_LEN {
+            bail!("published_policy profile name is out of bounds");
+        }
+        if rules.len() > MAX_RULES_PER_PROFILE {
+            bail!("published_policy profile {profile} exceeds {MAX_RULES_PER_PROFILE} rules");
+        }
+        for rule in rules {
+            validate_carried_rule(rule, profile, false, &mut seen_ids)?;
+        }
+    }
+
+    if policy.person_rules.len() > MAX_PERSON_RULES {
+        bail!("published_policy has too many person rule sets");
+    }
+    let mut seen_people = BTreeSet::new();
+    for (person, rules) in &policy.person_rules {
+        if person.is_nil() || !seen_people.insert(*person) {
+            bail!("published_policy person key is nil or duplicated");
+        }
+        if rules.len() > MAX_RULES_PER_PERSON {
+            bail!("published_policy person rules exceed {MAX_RULES_PER_PERSON}");
+        }
+        for rule in rules {
+            validate_carried_rule(rule, "person", false, &mut seen_ids)?;
+        }
+    }
+
+    if policy.exceptions.len() > MAX_EXCEPTIONS {
+        bail!("published_policy has too many exceptions");
+    }
+    let mut seen_exceptions = BTreeSet::new();
+    for (index, exception) in policy.exceptions.iter().enumerate() {
+        validate_carried_exception(exception, index, &mut seen_ids, &mut seen_exceptions)?;
+    }
+
+    // The shared validator owns the managed-map cap, name syntax, non-nil
+    // device ids, fallback existence and deny-only fallback rule check.
+    policy
+        .validate_device_profile_assignments()
+        .map_err(|msg| anyhow::anyhow!("published_policy device_profile_assignments: {msg}"))?;
+    Ok(())
+}
+
+fn validate_carried_rule(
+    rule: &Rule,
+    place: &str,
+    deny_only: bool,
+    seen_ids: &mut BTreeSet<String>,
+) -> Result<()> {
+    if rule.id.is_empty()
+        || rule.id.len() > MAX_ID_LEN
+        || rule.id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("rule id in published_policy {place} must be 1..={MAX_ID_LEN} non-blank bytes");
+    }
+    if !seen_ids.insert(rule.id.clone()) {
+        bail!("published_policy rule ids must be unique");
+    }
+    if rule.reason.len() > MAX_REASON_LEN || rule.reason.chars().any(char::is_control) {
+        bail!("rule reason in published_policy {place} is unbounded or has control bytes");
+    }
+    match &rule.matcher {
+        RuleMatcher::HostExact(value) | RuleMatcher::DomainSuffix(value) => {
+            if value.is_empty()
+                || value.len() > MAX_NAME_LEN
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                bail!("rule value in published_policy {place} is out of bounds");
+            }
+        }
+        RuleMatcher::Category(value) => {
+            if value.is_empty() || value.len() > MAX_NAME_LEN {
+                bail!("rule category in published_policy {place} is out of bounds");
+            }
+        }
+        RuleMatcher::HttpPathExact { host, path } | RuleMatcher::HttpPathPrefix { host, path } => {
+            validate_canonical_http_host(host)
+                .map_err(|msg| anyhow::anyhow!("published_policy HTTP host in {place}: {msg}"))?;
+            validate_canonical_http_path(path)
+                .map_err(|msg| anyhow::anyhow!("published_policy HTTP path in {place}: {msg}"))?;
+        }
+        RuleMatcher::Any => {}
+    }
+    if let Some(schedule) = &rule.schedule {
+        validate_carried_schedule(schedule, place)?;
+    }
+    if deny_only && rule.effect == Effect::Allow {
+        bail!("published_policy baseline may only contain deny rules");
+    }
+    Ok(())
+}
+
+fn validate_carried_schedule(schedule: &Schedule, place: &str) -> Result<()> {
+    if schedule.weekdays.is_empty() || schedule.weekdays.len() > 7 {
+        bail!("published_policy {place} schedule needs 1..=7 weekdays");
+    }
+    let mut days = BTreeSet::new();
+    for day in &schedule.weekdays {
+        if *day > 6 || !days.insert(*day) {
+            bail!("published_policy {place} schedule weekdays must be unique 0..=6");
+        }
+    }
+    if schedule.start_minute > 1440 || schedule.end_minute > 1440 {
+        bail!("published_policy {place} schedule minutes must be 0..=1440");
+    }
+    if schedule.timezone.is_empty()
+        || schedule.timezone.len() > MAX_TIMEZONE_LEN
+        || !family_policy::eval::is_valid_timezone(&schedule.timezone)
+        || schedule
+            .timezone
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("published_policy {place} schedule timezone is unbounded or malformed");
+    }
+    Ok(())
+}
+
+fn validate_carried_exception(
+    exception: &Exception,
+    index: usize,
+    seen_rule_ids: &mut BTreeSet<String>,
+    seen_exceptions: &mut BTreeSet<String>,
+) -> Result<()> {
+    let place = format!("published_policy exception {index}");
+    if exception.id.is_empty()
+        || exception.id.len() > MAX_ID_LEN
+        || exception
+            .id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("{place} id must be 1..={MAX_ID_LEN} non-blank bytes");
+    }
+    if !seen_exceptions.insert(exception.id.clone()) {
+        bail!("published_policy exception ids must be unique");
+    }
+    if exception.approver.is_nil() {
+        bail!("{place} approver must not be the nil UUID");
+    }
+    // A valid scope UUID is not an authority claim. The shared evaluator still
+    // needs a verified session for Person scopes; this worker has no inventory.
+    let scoped_id = match &exception.scope {
+        ExceptionScope::Device(id) | ExceptionScope::Person(id) => *id,
+        ExceptionScope::DeviceAction { device_id, .. } => *device_id,
+    };
+    if scoped_id.is_nil() {
+        bail!("{place} scope must not name the nil UUID");
+    }
+    if exception.rules.len() > MAX_RULES_PER_EXCEPTION {
+        bail!("{place} exceeds {MAX_RULES_PER_EXCEPTION} rules");
+    }
+    for rule in &exception.rules {
+        validate_carried_rule(rule, &place, false, seen_rule_ids)?;
+    }
+    if exception.approved_at >= exception.expires_at {
+        bail!("{place} expiry must be strictly after approval");
+    }
+    if let Some(revoked) = exception.revoked_at {
+        if revoked < exception.approved_at {
+            bail!("{place} revocation must not precede approval");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
