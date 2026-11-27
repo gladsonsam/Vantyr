@@ -1,6 +1,7 @@
 //! Fidelity checks for a constructed historical persisted-filter derivation.
 //!
-//! This fixture is CONSTRUCTED, not captured from an old binary. Its fields are
+//! This fixture was constructed from source, then independently matched byte for
+//! byte by a real old-compiler run (test-only checkpoint `e264eccd`). Its fields are
 //! substantiated from the old compiler source tree at `98b3229b`:
 //!
 //! * `hosts.rs::build` emits one informational `Note` ("address-prefixed hosts
@@ -345,7 +346,19 @@ async fn historical_derivation_is_rejected_before_a_listener_exists() {
     let mutated = serde_json::to_vec(&value).unwrap();
     fs::write(&st.state, &mutated).unwrap();
 
-    assert!(DnsServer::start_durable(st.options()).await.is_err());
+    let error = match DnsServer::start_durable(st.options()).await {
+        Ok(server) => {
+            server.stop().await;
+            panic!("historical derivation unexpectedly started");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("recompiled filter does not match the persisted derivation"),
+        "unexpected durable startup failure: {error}"
+    );
     assert_eq!(
         st.disk(),
         mutated,
