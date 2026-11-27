@@ -206,6 +206,11 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) filter_material: Option<FilterMaterial>,
     pub(crate) state: BundleState,
     pub(crate) management: Option<ManagementState>,
+    /// One immutable block-page body, built OFF the request path from the
+    /// applied management HTML (or the single built-in snippet). The listener
+    /// clones this Arc once per request so Content-Length and body cannot
+    /// disagree across a concurrent snapshot commit.
+    pub(crate) block_page_body: Arc<[u8]>,
 }
 
 /// Shared handle to the current snapshot. The lock is held only for an `Arc`
@@ -255,6 +260,22 @@ pub(crate) fn build_snapshot_with_hosts(
         policy.clone(),
         observations,
     ));
+    // Build the page body once, off the request path. A managed snippet is
+    // validated with the SHARED canonical policy before it is ever wrapped in
+    // the trusted shell; an invalid stored value fails the whole snapshot build
+    // and leaves the active page untouched. `None` selects the built-in page.
+    let block_page_body = match management
+        .as_ref()
+        .and_then(|state| state.config.runtime.block_page_html.as_deref())
+    {
+        Some(snippet) => {
+            vantyr_network_block_page::validate_canonical(snippet).map_err(|error| {
+                anyhow::anyhow!("applied block-page snippet is not canonical: {error}")
+            })?;
+            crate::sinkhole_page::render_block_page(Some(snippet))
+        }
+        None => crate::sinkhole_page::render_block_page(None),
+    };
     Ok(Arc::new(RuntimeSnapshot {
         revision,
         published_at,
@@ -268,6 +289,7 @@ pub(crate) fn build_snapshot_with_hosts(
         filter_material,
         state,
         management,
+        block_page_body,
     }))
 }
 

@@ -169,6 +169,7 @@ fn runtime_from_local(config: &Config) -> RuntimeSettingsDto {
         deny,
         safe_search: None,
         device_safe_search: BTreeMap::new(),
+        block_page_html: None,
     }
 }
 
@@ -577,6 +578,7 @@ mod tests {
             deny: DenySettingsDto::Refused,
             safe_search: None,
             device_safe_search: BTreeMap::new(),
+            block_page_html: None,
         };
         let state = prior_state(&config, 2, Some(runtime.clone()));
         let expected_digest = state.digest.clone();

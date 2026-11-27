@@ -14,23 +14,28 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{serve::Listener, Json, Router};
+use axum::{Json, Router, serve::Listener};
 use chrono::{DateTime, Utc};
 use family_dns::config::YouTubeSafeSearch;
 use family_dns::{
-    config_digest, CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions,
-    ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig, ManagementOptions,
-    ManagementWorker, RuntimeSettingsDto, SafeSearchSettingsDto, SafeSearchYouTubeDto,
-    ServiceCatalogDto, ServiceDomainDto, ServiceDto, SourceMetadataDto, SubscriptionRuntime,
-    SubscriptionSettings, SubscriptionSourceDto, WorkerReadResponse, WorkerStatusBody,
+    CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions, ListFormatDto,
+    ListFormatSpec, ManagementClient, ManagementConfig, ManagementOptions, ManagementWorker,
+    RuntimeSettingsDto, SafeSearchSettingsDto, SafeSearchYouTubeDto, ServiceCatalogDto,
+    ServiceDomainDto, ServiceDto, SourceMetadataDto, SubscriptionRuntime, SubscriptionSettings,
+    SubscriptionSourceDto, WorkerReadResponse, WorkerStatusBody, config_digest,
 };
 use hickory_server::proto::op::ResponseCode;
 use hickory_server::proto::rr::RecordType;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::client::conn::http1::handshake;
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
-use serde_json::{json, Value};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
@@ -39,13 +44,18 @@ use vantyr_network_subscriptions::fetcher::Fetcher;
 use vantyr_network_subscriptions::transport::{HttpTransport, ReqwestTransport};
 
 use support::{
-    addresses, assert_code, assert_flags, cname_targets, tcp_query, udp_query, HOUSEHOLD,
+    HOUSEHOLD, addresses, assert_code, assert_flags, cname_targets, tcp_query, udp_query,
 };
 
 mod support;
 
 const WORKER: &str = "dns-mgmt-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real socket queries use the wall clock. Keep one consistent publication
+// time for this process so this fixture does not become stale as time passes.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP.get_or_init(|| Utc::now().to_rfc3339()).as_str()
+}
 const GATEWAY: &str = "22222222-3333-4444-5555-666666666666";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -336,7 +346,7 @@ fn fixture(name: &str) -> Fixture {
 fn dns_config(port: u16, revision: u64) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": revision,
         "bind": { "address": "127.0.0.1", "port": port },
         "deny": { "mode": "nxdomain" },
@@ -465,12 +475,10 @@ fn loopback_factory(
     &family_dns::SubscriptionSourceSpec,
     &Path,
     Option<&str>,
-) -> Result<
-    Fetcher<family_dns::FormatValidator>,
-    vantyr_network_subscriptions::error::Error,
-> + Send
-       + Sync
-       + 'static {
+) -> Result<Fetcher<family_dns::FormatValidator>, vantyr_network_subscriptions::error::Error>
++ Send
++ Sync
++ 'static {
     move |spec, root, _ca| {
         let cfg = family_dns::single_source_config(spec);
         let limits = cfg.limits.clone();
@@ -575,7 +583,7 @@ async fn harness_with_timing(
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let server = DnsServer::start_durable_with_subscriptions(durable, Some(runtime.clone()))
@@ -639,7 +647,7 @@ async fn management_read_fetch_apply_status_and_dns_answer() {
     );
     assert_eq!(
         h.server.status().policy_published_at,
-        STAMP.parse::<DateTime<Utc>>().unwrap()
+        policy_stamp().parse::<DateTime<Utc>>().unwrap()
     );
     h.stop().await;
 }
@@ -854,7 +862,7 @@ async fn controller_pull_and_local_reload_preserve_management_at_current_basis()
 
     let mut policy_config = h.server.local_config();
     policy_config.policy_revision = 3;
-    let policy = policy_config.policy_at(STAMP.parse().unwrap());
+    let policy = policy_config.policy_at(policy_stamp().parse().unwrap());
     assert!(matches!(
         h.server
             .apply_controller_policy(&policy, Utc::now())
@@ -1034,7 +1042,7 @@ async fn integrator_ticks_preserve_management_and_both_local_and_remote_filters(
     assert_eq!(after.digest, state.digest);
     assert_eq!(
         h.server.status().policy_published_at,
-        STAMP.parse::<DateTime<Utc>>().unwrap()
+        policy_stamp().parse::<DateTime<Utc>>().unwrap()
     );
     h.stop().await;
 }
@@ -1424,10 +1432,12 @@ async fn status_report_is_scoped_and_never_attributes_an_unapplied_url() {
         2,
         "unrelated local sources leaked into report"
     );
-    assert!(report
-        .sources
-        .iter()
-        .all(|source| source.id.starts_with("remote-list")));
+    assert!(
+        report
+            .sources
+            .iter()
+            .all(|source| source.id.starts_with("remote-list"))
+    );
     assert!(report.sources[0].downloaded_sha256.is_some());
     // Wire admission: round-trip through the exact strict server DTO mirror
     // (deny_unknown_fields + the server's 32-source/32-ack shape).
@@ -1465,10 +1475,12 @@ async fn status_report_is_scoped_and_never_attributes_an_unapplied_url() {
     assert_eq!(report.sources.len(), 2);
     assert_eq!(report.applied.as_ref().unwrap().config_version, 1);
     assert_eq!(report.sources[0].downloaded_sha256, None);
-    assert!(report.sources[0]
-        .last_error
-        .as_deref()
-        .is_some_and(|error| error.contains("not applied")));
+    assert!(
+        report.sources[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("not applied"))
+    );
     h.stop().await;
 }
 
@@ -1888,9 +1900,11 @@ fn single_source_config_matches_stage_a_stale_bound_without_network() {
         max_stale_secs: Some(7 * 24 * 60 * 60 + 1),
         ..base
     };
-    assert!(family_dns::single_source_config(&illegal)
-        .validate()
-        .is_err());
+    assert!(
+        family_dns::single_source_config(&illegal)
+            .validate()
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1912,12 +1926,14 @@ async fn active_cache_locator_write_failure_is_reported_without_freshening() {
     assert!(diagnostic.starts_with("active cache locator write failed:"));
     assert!(diagnostic.len() <= 200);
     let report = reports(&control).pop().unwrap();
-    assert!(report
-        .applied
-        .unwrap()
-        .last_error
-        .unwrap()
-        .contains("locator write failed"));
+    assert!(
+        report
+            .applied
+            .unwrap()
+            .last_error
+            .unwrap()
+            .contains("locator write failed")
+    );
     h.sync().await;
     assert_eq!(
         h.server.management_state().unwrap().applied_at,
@@ -1943,12 +1959,14 @@ async fn active_cache_locator_removal_failure_is_reported() {
     h.sync().await;
     assert_eq!(h.server.management_state().unwrap().config_version, 2);
     let report = reports(&control).pop().unwrap();
-    assert!(report
-        .applied
-        .unwrap()
-        .last_error
-        .unwrap()
-        .contains("locator removal failed"));
+    assert!(
+        report
+            .applied
+            .unwrap()
+            .last_error
+            .unwrap()
+            .contains("locator removal failed")
+    );
     assert!(h.runtime.status().1.last_error.unwrap().len() <= 200);
     h.stop().await;
 }
@@ -2003,6 +2021,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
         deny: DenySettingsDto::Refused,
         safe_search: None,
         device_safe_search: BTreeMap::new(),
+        block_page_html: None,
     };
     let desired = ManagementConfig {
         sources: Vec::new(),
@@ -2017,7 +2036,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     };
     let server = Arc::new(DnsServer::start_durable(durable()).await.unwrap());
@@ -2094,6 +2113,48 @@ fn config_value(port: u16, revision: u64) -> Value {
     serde_json::from_slice(&dns_config(port, revision)).unwrap()
 }
 
+/// Local operator config with the fixed block-page listener enabled on an OS
+/// assigned loopback port. The page is a transport only: no DNS policy, Host,
+/// device or reason is consulted by its service.
+fn config_value_with_page(port: u16, revision: u64) -> Value {
+    let mut value = config_value(port, revision);
+    value["sinkhole_page_listener"] = json!({
+        "enabled": true,
+        "bind": { "address": "127.0.0.1", "port": 0 }
+    });
+    value
+}
+
+fn managed_block_page(html: Option<String>) -> ManagementConfig {
+    let mut desired = managed_safe_search(None);
+    desired.runtime.block_page_html = html;
+    desired
+}
+
+/// One HTTP/1 request through the maintained hyper client. Only the method and
+/// target are supplied; every response byte is collected so HEAD can be
+/// checked for an empty entity with the same Content-Length.
+async fn page_get(addr: SocketAddr, method: Method) -> (StatusCode, axum::http::HeaderMap, Bytes) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = handshake(TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let request = Request::builder()
+        .method(method)
+        .uri("http://blocked.example/")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (status, headers, body)
+}
+
 fn write_worker_files(st: &Fixture, mgmt_base: &str, ca_pem: &str) {
     fs::write(
         &st.options,
@@ -2130,7 +2191,7 @@ fn durable_options(st: &Fixture) -> DurableOptions {
         state_path: st.state.clone(),
         worker_id: WORKER.to_owned(),
         config_path: Some(st.config.clone()),
-        now: STAMP.parse().unwrap(),
+        now: policy_stamp().parse().unwrap(),
         hooks: None,
     }
 }
@@ -2254,11 +2315,13 @@ async fn managed_safe_search_on_reset_restores_local_off() {
     set_desired(&control, 2, &managed_safe_search(None));
     worker.sync_once(&server).await;
     assert_eq!(server.local_config().safe_search, baseline);
-    assert!(server
-        .management_state()
-        .unwrap()
-        .captured_local_safe_search
-        .is_none());
+    assert!(
+        server
+            .management_state()
+            .unwrap()
+            .captured_local_safe_search
+            .is_none()
+    );
     server.stop_shared().await;
 }
 
@@ -2311,11 +2374,13 @@ async fn local_reload_while_managed_refreshes_baseline_before_reset() {
     let restored = server.local_config().safe_search;
     assert!(restored.enabled);
     assert_eq!(restored.youtube, YouTubeSafeSearch::Moderate);
-    assert!(server
-        .management_state()
-        .unwrap()
-        .captured_local_safe_search
-        .is_none());
+    assert!(
+        server
+            .management_state()
+            .unwrap()
+            .captured_local_safe_search
+            .is_none()
+    );
     server.stop_shared().await;
 }
 
@@ -2367,11 +2432,13 @@ async fn durable_restart_then_reset_restores_persisted_local_baseline() {
     set_desired(&control, 2, &managed_safe_search(None));
     worker.sync_once(&restarted).await;
     assert_eq!(restarted.local_config().safe_search, baseline);
-    assert!(restarted
-        .management_state()
-        .unwrap()
-        .captured_local_safe_search
-        .is_none());
+    assert!(
+        restarted
+            .management_state()
+            .unwrap()
+            .captured_local_safe_search
+            .is_none()
+    );
     restarted.stop_shared().await;
 }
 
@@ -2797,11 +2864,13 @@ async fn managed_device_safe_search_durable_restart_then_reset() {
         restarted.local_config().devices[0].safe_search,
         state.captured_device_safe_search[&device_id(DEVICE_A)].clone()
     );
-    assert!(restarted
-        .management_state()
-        .unwrap()
-        .captured_device_safe_search
-        .is_empty());
+    assert!(
+        restarted
+            .management_state()
+            .unwrap()
+            .captured_device_safe_search
+            .is_empty()
+    );
     restarted.stop_shared().await;
     upstream.stop().await;
 }
@@ -2879,11 +2948,13 @@ async fn raw_local_reload_refreshes_device_baselines_and_rejects_missing_target(
         Some(refreshed)
     );
     assert_eq!(server.local_config().devices[1].safe_search, None);
-    assert!(server
-        .management_state()
-        .unwrap()
-        .captured_device_safe_search
-        .is_empty());
+    assert!(
+        server
+            .management_state()
+            .unwrap()
+            .captured_device_safe_search
+            .is_empty()
+    );
 
     server.stop_shared().await;
     upstream.stop().await;
@@ -3000,4 +3071,242 @@ fn device_safe_search_dto_rejects_malformed_keys_and_keeps_deterministic_order()
         .map(String::as_str)
         .collect();
     assert_eq!(keys, vec![DEVICE_A, DEVICE_B]);
+}
+
+#[tokio::test]
+async fn block_page_html_real_apply_changes_body_on_one_socket_and_none_resets_builtin() {
+    let st = fixture("block-page-apply");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value_with_page(0, 2)).await;
+    let addr = server.sinkhole_page_bound_addr().unwrap();
+    let (builtin_status, builtin_headers, builtin_body) = page_get(addr, Method::GET).await;
+    assert_eq!(builtin_status, StatusCode::FORBIDDEN);
+    assert!(
+        String::from_utf8_lossy(&builtin_body)
+            .contains("This request was blocked by the network policy.")
+    );
+
+    let canonical = vantyr_network_block_page::canonicalize(
+        "<h1>Operator notice</h1><p>Blocked by household policy.</p>",
+    )
+    .unwrap()
+    .into_string();
+    let mut desired = managed_block_page(Some(canonical.clone()));
+    desired.runtime.cache.max_entries = 2048;
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+
+    let applied = server.management_state().unwrap();
+    assert_eq!(
+        applied.config.runtime.block_page_html.as_deref(),
+        Some(canonical.as_str())
+    );
+    assert_eq!(applied.config_version, 1);
+    assert_eq!(
+        applied.digest,
+        config_digest(&desired),
+        "real read must verify the server-owned digest"
+    );
+    assert!(
+        !reports(&control).is_empty(),
+        "status report was not delivered"
+    );
+
+    // Same bound socket, new immutable body, fixed shell and headers.
+    let (status, headers, body) = page_get(addr, Method::GET).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.starts_with(b"<!doctype html>"));
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("Operator notice"));
+    assert!(!text.contains("This request was blocked by the network policy."));
+    assert_eq!(
+        headers.get("content-length").unwrap().to_str().unwrap(),
+        body.len().to_string()
+    );
+    assert_eq!(
+        headers.get("content-security-policy").unwrap(),
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'"
+    );
+    assert!(!headers.contains_key("set-cookie"));
+
+    let (head_status, head_headers, head_body) = page_get(addr, Method::HEAD).await;
+    assert_eq!(head_status, StatusCode::FORBIDDEN);
+    assert!(head_body.is_empty());
+    assert_eq!(
+        head_headers
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        body.len().to_string()
+    );
+    assert_eq!(
+        builtin_headers.get("content-security-policy").unwrap(),
+        headers.get("content-security-policy").unwrap(),
+        "custom content must not relax the fixed policy"
+    );
+
+    // Narrow None reset: the whole runtime default clears HTML while every
+    // other managed field stays authoritative and the one generation advances.
+    let mut reset = managed_block_page(None);
+    reset.runtime.cache = desired.runtime.cache.clone();
+    let generation = server.status().bundle_generation;
+    set_desired(&control, 2, &reset);
+    worker.sync_once(&server).await;
+    assert_eq!(server.status().bundle_generation, generation + 1);
+    let after = server.management_state().unwrap();
+    assert!(after.config.runtime.block_page_html.is_none());
+    assert_eq!(after.config.runtime.cache, desired.runtime.cache);
+    assert_eq!(after.config.runtime.deny, desired.runtime.deny);
+    assert_eq!(
+        after.config.runtime.safe_search,
+        desired.runtime.safe_search
+    );
+    assert_eq!(
+        after.config.runtime.device_safe_search,
+        desired.runtime.device_safe_search
+    );
+    assert_eq!(after.config.sources, desired.sources);
+    assert_eq!(after.config.catalog, desired.catalog);
+    assert_eq!(after.config.selected_services, desired.selected_services);
+    assert_eq!(page_get(addr, Method::GET).await.2, builtin_body);
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn noncanonical_block_page_html_fails_read_and_commit_without_changing_lkg() {
+    let st = fixture("block-page-reject");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value_with_page(0, 2)).await;
+    let addr = server.sinkhole_page_bound_addr().unwrap();
+    let canonical = vantyr_network_block_page::canonicalize("<p>Allowed notice.</p>")
+        .unwrap()
+        .into_string();
+    set_desired(&control, 1, &managed_block_page(Some(canonical)));
+    worker.sync_once(&server).await;
+    let applied = server.management_state().unwrap();
+    let disk = fs::read(&st.state).unwrap();
+    let body = page_get(addr, Method::GET).await.2;
+
+    // Raw/unsafe content at a NEWER version: the strict read rejects it before
+    // any apply, so the last-known-good bytes and served body stay untouched.
+    set_desired(
+        &control,
+        2,
+        &managed_block_page(Some("<p onclick=alert(1)>unsafe</p>".to_owned())),
+    );
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap(), applied);
+    assert_eq!(fs::read(&st.state).unwrap(), disk);
+    assert_eq!(page_get(addr, Method::GET).await.2, body);
+
+    // Same version with a different (even canonical) digest is fenced.
+    set_desired(
+        &control,
+        1,
+        &managed_block_page(Some("<p>Different notice.</p>".to_owned())),
+    );
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap(), applied);
+    assert_eq!(fs::read(&st.state).unwrap(), disk);
+
+    // A direct worker commit carrying a noncanonical value is rejected by the
+    // same shared validator used on load and state checks; no state is forged.
+    let mut forged = applied.clone();
+    forged.config_version = 3;
+    forged.config.runtime.block_page_html = Some("<script>x</script><p>unsafe</p>".to_owned());
+    let basis = server.status().bundle_generation;
+    assert!(
+        server
+            .commit_management(None, None, forged, basis, Utc::now())
+            .is_err()
+    );
+    assert_eq!(server.management_state().unwrap(), applied);
+    assert_eq!(fs::read(&st.state).unwrap(), disk);
+    assert_eq!(page_get(addr, Method::GET).await.2, body);
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn block_page_html_survives_controller_pull_local_reload_and_durable_restart() {
+    let st = fixture("block-page-carry");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value_with_page(0, 2)).await;
+    let addr = server.sinkhole_page_bound_addr().unwrap();
+    let canonical = vantyr_network_block_page::canonicalize(
+        "<h1>Stable</h1><p>This notice survives reloads.</p>",
+    )
+    .unwrap()
+    .into_string();
+    set_desired(&control, 1, &managed_block_page(Some(canonical.clone())));
+    worker.sync_once(&server).await;
+    let applied = server.management_state().unwrap();
+    let custom = page_get(addr, Method::GET).await.2;
+
+    // Controller pull compiles a newer policy onto the same transport; the
+    // applied management HTML is carried verbatim, not re-read from a file.
+    let mut policy_config = server.local_config();
+    policy_config.policy_revision = 3;
+    let policy = policy_config.policy_at(policy_stamp().parse().unwrap());
+    server.apply_controller_policy(&policy, Utc::now()).unwrap();
+    assert_eq!(server.management_state().unwrap(), applied);
+    assert_eq!(page_get(addr, Method::GET).await.2, custom);
+
+    // Local reload parses fresh raw operator bytes; applied HTML still wins.
+    let mut fresh = Config::parse(&fs::read(&st.config).unwrap()).unwrap();
+    fresh.policy_revision = 4;
+    server
+        .reload(&serde_json::to_vec(&fresh).unwrap(), Utc::now())
+        .unwrap();
+    assert_eq!(server.management_state().unwrap(), applied);
+    assert_eq!(page_get(addr, Method::GET).await.2, custom);
+
+    // Capture the LATEST durable bytes after those legitimate commits; a
+    // restart must preserve this state, not the pre-pull snapshot.
+    let disk = fs::read(&st.state).unwrap();
+
+    // Durable restart with a changed external config file keeps the exact
+    // applied bytes and serves the same page from the persisted state.
+    server.stop_shared().await;
+    worker.shutdown().await;
+    fs::write(
+        &st.config,
+        serde_json::to_vec(&config_value_with_page(0, 9)).unwrap(),
+    )
+    .unwrap();
+    let restarted = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fs::read(&st.state).unwrap(), disk);
+    assert_eq!(
+        restarted
+            .management_state()
+            .unwrap()
+            .config
+            .runtime
+            .block_page_html
+            .as_deref(),
+        Some(canonical.as_str())
+    );
+    let restarted_addr = restarted.sinkhole_page_bound_addr().unwrap();
+    assert_eq!(page_get(restarted_addr, Method::GET).await.2, custom);
+    restarted.stop_shared().await;
+}
+
+#[test]
+fn omitted_block_page_html_keeps_the_pinned_fixture_bytes_and_digest() {
+    const READ: &str = include_str!("../../../tests/network-contracts/dns-management/read.json");
+    let expected: Value = serde_json::from_str(READ).unwrap();
+    let response: family_dns::WorkerReadResponse =
+        serde_json::from_value(expected.clone()).unwrap();
+    let config = response.config.as_ref().unwrap();
+    assert!(config.runtime.block_page_html.is_none());
+    assert_eq!(
+        config_digest(config),
+        "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
+    );
+    assert_eq!(serde_json::to_value(response).unwrap(), expected);
 }

@@ -19,7 +19,15 @@ use hickory_server::proto::rr::{RData, RecordType};
 use support::*;
 
 const WORKER: &str = "dns-worker-1";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Real socket queries use the wall clock. Keep one consistent publication time
+// for this process so the fixture does not cross the 24h stale threshold as
+// time passes; this changes no production freshness rule.
+fn policy_stamp() -> &'static str {
+    static POLICY_STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    POLICY_STAMP
+        .get_or_init(|| Utc::now().to_rfc3339())
+        .as_str()
+}
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 static FAIL_BEFORE_RENAME: AtomicBool = AtomicBool::new(false);
@@ -341,9 +349,9 @@ async fn persistence_failure_keeps_the_old_runtime_and_disk() {
 async fn restart_loads_the_bundle_and_ignores_a_changed_config() {
     let st = new_state(
         "restart",
-        &cfg(0, 2, "192.0.2.10", "192.0.2.11", Some(STAMP)),
+        &cfg(0, 2, "192.0.2.10", "192.0.2.11", Some(policy_stamp())),
     );
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let first = DnsServer::start_durable(options(&st, now)).await.unwrap();
     let mut ips = v4(&answer(&first, false).await);
     ips.sort();
@@ -381,7 +389,17 @@ async fn restart_loads_the_bundle_and_ignores_a_changed_config() {
 
     let on_disk: serde_json::Value = serde_json::from_slice(&disk_bytes(&st)).unwrap();
     assert_eq!(on_disk["highwater"], 2);
-    assert_eq!(on_disk["policy"]["policy"]["published_at"], STAMP);
+    // Compare instants, not raw RFC3339 spellings: the fixture stamp is
+    // generated at runtime and serde may render the same instant with a `Z`
+    // or `+00:00` suffix and a different number of fractional digits.
+    assert_eq!(
+        on_disk["policy"]["policy"]["published_at"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap(),
+        policy_stamp().parse::<DateTime<Utc>>().unwrap()
+    );
 
     // A genuinely newer revision is still accepted after the restart.
     restarted
@@ -460,7 +478,7 @@ async fn stale_policy_age_fails_closed_until_a_fresh_reload() {
             Some("2026-11-20T00:00:00Z"),
         ),
     );
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let server = DnsServer::start_durable(options(&st, now)).await.unwrap();
     let denied = answer(&server, false).await;
     assert_code(&denied, ResponseCode::NXDomain);
@@ -472,7 +490,7 @@ async fn stale_policy_age_fails_closed_until_a_fresh_reload() {
 
     server
         .reload(
-            cfg(0, 3, "192.0.2.10", "192.0.2.11", Some(STAMP)).as_bytes(),
+            cfg(0, 3, "192.0.2.10", "192.0.2.11", Some(policy_stamp())).as_bytes(),
             now,
         )
         .unwrap();
@@ -486,7 +504,7 @@ async fn stale_policy_age_fails_closed_until_a_fresh_reload() {
 
 #[tokio::test]
 async fn corrupt_foreign_and_wrong_worker_state_fail_before_a_listener_exists() {
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
 
     // Corrupt state: parse fails before any socket is created.
     let corrupt = new_state("corrupt", &cfg(0, 2, "192.0.2.10", "192.0.2.11", None));
@@ -531,7 +549,7 @@ fn one_bundle_file_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
 
     let st = new_state("mode", &cfg(0, 2, "192.0.2.10", "192.0.2.11", None));
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let store = bootstrap_store(st.state.clone(), now);
     drop(store);
     let mode = fs::metadata(&st.state).unwrap().permissions().mode() & 0o777;
@@ -566,7 +584,7 @@ fn malformed_bundle_identity_is_rejected_without_panicking_on_load_or_apply() {
         "invalid-identity",
         &cfg(0, 2, "192.0.2.10", "192.0.2.11", None),
     );
-    let now = STAMP.parse::<DateTime<Utc>>().unwrap();
+    let now = policy_stamp().parse::<DateTime<Utc>>().unwrap();
     let store = bootstrap_store(st.state.clone(), now);
     let original = fs::read(&st.state).unwrap();
     let config = Config::parse(fs::read(&st.config).unwrap().as_slice()).unwrap();

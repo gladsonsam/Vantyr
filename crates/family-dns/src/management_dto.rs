@@ -198,6 +198,14 @@ pub struct RuntimeSettingsDto {
     /// Omission reserializes to the pinned fixture bytes unchanged.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_safe_search: BTreeMap<Uuid, SafeSearchSettingsDto>,
+    /// Optional operator-supplied block-page snippet. The worker treats this
+    /// strictly as stored content: every read/load/commit re-runs the shared
+    /// canonical policy in memory and rejects anything raw, unsafe,
+    /// noncanonical or over the cap without rewriting or repairing it. `None`
+    /// means the fixed built-in neutral page. Omission reserializes to the
+    /// pinned fixture bytes unchanged, so the server-owned digest stays put.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_page_html: Option<String>,
 }
 
 /// The ONLY desired config shape. `runtime` is required: an older body that

@@ -1645,6 +1645,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vantyr-network-block-page",
  "vantyr-network-filter",
  "vantyr-network-runtime",
  "vantyr-network-subscriptions",

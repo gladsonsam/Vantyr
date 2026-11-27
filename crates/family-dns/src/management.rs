@@ -121,6 +121,14 @@ fn validate_runtime(settings: &RuntimeSettingsDto) -> Result<(), ManagementError
             }
         }
     }
+    // Managed block-page HTML is already-stored content on the worker side.
+    // Re-run the SHARED policy in memory and require an exact canonical fixed
+    // point. A raw, unsafe, over-cap or noncanonical value fails closed here;
+    // it is never rewritten, sanitized, defaulted or repaired. No stored byte
+    // or persistence history is touched by this check.
+    if let Some(snippet) = &settings.block_page_html {
+        vantyr_network_block_page::validate_canonical(snippet).map_err(|_| invalid())?;
+    }
     Ok(())
 }
 
@@ -525,6 +533,10 @@ impl ManagementClient {
                 "management config digest does not match".into(),
             ));
         }
+        // Strict read-side check: a desired config carrying noncanonical or
+        // unsafe block-page HTML is refused before any apply or state commit.
+        // This reuses the same shared policy as load and commit, never repairs.
+        validate_runtime(&config.runtime)?;
         Ok(())
     }
 
@@ -617,5 +629,36 @@ mod tests {
             candidate.captured_device_safe_search.insert(id, None);
         }
         assert!(validate_state(&candidate).is_err());
+    }
+
+    #[test]
+    fn block_page_html_must_be_an_exact_canonical_fixed_point() {
+        let mut candidate = state();
+        // Omission is valid and needs no baseline bookkeeping.
+        assert!(validate_state(&candidate).is_ok());
+
+        let canonical = vantyr_network_block_page::canonicalize(
+            "<h1>Notice</h1><p>Access is restricted by household policy.</p>",
+        )
+        .unwrap()
+        .into_string();
+        candidate.config.runtime.block_page_html = Some(canonical.clone());
+        assert!(validate_state(&candidate).is_ok());
+
+        // Raw/unsafe, noncanonical and over-cap values fail closed. The stored
+        // string is never rewritten by this validation.
+        for raw in [
+            "<p onclick=alert(1)>unsafe</p>".to_owned(),
+            "&#38; not a fixed point".to_owned(),
+            "<p>unclosed".to_owned(),
+            "a".repeat(vantyr_network_block_page::MAX_SNIPPET_BYTES + 1),
+        ] {
+            candidate.config.runtime.block_page_html = Some(raw.clone());
+            assert!(validate_state(&candidate).is_err());
+            assert_eq!(
+                candidate.config.runtime.block_page_html.as_deref(),
+                Some(raw.as_str())
+            );
+        }
     }
 }

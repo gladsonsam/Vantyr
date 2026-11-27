@@ -558,8 +558,13 @@ impl DnsServer {
         // Only now, after every bind succeeded, publish the already-bound page
         // socket as a task. No earlier `?` can leave a page task behind: the
         // socket simply drops with this function on a rejected startup.
-        let sinkhole_page = page_socket
-            .map(|listener| SinkholePageListener::start(listener, page_bound.expect("page bind")));
+        let sinkhole_page = page_socket.map(|listener| {
+            SinkholePageListener::start(
+                listener,
+                page_bound.expect("page bind"),
+                Arc::clone(&current),
+            )
+        });
         let shutdown = server.shutdown_token().clone();
         let task = tokio::spawn(async move {
             if let Err(error) = server.block_until_done().await {

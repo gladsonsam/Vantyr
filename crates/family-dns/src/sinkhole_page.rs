@@ -35,6 +35,8 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::runtime::SnapshotHandle;
+
 /// Total request-head bytes (request line plus headers), bounded by the
 /// maintained hyper builder before any service is called.
 pub(crate) const MAX_HEADER_BYTES: usize = 8 * 1024;
@@ -47,15 +49,37 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 32;
 
-/// One trusted, constant document. No substitution, no hostname, no reason,
-/// no device identity and no request-derived byte ever enters it.
-const PAGE_BODY: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+/// The ONE trusted shell: fixed document, fixed CSS and fixed headers. No
+/// substitution, no hostname, no reason, no device identity and no request
+/// byte ever enters it. The only variable part is one already-validated
+/// snippet concatenated verbatim between these two halves.
+const PAGE_SHELL_PREFIX: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <title>Access blocked</title>\
 <style>body{margin:0;background:#f4f4f1;color:#202020;font:16px/1.5 system-ui,sans-serif}\
 main{max-width:34rem;margin:14vh auto;padding:2rem;background:#fff;border:1px solid #d8d8d4;border-radius:8px}\
 h1{font-size:1.25rem;margin:0 0 .75rem}p{margin:0}</style></head>\
-<body><main><h1>Access blocked</h1><p>This request was blocked by the network policy.</p></main></body></html>";
+<body><main>";
+const PAGE_SHELL_SUFFIX: &str = "</main></body></html>";
+
+/// The single built-in snippet. Its concatenation with the shell is exactly
+/// the original fixed neutral page, byte for byte; it is the only source of
+/// the built-in text in this crate.
+const BUILTIN_SNIPPET: &str =
+    "<h1>Access blocked</h1><p>This request was blocked by the network policy.</p>";
+
+/// Pure concatenation of one trusted shell and one already-validated snippet.
+/// The caller validates managed content with the shared canonical policy before
+/// calling this; no request data, variable or sanitization happens here.
+pub(crate) fn render_block_page(validated_snippet: Option<&str>) -> Arc<[u8]> {
+    let snippet = validated_snippet.unwrap_or(BUILTIN_SNIPPET);
+    let mut bytes =
+        Vec::with_capacity(PAGE_SHELL_PREFIX.len() + snippet.len() + PAGE_SHELL_SUFFIX.len());
+    bytes.extend_from_slice(PAGE_SHELL_PREFIX.as_bytes());
+    bytes.extend_from_slice(snippet.as_bytes());
+    bytes.extend_from_slice(PAGE_SHELL_SUFFIX.as_bytes());
+    Arc::from(bytes)
+}
 
 /// The worker handle is owned by `DnsServer`. Its task accepts at most
 /// `MAX_CONNECTIONS` concurrent connections, each serving exactly one request
@@ -81,10 +105,12 @@ impl SinkholePageListener {
 
     /// Publish the accept task for an already-bound listener. No bind happens
     /// here, so a rejected startup cannot leave a half-started page socket.
-    pub(crate) fn start(listener: TcpListener, bound: SocketAddr) -> Self {
+    /// The existing snapshot handle is shared with the DNS handler: each page
+    /// request clones one immutable body Arc from it under a brief read lock.
+    pub(crate) fn start(listener: TcpListener, bound: SocketAddr, current: SnapshotHandle) -> Self {
         let cancel = CancellationToken::new();
         let token = cancel.child_token();
-        let task = tokio::spawn(accept_loop(listener, token));
+        let task = tokio::spawn(accept_loop(listener, token, current));
         Self {
             cancel,
             bound,
@@ -121,7 +147,7 @@ impl Drop for SinkholePageListener {
 /// Accept backpressure: a permit is taken BEFORE accepting, so no more than
 /// `MAX_CONNECTIONS` sockets are ever admitted, and each task owns one permit
 /// for its whole bounded lifetime.
-async fn accept_loop(listener: TcpListener, cancel: CancellationToken) {
+async fn accept_loop(listener: TcpListener, cancel: CancellationToken, current: SnapshotHandle) {
     let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
@@ -147,7 +173,7 @@ async fn accept_loop(listener: TcpListener, cancel: CancellationToken) {
                 }
             },
         };
-        connections.spawn(serve_one(stream, permit));
+        connections.spawn(serve_one(stream, permit, current.clone()));
         // Reap completed tasks so the JoinSet stays bounded by the semaphore.
         while connections.try_join_next().is_some() {}
     }
@@ -155,9 +181,9 @@ async fn accept_loop(listener: TcpListener, cancel: CancellationToken) {
     while connections.join_next().await.is_some() {}
 }
 
-async fn serve_one(stream: TcpStream, _permit: OwnedSemaphorePermit) {
+async fn serve_one(stream: TcpStream, _permit: OwnedSemaphorePermit, current: SnapshotHandle) {
     let io = TokioIo::new(stream);
-    let service = service_fn(page_service);
+    let service = service_fn(move |request| page_service(request, current.clone()));
     let mut builder = http1::Builder::new();
     builder
         .max_headers(MAX_HEADERS)
@@ -176,10 +202,16 @@ async fn serve_one(stream: TcpStream, _permit: OwnedSemaphorePermit) {
 
 /// Fixed response used for every outcome. `with_body` is false for HEAD: the
 /// entity is omitted but the same Content-Length is advertised, as HTTP
-/// requires. No header here is derived from the request.
-fn fixed_response(status: StatusCode, with_body: bool) -> Response<Full<Bytes>> {
+/// requires. The one page-body Arc cloned by the service supplies both the
+/// advertised length and the entity, so a concurrent commit cannot make them
+/// disagree. No header here is derived from the request.
+fn fixed_response(
+    status: StatusCode,
+    with_body: bool,
+    page_body: &Arc<[u8]>,
+) -> Response<Full<Bytes>> {
     let body = if with_body {
-        Bytes::from_static(PAGE_BODY.as_bytes())
+        Bytes::copy_from_slice(page_body.as_ref())
     } else {
         Bytes::new()
     };
@@ -193,7 +225,7 @@ fn fixed_response(status: StatusCode, with_body: bool) -> Response<Full<Bytes>> 
         hyper::header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(PAGE_BODY.len() as u64));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(page_body.len() as u64));
     headers.insert(
         hyper::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
@@ -218,11 +250,23 @@ fn fixed_response(status: StatusCode, with_body: bool) -> Response<Full<Bytes>> 
 
 /// One fixed error category for every rejected request. Nothing from the
 /// request is included: no Host, path, query, header value or peer address.
-fn fixed_error() -> Response<Full<Bytes>> {
-    fixed_response(StatusCode::BAD_REQUEST, true)
+fn fixed_error(page_body: &Arc<[u8]>) -> Response<Full<Bytes>> {
+    fixed_response(StatusCode::BAD_REQUEST, true, page_body)
 }
 
-async fn page_service(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn page_service(
+    request: Request<Incoming>,
+    current: SnapshotHandle,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    // Clone ONE immutable page body from the active snapshot under a brief read
+    // lock. The same Arc backs Content-Length and the entity for this request,
+    // even if a commit swaps the snapshot while the response is being built.
+    let page_body = {
+        let snapshot = current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(&snapshot.block_page_body)
+    };
     // Body-framed requests are refused before the body is polled or drained.
     // A declared length of zero carries no body, so it is not body-framing and
     // is allowed through to the fixed method decision.
@@ -232,11 +276,11 @@ async fn page_service(request: Request<Incoming>) -> Result<Response<Full<Bytes>
             .get(CONTENT_LENGTH)
             .is_some_and(|value| value.as_bytes() != b"0")
     {
-        return Ok(fixed_error());
+        return Ok(fixed_error(&page_body));
     }
     // Length only. The value is never returned, echoed or logged.
     if request.uri().to_string().len() > MAX_URI_BYTES {
-        return Ok(fixed_error());
+        return Ok(fixed_error(&page_body));
     }
     let method = request.method().clone();
     let status = if method == Method::GET || method == Method::HEAD {
@@ -244,12 +288,30 @@ async fn page_service(request: Request<Incoming>) -> Result<Response<Full<Bytes>
     } else {
         StatusCode::METHOD_NOT_ALLOWED
     };
-    Ok(fixed_response(status, method != Method::HEAD))
+    Ok(fixed_response(status, method != Method::HEAD, &page_body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_is_a_pure_concatenation_of_one_shell_and_one_snippet() {
+        // The caller validates managed content before rendering. The render
+        // itself adds no substitution, sanitization or request-derived byte.
+        let snippet = "<p>Operator &amp; approved</p>";
+        let rendered = render_block_page(Some(snippet));
+        let expected = format!("{PAGE_SHELL_PREFIX}{snippet}{PAGE_SHELL_SUFFIX}");
+        assert_eq!(rendered.as_ref(), expected.as_bytes());
+        assert!(String::from_utf8_lossy(rendered.as_ref()).contains("Operator &amp; approved"));
+
+        // None selects exactly the built-in snippet in the same fixed shell.
+        let builtin = render_block_page(None);
+        let expected_builtin = format!("{PAGE_SHELL_PREFIX}{BUILTIN_SNIPPET}{PAGE_SHELL_SUFFIX}");
+        assert_eq!(builtin.as_ref(), expected_builtin.as_bytes());
+        assert!(String::from_utf8_lossy(builtin.as_ref())
+            .contains("This request was blocked by the network policy."));
+    }
 
     #[tokio::test]
     async fn concurrent_stop_callers_wait_for_the_same_task() {

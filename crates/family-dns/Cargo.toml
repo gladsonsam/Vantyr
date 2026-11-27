@@ -28,6 +28,11 @@ vantyr-network-filter  = { path = "../network-filter" }
 # and revalidates cached bytes with the maintained filter compiler; this crate
 # adds no HTTP/SSRF/TLS policy of its own.
 vantyr-network-subscriptions = { path = "../network-subscriptions" }
+# Shared closed canonicalization policy for optional operator block-page HTML.
+# The worker here is strictly read-side: it validates already-stored text in
+# memory and never rewrites, repairs or digests it. The crate has no DNS, HTTP,
+# template or I/O dependency and is already pinned in the workspace lock.
+vantyr-network-block-page = { path = "../network-block-page" }
 # Durable base64 of validated list material inside the one bundle file. Already
 # pinned in the workspace lock by network-subscriptions; no new version.
 base64           = "=0.22.1"
