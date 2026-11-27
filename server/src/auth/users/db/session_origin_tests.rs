@@ -416,3 +416,53 @@ async fn upgrade_preserves_legacy_dashboard_access_without_oidc_promotion(pool: 
         .unwrap()
         .is_none());
 }
+
+#[sqlx::test]
+async fn bulk_revocation_waits_for_sorted_origin_decision_then_removes_all(pool: PgPool) {
+    let owner = user(&pool).await;
+    let first = oidc(&pool, owner, "bulk-first").await;
+    let second = oidc(&pool, owner, "bulk-second").await;
+    assert!(first < second);
+    let mut decision = pool.begin().await.unwrap();
+    for id in [first, second] {
+        assert!(
+            live_oidc_origin_on_conn(&mut decision, id, owner, Utc::now())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *decision)
+        .await
+        .unwrap();
+    let worker_pool = pool.clone();
+    let task = tokio::spawn(async move {
+        dashboard_sessions_delete_for_user(&worker_pool, owner)
+            .await
+            .unwrap()
+    });
+    let _abort = AbortTask(task.abort_handle());
+    tokio::time::timeout(std::time::Duration::from_secs(3),async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND a.query LIKE 'SELECT id FROM dashboard_sessions WHERE user_id%' AND $1 = ANY(pg_blocking_pids(a.pid)))")
+                .bind(blocker).fetch_one(&pool).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("actual bulk deletion must wait behind the origin decision");
+    decision.commit().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        2
+    );
+    for id in [first, second] {
+        assert!(checked(&pool, id, owner, Utc::now())
+            .await
+            .unwrap()
+            .is_none());
+    }
+}

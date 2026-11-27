@@ -146,10 +146,22 @@ pub async fn dashboard_session_delete(pool: &PgPool, token_sha256_hex: &str) -> 
 /// Revoke every active dashboard session for a user. Returns the number of sessions removed.
 /// Call this after a password change, role change, or user deletion so stale cookies stop working.
 pub async fn dashboard_sessions_delete_for_user(pool: &PgPool, user_id: Uuid) -> Result<u64> {
-    let res = sqlx::query!("DELETE FROM dashboard_sessions WHERE user_id = $1", user_id)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected())
+    let mut tx = pool.begin().await?;
+    // Match multi-origin authorization's ascending lock order. The selected
+    // set is the revocation boundary; a subsequent fresh login is a new origin.
+    let ids = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM dashboard_sessions WHERE user_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let removed = sqlx::query("DELETE FROM dashboard_sessions WHERE id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(removed)
 }
 
 pub async fn dashboard_session_touch(pool: &PgPool, token_sha256_hex: &str) -> Result<()> {

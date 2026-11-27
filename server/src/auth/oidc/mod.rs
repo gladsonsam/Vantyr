@@ -31,3 +31,6 @@ pub async fn discover_provider_metadata(cfg: &OidcConfig) -> Result<CoreProvider
         CoreProviderMetadata::discover_async(issuer, &http_client::async_http_client).await?;
     Ok(provider_metadata)
 }
+
+#[cfg(test)]
+mod callback_origin_http_tests;
