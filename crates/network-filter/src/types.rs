@@ -142,6 +142,64 @@ impl std::fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
+/// Internal bounded diagnostic accumulator shared by every compiler producer.
+///
+/// Rejection is stored as a separate `fatal` flag so it cannot be lost when the
+/// bounded diagnostic list is full, or when its capacity is zero. Informational
+/// `Note` entries never set the flag. A fatal diagnostic is still retained in
+/// bounded storage when capacity allows: the oldest kept entry is evicted so
+/// that one deterministic fatal error survives for the caller.
+#[derive(Debug)]
+pub(crate) struct DiagnosticCollector {
+    entries: Vec<Diagnostic>,
+    limit: usize,
+    fatal: bool,
+}
+
+impl DiagnosticCollector {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            limit,
+            fatal: false,
+        }
+    }
+
+    /// Retain an informational note. Notes are bounded but never reject.
+    pub(crate) fn note(&mut self, diagnostic: Diagnostic) {
+        debug_assert_eq!(diagnostic.kind, DiagnosticKind::Note);
+        if self.entries.len() < self.limit {
+            self.entries.push(diagnostic);
+        }
+    }
+
+    /// Record a fatal diagnostic: unsupported, malformed, empty, invalid or a
+    /// limit. The fatal disposition is kept even if no entry fits the bounded
+    /// list, so rejection never depends on how many notes were retained first.
+    pub(crate) fn fatal(&mut self, diagnostic: Diagnostic) {
+        debug_assert_ne!(diagnostic.kind, DiagnosticKind::Note);
+        self.fatal = true;
+        if self.limit > 0 {
+            if self.entries.len() >= self.limit {
+                self.entries.remove(0);
+            }
+            self.entries.push(diagnostic);
+        }
+    }
+
+    pub(crate) fn is_fatal(&self) -> bool {
+        self.fatal
+    }
+
+    pub(crate) fn entries(&self) -> &[Diagnostic] {
+        &self.entries
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<Diagnostic> {
+        self.entries
+    }
+}
+
 pub(crate) fn truncate(input: &str, max: usize) -> String {
     if input.len() <= max {
         return input.to_owned();

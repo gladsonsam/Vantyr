@@ -26,8 +26,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hickory_server::proto::rr::RecordType;
 
 use crate::canonical;
-use crate::limits::{Limits, MAX_RULE_LEN};
-use crate::types::{bounded_rule, CompileError, Diagnostic, DiagnosticKind, Evidence, SourceKind};
+use crate::limits::MAX_RULE_LEN;
+use crate::types::{
+    bounded_rule, CompileError, Diagnostic, DiagnosticCollector, DiagnosticKind, Evidence,
+    SourceKind,
+};
 
 /// Truthful note attached to every accepted typed rewrite's evidence.
 pub(crate) const DNS_REWRITE_NOTE: &str = "typed dnsrewrite rule from an ABP list source";
@@ -334,8 +337,7 @@ pub(crate) struct DnsRewriteEngine {
 pub(crate) fn build(
     rewrites: Vec<DnsRewrite>,
     exceptions: Vec<String>,
-    limits: &Limits,
-    diagnostics: &mut Vec<Diagnostic>,
+    collector: &mut DiagnosticCollector,
 ) -> Result<DnsRewriteEngine, CompileError> {
     let mut by_owner: BTreeMap<String, Vec<DnsRewrite>> = BTreeMap::new();
     for rewrite in rewrites {
@@ -356,17 +358,13 @@ pub(crate) fn build(
             // with a different response code has no honest ordering. Reject
             // the candidate explicitly instead of inventing one.
             if suppression_count != rules.len() {
-                push_fatal(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(
-                        &rules[0].evidence.source_id,
-                        rules[0].line,
-                        DiagnosticKind::Malformed,
-                        format!("conflicting dnsrewrite targets for owner {owner}: suppression and address/CNAME rules cannot coexist"),
-                    ),
-                );
-                return Err(CompileError::Rejected(diagnostics.clone()));
+                collector.fatal(Diagnostic::new(
+                    &rules[0].evidence.source_id,
+                    rules[0].line,
+                    DiagnosticKind::Malformed,
+                    format!("conflicting dnsrewrite targets for owner {owner}: suppression and address/CNAME rules cannot coexist"),
+                ));
+                return Err(CompileError::Rejected(collector.entries().to_vec()));
             }
             let distinct: BTreeSet<SuppressionRcode> = rules
                 .iter()
@@ -376,17 +374,13 @@ pub(crate) fn build(
                 })
                 .collect();
             if distinct.len() > 1 {
-                push_fatal(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(
-                        &rules[0].evidence.source_id,
-                        rules[0].line,
-                        DiagnosticKind::Malformed,
-                        format!("conflicting dnsrewrite targets for owner {owner}: multiple suppression response codes"),
-                    ),
-                );
-                return Err(CompileError::Rejected(diagnostics.clone()));
+                collector.fatal(Diagnostic::new(
+                    &rules[0].evidence.source_id,
+                    rules[0].line,
+                    DiagnosticKind::Malformed,
+                    format!("conflicting dnsrewrite targets for owner {owner}: multiple suppression response codes"),
+                ));
+                return Err(CompileError::Rejected(collector.entries().to_vec()));
             }
         } else {
             let cname_count = rules
@@ -394,35 +388,27 @@ pub(crate) fn build(
                 .filter(|rule| matches!(rule.value, DnsRewriteValue::Cname(_)))
                 .count();
             if cname_count > 0 && cname_count < rules.len() {
-                push_fatal(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(
-                        &rules[0].evidence.source_id,
-                        rules[0].line,
-                        DiagnosticKind::Malformed,
-                        format!("conflicting dnsrewrite targets for owner {owner}: CNAME and address rules cannot coexist"),
-                    ),
-                );
-                return Err(CompileError::Rejected(diagnostics.clone()));
+                collector.fatal(Diagnostic::new(
+                    &rules[0].evidence.source_id,
+                    rules[0].line,
+                    DiagnosticKind::Malformed,
+                    format!("conflicting dnsrewrite targets for owner {owner}: CNAME and address rules cannot coexist"),
+                ));
+                return Err(CompileError::Rejected(collector.entries().to_vec()));
             }
             if cname_count > 1 {
                 let distinct: BTreeSet<&DnsRewriteValue> =
                     rules.iter().map(|rule| &rule.value).collect();
                 if distinct.len() > 1 {
-                    push_fatal(
-                        diagnostics,
-                        limits,
-                        Diagnostic::new(
-                            &rules[0].evidence.source_id,
-                            rules[0].line,
-                            DiagnosticKind::Malformed,
-                            format!(
-                                "conflicting dnsrewrite targets for owner {owner}: multiple CNAMEs"
-                            ),
+                    collector.fatal(Diagnostic::new(
+                        &rules[0].evidence.source_id,
+                        rules[0].line,
+                        DiagnosticKind::Malformed,
+                        format!(
+                            "conflicting dnsrewrite targets for owner {owner}: multiple CNAMEs"
                         ),
-                    );
-                    return Err(CompileError::Rejected(diagnostics.clone()));
+                    ));
+                    return Err(CompileError::Rejected(collector.entries().to_vec()));
                 }
             }
         }
@@ -471,15 +457,6 @@ impl DnsRewriteEngine {
             }
         }
         None
-    }
-}
-
-fn push_fatal(diagnostics: &mut Vec<Diagnostic>, limits: &Limits, diagnostic: Diagnostic) {
-    if limits.max_diagnostics > 0 && diagnostics.len() >= limits.max_diagnostics {
-        diagnostics.pop();
-    }
-    if diagnostics.len() < limits.max_diagnostics {
-        diagnostics.push(diagnostic);
     }
 }
 

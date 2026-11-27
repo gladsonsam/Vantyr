@@ -8,7 +8,7 @@
 use crate::canonical::canonical_entry;
 use crate::hosts::{self, HostsEngine};
 use crate::limits::Limits;
-use crate::types::{CompileError, Diagnostic, DiagnosticKind};
+use crate::types::{CompileError, Diagnostic, DiagnosticCollector, DiagnosticKind};
 
 /// Exact matches one canonical host; suffix matches that host and its
 /// subdomains (via Hickory's maintained leading-wildcard support).
@@ -59,7 +59,7 @@ pub(crate) fn build(
     catalog: &ServiceCatalog,
     selected: &[String],
     limits: &Limits,
-    diagnostics: &mut Vec<Diagnostic>,
+    collector: &mut DiagnosticCollector,
 ) -> Result<Vec<ServiceEngine>, CompileError> {
     if catalog.services.len() > limits.max_services {
         return Err(CompileError::Limit(format!(
@@ -68,7 +68,7 @@ pub(crate) fn build(
             limits.max_services
         )));
     }
-    check_field("catalog version", &catalog.version, diagnostics, limits)?;
+    check_field("catalog version", &catalog.version, collector)?;
 
     let mut services = catalog.services.clone();
     services.sort_by(|a, b| a.id.cmp(&b.id));
@@ -80,14 +80,14 @@ pub(crate) fn build(
                 service.id
             )));
         }
-        check_field("service id", &service.id, diagnostics, limits)?;
-        check_field("service label", &service.label, diagnostics, limits)?;
-        check_field("service version", &service.version, diagnostics, limits)?;
+        check_field("service id", &service.id, collector)?;
+        check_field("service label", &service.label, collector)?;
+        check_field("service version", &service.version, collector)?;
         if let Some(source) = &service.source {
-            check_field("service source", source, diagnostics, limits)?;
+            check_field("service source", source, collector)?;
         }
         if let Some(evidence) = &service.evidence {
-            check_field("service evidence", evidence, diagnostics, limits)?;
+            check_field("service evidence", evidence, collector)?;
         }
         if service.domains.is_empty() || service.domains.len() > limits.max_domains_per_service {
             return Err(CompileError::InvalidInput(format!(
@@ -130,7 +130,7 @@ pub(crate) fn build(
                 lines.push('\n');
             }
         }
-        let inner = hosts::build(&service.id, &lines, limits, diagnostics)?;
+        let inner = hosts::build(&service.id, &lines, limits, collector)?;
         engines.push(ServiceEngine {
             id: service.id.clone(),
             meta: ServiceMeta {
@@ -161,8 +161,7 @@ pub(crate) fn evidence(id: &str) -> crate::types::Evidence {
 fn check_field(
     what: &str,
     value: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-    limits: &Limits,
+    collector: &mut DiagnosticCollector,
 ) -> Result<(), CompileError> {
     if value.trim().is_empty() {
         return Err(CompileError::InvalidInput(format!(
@@ -170,17 +169,13 @@ fn check_field(
         )));
     }
     if value.len() > crate::limits::MAX_FIELD_LEN {
-        crate::hosts::push_diagnostic(
-            diagnostics,
-            limits,
-            Diagnostic::new(
-                "catalog",
-                0,
-                DiagnosticKind::InvalidEntry,
-                format!("{what} exceeds the bounded field length"),
-            ),
-        );
-        return Err(CompileError::Rejected(diagnostics.clone()));
+        collector.fatal(Diagnostic::new(
+            "catalog",
+            0,
+            DiagnosticKind::InvalidEntry,
+            format!("{what} exceeds the bounded field length"),
+        ));
+        return Err(CompileError::Rejected(collector.entries().to_vec()));
     }
     Ok(())
 }

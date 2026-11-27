@@ -18,7 +18,7 @@ use hickory_server::zone_handler::{LookupControlFlow, LookupOptions, ZoneHandler
 
 use crate::canonical::canonical_entry;
 use crate::limits::{Limits, MAX_HOSTS_PER_LINE};
-use crate::types::{CompileError, Diagnostic, DiagnosticKind};
+use crate::types::{CompileError, Diagnostic, DiagnosticCollector, DiagnosticKind};
 
 /// One per-list engine. The upstream blocklist API does not expose which
 /// entry matched, so attribution is list-level only and stated as such.
@@ -31,7 +31,7 @@ pub(crate) fn build(
     source_id: &str,
     text: &str,
     limits: &Limits,
-    diagnostics: &mut Vec<Diagnostic>,
+    collector: &mut DiagnosticCollector,
 ) -> Result<HostsEngine, CompileError> {
     let mut normalised = String::new();
     let mut accepted = 0usize;
@@ -49,16 +49,12 @@ pub(crate) fn build(
         let mut hosts: Vec<&str> = Vec::new();
         match first.parse::<IpAddr>() {
             Ok(_address) => {
-                push(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(
-                        source_id,
-                        index + 1,
-                        DiagnosticKind::Note,
-                        "address-prefixed hosts entry normalised to a bare domain",
-                    ),
-                );
+                collector.note(Diagnostic::new(
+                    source_id,
+                    index + 1,
+                    DiagnosticKind::Note,
+                    "address-prefixed hosts entry normalised to a bare domain",
+                ));
                 for field in fields {
                     if field.starts_with('#') {
                         break;
@@ -68,16 +64,12 @@ pub(crate) fn build(
             }
             Err(_) => {
                 if fields.next().is_some() {
-                    push(
-                        diagnostics,
-                        limits,
-                        Diagnostic::new(
-                            source_id,
-                            index + 1,
-                            DiagnosticKind::Unsupported,
-                            "only one bare domain or one address plus hosts are supported",
-                        ),
-                    );
+                    collector.fatal(Diagnostic::new(
+                        source_id,
+                        index + 1,
+                        DiagnosticKind::Unsupported,
+                        "only one bare domain or one address plus hosts are supported",
+                    ));
                     continue;
                 }
                 hosts.push(first);
@@ -85,32 +77,24 @@ pub(crate) fn build(
         }
 
         if hosts.len() > MAX_HOSTS_PER_LINE {
-            push(
-                diagnostics,
-                limits,
-                Diagnostic::new(
-                    source_id,
-                    index + 1,
-                    DiagnosticKind::Limit("hosts per line".to_owned()),
-                    "too many hosts on one line",
-                ),
-            );
+            collector.fatal(Diagnostic::new(
+                source_id,
+                index + 1,
+                DiagnosticKind::Limit("hosts per line".to_owned()),
+                "too many hosts on one line",
+            ));
             continue;
         }
         for host in hosts {
             if host.eq_ignore_ascii_case("localhost")
                 || host.eq_ignore_ascii_case("localhost.localdomain")
             {
-                push(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(
-                        source_id,
-                        index + 1,
-                        DiagnosticKind::Note,
-                        "localhost entry ignored to avoid blocking local resolution",
-                    ),
-                );
+                collector.note(Diagnostic::new(
+                    source_id,
+                    index + 1,
+                    DiagnosticKind::Note,
+                    "localhost entry ignored to avoid blocking local resolution",
+                ));
                 continue;
             }
             match canonical_entry(host) {
@@ -119,27 +103,24 @@ pub(crate) fn build(
                     normalised.push('\n');
                     accepted += 1;
                 }
-                Err(reason) => push(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(source_id, index + 1, DiagnosticKind::Malformed, reason),
-                ),
+                Err(reason) => collector.fatal(Diagnostic::new(
+                    source_id,
+                    index + 1,
+                    DiagnosticKind::Malformed,
+                    reason,
+                )),
             }
         }
     }
 
     if accepted == 0 {
-        push(
-            diagnostics,
-            limits,
-            Diagnostic::new(
-                source_id,
-                0,
-                DiagnosticKind::EmptySource,
-                "no usable host domain in hosts source",
-            ),
-        );
-        return Err(CompileError::Rejected(diagnostics.clone()));
+        collector.fatal(Diagnostic::new(
+            source_id,
+            0,
+            DiagnosticKind::EmptySource,
+            "no usable host domain in hosts source",
+        ));
+        return Err(CompileError::Rejected(collector.entries().to_vec()));
     }
 
     let config = BlocklistConfig {
@@ -185,18 +166,4 @@ pub(crate) fn matches(engine: &HostsEngine, name: &Name, qtype: RecordType) -> b
         LookupOptions::default(),
     ));
     matches!(flow, LookupControlFlow::Break(Ok(_)))
-}
-
-fn push(diagnostics: &mut Vec<Diagnostic>, limits: &Limits, diagnostic: Diagnostic) {
-    if diagnostics.len() < limits.max_diagnostics {
-        diagnostics.push(diagnostic);
-    }
-}
-
-pub(crate) fn push_diagnostic(
-    diagnostics: &mut Vec<Diagnostic>,
-    limits: &Limits,
-    diagnostic: Diagnostic,
-) {
-    push(diagnostics, limits, diagnostic);
 }

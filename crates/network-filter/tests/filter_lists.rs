@@ -893,3 +893,228 @@ fn important_domain_block_keeps_truthful_evidence() {
         other => panic!("important domain block must beat ordinary exception: {other:?}"),
     }
 }
+
+// Regression helpers: rejection must be recorded independently of how many
+// bounded diagnostic slots earlier Note producers consumed.
+fn note_saturated_hosts_bytes(count: usize) -> Vec<u8> {
+    let mut text = String::new();
+    for index in 0..count {
+        text.push_str(&format!("0.0.0.0 note{index}.test\n"));
+    }
+    text.into_bytes()
+}
+
+#[test]
+fn saturated_host_notes_cannot_hide_later_abp_rejection() {
+    // 70 address-prefixed entries each emit a Note, exceeding the default
+    // 64-entry diagnostic bound before the ABP list is compiled. The later
+    // unsupported modifier used to be dropped at capacity and silently accepted.
+    let hosts = note_saturated_hosts_bytes(70);
+    for modifier in ["client=192.0.2.1", "dnstype=A"] {
+        let bad_abp = format!("||ok.test^\n||block.test^${modifier}\n");
+        match compile(
+            1,
+            &[
+                hosts_source("a-hosts", &hosts),
+                abp_source("z-abp", bad_abp.as_bytes()),
+            ],
+            None,
+            &[],
+        ) {
+            Err(CompileError::Rejected(diags)) => assert!(
+                diags.len() <= Limits::default().max_diagnostics
+                    && diags.iter().any(|d| d.kind == DiagnosticKind::Unsupported),
+                "${modifier} must reject despite saturated notes: {diags:?}"
+            ),
+            _ => panic!("${modifier} candidate must be rejected (got Ok)"),
+        }
+    }
+
+    let bad_abp = b"||ok.test^\n||block.test^$client=192.0.2.1\n";
+    let tight = Limits {
+        max_diagnostics: 1,
+        ..Limits::default()
+    };
+    match compile_with_limits(
+        1,
+        &[
+            hosts_source("a-hosts", &hosts),
+            abp_source("z-abp", bad_abp),
+        ],
+        None,
+        &[],
+        &tight,
+    ) {
+        Err(CompileError::Rejected(diags)) => assert!(
+            diags.len() == 1 && diags[0].kind == DiagnosticKind::Unsupported,
+            "fatal must survive a one-entry list: {diags:?}"
+        ),
+        _ => panic!("candidate must be rejected (got Ok or a different error)"),
+    }
+
+    // Capacity zero retains no diagnostics at all, but the error still rejects.
+    let zero = Limits {
+        max_diagnostics: 0,
+        ..Limits::default()
+    };
+    match compile_with_limits(
+        1,
+        &[
+            hosts_source("a-hosts", &hosts),
+            abp_source("z-abp", bad_abp),
+        ],
+        None,
+        &[],
+        &zero,
+    ) {
+        Err(CompileError::Rejected(diags)) => {
+            assert!(diags.is_empty(), "zero capacity retains nothing: {diags:?}")
+        }
+        _ => panic!("candidate must be rejected (got Ok or a different error)"),
+    }
+}
+
+#[test]
+fn malformed_host_and_later_regex_error_reject_without_silent_accept() {
+    let mut hosts = note_saturated_hosts_bytes(70);
+    hosts.extend_from_slice(b"bad..name\n");
+    let abp = b"||ok.test^\n/[/ \n";
+
+    for (label, limits) in [
+        ("default", Limits::default()),
+        (
+            "one",
+            Limits {
+                max_diagnostics: 1,
+                ..Limits::default()
+            },
+        ),
+        (
+            "zero",
+            Limits {
+                max_diagnostics: 0,
+                ..Limits::default()
+            },
+        ),
+    ] {
+        match compile_with_limits(
+            1,
+            &[hosts_source("a-hosts", &hosts), abp_source("z-abp", abp)],
+            None,
+            &[],
+            &limits,
+        ) {
+            Err(CompileError::Rejected(diags)) => {
+                assert!(
+                    diags.len() <= limits.max_diagnostics,
+                    "{label}: diagnostics must stay bounded: {diags:?}"
+                );
+                if limits.max_diagnostics > 0 {
+                    assert!(
+                        diags.iter().any(|d| d.kind == DiagnosticKind::Malformed),
+                        "{label}: a deterministic fatal error must be retained: {diags:?}"
+                    );
+                } else {
+                    assert!(
+                        diags.is_empty(),
+                        "{label}: nothing can be retained: {diags:?}"
+                    );
+                }
+            }
+            _ => panic!("{label}: candidate must be rejected (got Ok or a different error)"),
+        }
+    }
+}
+
+#[test]
+fn saturated_notes_cannot_hide_global_regex_budget_rejection() {
+    let hosts = note_saturated_hosts_bytes(70);
+    let sources = [
+        hosts_source("a-hosts", &hosts),
+        abp_source("m-abp", b"/^a\\.test$/\n"),
+        abp_source("z-abp", b"/^b\\.test$/\n"),
+    ];
+    for (label, limits) in [
+        (
+            "default",
+            Limits {
+                max_regex_rules: 1,
+                ..Limits::default()
+            },
+        ),
+        (
+            "zero",
+            Limits {
+                max_regex_rules: 1,
+                max_diagnostics: 0,
+                ..Limits::default()
+            },
+        ),
+    ] {
+        match compile_with_limits(1, &sources, None, &[], &limits) {
+            Err(CompileError::Rejected(diags)) => {
+                assert!(diags.len() <= limits.max_diagnostics);
+                if limits.max_diagnostics > 0 {
+                    assert!(
+                        diags.iter().any(|d| {
+                            d.kind == DiagnosticKind::Limit("regex rule count".to_owned())
+                        }),
+                        "{label}: global budget error must survive: {diags:?}"
+                    );
+                }
+            }
+            _ => panic!("{label}: budget overflow must be rejected (got Ok or a different error)"),
+        }
+    }
+}
+
+#[test]
+fn note_saturated_valid_sources_still_compile_with_accepted_rewrite() {
+    let hosts = note_saturated_hosts_bytes(70);
+    let rewrite = b"||rw.test^$dnsrewrite=192.0.2.1\n";
+    let snapshot = compile(
+        1,
+        &[
+            hosts_source("a-hosts", &hosts),
+            abp_source("z-abp", rewrite),
+        ],
+        None,
+        &[],
+    )
+    .unwrap();
+
+    // Informational Notes never reject and never change rule counts or
+    // precedence: hosts still block and the accepted rewrite is still indexed.
+    assert_eq!(snapshot.lists()[0].accepted_rules, 70);
+    assert_eq!(snapshot.lists()[1].accepted_rules, 1);
+    assert_eq!(snapshot.total_rules(), 71);
+    assert_eq!(snapshot.diagnostics().len(), 64);
+    assert!(snapshot
+        .diagnostics()
+        .iter()
+        .all(|d| d.kind == DiagnosticKind::Note));
+    assert!(matches!(
+        snapshot.evaluate(&name("note3.test."), RecordType::A),
+        FilterOutcome::Block { .. }
+    ));
+    assert!(snapshot.select_dns_rewrite(&name("rw.test.")).is_some());
+
+    // Valid input still compiles with zero retained diagnostics.
+    let zero = Limits {
+        max_diagnostics: 0,
+        ..Limits::default()
+    };
+    let empty = compile_with_limits(
+        1,
+        &[
+            hosts_source("a-hosts", &hosts),
+            abp_source("z-abp", rewrite),
+        ],
+        None,
+        &[],
+        &zero,
+    )
+    .unwrap();
+    assert!(empty.diagnostics().is_empty());
+    assert_eq!(empty.total_rules(), 71);
+}

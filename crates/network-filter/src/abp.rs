@@ -24,7 +24,10 @@ use crate::hostname_regex::{
     self, HostnameRegexEngine, RegexBudget, RegexPlan, RegexRule, RegexVerdictKind,
 };
 use crate::limits::Limits;
-use crate::types::{bounded_rule, CompileError, Diagnostic, DiagnosticKind, Evidence, SourceKind};
+use crate::types::{
+    bounded_rule, CompileError, Diagnostic, DiagnosticCollector, DiagnosticKind, Evidence,
+    SourceKind,
+};
 
 const NO_RULE_EVIDENCE: &str = "upstream adblock result did not expose a raw rule for this match";
 const IMPORTANT_BLOCK_NOTE: &str = "upstream reported an important blocking rule";
@@ -101,7 +104,7 @@ enum Accepted {
 pub(crate) fn build(
     sources: &[(&str, &str)],
     limits: &Limits,
-    diagnostics: &mut Vec<Diagnostic>,
+    collector: &mut DiagnosticCollector,
 ) -> Result<AbpBuild, CompileError> {
     if sources.is_empty() {
         return Ok(AbpBuild {
@@ -153,23 +156,17 @@ pub(crate) fn build(
                     // overflow rejects the whole candidate with a bounded
                     // diagnostic, no matter how many sources it is split over.
                     if let Err((kind, detail)) = regex_budget.charge(&plan, limits) {
-                        push_fatal(
-                            diagnostics,
-                            limits,
-                            Diagnostic::new(id, index + 1, kind, detail),
-                        );
-                        return Err(CompileError::Rejected(diagnostics.clone()));
+                        collector.fatal(Diagnostic::new(id, index + 1, kind, detail));
+                        return Err(CompileError::Rejected(collector.entries().to_vec()));
                     }
                     match plan.compile(id) {
                         Ok(rule) => {
                             regex_rules.push(rule);
                             accepted += 1;
                         }
-                        Err((kind, detail)) => push(
-                            diagnostics,
-                            limits,
-                            Diagnostic::new(id, index + 1, kind, detail),
-                        ),
+                        Err((kind, detail)) => {
+                            collector.fatal(Diagnostic::new(id, index + 1, kind, detail));
+                        }
                     }
                 }
                 Ok(Accepted::DnsRewrite(plan)) => {
@@ -177,41 +174,31 @@ pub(crate) fn build(
                     // before publishing any index. An overflow is fatal and
                     // cannot be diluted by splitting rules over more lists.
                     if rewrites.len() >= limits.max_dns_rewrites {
-                        push_fatal(
-                            diagnostics,
-                            limits,
-                            Diagnostic::new(
-                                id,
-                                index + 1,
-                                DiagnosticKind::Limit("dns rewrite count".to_owned()),
-                                "global typed dnsrewrite rule cap exceeded",
-                            ),
-                        );
-                        return Err(CompileError::Rejected(diagnostics.clone()));
+                        collector.fatal(Diagnostic::new(
+                            id,
+                            index + 1,
+                            DiagnosticKind::Limit("dns rewrite count".to_owned()),
+                            "global typed dnsrewrite rule cap exceeded",
+                        ));
+                        return Err(CompileError::Rejected(collector.entries().to_vec()));
                     }
                     rewrites.push(plan.into_rewrite(id, index + 1));
                     accepted += 1;
                 }
                 Ok(Accepted::Skip) => {}
-                Err((kind, detail)) => push(
-                    diagnostics,
-                    limits,
-                    Diagnostic::new(id, index + 1, kind, detail),
-                ),
+                Err((kind, detail)) => {
+                    collector.fatal(Diagnostic::new(id, index + 1, kind, detail));
+                }
             }
         }
         if accepted == 0 {
-            push(
-                diagnostics,
-                limits,
-                Diagnostic::new(
-                    id,
-                    0,
-                    DiagnosticKind::EmptySource,
-                    "no DNS-representable ABP domain rule in source",
-                ),
-            );
-            return Err(CompileError::Rejected(diagnostics.clone()));
+            collector.fatal(Diagnostic::new(
+                id,
+                0,
+                DiagnosticKind::EmptySource,
+                "no DNS-representable ABP domain rule in source",
+            ));
+            return Err(CompileError::Rejected(collector.entries().to_vec()));
         }
         accepted_per_source.push(accepted);
         if accepted_per_source.iter().sum::<usize>() > limits.max_rules {
@@ -305,14 +292,13 @@ fn validate(line: &str) -> Result<Accepted, (DiagnosticKind, String)> {
         // Route the typed rewrite slice before the generic modifier guard:
         // adblock 0.13.6 exposes no typed dnsrewrite, so these rules are
         // compiled by the bounded parser here and never enter the block engine.
-        if options
-            .split(',')
-            .any(|option| option.eq_ignore_ascii_case("dnsrewrite")
+        if options.split(',').any(|option| {
+            option.eq_ignore_ascii_case("dnsrewrite")
                 || option
                     .split_once('=')
                     .map(|(key, _)| key.eq_ignore_ascii_case("dnsrewrite"))
-                    .unwrap_or(false))
-        {
+                    .unwrap_or(false)
+        }) {
             return validate_rewrite(rule, pattern, options);
         }
         for option in options.split(',') {
@@ -610,19 +596,4 @@ fn build_evidence(
         rule,
         note,
     }
-}
-
-fn push(diagnostics: &mut Vec<Diagnostic>, limits: &Limits, diagnostic: Diagnostic) {
-    if diagnostics.len() < limits.max_diagnostics {
-        diagnostics.push(diagnostic);
-    }
-}
-
-/// A budget overflow must be reported even when earlier diagnostics already
-/// filled the bounded list: drop the oldest one to make room.
-fn push_fatal(diagnostics: &mut Vec<Diagnostic>, limits: &Limits, diagnostic: Diagnostic) {
-    if limits.max_diagnostics > 0 && diagnostics.len() >= limits.max_diagnostics {
-        diagnostics.pop();
-    }
-    push(diagnostics, limits, diagnostic);
 }

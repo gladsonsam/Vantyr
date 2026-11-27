@@ -19,8 +19,8 @@ use crate::hosts::{self, HostsEngine};
 use crate::limits::{Limits, MAX_FIELD_LEN};
 use crate::service::{self, ServiceCatalog, ServiceEngine, ServiceMeta};
 use crate::types::{
-    CompileError, Diagnostic, DiagnosticKind, Evidence, FilterOutcome, ListFormat, ListMeta,
-    ListSource, SourceKind,
+    CompileError, Diagnostic, DiagnosticCollector, DiagnosticKind, Evidence, FilterOutcome,
+    ListFormat, ListMeta, ListSource, SourceKind,
 };
 
 /// Build with the documented production bounds.
@@ -98,14 +98,14 @@ pub fn compile_with_limits(
     }
     prepared.sort_by(|left, right| left.id.cmp(right.id));
 
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut collector = DiagnosticCollector::new(limits.max_diagnostics);
     let mut hosts_engines: Vec<HostsEngine> = Vec::new();
     let mut abp_prepared: Vec<&Prepared<'_>> = Vec::new();
 
     for source in &prepared {
         match source.format {
             ListFormat::Hosts => {
-                let engine = hosts::build(source.id, source.text, limits, &mut diagnostics)?;
+                let engine = hosts::build(source.id, source.text, limits, &mut collector)?;
                 hosts_engines.push(engine);
             }
             ListFormat::Abp => abp_prepared.push(source),
@@ -122,10 +122,9 @@ pub fn compile_with_limits(
         accepted_per_source: abp_counts,
         rewrites,
         exception_owners,
-    } = abp::build(&abp_sources, limits, &mut diagnostics)?;
+    } = abp::build(&abp_sources, limits, &mut collector)?;
     #[cfg(feature = "abp")]
-    let dns_rewrite_engine =
-        dns_rewrite::build(rewrites, exception_owners, limits, &mut diagnostics)?;
+    let dns_rewrite_engine = dns_rewrite::build(rewrites, exception_owners, &mut collector)?;
     #[cfg(not(feature = "abp"))]
     let abp_counts: Vec<usize> = if abp_sources.is_empty() {
         Vec::new()
@@ -151,15 +150,16 @@ pub fn compile_with_limits(
     }
 
     let service_engines = match services {
-        Some(catalog) => service::build(catalog, selected_service_ids, limits, &mut diagnostics)?,
+        Some(catalog) => service::build(catalog, selected_service_ids, limits, &mut collector)?,
         None => Vec::new(),
     };
 
-    if diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.kind != DiagnosticKind::Note)
-    {
-        return Err(CompileError::Rejected(diagnostics));
+    // Rejection is recorded by the collector itself, independently of how many
+    // diagnostics fit in the bounded list. A fatal input that was dropped at
+    // capacity, or a zero-capacity list, still rejects the candidate; Notes
+    // alone never do.
+    if collector.is_fatal() {
+        return Err(CompileError::Rejected(collector.into_entries()));
     }
 
     let mut total_rules: usize = counts.values().sum();
@@ -181,7 +181,8 @@ pub fn compile_with_limits(
             content_sha256: source.hash,
             byte_len: source.text.len(),
             accepted_rules: counts.get(source.id).copied().unwrap_or(0),
-            rejected_rules: diagnostics
+            rejected_rules: collector
+                .entries()
                 .iter()
                 .filter(|d| d.source_id == source.id && d.kind != DiagnosticKind::Note)
                 .count(),
@@ -205,7 +206,7 @@ pub fn compile_with_limits(
         dns_rewrite: dns_rewrite_engine,
         service_engines,
         service_meta,
-        diagnostics,
+        diagnostics: collector.into_entries(),
         total_rules,
         total_bytes,
     })
