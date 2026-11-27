@@ -54,8 +54,12 @@ Mobile companion applications remain deferred.
   hostname and expiry validation tests; no verification bypass.
 - [x] End-to-end Proxy inspection using the accepted signer, with scoped
   no-inspection exceptions and safe failure behavior.
-- [x] Existing OIDC-backed BYOD registration/binding and purpose-bound single-use
-  `dns_setup`/`proxy_setup` grant/session service. These are authenticated receipts,
+- [ ] Complete exact live OIDC-origin enforcement on the existing BYOD binding
+  and purpose-bound `dns_setup`/`proxy_setup` grant/session service. Root now
+  persists immutable dashboard authentication provenance and has actual callback,
+  local-password, upgrade and revocation evidence. Enrollment/proxy consumers
+  still need paired validation: the earlier stored `oidc_session` label alone
+  cannot prove the authorizing login used OIDC. These services issue receipts,
   not delivered setup packages, installed client trust or traffic verification.
 - [ ] Extend that service with managed public trust material, device provisioning
   and independently tested setup/coverage verification; do not create a second
