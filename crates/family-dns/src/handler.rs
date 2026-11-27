@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use hickory_server::net::runtime::Time;
 use hickory_server::net::NetError;
-use hickory_server::proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
+use hickory_server::proto::op::{Edns, Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_server::proto::rr::rdata::svcb::{IpHint, Mandatory, SvcParamKey, SvcParamValue};
 use hickory_server::proto::rr::rdata::{
     A as AData, AAAA as AaaaData, CNAME as CnameData, HTTPS, SVCB, TXT,
@@ -588,14 +588,14 @@ impl FilteringHandler {
                 // match the NXDOMAIN/REFUSED paths, which use `error_msg`.
                 let mut metadata = Metadata::response_from_request(&request.metadata);
                 metadata.response_code = ResponseCode::NoError;
-                let response = MessageResponseBuilder::new(&request.queries, request.edns.as_ref())
-                    .build(
-                        metadata,
-                        answers.iter(),
-                        std::iter::empty::<&Record>(),
-                        std::iter::empty::<&Record>(),
-                        std::iter::empty::<&Record>(),
-                    );
+                let edns = response_edns(request);
+                let response = MessageResponseBuilder::new(&request.queries, edns.as_ref()).build(
+                    metadata,
+                    answers.iter(),
+                    std::iter::empty::<&Record>(),
+                    std::iter::empty::<&Record>(),
+                    std::iter::empty::<&Record>(),
+                );
                 return match handle.send_response(response).await {
                     Ok(info) => info,
                     Err(error) => {
@@ -619,7 +619,8 @@ impl FilteringHandler {
         handle: &mut R,
         message: Message,
     ) -> Result<ResponseInfo, NetError> {
-        let response = MessageResponseBuilder::new(&request.queries, request.edns.as_ref()).build(
+        let edns = response_edns(request);
+        let response = MessageResponseBuilder::new(&request.queries, edns.as_ref()).build(
             message.metadata,
             message.answers.iter(),
             message.authorities.iter(),
@@ -954,12 +955,28 @@ fn error_response(request: &Request, code: ResponseCode) -> ResponseInfo {
     })
 }
 
+/// Build response-only EDNS metadata through the maintained message API.
+/// Unsupported client options are ignored rather than echoed as supported.
+/// DO copying is a response contract, independent of upstream DNSSEC settings.
+fn response_edns(request: &Request) -> Option<Edns> {
+    request.edns.as_ref().map(|request_edns| {
+        let mut edns = Edns::new();
+        // Preserve existing EDNS header semantics; only response options are
+        // narrowed here. The maintained encoder owns the extended RCODE.
+        edns.set_version(request_edns.version());
+        *edns.flags_mut() = *request_edns.flags();
+        edns.set_max_payload(request_edns.max_payload());
+        edns
+    })
+}
+
 async fn send_error<R: ResponseHandler>(
     request: &Request,
     handle: &mut R,
     code: ResponseCode,
 ) -> ResponseInfo {
-    let response = MessageResponseBuilder::new(&request.queries, request.edns.as_ref())
+    let edns = response_edns(request);
+    let response = MessageResponseBuilder::new(&request.queries, edns.as_ref())
         .error_msg(&request.metadata, code);
     match handle.send_response(response).await {
         Ok(info) => info,

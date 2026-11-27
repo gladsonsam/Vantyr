@@ -1,0 +1,75 @@
+# DNS backend completion work queue
+
+This queue supplements [the capability catalog](network-dns-capabilities.md).
+Its starting source is `3770e69c4a9201a30b5312cb4f246054fc0a2792`.
+Existing acceptance remains bounded by that catalog's exact evidence. The current batch has bounded runtime evidence below; this is not overall
+acceptance or network deployment.
+Frontend work remains paused. No host routing, trust or traffic changes follow.
+
+The delivery objective includes parent-managed network visibility and guided
+network provisioning. Feature rows alone cannot establish that outcome. DNS
+endpoint readiness, device observations and coverage evidence must compose with
+the separate managed inspection and controller-provisioning contracts.
+
+## Current batch
+
+| Work | State | Ownership and acceptance gate |
+|---|---|---|
+| Client EDNS response correctness | Runtime-tested candidate | Four unchanged-source characterization tests then six corrected UDP/TCP regressions; unsupported options omitted on valid-query response paths while existing DO/header semantics stay intact; no upstream DO/ECS feature claim |
+| Upstream ordering and concurrency | Runtime-tested candidate | Operator-local bounded settings map to maintained public strategies; three serial UDP/TCP tests plus config/controller/management durability regressions. Parallel cancellation, measured latency recovery and encrypted selection remain open |
+| Private reverse-DNS isolation | Missing | Next correctness/privacy batch; private PTR/SOA/NS must not escape to public default forwarders, including explicit route and fallback composition |
+
+## Additional inventory contracts
+
+These rows make newly identified requirements visible without revising existing
+acceptance. They require maintained-library seam review before implementation.
+
+| ID | Contract | Current status | Minimum evidence |
+|---|---|---|---|
+| UP-10 | Private reverse-DNS isolation and explicit local resolver selection | Missing | Counted default upstream sees zero private PTR/SOA/NS traffic; configured private resolver answers; public reverse queries unchanged; durable restart |
+| UP-11 | Address latency selection distinct from upstream response ordering | Missing | Controlled returned addresses and connection latencies prove chosen address; bounded probe deadline and denied/private target handling |
+| UP-12 | Subdomain-only and unqualified-name routing, parent-side DS selection | Missing | Exact owner versus descendant and DS delegation queries select intended pool without root fallback |
+| CAC-14 | DNS64 synthesis and reverse mapping | Missing | Configured prefix validation, A-to-AAAA synthesis and reverse resolution through maintained engine; native AAAA and policy preserved |
+| CAC-15 | Byte-bounded response cache and configurable stale age | Missing | Maintained cache memory contract and expiry/refresh tests; response-count bounds do not close this row |
+| CAC-16 | Bogus-answer CIDR matching | PartialRuntime | Exact-IP support exists; subnet boundary matches in all relevant address/hint sections remain to implement |
+| CAC-17 | Identical request coalescing | LibraryOnly | Maintained resolver has in-flight deduplication; concurrent real-wire requests must prove bounded origin work, route isolation and failure recovery |
+| CAC-18 | EDNS version negotiation before synthetic responses and reserved-flag normalization | Missing | Version rejection and response header behavior over UDP/TCP with zero upstream egress; separate from options-only correction |
+| LST-10 | Designated resolver discovery | Missing | Discovery answers reflect reachable configured listeners, certificates and disabled states |
+| OPS-15 | DHCP address assignment and lease-derived names | NeedsPlatformDecision | Resolve network ownership first; no router/lease changes authorized by this queue |
+| OPS-16 | Worker self-update and release delivery | NeedsPlatformDecision | Resolve package/update ownership first; no release publication authorized by this queue |
+| OPS-17 | Repeatable performance and overload evidence | Missing | Record environment, workload, cache state, throughput, latency distribution, error/drop counts and recovery; no universal speed claim |
+| OPS-18 | DNS endpoint readiness for network provisioning | PartialRuntime | The worker retains actual listener binds for self-loop guards; publishing intended reachable endpoints, independent reachability probes and stale-worker handling remain required |
+| OPS-19 | Device and network coverage evidence | PartialRuntime | Existing source-IP mapping and worker-reported apply state are weak observations; a scoped device query/canary must correlate with the intended worker and expire without claiming person identity or complete traffic capture |
+
+## Completion order
+
+1. Establish response correctness, privacy boundaries and durable compatibility.
+2. Add maintained selection controls, bootstrap and isolated private resolution.
+3. Complete client/filter context and backend management contracts in the catalog.
+4. Resolve maintained transport/cache seams and explicit platform decisions.
+5. Exercise restart/reload/recovery, controlled load and independent acceptance
+   for each row. Passing a subset never closes the overall catalog.
+
+Pinned cached-resolver DO injection, subnet-aware response caching and stale
+return remain architectural blockers documented in the continuation and cache
+assessment. Rejection of unsupported settings is not positive implementation.
+The catalog's earlier deployment exclusions remain visible there; OPS-15/16
+now separately track the decisions needed to reconsider those boundaries.
+
+## Current batch validation
+
+One affected invocation on base `3770e69c` passed 299 tests, zero failures or
+ignored tests: library 104, admission 4, binary smoke 2, cache runtime 14,
+controller 8, DNS management 46, EDNS wire 6, encrypted upstream 17, filter
+runtime 25, functional 16, generation migration 5, SafeSearch 27, SVCB/HTTPS 8,
+upstream routing 14 and upstream selection 3. Strict family-dns all-target
+clippy passed. This was not a full workspace test run. No frontend, server DB,
+host network or controller provisioning validation is included.
+
+The ordering adapter reuses the pinned public API documented in the
+[selection assessment](network-cache-health-assessment.md). Maintenance activity
+was rechecked on 2026-11-27: the upstream repository was neither archived nor
+disabled; latest commit `97336fac` dated 2026-11-26 and stable release v0.26.4
+published 2026-11-24. See the [upstream release](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4).
+This supports use of the existing dependency seam, not a security-support or
+transitive-dependency audit. No dependency or lockfile changed.

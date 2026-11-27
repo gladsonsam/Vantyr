@@ -29,6 +29,10 @@ use vantyr_network_subscriptions::config::{
 /// Hard cap on the configuration file itself (bytes).
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub const MAX_UPSTREAMS: usize = 8;
+/// Default per-query upstream concurrency. It matches the maintained resolver's
+/// `num_concurrent_reqs` default and today's worker behaviour, so an omitted
+/// block cannot silently change ordering or fan-out.
+pub const DEFAULT_UPSTREAM_CONCURRENCY: usize = 2;
 /// Hard bound on operator-declared per-suffix upstream routes. Routes are keyed
 /// only by their DNS suffix; there is no id or indirection registry.
 pub const MAX_UPSTREAM_ROUTES: usize = 16;
@@ -250,6 +254,9 @@ fn default_true() -> bool {
 }
 fn default_cache_entries() -> u64 {
     DEFAULT_CACHE_ENTRIES
+}
+fn default_upstream_concurrency() -> usize {
+    DEFAULT_UPSTREAM_CONCURRENCY
 }
 fn default_personal_computer() -> DeviceKind {
     DeviceKind::PersonalComputer
@@ -1322,6 +1329,62 @@ impl CacheConfig {
     }
 }
 
+/// Operator-selected upstream ordering. These three narrowly named values map
+/// one-to-one onto the public `ServerOrderingStrategy` variants of the pinned
+/// resolver. There is no "fastest" mode and no active health probe:
+/// `query_statistics` is the maintained decayed-RTT ordering with failure
+/// penalties, `user_provided_order` keeps the configured order, and
+/// `round_robin` rotates that order. Unknown variants are rejected instead of
+/// silently falling back to the default.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamStrategy {
+    #[default]
+    QueryStatistics,
+    UserProvidedOrder,
+    RoundRobin,
+}
+
+/// Bounded operator-local upstream ordering and per-query concurrency. It is
+/// carried by the durable worker config only: there is no HTTP DTO, no frontend
+/// control and no health/transport claim. A fully default block is omitted on
+/// serialisation so older bundle bytes and controller derivation stay exact.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamSelectionConfig {
+    #[serde(default)]
+    pub strategy: UpstreamStrategy,
+    #[serde(default = "default_upstream_concurrency")]
+    pub concurrency: usize,
+}
+
+impl Default for UpstreamSelectionConfig {
+    fn default() -> Self {
+        Self {
+            strategy: UpstreamStrategy::QueryStatistics,
+            concurrency: DEFAULT_UPSTREAM_CONCURRENCY,
+        }
+    }
+}
+
+/// Serde hook: omit a fully default block so an old bundle round-trips exactly.
+fn is_default_upstream_selection(value: &UpstreamSelectionConfig) -> bool {
+    value == &UpstreamSelectionConfig::default()
+}
+
+impl UpstreamSelectionConfig {
+    /// Re-check the one numeric bound. The cap mirrors `MAX_UPSTREAMS`;
+    /// the maintained pool also limits the batch to its actual peer count.
+    /// Called by `Config::validate` before a candidate is published, including
+    /// for configs built programmatically rather than parsed from JSON.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_UPSTREAMS).contains(&self.concurrency) {
+            bail!("upstream_selection.concurrency must be 1..={MAX_UPSTREAMS}");
+        }
+        Ok(())
+    }
+}
+
 /// YouTube Restricted Mode selection for network-level SafeSearch rewrites.
 ///
 /// Taken from "Control YouTube content available to users"
@@ -1581,6 +1644,12 @@ pub struct Config {
     /// bundles; defaults preserve the previous fixed-cache behaviour.
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Bounded operator-local upstream ordering/concurrency. Absent in older
+    /// bundles; a fully default block is omitted again so old bytes, digests
+    /// and controller derivation material stay exact. A controller pull must
+    /// preserve this operator-local value just like `cache` and `admission`.
+    #[serde(default, skip_serializing_if = "is_default_upstream_selection")]
+    pub upstream_selection: UpstreamSelectionConfig,
     /// Operator-local source admission. A fully default block is omitted so
     /// older bundles round-trip byte-for-byte; changing it requires a restart.
     #[serde(default, skip_serializing_if = "is_default_admission")]
@@ -1630,6 +1699,7 @@ impl Config {
         }
         self.filter.validate("filter")?;
         self.cache.validate()?;
+        self.upstream_selection.validate()?;
         self.admission.validate()?;
 
         // Parse fallibly before any accessor that assumes validation.
@@ -3520,5 +3590,104 @@ mod tests {
             !route_bytes.contains("\"fallback\""),
             "old route bytes changed: {route_bytes}"
         );
+    }
+
+    #[test]
+    fn omitted_upstream_selection_keeps_old_bundle_bytes_and_defaults() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert_eq!(
+            config.upstream_selection,
+            UpstreamSelectionConfig::default()
+        );
+        assert_eq!(
+            config.upstream_selection.strategy,
+            UpstreamStrategy::QueryStatistics
+        );
+        assert_eq!(
+            config.upstream_selection.concurrency,
+            DEFAULT_UPSTREAM_CONCURRENCY
+        );
+        let bytes = serde_json::to_vec(&config).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            !text.contains("upstream_selection"),
+            "an omitted default block changed old bundle bytes: {text}"
+        );
+        // A fresh parse of the same old JSON reproduces the same bytes, so a
+        // durable bundle digest over an unchanged config stays stable.
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn upstream_selection_accepts_only_narrow_strategies_and_bounded_concurrency() {
+        for strategy in ["query_statistics", "user_provided_order", "round_robin"] {
+            for concurrency in [1, DEFAULT_UPSTREAM_CONCURRENCY, MAX_UPSTREAMS] {
+                let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+                value["upstream_selection"] =
+                    serde_json::json!({"strategy": strategy, "concurrency": concurrency});
+                let config =
+                    Config::parse(serde_json::to_string(&value).unwrap().as_bytes()).unwrap();
+                let bytes = serde_json::to_vec(&config).unwrap();
+                let text = String::from_utf8(bytes.clone()).unwrap();
+                let is_default =
+                    strategy == "query_statistics" && concurrency == DEFAULT_UPSTREAM_CONCURRENCY;
+                assert_eq!(
+                    text.contains("\"upstream_selection\""),
+                    !is_default,
+                    "only a non-default block may be serialised"
+                );
+                assert_eq!(
+                    serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+                    bytes,
+                    "selection must round-trip exactly"
+                );
+            }
+        }
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["upstream_selection"] =
+            serde_json::json!({"strategy": "user_provided_order", "concurrency": 2});
+        for bad in [
+            serde_json::json!({"strategy": "fastest"}),
+            serde_json::json!({"strategy": "QUERY_STATISTICS"}),
+            serde_json::json!({"concurrency": 0}),
+            serde_json::json!({"concurrency": MAX_UPSTREAMS + 1}),
+            serde_json::json!({"concurrency": -1}),
+            serde_json::json!({"unknown": true}),
+        ] {
+            let mut candidate = value.clone();
+            let object = candidate["upstream_selection"].as_object_mut().unwrap();
+            for (key, entry) in bad.as_object().unwrap() {
+                object.insert(key.clone(), entry.clone());
+            }
+            assert!(
+                Config::parse(serde_json::to_string(&candidate).unwrap().as_bytes()).is_err(),
+                "invalid upstream_selection accepted: {bad}"
+            );
+        }
+
+        // Both keys may be omitted: the defaults reproduce today's behaviour
+        // and are omitted again on serialisation.
+        value["upstream_selection"] = serde_json::json!({});
+        let defaults = Config::parse(serde_json::to_string(&value).unwrap().as_bytes()).unwrap();
+        assert_eq!(
+            defaults.upstream_selection,
+            UpstreamSelectionConfig::default()
+        );
+        let bytes = serde_json::to_vec(&defaults).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("upstream_selection"));
+    }
+
+    #[test]
+    fn programmatic_out_of_range_concurrency_is_rejected_before_publication() {
+        let mut config = Config::parse(VALID.as_bytes()).unwrap();
+        for bad in [0usize, MAX_UPSTREAMS + 1] {
+            config.upstream_selection.concurrency = bad;
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("upstream_selection.concurrency"), "{error}");
+        }
     }
 }

@@ -15,7 +15,9 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use family_policy::Policy;
-use hickory_resolver::config::{LookupIpStrategy, ResolveHosts, ResolverOpts};
+use hickory_resolver::config::{
+    LookupIpStrategy, ResolveHosts, ResolverOpts, ServerOrderingStrategy,
+};
 use hickory_resolver::Hosts;
 use hickory_server::net::runtime::TokioRuntimeProvider;
 use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, CNAME as CnameData, SOA};
@@ -27,6 +29,7 @@ use vantyr_network_filter::FilterSnapshot;
 use crate::config::{
     forwards_to_self, normalize_ip, CacheConfig, Config, DenyConfig, DohListenerConfig,
     DoqListenerConfig, DotListenerConfig, RecordSpec, RouteTarget, SinkholePageListenerConfig,
+    UpstreamSelectionConfig, UpstreamStrategy,
 };
 use crate::filter::FilterMaterial;
 use crate::management::ManagementState;
@@ -38,7 +41,6 @@ use crate::upstream::{
 
 const FORWARD_TIMEOUT_SECS: u64 = 2;
 const FORWARD_ATTEMPTS: usize = 1;
-const FORWARD_CONCURRENCY: usize = 2;
 const MAX_ACTIVE_REQUESTS: usize = 256;
 /// One fixed ceiling for a primary plus one explicit fallback. It is derived
 /// from the two existing 2s resolver budgets; no new timeout, health knob or
@@ -109,13 +111,28 @@ fn local_zone_handler(
 }
 
 /// Map validated settings onto the maintained resolver options. Both
-/// plaintext and encrypted forwarders receive this exact same value.
-pub(crate) fn resolver_options(cache: &CacheConfig) -> ResolverOpts {
+/// plaintext and encrypted forwarders receive this exact same value, and every
+/// root/route primary and explicit fallback is built from a clone of it. The
+/// timeout, attempt count, active-request limit, cache budget, hosts mode,
+/// TTL bounds and TLS/fallback restrictions stay exactly as they were: only
+/// the two bounded operator-selected knobs are applied here. No "fastest" mode
+/// and no active health probe is claimed by any of these variants.
+pub(crate) fn resolver_options(
+    cache: &CacheConfig,
+    selection: &UpstreamSelectionConfig,
+) -> ResolverOpts {
     let mut options = ResolverOpts::default();
     options.timeout = Duration::from_secs(FORWARD_TIMEOUT_SECS);
     options.attempts = FORWARD_ATTEMPTS;
     options.cache_size = cache.cache_size();
-    options.num_concurrent_reqs = FORWARD_CONCURRENCY;
+    options.num_concurrent_reqs = selection.concurrency;
+    // The local enum is closed, so every value has a maintained public mapping
+    // and an unknown config value can never reach this point.
+    options.server_ordering_strategy = match selection.strategy {
+        UpstreamStrategy::QueryStatistics => ServerOrderingStrategy::QueryStatistics,
+        UpstreamStrategy::UserProvidedOrder => ServerOrderingStrategy::UserProvidedOrder,
+        UpstreamStrategy::RoundRobin => ServerOrderingStrategy::RoundRobin,
+    };
     options.max_active_requests = MAX_ACTIVE_REQUESTS;
     options.use_hosts_file = if cache.use_hosts_file {
         ResolveHosts::Always
@@ -247,7 +264,7 @@ pub(crate) fn build_catalog(
         catalog.upsert(origin.into(), vec![Arc::new(handler)]);
     }
 
-    let base_options = resolver_options(&config.cache);
+    let base_options = resolver_options(&config.cache, &config.upstream_selection);
     let explicit: Vec<&crate::config::RouteSpec> = config
         .upstream_routes
         .iter()
@@ -660,6 +677,89 @@ mod tests {
         assert_eq!(first.revision, second.revision);
         assert_eq!(first.published_at, now);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn upstream_selection_maps_to_pinned_resolver_options_without_touching_limits() {
+        use crate::config::{CacheConfig, UpstreamSelectionConfig, UpstreamStrategy};
+        let cases = [
+            (
+                UpstreamStrategy::QueryStatistics,
+                ServerOrderingStrategy::QueryStatistics,
+            ),
+            (
+                UpstreamStrategy::UserProvidedOrder,
+                ServerOrderingStrategy::UserProvidedOrder,
+            ),
+            (
+                UpstreamStrategy::RoundRobin,
+                ServerOrderingStrategy::RoundRobin,
+            ),
+        ];
+        for (strategy, expected) in cases {
+            for concurrency in [1usize, 2, 8] {
+                let selection = UpstreamSelectionConfig {
+                    strategy,
+                    concurrency,
+                };
+                selection.validate().unwrap();
+                let cache = CacheConfig {
+                    enabled: false,
+                    max_entries: 37,
+                    ..CacheConfig::default()
+                };
+                let options = resolver_options(&cache, &selection);
+                assert_eq!(options.server_ordering_strategy, expected);
+                assert_eq!(options.num_concurrent_reqs, concurrency);
+                // The preserved limits are asserted explicitly so a future
+                // "mode" cannot quietly change timeout/retry/backpressure.
+                assert_eq!(options.timeout, Duration::from_secs(FORWARD_TIMEOUT_SECS));
+                assert_eq!(options.attempts, FORWARD_ATTEMPTS);
+                assert_eq!(options.max_active_requests, MAX_ACTIVE_REQUESTS);
+                assert_eq!(options.cache_size, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn default_selection_keeps_the_previously_fixed_resolver_options() {
+        use crate::config::{CacheConfig, UpstreamSelectionConfig};
+        let selection = UpstreamSelectionConfig::default();
+        let cache = CacheConfig::default();
+        let options = resolver_options(&cache, &selection);
+        assert_eq!(
+            options.server_ordering_strategy,
+            ServerOrderingStrategy::QueryStatistics
+        );
+        assert_eq!(options.num_concurrent_reqs, 2);
+        assert_eq!(options.cache_size, cache.cache_size());
+        assert_eq!(options.timeout, Duration::from_secs(FORWARD_TIMEOUT_SECS));
+        assert_eq!(options.attempts, FORWARD_ATTEMPTS);
+    }
+
+    #[test]
+    fn non_default_selection_builds_root_fallback_and_route_pools() {
+        let config = Config::parse(
+            br#"{
+                "household_id": "11111111-2222-3333-4444-555555555555",
+                "policy_revision": 1,
+                "bind": {"address": "127.0.0.1", "port": 0},
+                "upstreams": ["127.0.0.1:5400"],
+                "upstream_fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                "upstream_routes": [
+                    {"suffix": "priv.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5402"]},
+                     "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5403"]}}
+                ],
+                "upstream_selection": {"strategy": "round_robin", "concurrency": 1},
+                "profiles": {"restricted": []},
+                "default_device_profile": "restricted"
+            }"#,
+        )
+        .unwrap();
+        let (_catalog, cache) = build_catalog(&config, None).unwrap();
+        // Root, root fallback, route primary and route fallback all consume a
+        // slot; each was built from the same base resolver options.
+        assert_eq!(cache.len(), 4);
     }
 
     #[test]

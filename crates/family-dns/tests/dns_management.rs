@@ -14,15 +14,15 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router, serve::Listener};
+use axum::{serve::Listener, Json, Router};
 use chrono::{DateTime, Utc};
 use family_dns::config::YouTubeSafeSearch;
 use family_dns::{
-    CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions, ListFormatDto,
-    ListFormatSpec, ManagementClient, ManagementConfig, ManagementOptions, ManagementWorker,
-    RuntimeSettingsDto, SafeSearchSettingsDto, SafeSearchYouTubeDto, ServiceCatalogDto,
-    ServiceDomainDto, ServiceDto, SourceMetadataDto, SubscriptionRuntime, SubscriptionSettings,
-    SubscriptionSourceDto, WorkerReadResponse, WorkerStatusBody, config_digest,
+    config_digest, CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions,
+    ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig, ManagementOptions,
+    ManagementWorker, RuntimeSettingsDto, SafeSearchSettingsDto, SafeSearchYouTubeDto,
+    ServiceCatalogDto, ServiceDomainDto, ServiceDto, SourceMetadataDto, SubscriptionRuntime,
+    SubscriptionSettings, SubscriptionSourceDto, WorkerReadResponse, WorkerStatusBody,
 };
 use hickory_server::proto::op::ResponseCode;
 use hickory_server::proto::rr::RecordType;
@@ -33,9 +33,9 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use serde_json::{Value, json};
+use rustls::ServerConfig;
+use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
@@ -44,7 +44,7 @@ use vantyr_network_subscriptions::fetcher::Fetcher;
 use vantyr_network_subscriptions::transport::{HttpTransport, ReqwestTransport};
 
 use support::{
-    HOUSEHOLD, addresses, assert_code, assert_flags, cname_targets, tcp_query, udp_query,
+    addresses, assert_code, assert_flags, cname_targets, tcp_query, udp_query, HOUSEHOLD,
 };
 
 mod support;
@@ -475,10 +475,12 @@ fn loopback_factory(
     &family_dns::SubscriptionSourceSpec,
     &Path,
     Option<&str>,
-) -> Result<Fetcher<family_dns::FormatValidator>, vantyr_network_subscriptions::error::Error>
-+ Send
-+ Sync
-+ 'static {
+) -> Result<
+    Fetcher<family_dns::FormatValidator>,
+    vantyr_network_subscriptions::error::Error,
+> + Send
+       + Sync
+       + 'static {
     move |spec, root, _ca| {
         let cfg = family_dns::single_source_config(spec);
         let limits = cfg.limits.clone();
@@ -1432,12 +1434,10 @@ async fn status_report_is_scoped_and_never_attributes_an_unapplied_url() {
         2,
         "unrelated local sources leaked into report"
     );
-    assert!(
-        report
-            .sources
-            .iter()
-            .all(|source| source.id.starts_with("remote-list"))
-    );
+    assert!(report
+        .sources
+        .iter()
+        .all(|source| source.id.starts_with("remote-list")));
     assert!(report.sources[0].downloaded_sha256.is_some());
     // Wire admission: round-trip through the exact strict server DTO mirror
     // (deny_unknown_fields + the server's 32-source/32-ack shape).
@@ -1475,12 +1475,10 @@ async fn status_report_is_scoped_and_never_attributes_an_unapplied_url() {
     assert_eq!(report.sources.len(), 2);
     assert_eq!(report.applied.as_ref().unwrap().config_version, 1);
     assert_eq!(report.sources[0].downloaded_sha256, None);
-    assert!(
-        report.sources[0]
-            .last_error
-            .as_deref()
-            .is_some_and(|error| error.contains("not applied"))
-    );
+    assert!(report.sources[0]
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("not applied")));
     h.stop().await;
 }
 
@@ -1900,11 +1898,9 @@ fn single_source_config_matches_stage_a_stale_bound_without_network() {
         max_stale_secs: Some(7 * 24 * 60 * 60 + 1),
         ..base
     };
-    assert!(
-        family_dns::single_source_config(&illegal)
-            .validate()
-            .is_err()
-    );
+    assert!(family_dns::single_source_config(&illegal)
+        .validate()
+        .is_err());
 }
 
 #[tokio::test]
@@ -1926,14 +1922,12 @@ async fn active_cache_locator_write_failure_is_reported_without_freshening() {
     assert!(diagnostic.starts_with("active cache locator write failed:"));
     assert!(diagnostic.len() <= 200);
     let report = reports(&control).pop().unwrap();
-    assert!(
-        report
-            .applied
-            .unwrap()
-            .last_error
-            .unwrap()
-            .contains("locator write failed")
-    );
+    assert!(report
+        .applied
+        .unwrap()
+        .last_error
+        .unwrap()
+        .contains("locator write failed"));
     h.sync().await;
     assert_eq!(
         h.server.management_state().unwrap().applied_at,
@@ -1959,14 +1953,12 @@ async fn active_cache_locator_removal_failure_is_reported() {
     h.sync().await;
     assert_eq!(h.server.management_state().unwrap().config_version, 2);
     let report = reports(&control).pop().unwrap();
-    assert!(
-        report
-            .applied
-            .unwrap()
-            .last_error
-            .unwrap()
-            .contains("locator removal failed")
-    );
+    assert!(report
+        .applied
+        .unwrap()
+        .last_error
+        .unwrap()
+        .contains("locator removal failed"));
     assert!(h.runtime.status().1.last_error.unwrap().len() <= 200);
     h.stop().await;
 }
@@ -1979,7 +1971,10 @@ async fn active_cache_locator_removal_failure_is_reported() {
 async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     let st = fixture("runtime-settings");
     let (mgmt, ca, control, _mgmt_guard) = start_control().await;
-    fs::write(&st.config, dns_config(0, 2)).unwrap();
+    let selection = json!({"strategy": "user_provided_order", "concurrency": 1});
+    let mut local: Value = serde_json::from_slice(&dns_config(0, 2)).unwrap();
+    local["upstream_selection"] = selection.clone();
+    fs::write(&st.config, serde_json::to_vec(&local).unwrap()).unwrap();
     fs::write(
         &st.options,
         serde_json::to_vec(&json!({
@@ -2049,6 +2044,10 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     assert_eq!(applied.config_version, 7);
     assert_eq!(applied.config.runtime.cache.max_entries, 64);
     assert_eq!(server.local_config().cache.max_entries, 64);
+    assert_eq!(
+        serde_json::to_value(server.local_config()).unwrap()["upstream_selection"],
+        selection
+    );
     assert_eq!(server.local_config().cache.positive_min_ttl_secs, Some(60));
     assert!(matches!(
         server.local_config().deny,
@@ -2067,6 +2066,10 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     worker.sync_once(&server).await;
     assert_eq!(server.management_state().unwrap(), applied);
     assert_eq!(server.local_config().cache.max_entries, 64);
+    assert_eq!(
+        serde_json::to_value(server.local_config()).unwrap()["upstream_selection"],
+        selection
+    );
     control.0.lock().unwrap().reject_digest = false;
 
     // One delivered clear is executed once and reported truthfully. It never
@@ -2096,6 +2099,10 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
     server.stop_shared().await;
     let restarted = DnsServer::start_durable(durable()).await.unwrap();
     assert_eq!(restarted.local_config().cache.max_entries, 64);
+    assert_eq!(
+        serde_json::to_value(restarted.local_config()).unwrap()["upstream_selection"],
+        selection
+    );
     assert_eq!(
         restarted.management_state().unwrap().applied_at,
         applied.applied_at
@@ -2315,13 +2322,11 @@ async fn managed_safe_search_on_reset_restores_local_off() {
     set_desired(&control, 2, &managed_safe_search(None));
     worker.sync_once(&server).await;
     assert_eq!(server.local_config().safe_search, baseline);
-    assert!(
-        server
-            .management_state()
-            .unwrap()
-            .captured_local_safe_search
-            .is_none()
-    );
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .is_none());
     server.stop_shared().await;
 }
 
@@ -2374,13 +2379,11 @@ async fn local_reload_while_managed_refreshes_baseline_before_reset() {
     let restored = server.local_config().safe_search;
     assert!(restored.enabled);
     assert_eq!(restored.youtube, YouTubeSafeSearch::Moderate);
-    assert!(
-        server
-            .management_state()
-            .unwrap()
-            .captured_local_safe_search
-            .is_none()
-    );
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .is_none());
     server.stop_shared().await;
 }
 
@@ -2432,13 +2435,11 @@ async fn durable_restart_then_reset_restores_persisted_local_baseline() {
     set_desired(&control, 2, &managed_safe_search(None));
     worker.sync_once(&restarted).await;
     assert_eq!(restarted.local_config().safe_search, baseline);
-    assert!(
-        restarted
-            .management_state()
-            .unwrap()
-            .captured_local_safe_search
-            .is_none()
-    );
+    assert!(restarted
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .is_none());
     restarted.stop_shared().await;
 }
 
@@ -2864,13 +2865,11 @@ async fn managed_device_safe_search_durable_restart_then_reset() {
         restarted.local_config().devices[0].safe_search,
         state.captured_device_safe_search[&device_id(DEVICE_A)].clone()
     );
-    assert!(
-        restarted
-            .management_state()
-            .unwrap()
-            .captured_device_safe_search
-            .is_empty()
-    );
+    assert!(restarted
+        .management_state()
+        .unwrap()
+        .captured_device_safe_search
+        .is_empty());
     restarted.stop_shared().await;
     upstream.stop().await;
 }
@@ -2948,13 +2947,11 @@ async fn raw_local_reload_refreshes_device_baselines_and_rejects_missing_target(
         Some(refreshed)
     );
     assert_eq!(server.local_config().devices[1].safe_search, None);
-    assert!(
-        server
-            .management_state()
-            .unwrap()
-            .captured_device_safe_search
-            .is_empty()
-    );
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_device_safe_search
+        .is_empty());
 
     server.stop_shared().await;
     upstream.stop().await;
@@ -3081,10 +3078,8 @@ async fn block_page_html_real_apply_changes_body_on_one_socket_and_none_resets_b
     let addr = server.sinkhole_page_bound_addr().unwrap();
     let (builtin_status, builtin_headers, builtin_body) = page_get(addr, Method::GET).await;
     assert_eq!(builtin_status, StatusCode::FORBIDDEN);
-    assert!(
-        String::from_utf8_lossy(&builtin_body)
-            .contains("This request was blocked by the network policy.")
-    );
+    assert!(String::from_utf8_lossy(&builtin_body)
+        .contains("This request was blocked by the network policy."));
 
     let canonical = vantyr_network_block_page::canonicalize(
         "<h1>Operator notice</h1><p>Blocked by household policy.</p>",
@@ -3217,11 +3212,9 @@ async fn noncanonical_block_page_html_fails_read_and_commit_without_changing_lkg
     forged.config_version = 3;
     forged.config.runtime.block_page_html = Some("<script>x</script><p>unsafe</p>".to_owned());
     let basis = server.status().bundle_generation;
-    assert!(
-        server
-            .commit_management(None, None, forged, basis, Utc::now())
-            .is_err()
-    );
+    assert!(server
+        .commit_management(None, None, forged, basis, Utc::now())
+        .is_err());
     assert_eq!(server.management_state().unwrap(), applied);
     assert_eq!(fs::read(&st.state).unwrap(), disk);
     assert_eq!(page_get(addr, Method::GET).await.2, body);

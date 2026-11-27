@@ -169,6 +169,7 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         // Same for bounded cache/shaping settings: controller policy never
         // silently rewrites operator-local cache controls.
         cache: base.cache.clone(),
+        upstream_selection: base.upstream_selection,
         // Admission is an operator-local, restart-fixed listener setting. A
         // controller pull must preserve it exactly so buckets are never reset.
         admission: base.admission.clone(),
@@ -434,6 +435,18 @@ mod tests {
 
         base.default_device_profile = "missing".into();
         assert!(base.validate().is_err());
+    }
+
+    #[test]
+    fn controller_pull_preserves_operator_upstream_selection() {
+        let mut base = base();
+        base.upstream_selection = crate::config::UpstreamSelectionConfig {
+            strategy: crate::config::UpstreamStrategy::RoundRobin,
+            concurrency: 1,
+        };
+        base.validate().unwrap();
+        let compiled = compile(&base, &sample_policy()).unwrap();
+        assert_eq!(compiled.upstream_selection, base.upstream_selection);
     }
 
     #[test]
