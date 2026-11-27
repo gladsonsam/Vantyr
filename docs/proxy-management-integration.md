@@ -1,14 +1,16 @@
 # Proxy authority and worker integration
 
 Current security limitation: enrollment's stored `oidc_session` label does not
-prove OIDC login provenance. Local and OIDC dashboard sessions currently share
-a creator without an authentication-origin discriminator, and enrollment stamps
-that label unconditionally. Existing origin/binding/generation checks therefore
-do not establish which login method authorized the exact session. A root-owned
-provenance repair and negative local/unknown-session evidence are required
-before relying on this path as OIDC-backed person assurance. No account-link or
-label-based backfill may upgrade existing sessions. The earlier scoped test
-results below remain valid only for the checks they actually exercised.
+prove OIDC login provenance. The earlier local and OIDC session creators dropped
+that distinction while enrollment stamped the label unconditionally. Root's
+foundation now records exact immutable login origin, with actual callback,
+local-password, upgrade and revocation evidence in `428ac4a6` and its parents.
+Enrollment/proxy consumer enforcement is still a separate unaccepted candidate;
+the foundation alone does not close the bypass. Existing origin/binding/
+generation checks cannot substitute for checking the exact live dashboard
+origin. No account-link or label-based backfill may upgrade existing sessions.
+The earlier scoped test results below remain valid only for the checks they
+actually exercised.
 
 Reviewed proxy authority and worker delivery are accepted locally in `1acec429`.
 The assembled backend passed 28 proxy tests (including the populated DNS-event
