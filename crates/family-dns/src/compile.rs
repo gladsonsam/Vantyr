@@ -150,8 +150,10 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         upstreams: base.upstreams.clone(),
         encrypted_upstreams: base.encrypted_upstreams.clone(),
         // Per-suffix upstream routes are operator-local transport settings. A
-        // controller pull must never drop or replace them.
+        // controller pull must never drop or replace them. Their optional
+        // fallbacks are the same operator-local transport setting.
         upstream_routes: base.upstream_routes.clone(),
+        upstream_fallback: base.upstream_fallback.clone(),
         local_zones: base.local_zones.clone(),
         // Exact answer overrides are local operator settings. A controller
         // pull must never silently drop or replace them.
@@ -295,9 +297,16 @@ mod tests {
             target: crate::config::RouteTarget::Plain {
                 upstreams: vec!["127.0.0.1:5401".into()],
             },
+            fallback: Some(crate::config::RouteTarget::Plain {
+                upstreams: vec!["127.0.0.1:5402".into()],
+            }),
         }];
+        base.upstream_fallback = Some(crate::config::RouteTarget::Plain {
+            upstreams: vec!["127.0.0.1:5403".into()],
+        });
         let compiled = compile(&base, &sample_policy()).unwrap();
         assert_eq!(compiled.upstream_routes, base.upstream_routes);
+        assert_eq!(compiled.upstream_fallback, base.upstream_fallback);
         assert!(!compiled.upstream_routes[0].target.is_default());
     }
 

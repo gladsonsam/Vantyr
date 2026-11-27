@@ -656,6 +656,12 @@ impl RouteTarget {
         matches!(self, Self::Default {})
     }
 
+    /// True only for an explicit plaintext group. Fallback is supported only
+    /// from a plaintext primary; an encrypted primary plus fallback is rejected.
+    pub(crate) fn is_plain(&self) -> bool {
+        matches!(self, Self::Plain { .. })
+    }
+
     pub(crate) fn upstream_count(&self) -> usize {
         match self {
             Self::Default {} => 0,
@@ -673,6 +679,12 @@ impl RouteTarget {
 pub struct RouteSpec {
     pub suffix: String,
     pub target: RouteTarget,
+    /// Optional explicit fallback group. Absent in older bundles and omitted
+    /// again on serialisation. It is consulted only when this route's
+    /// plaintext primary is unreachable, never on a DNS error and never as an
+    /// implicit return to the root pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<RouteTarget>,
 }
 
 /// Validate one literal plaintext group with exactly the root rules. `what`
@@ -760,6 +772,34 @@ fn validate_encrypted_upstreams(
             if pem.len() > MAX_CA_PEM_BYTES || pem.contains('\0') || pem.contains("PRIVATE KEY") {
                 bail!("{what} CA material is invalid or oversized");
             }
+        }
+    }
+    Ok(())
+}
+
+/// Validate an explicit fallback group with exactly the primary group rules.
+/// `Default` is never a fallback: that would be an implicit return to the root
+/// pool. A fallback may be plaintext or a verified encrypted upgrade, but an
+/// encrypted primary never receives one in this first fallback step.
+fn validate_fallback_group(target: &RouteTarget, what: &str, bind: &BindConfig) -> Result<()> {
+    if target.upstream_count() > MAX_UPSTREAMS {
+        bail!("{what} has more than {MAX_UPSTREAMS} upstreams");
+    }
+    match target {
+        RouteTarget::Default {} => {
+            bail!("{what} may not be a default marker: fallback never reuses the root pool")
+        }
+        RouteTarget::Plain { upstreams } => {
+            if upstreams.is_empty() {
+                bail!("{what} has an empty plaintext group");
+            }
+            validate_plaintext_upstreams(upstreams, what, bind)?;
+        }
+        RouteTarget::Encrypted { upstreams } => {
+            if upstreams.is_empty() {
+                bail!("{what} has an empty encrypted group");
+            }
+            validate_encrypted_upstreams(upstreams, what, bind)?;
         }
     }
     Ok(())
@@ -1503,6 +1543,12 @@ pub struct Config {
     /// only return-to-root form and requires a configured root pool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstream_routes: Vec<RouteSpec>,
+    /// Optional explicit fallback for the root plaintext upstream pool. Absent
+    /// in older bundles and omitted again on serialisation. It is used only
+    /// when the root primary is unreachable; it is never an implicit route to
+    /// another group and never a retry on a DNS error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_fallback: Option<RouteTarget>,
     #[serde(default)]
     pub local_zones: BTreeMap<String, Vec<RecordSpec>>,
     /// Exact-owner answer overrides. Unlike `local_zones`, an override does
@@ -1622,6 +1668,17 @@ impl Config {
         validate_encrypted_upstreams(&self.encrypted_upstreams, "encrypted upstream", &self.bind)?;
         validate_plaintext_upstreams(&self.upstreams, "upstream", &self.bind)?;
 
+        // Root fallback is allowed only for a plaintext root primary. An
+        // encrypted root (or no root at all) is rejected: the returned final
+        // NetError cannot prove the provenance of an earlier peer failure, so
+        // an encrypted primary must never be followed by any fallback.
+        if let Some(fallback) = self.upstream_fallback.as_ref() {
+            if self.upstreams.is_empty() {
+                bail!("root fallback requires a plaintext root upstream pool");
+            }
+            validate_fallback_group(fallback, "root fallback", &self.bind)?;
+        }
+
         // Per-suffix routes. Each is an isolated group; the explicit `Default`
         // marker is the only way back to the root pool and is never an error
         // fallback. Suffixes are keyed by folded name, with no id or registry.
@@ -1681,6 +1738,15 @@ impl Config {
                     let what = format!("encrypted upstream in route '{suffix}'");
                     validate_encrypted_upstreams(upstreams, &what, &self.bind)?;
                 }
+            }
+            if let Some(fallback) = route.fallback.as_ref() {
+                // Default shares the root handler and an encrypted primary is
+                // not supported: neither can be followed by a fallback.
+                if !route.target.is_plain() {
+                    bail!("upstream route '{suffix}' fallback requires a plaintext primary group");
+                }
+                let what = format!("upstream route '{suffix}' fallback");
+                validate_fallback_group(fallback, &what, &self.bind)?;
             }
         }
 
@@ -3359,5 +3425,100 @@ mod tests {
             "target": {"mode": "default"}
         }]);
         assert!(Config::parse(serde_json::to_string(&value).unwrap().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn fallback_groups_are_explicit_and_plaintext_primary_only() {
+        // Root fallback needs a plaintext root and is never a default marker.
+        let mut root: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        root["upstream_fallback"] = serde_json::json!({"mode": "default"});
+        assert!(Config::parse(serde_json::to_string(&root).unwrap().as_bytes()).is_err());
+        root["upstream_fallback"] =
+            serde_json::json!({"mode": "plain", "upstreams": ["127.0.0.1:5401"]});
+        assert!(Config::parse(serde_json::to_string(&root).unwrap().as_bytes()).is_ok());
+
+        let mut encrypted_root: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        encrypted_root.as_object_mut().unwrap().remove("upstreams");
+        encrypted_root["encrypted_upstreams"] = serde_json::json!([{
+            "scheme": "dot", "bootstrap": "127.0.0.1", "port": 853,
+            "server_name": "dns.example.test"
+        }]);
+        encrypted_root["upstream_fallback"] =
+            serde_json::json!({"mode": "plain", "upstreams": ["127.0.0.1:5401"]});
+        assert!(
+            Config::parse(serde_json::to_string(&encrypted_root).unwrap().as_bytes()).is_err(),
+            "encrypted root primary with fallback must be rejected"
+        );
+
+        // Default routes and encrypted route primaries cannot have fallback.
+        for primary in [
+            serde_json::json!({"mode": "default"}),
+            serde_json::json!({"mode": "encrypted", "upstreams": [{
+                "scheme": "dot", "bootstrap": "127.0.0.1", "port": 853,
+                "server_name": "dns.example.test"
+            }]}),
+        ] {
+            let route = serde_json::json!([{
+                "suffix": "priv.example.",
+                "target": primary.clone(),
+                "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+            }]);
+            assert!(
+                Config::parse(with_routes(None, route).as_bytes()).is_err(),
+                "non-plaintext primary with fallback accepted: {primary}"
+            );
+        }
+
+        // A Default fallback is an implicit root reuse and is closed.
+        let default_fallback = serde_json::json!([{
+            "suffix": "priv.example.",
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+            "fallback": {"mode": "default"}
+        }]);
+        assert!(Config::parse(with_routes(None, default_fallback).as_bytes()).is_err());
+
+        // Plain -> plain and plain -> verified encrypted upgrade are accepted.
+        for fallback in [
+            serde_json::json!({"mode": "plain", "upstreams": ["127.0.0.1:5402"]}),
+            serde_json::json!({"mode": "encrypted", "upstreams": [{
+                "scheme": "dot", "bootstrap": "127.0.0.1", "port": 853,
+                "server_name": "dns.example.test"
+            }]}),
+        ] {
+            let route = serde_json::json!([{
+                "suffix": "priv.example.",
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                "fallback": fallback.clone()
+            }]);
+            assert!(
+                Config::parse(with_routes(None, route).as_bytes()).is_ok(),
+                "valid fallback rejected: {fallback}"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_fallback_keys_keep_old_bundle_bytes_stable() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert!(config.upstream_fallback.is_none());
+        let bytes = serde_json::to_vec(&config).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("upstream_fallback"));
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+
+        let routes = serde_json::json!([{
+            "suffix": "priv.example.",
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+        }]);
+        let with_route = Config::parse(with_routes(None, routes).as_bytes()).unwrap();
+        assert!(with_route.upstream_routes[0].fallback.is_none());
+        let route_bytes = String::from_utf8(serde_json::to_vec(&with_route).unwrap()).unwrap();
+        assert!(
+            !route_bytes.contains("\"fallback\""),
+            "old route bytes changed: {route_bytes}"
+        );
     }
 }

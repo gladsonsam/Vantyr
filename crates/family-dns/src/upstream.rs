@@ -2,10 +2,13 @@
 //! plaintext forwarding, built on the pinned Hickory resolver. This module owns
 //! ONLY THE UPSTREAM/FORWARDING SIDE: the encrypted SERVER listeners (DoT/DoH/
 //! DoQ) are prepared and registered elsewhere from the same protected
-//! certificate custody. There is no fallback to plaintext or system resolvers,
-//! no opportunistic encryption and no custom wire/TLS code: only
-//! NameServerConfig and a maintained rustls client config, with a thin
-//! ZoneHandler that forwards through a Resolver built with explicit options.
+//! certificate custody. There is no *implicit* fallback to plaintext, system
+//! resolvers, the root pool or another route; no opportunistic encryption and
+//! no custom wire/TLS code: only NameServerConfig and a maintained rustls
+//! client config, with a thin ZoneHandler that forwards through a Resolver
+//! built with explicit options. An optional operator-declared fallback is
+//! applied by one thin ZoneHandler wrapper, only on a typed unreachable error
+//! from an explicitly plaintext primary.
 //!
 //! Every root or route forwarder uses the SAME `ResolverOpts` shape (partitioned
 //! cache size, TTL bounds, hosts-file mode) and registers its resolver with one
@@ -18,9 +21,11 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::NetError;
 use hickory_resolver::{Hosts, Resolver};
 use hickory_server::net::runtime::TokioRuntimeProvider;
 use hickory_server::proto::rr::{LowerName, Name, Record, RecordType};
@@ -44,6 +49,23 @@ pub(crate) struct CacheControl {
 impl CacheControl {
     pub(crate) fn register(&mut self, resolver: &Resolver<TokioRuntimeProvider>) {
         self.resolvers.push(resolver.clone());
+    }
+
+    /// Number of actual resolvers registered in this snapshot. Every primary
+    /// and every explicit fallback resolver consumes one slot; a `Default`
+    /// marker consumes none because it aliases the root handler. Used by the
+    /// cache-budget tests, not by any runtime selection.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.resolvers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configured_cache_entries(&self) -> u64 {
+        self.resolvers
+            .iter()
+            .map(|resolver| resolver.options().cache_size)
+            .sum()
     }
 
     /// Clear every upstream cache in this snapshot. In-flight lookups that
@@ -126,6 +148,175 @@ async fn forward_lookup(
     match resolver.lookup(name, rtype).await {
         Ok(lookup) => LookupControlFlow::Continue(Ok(AuthLookup::from(lookup))),
         Err(error) => LookupControlFlow::Continue(Err(LookupError::from(error))),
+    }
+}
+
+/// Typed, returned-error-only classification for an explicit fallback. No
+/// error-string parsing and no broad `is_transport_error`: NXDOMAIN/NODATA,
+/// REFUSED/SERVFAIL, integrity errors, backpressure, TLS/name failures and
+/// unknown future variants are all terminal. A maintained resolver pool may
+/// report one aggregate `Timeout` after trying several peers, so this cannot
+/// claim visibility of every earlier peer response; that is why the allowlist
+/// is deliberately narrow and only a plaintext primary may use it.
+fn is_unreachable(flow: &LookupControlFlow<AuthLookup>) -> bool {
+    let error = match flow {
+        LookupControlFlow::Continue(Err(error)) => error,
+        _ => return false,
+    };
+    match error {
+        LookupError::NetError(NetError::Timeout) => true,
+        LookupError::NetError(NetError::Io(error)) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
+}
+
+/// One thin wrapper over an already-built primary handler and an
+/// already-built explicit fallback handler. It owns no resolver, cache,
+/// transport, registry or health engine: both handlers were built by
+/// `build_forwarder` with the shared options and one `CacheControl`. It is
+/// registered as the single handler at its suffix, so SafeSearch glue follows
+/// exactly the same selected handler and fallback as an ordinary query.
+pub(crate) struct FallbackZoneHandler {
+    primary: Arc<dyn ZoneHandler>,
+    fallback: Arc<dyn ZoneHandler>,
+    origin: LowerName,
+    deadline: Duration,
+}
+
+impl FallbackZoneHandler {
+    pub(crate) fn new(
+        primary: Arc<dyn ZoneHandler>,
+        fallback: Arc<dyn ZoneHandler>,
+        deadline: Duration,
+    ) -> Self {
+        let origin = primary.origin().clone();
+        Self {
+            primary,
+            fallback,
+            origin,
+            deadline,
+        }
+    }
+
+    // Bound the entire lookup, including any maintained CNAME-following work,
+    // so the primary cannot consume the secondary's reserved half.
+    async fn lookup_stage(
+        &self,
+        handler: &dyn ZoneHandler,
+        name: &LowerName,
+        rtype: RecordType,
+        request_info: Option<&hickory_server::server::RequestInfo<'_>>,
+        lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        match tokio::time::timeout(
+            self.deadline / 2,
+            handler.lookup(name, rtype, request_info, lookup_options),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => LookupControlFlow::Continue(Err(LookupError::NetError(NetError::Timeout))),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ZoneHandler for FallbackZoneHandler {
+    fn zone_type(&self) -> ZoneType {
+        ZoneType::External
+    }
+
+    fn axfr_policy(&self) -> AxfrPolicy {
+        AxfrPolicy::Deny
+    }
+
+    fn origin(&self) -> &LowerName {
+        &self.origin
+    }
+
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        rtype: RecordType,
+        request_info: Option<&hickory_server::server::RequestInfo<'_>>,
+        lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        // ONE fixed ceiling for the two sequential attempts, derived from the
+        // two existing per-resolver budgets. No new knob or queue is added.
+        let attempt = async {
+            let first = self
+                .lookup_stage(
+                    self.primary.as_ref(),
+                    name,
+                    rtype,
+                    request_info,
+                    lookup_options,
+                )
+                .await;
+            if is_unreachable(&first) {
+                self.lookup_stage(
+                    self.fallback.as_ref(),
+                    name,
+                    rtype,
+                    request_info,
+                    lookup_options,
+                )
+                .await
+            } else {
+                first
+            }
+        };
+        match tokio::time::timeout(self.deadline, attempt).await {
+            Ok(result) => result,
+            Err(_) => LookupControlFlow::Break(Err(LookupError::from(io::Error::other(
+                "explicit upstream fallback deadline elapsed",
+            )))),
+        }
+    }
+
+    async fn search(
+        &self,
+        request: &Request,
+        lookup_options: LookupOptions,
+    ) -> (
+        LookupControlFlow<AuthLookup>,
+        Option<hickory_server::proto::rr::TSigResponseContext>,
+    ) {
+        let info = match request.request_info() {
+            Ok(info) => info,
+            Err(error) => return (LookupControlFlow::Break(Err(error)), None),
+        };
+        (
+            self.lookup(
+                info.query.name(),
+                info.query.query_type(),
+                Some(&info),
+                lookup_options,
+            )
+            .await,
+            None,
+        )
+    }
+
+    async fn nsec_records(
+        &self,
+        _name: &LowerName,
+        _lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        LookupControlFlow::Continue(Err(LookupError::from(io::Error::other(
+            "NSEC records are unavailable for a fallback forwarder",
+        ))))
+    }
+
+    fn metrics_label(&self) -> &'static str {
+        "fallback_forwarder"
     }
 }
 
@@ -369,5 +560,91 @@ impl ZoneHandler for EncryptedZoneHandler {
 
     fn metrics_label(&self) -> &'static str {
         "encrypted_forwarder"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_server::proto::op::ResponseCode;
+
+    fn flow(error: LookupError) -> LookupControlFlow<AuthLookup> {
+        LookupControlFlow::Continue(Err(error))
+    }
+
+    #[test]
+    fn fallback_only_on_narrow_unreachable_returned_errors() {
+        for error in [
+            NetError::Timeout,
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::ConnectionRefused))),
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::NetworkUnreachable))),
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::HostUnreachable))),
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::TimedOut))),
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::NotConnected))),
+        ] {
+            assert!(is_unreachable(&flow(LookupError::NetError(error))));
+        }
+        assert!(!is_unreachable(&LookupControlFlow::Break(Err(
+            LookupError::NetError(NetError::Timeout)
+        ))));
+
+        // Aggregate pool errors without a guaranteed cause, backpressure,
+        // other IO kinds, DNS rcodes and unknown variants stay terminal.
+        for error in [
+            NetError::NoConnections,
+            NetError::ConnectionClosed,
+            NetError::Busy,
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::ConnectionReset))),
+            NetError::Io(Arc::new(io::Error::from(io::ErrorKind::PermissionDenied))),
+        ] {
+            assert!(!is_unreachable(&flow(LookupError::NetError(error))));
+        }
+        assert!(!is_unreachable(&flow(LookupError::ResponseCode(
+            ResponseCode::Refused
+        ))));
+        assert!(!is_unreachable(&flow(LookupError::NameExists)));
+        assert!(!is_unreachable(&LookupControlFlow::Skip));
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn primary_work_cannot_consume_the_secondary_stage_budget() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let blackhole = tokio::spawn(async move {
+            let mut buffer = [0; 4096];
+            while socket.recv_from(&mut buffer).await.is_ok() {}
+        });
+        // Model a lookup doing more than one transport operation, such as a
+        // CNAME chain. The wrapper must cap the whole lookup, not each send.
+        let mut slow = ResolverOpts::default();
+        slow.timeout = Duration::from_millis(50);
+        slow.attempts = 100;
+        slow.use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
+        let primary = Arc::new(PlaintextZoneHandler::with_hosts(&[addr], slow, None).unwrap());
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf("192.0.2.77 deadline.test\n".as_bytes())
+            .unwrap();
+        let mut fast = ResolverOpts::default();
+        fast.use_hosts_file = hickory_resolver::config::ResolveHosts::Always;
+        let backup = Arc::new(
+            PlaintextZoneHandler::with_hosts(&[addr], fast, Some(Arc::new(hosts))).unwrap(),
+        );
+        let handler = FallbackZoneHandler::new(primary, backup, Duration::from_millis(500));
+        let name: LowerName = Name::from_str("deadline.test.").unwrap().into();
+        let result = handler
+            .lookup(&name, RecordType::A, None, LookupOptions::default())
+            .await
+            .map_result()
+            .unwrap();
+        blackhole.abort();
+        let _ = blackhole.await;
+        let answer = result.expect("the secondary must retain its own stage budget");
+        assert!(answer.iter().any(|record| matches!(&record.data, hickory_server::proto::rr::RData::A(data) if data.0 == std::net::Ipv4Addr::new(192, 0, 2, 77))));
     }
 }

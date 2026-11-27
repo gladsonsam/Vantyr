@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use tokio::net::{TcpListener, UdpSocket};
 
 use chrono::{DateTime, Utc};
 use family_dns::{Config, DnsServer, DurableOptions};
@@ -206,9 +208,13 @@ async fn authoritative_local_zone_wins_over_a_route_ancestor_without_egress() {
     .await
     .unwrap();
 
+    let blackhole = CountedBlackhole::start().await;
     // `example.` is an ancestor of the local `lab.example.` zone. Validation
-    // accepts it; the maintained Catalog still selects the local zone.
-    let routes = json!([plain_route("example.", private.bind_addr())]);
+    // accepts it; the maintained Catalog still selects the local zone. Even an
+    // explicitly configured fallback on that route must not be reached.
+    let mut route = plain_route("example.", private.bind_addr());
+    route["fallback"] = json!({"mode": "plain", "upstreams": [blackhole.addr.to_string()]});
+    let routes = json!([route]);
     let worker = DnsServer::start(
         Config::parse(&worker_config(0, root.bind_addr(), routes, None).into_bytes()).unwrap(),
     )
@@ -221,6 +227,8 @@ async fn authoritative_local_zone_wins_over_a_route_ancestor_without_egress() {
     private.stop().await;
     // No upstream is alive: the local authoritative answer still works.
     assert_address(addr, "www.lab.example.", v4(10), true).await;
+    assert_eq!(blackhole.udp(), 0, "local zone egressed to a fallback pool");
+    assert_eq!(blackhole.tcp(), 0, "local zone egressed to a fallback pool");
     worker.stop().await;
 }
 
@@ -338,9 +346,20 @@ async fn routes_survive_reload_and_restart_and_old_omission_bytes_stay_stable() 
     )
     .await
     .unwrap();
+    let fallback = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv-a.test.", "192.0.2.41")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
 
-    let routes = json!([plain_route("priv-a.test.", private.bind_addr())]);
-    let first = worker_config(0, root.bind_addr(), routes.clone(), None);
+    let mut route = plain_route("priv-a.test.", private.bind_addr());
+    route["fallback"] = json!({"mode": "plain", "upstreams": [fallback.bind_addr().to_string()]});
+    let routes = json!([route]);
+    let mut first_value: Value =
+        serde_json::from_str(&worker_config(0, root.bind_addr(), routes, None)).unwrap();
+    first_value["upstream_fallback"] =
+        json!({"mode": "plain", "upstreams": [fallback.bind_addr().to_string()]});
+    let first = serde_json::to_string(&first_value).unwrap();
     let st = test_state("reload", &first);
     let worker = DnsServer::start_durable(durable(&st)).await.unwrap();
     let addr = worker.bind_addr();
@@ -364,7 +383,7 @@ async fn routes_survive_reload_and_restart_and_old_omission_bytes_stay_stable() 
     assert_address(restarted.bind_addr(), "app.priv-a.test.", v4(40), false).await;
     restarted.stop().await;
 
-    // A config that never mentioned routes persists without that key.
+    // A config that never mentioned routes or fallback persists without them.
     let mut old: Value =
         serde_json::from_str(&worker_config(0, root.bind_addr(), json!([]), None)).unwrap();
     old.as_object_mut().unwrap().remove("upstream_routes");
@@ -373,13 +392,15 @@ async fn routes_survive_reload_and_restart_and_old_omission_bytes_stay_stable() 
     let old_worker = DnsServer::start_durable(durable(&old_st)).await.unwrap();
     old_worker.stop().await;
     let bytes = fs::read(&old_st.state).unwrap();
+    let old_text = String::from_utf8_lossy(&bytes);
     assert!(
-        !String::from_utf8_lossy(&bytes).contains("upstream_routes"),
-        "an omitted route set must not appear in persisted bytes"
+        !old_text.contains("upstream_routes") && !old_text.contains("fallback"),
+        "omitted routing keys must not appear in persisted bytes"
     );
 
     root.stop().await;
     private.stop().await;
+    fallback.stop().await;
 }
 
 // --- Real-CA encrypted route -------------------------------------------------
@@ -412,6 +433,85 @@ struct Guard(tokio::task::JoinHandle<()>);
 impl Drop for Guard {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// A real loopback socket that counts queries and never answers. UDP and TCP
+/// share one port; accepted TCP streams are held open so both paths time out
+/// rather than returning a fast connection-close. No DNS parsing is involved.
+struct CountedBlackhole {
+    addr: SocketAddr,
+    udp_count: Arc<AtomicU64>,
+    tcp_count: Arc<AtomicU64>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl CountedBlackhole {
+    async fn start() -> Self {
+        let (udp, tcp, addr) = {
+            let mut attempts = 0;
+            loop {
+                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = udp.local_addr().unwrap();
+                match TcpListener::bind(addr).await {
+                    Ok(tcp) => break (udp, tcp, addr),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 31 =>
+                    {
+                        attempts += 1
+                    }
+                    Err(error) => panic!("blackhole bind: {error}"),
+                }
+            }
+        };
+        let udp_count = Arc::new(AtomicU64::new(0));
+        let tcp_count = Arc::new(AtomicU64::new(0));
+        let udp_task = {
+            let counter = udp_count.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    if udp.recv_from(&mut buffer).await.is_err() {
+                        break;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let tcp_task = {
+            let counter = tcp_count.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = tcp.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if held.len() < 32 {
+                        held.push(stream);
+                    }
+                }
+            })
+        };
+        Self {
+            addr,
+            udp_count,
+            tcp_count,
+            tasks: vec![udp_task, tcp_task],
+        }
+    }
+
+    fn udp(&self) -> u64 {
+        self.udp_count.load(Ordering::SeqCst)
+    }
+
+    fn tcp(&self) -> u64 {
+        self.tcp_count.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountedBlackhole {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -566,6 +666,10 @@ async fn reload_rejects_self_loops_to_actual_dns_and_page_ports_without_writes()
             "root-encrypted",
             "route-plain",
             "route-encrypted",
+            "root-fallback-plain",
+            "root-fallback-encrypted",
+            "route-fallback-plain",
+            "route-fallback-encrypted",
         ] {
             let mut candidate: Value = serde_json::from_str(&first).unwrap();
             candidate["policy_revision"] = json!(8);
@@ -581,6 +685,31 @@ async fn reload_rejects_self_loops_to_actual_dns_and_page_ports_without_writes()
                 }
                 "route-encrypted" => {
                     candidate["upstream_routes"] = json!([{"suffix": "priv.test.", "target": {"mode": "encrypted", "upstreams": encrypted}}])
+                }
+                "root-fallback-plain" => {
+                    candidate["upstreams"] = json!(["127.0.0.1:15401"]);
+                    candidate["upstream_fallback"] =
+                        json!({"mode": "plain", "upstreams": [bound.to_string()]});
+                }
+                "root-fallback-encrypted" => {
+                    candidate["upstreams"] = json!(["127.0.0.1:15401"]);
+                    candidate["upstream_fallback"] =
+                        json!({"mode": "encrypted", "upstreams": encrypted});
+                }
+                "route-fallback-plain" => {
+                    let mut route = plain_route(
+                        "priv.test.",
+                        "127.0.0.1:15402".parse::<SocketAddr>().unwrap(),
+                    );
+                    route["fallback"] = json!({"mode": "plain", "upstreams": [bound.to_string()]});
+                    candidate["upstream_routes"] = json!([route]);
+                }
+                "route-fallback-encrypted" => {
+                    candidate["upstream_routes"] = json!([{
+                        "suffix": "priv.test.",
+                        "target": {"mode": "plain", "upstreams": ["127.0.0.1:15402"]},
+                        "fallback": {"mode": "encrypted", "upstreams": encrypted}
+                    }]);
                 }
                 _ => unreachable!(),
             }
@@ -598,4 +727,475 @@ async fn reload_rejects_self_loops_to_actual_dns_and_page_ports_without_writes()
     assert_address(worker.bind_addr(), "www.lab.example.", v4(10), false).await;
     assert_address(worker.bind_addr(), "www.lab.example.", v4(10), true).await;
     worker.stop().await;
+}
+
+// --- Explicit fallback (UP-04) ----------------------------------------------
+
+#[tokio::test]
+async fn healthy_plaintext_primary_never_queries_its_explicit_fallback() {
+    let root = DnsServer::start(
+        Config::parse(upstream_config(0, &[("root.test.", "192.0.2.30")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let primary = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv.test.", "192.0.2.40")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let fallback = CountedBlackhole::start().await;
+    let routes = json!([{
+        "suffix": "priv.test.",
+        "target": {"mode": "plain", "upstreams": [primary.bind_addr().to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.addr.to_string()]}
+    }]);
+    let worker = DnsServer::start(
+        Config::parse(
+            &worker_config(0, root.bind_addr(), routes, Some(json!({"max_entries": 0})))
+                .into_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    for tcp in [false, true] {
+        assert_address(worker.bind_addr(), "app.priv.test.", v4(40), tcp).await;
+    }
+    assert_eq!(
+        fallback.udp(),
+        0,
+        "healthy primary queried fallback over UDP"
+    );
+    assert_eq!(
+        fallback.tcp(),
+        0,
+        "healthy primary queried fallback over TCP"
+    );
+
+    worker.stop().await;
+    primary.stop().await;
+    root.stop().await;
+}
+
+#[tokio::test]
+async fn unreachable_plaintext_primary_uses_only_its_explicit_fallback() {
+    let root = DnsServer::start(
+        Config::parse(
+            upstream_config(
+                0,
+                &[("root.test.", "192.0.2.30"), ("priv.test.", "192.0.2.99")],
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let primary = CountedBlackhole::start().await;
+    let fallback = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv.test.", "192.0.2.41")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let routes = json!([{
+        "suffix": "priv.test.",
+        "target": {"mode": "plain", "upstreams": [primary.addr.to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.bind_addr().to_string()]}
+    }]);
+    let worker = DnsServer::start(
+        Config::parse(
+            &worker_config(0, root.bind_addr(), routes, Some(json!({"max_entries": 0})))
+                .into_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let addr = worker.bind_addr();
+
+    for tcp in [false, true] {
+        assert_address(addr, "app.priv.test.", v4(41), tcp).await;
+    }
+    assert!(
+        primary.udp() > 0 || primary.tcp() > 0,
+        "unreachable primary was never queried"
+    );
+    let message = udp_query(source(), addr, "app.priv.test.", RecordType::A).await;
+    assert_code(&message, ResponseCode::NoError);
+    assert!(
+        !addresses(&message).contains(&v4(99)),
+        "private route leaked to the global root pool"
+    );
+
+    let mut shaped: Value = serde_json::from_str(&worker_config(0, root.bind_addr(), json!([{
+        "suffix": "priv.test.", "target": {"mode": "plain", "upstreams": [primary.addr.to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.bind_addr().to_string()]}
+    }]), Some(json!({"max_entries": 0})))).unwrap();
+    shaped["policy_revision"] = json!(8);
+    shaped["cache"]["bogus_nxdomain_ips"] = json!(["192.0.2.41"]);
+    worker
+        .reload(&serde_json::to_vec(&shaped).unwrap(), Utc::now())
+        .unwrap();
+    let bogus = udp_query(source(), addr, "app.priv.test.", RecordType::A).await;
+    assert_code(&bogus, ResponseCode::NXDomain);
+    assert!(
+        bogus.answers.is_empty(),
+        "fallback bypassed final response shaping"
+    );
+    assert!(
+        root.observations().is_empty(),
+        "private fallback reached root"
+    );
+
+    let mut root_config: Value = serde_json::from_str(&worker_config(
+        0,
+        primary.addr,
+        json!([default_route("priv.test.")]),
+        Some(json!({"max_entries": 0})),
+    ))
+    .unwrap();
+    root_config["upstream_fallback"] =
+        json!({"mode": "plain", "upstreams": [fallback.bind_addr().to_string()]});
+    let root_worker =
+        DnsServer::start(Config::parse(&serde_json::to_vec(&root_config).unwrap()).unwrap())
+            .await
+            .unwrap();
+    assert_address(root_worker.bind_addr(), "app.priv.test.", v4(41), true).await;
+    root_worker.stop().await;
+
+    worker.stop().await;
+    fallback.stop().await;
+    root.stop().await;
+}
+
+#[tokio::test]
+async fn negative_primary_rcodes_do_not_use_the_fallback() {
+    let root = DnsServer::start(
+        Config::parse(upstream_config(0, &[("root.test.", "192.0.2.30")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let primary = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv.test.", "192.0.2.40")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let fallback = CountedBlackhole::start().await;
+    let routes = json!([{
+        "suffix": "priv.test.",
+        "target": {"mode": "plain", "upstreams": [primary.bind_addr().to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.addr.to_string()]}
+    }]);
+    let config = worker_config(
+        0,
+        root.bind_addr(),
+        routes.clone(),
+        Some(json!({"max_entries": 0})),
+    );
+    let worker = DnsServer::start(Config::parse(config.as_bytes()).unwrap())
+        .await
+        .unwrap();
+    let addr = worker.bind_addr();
+
+    // Unknown name in the primary's authoritative zone: NXDOMAIN with SOA.
+    let nxdomain = udp_query(source(), addr, "app.absent.priv.test.", RecordType::A).await;
+    assert_code(&nxdomain, ResponseCode::NXDomain);
+    // The name exists but has no AAAA record: NODATA, not a transport failure.
+    let nodata = udp_query(source(), addr, "app.priv.test.", RecordType::AAAA).await;
+    assert_code(&nodata, ResponseCode::NoError);
+    assert!(addresses(&nodata).is_empty());
+
+    // REFUSED from worker policy is terminal and never egresses either.
+    let mut refused_config: Value = serde_json::from_str(&config).unwrap();
+    refused_config["deny"] = json!({"mode": "refused"});
+    let refused_worker = DnsServer::start(
+        Config::parse(serde_json::to_string(&refused_config).unwrap().as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let unknown_source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+    let refused = udp_query(
+        unknown_source,
+        refused_worker.bind_addr(),
+        "app.priv.test.",
+        RecordType::A,
+    )
+    .await;
+    assert_code(&refused, ResponseCode::Refused);
+
+    let mut refusing_primary: Value =
+        serde_json::from_str(&upstream_config(0, &[("priv.test.", "192.0.2.40")])).unwrap();
+    refusing_primary["deny"] = json!({"mode": "refused"});
+    refusing_primary["profiles"]["adult"].as_array_mut().unwrap().push(json!({
+        "effect": "deny", "match": {"type": "suffix", "value": "priv.test"}, "reason": "upstream refusal"
+    }));
+    let refusing_primary =
+        DnsServer::start(Config::parse(&serde_json::to_vec(&refusing_primary).unwrap()).unwrap())
+            .await
+            .unwrap();
+    let mut upstream_refused: Value = serde_json::from_str(&config).unwrap();
+    upstream_refused["upstream_routes"][0]["target"]["upstreams"] =
+        json!([refusing_primary.bind_addr().to_string()]);
+    let upstream_refused =
+        DnsServer::start(Config::parse(&serde_json::to_vec(&upstream_refused).unwrap()).unwrap())
+            .await
+            .unwrap();
+    let failed = tcp_query(
+        source(),
+        upstream_refused.bind_addr(),
+        "app.priv.test.",
+        RecordType::A,
+    )
+    .await;
+    assert_code(&failed, ResponseCode::ServFail);
+    assert!(refusing_primary
+        .observations()
+        .iter()
+        .any(|event| !event.allow));
+    upstream_refused.stop().await;
+    refusing_primary.stop().await;
+
+    assert_eq!(fallback.udp(), 0, "a DNS answer triggered fallback egress");
+    assert_eq!(fallback.tcp(), 0, "a DNS answer triggered fallback egress");
+
+    refused_worker.stop().await;
+    worker.stop().await;
+    primary.stop().await;
+    root.stop().await;
+}
+
+#[tokio::test]
+async fn verified_encrypted_fallback_with_wrong_identity_fails_closed() {
+    let (dot_port, ca_pem, dot) = spawn_dot().await;
+    let other_ca = cert_for(&["dns.route.test"]).ca_pem;
+    let primary = CountedBlackhole::start().await;
+    let root = DnsServer::start(
+        Config::parse(
+            upstream_config(
+                0,
+                &[
+                    ("root.test.", "192.0.2.30"),
+                    ("secure.example.", "192.0.2.99"),
+                ],
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Wrong verification name and an untrusted CA both fail at the TLS layer.
+    for (fallback_upstream, expected) in [
+        (
+            json!({"scheme": "dot", "bootstrap": "127.0.0.1", "port": dot_port,
+               "server_name": "wrong.route.test", "ca_pem": ca_pem.clone()}),
+            ResponseCode::ServFail,
+        ),
+        (
+            json!({"scheme": "dot", "bootstrap": "127.0.0.1", "port": dot_port,
+               "server_name": "dns.route.test", "ca_pem": other_ca.clone()}),
+            ResponseCode::ServFail,
+        ),
+        (
+            json!({"scheme": "dot", "bootstrap": "127.0.0.1", "port": dot_port,
+               "server_name": "dns.route.test", "ca_pem": ca_pem.clone()}),
+            ResponseCode::NoError,
+        ),
+    ] {
+        let routes = json!([{
+            "suffix": "secure.example.",
+            "target": {"mode": "plain", "upstreams": [primary.addr.to_string()]},
+            "fallback": {"mode": "encrypted", "upstreams": [fallback_upstream]}
+        }]);
+        let worker = DnsServer::start(
+            Config::parse(
+                &worker_config(0, root.bind_addr(), routes, Some(json!({"max_entries": 0})))
+                    .into_bytes(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let message = udp_query(
+            source(),
+            worker.bind_addr(),
+            "app.secure.example.",
+            RecordType::A,
+        )
+        .await;
+        assert_code(&message, expected);
+        if expected == ResponseCode::NoError {
+            assert_eq!(addresses(&message), vec![v4(77)]);
+        } else {
+            assert!(
+                addresses(&message).is_empty(),
+                "failed verification produced a plaintext or root answer"
+            );
+        }
+        worker.stop().await;
+    }
+    assert!(
+        primary.udp() > 0 || primary.tcp() > 0,
+        "primary was not tried before the encrypted fallback"
+    );
+    drop(dot);
+    root.stop().await;
+}
+
+#[tokio::test]
+async fn fallback_resolver_is_in_the_one_clear_handle() {
+    let root = DnsServer::start(
+        Config::parse(upstream_config(0, &[("root.test.", "192.0.2.30")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let primary = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv.test.", "192.0.2.40")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let fallback = DnsServer::start(
+        Config::parse(upstream_config(0, &[("priv.test.", "192.0.2.41")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let routes = json!([{
+        "suffix": "priv.test.",
+        "target": {"mode": "plain", "upstreams": [primary.bind_addr().to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.bind_addr().to_string()]}
+    }]);
+    let worker = DnsServer::start(
+        Config::parse(
+            &worker_config(0, root.bind_addr(), routes, Some(json!({"max_entries": 6})))
+                .into_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let addr = worker.bind_addr();
+    assert_address(addr, "app.priv.test.", v4(40), false).await;
+
+    primary.stop().await;
+    worker.clear_cache();
+    assert_address(addr, "app.priv.test.", v4(41), false).await;
+    fallback.stop().await;
+    // The fallback's maintained cache keeps answering after its upstream dies.
+    assert_address(addr, "app.priv.test.", v4(41), false).await;
+    worker.clear_cache();
+    let message = udp_query(source(), addr, "app.priv.test.", RecordType::A).await;
+    assert_code(&message, ResponseCode::ServFail);
+
+    root.stop().await;
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn fallback_chain_stays_inside_one_fixed_deadline() {
+    let root = DnsServer::start(
+        Config::parse(upstream_config(0, &[("root.test.", "192.0.2.30")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let primary = CountedBlackhole::start().await;
+    let fallback = CountedBlackhole::start().await;
+    let routes = json!([{
+        "suffix": "priv.test.",
+        "target": {"mode": "plain", "upstreams": [primary.addr.to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [fallback.addr.to_string()]}
+    }]);
+    let worker = DnsServer::start(
+        Config::parse(
+            &worker_config(0, root.bind_addr(), routes, Some(json!({"max_entries": 0})))
+                .into_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let started = Instant::now();
+    let message = udp_query(
+        source(),
+        worker.bind_addr(),
+        "app.priv.test.",
+        RecordType::A,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_code(&message, ResponseCode::ServFail);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "fallback chain exceeded its fixed ceiling: {elapsed:?}"
+    );
+    assert!(
+        primary.udp() > 0 && fallback.udp() > 0,
+        "both sequential attempts must be made before the deadline"
+    );
+
+    worker.stop().await;
+    root.stop().await;
+}
+
+#[tokio::test]
+async fn safesearch_glue_uses_the_selected_explicit_fallback_without_root_egress() {
+    let primary = CountedBlackhole::start().await;
+    let root = DnsServer::start(
+        Config::parse(upstream_config(0, &[("root.test.", "192.0.2.30")]).as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let canonical = "forcesafesearch.google.com.";
+    let allow = json!({"effect": "allow", "match": {"type": "suffix", "value": "google.com"}, "reason": "SafeSearch fixture"});
+    let mut backup: Value = serde_json::from_str(&upstream_config(0, &[])).unwrap();
+    backup["profiles"]["adult"]
+        .as_array_mut()
+        .unwrap()
+        .push(allow.clone());
+    backup["local_zones"][canonical] =
+        json!([{"type": "a", "name": canonical, "ttl": 60, "addr": "192.0.2.41"}]);
+    let backup = DnsServer::start(Config::parse(&serde_json::to_vec(&backup).unwrap()).unwrap())
+        .await
+        .unwrap();
+    let routes = json!([{"suffix": canonical,
+        "target": {"mode": "plain", "upstreams": [primary.addr.to_string()]},
+        "fallback": {"mode": "plain", "upstreams": [backup.bind_addr().to_string()]}
+    }]);
+    let mut config: Value = serde_json::from_str(&worker_config(
+        0,
+        root.bind_addr(),
+        routes,
+        Some(json!({"max_entries": 0})),
+    ))
+    .unwrap();
+    config["safe_search"] = json!({"enabled": true, "google": true});
+    config["profiles"]["adult"]
+        .as_array_mut()
+        .unwrap()
+        .push(allow);
+    let worker = DnsServer::start(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap())
+        .await
+        .unwrap();
+    let answer = udp_query(
+        source(),
+        worker.bind_addr(),
+        "www.google.com.",
+        RecordType::A,
+    )
+    .await;
+    assert_code(&answer, ResponseCode::NoError);
+    assert_eq!(addresses(&answer), vec![v4(41)]);
+    assert!(answer.answers.iter().any(
+        |record| matches!(&record.data, RData::CNAME(target) if target.0.to_string() == canonical)
+    ));
+    assert!(root.observations().is_empty());
+    assert!(backup
+        .observations()
+        .iter()
+        .any(|event| event.name.trim_end_matches('.') == canonical.trim_end_matches('.')));
+    worker.stop().await;
+    backup.stop().await;
+    root.stop().await;
 }

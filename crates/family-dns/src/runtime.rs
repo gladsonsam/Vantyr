@@ -32,12 +32,18 @@ use crate::filter::FilterMaterial;
 use crate::management::ManagementState;
 use crate::observe::ObservationLog;
 use crate::policy::PolicyEvaluator;
-use crate::upstream::{CacheControl, EncryptedZoneHandler, PlaintextZoneHandler};
+use crate::upstream::{
+    CacheControl, EncryptedZoneHandler, FallbackZoneHandler, PlaintextZoneHandler,
+};
 
 const FORWARD_TIMEOUT_SECS: u64 = 2;
 const FORWARD_ATTEMPTS: usize = 1;
 const FORWARD_CONCURRENCY: usize = 2;
 const MAX_ACTIVE_REQUESTS: usize = 256;
+/// One fixed ceiling for a primary plus one explicit fallback. It is derived
+/// from the two existing 2s resolver budgets; no new timeout, health knob or
+/// queue is introduced, and per-resolver concurrency options are unchanged.
+const FALLBACK_TOTAL_DEADLINE: Duration = Duration::from_secs(FORWARD_TIMEOUT_SECS * 2);
 
 fn local_zone_handler(
     origin: &Name,
@@ -187,6 +193,41 @@ fn build_forwarder(
     }
 }
 
+/// Build the single Catalog handler for one selected group. An explicit
+/// fallback is another isolated group built with its own budget slice and
+/// registered once for clear. Both handlers are wrapped in ONE maintained
+/// ZoneHandler so every suffix still has exactly one handler; no chain
+/// registry, second resolver registry or health engine is introduced.
+fn build_selected_forwarder(
+    target: &RouteTarget,
+    fallback: Option<&RouteTarget>,
+    hosts: Option<Arc<Hosts>>,
+    cache: &mut CacheControl,
+    budget: &dyn Fn(usize) -> ResolverOpts,
+    index: &mut usize,
+) -> Result<Arc<dyn ZoneHandler>> {
+    let mut primary_options = budget(*index);
+    if fallback.is_some() {
+        // Hickory's attempts counts RETRIES after the first send. An explicit
+        // secondary replaces that retry so each stage has one 2s pool budget.
+        primary_options.attempts = 0;
+    }
+    let mut handler = build_forwarder(target, primary_options, hosts.clone(), cache)?;
+    *index += 1;
+    if let Some(fallback) = fallback {
+        let mut fallback_options = budget(*index);
+        fallback_options.attempts = 0;
+        let backup = build_forwarder(fallback, fallback_options, hosts, cache)?;
+        *index += 1;
+        handler = Arc::new(FallbackZoneHandler::new(
+            handler,
+            backup,
+            FALLBACK_TOTAL_DEADLINE,
+        ));
+    }
+    Ok(handler)
+}
+
 /// Build a complete catalog atomically. Construction always goes through a
 /// validated config; a failure leaves any running snapshot untouched. Returns
 /// the catalog together with the one clear handle shared by every forwarder.
@@ -213,7 +254,16 @@ pub(crate) fn build_catalog(
         .filter(|route| !route.target.is_default())
         .collect();
     let has_root = !config.upstreams.is_empty() || !config.encrypted_upstreams.is_empty();
-    let group_count = usize::from(has_root) + explicit.len();
+    let root_fallback = config.upstream_fallback.as_ref();
+    // Every ACTUAL resolver gets one slice of the one configured budget. A
+    // fallback group is a real resolver; a `Default` alias is not and is
+    // excluded from this count exactly as before.
+    let group_count = usize::from(has_root)
+        + usize::from(has_root && root_fallback.is_some())
+        + explicit
+            .iter()
+            .map(|route| 1 + usize::from(route.fallback.is_some()))
+            .sum::<usize>();
     let budget = |index: usize| {
         let mut options = base_options.clone();
         options.cache_size = partition_cache_budget(config.cache.cache_size(), index, group_count);
@@ -236,8 +286,14 @@ pub(crate) fn build_catalog(
         None
     };
     if let Some(target) = root_target.as_ref() {
-        let handler = build_forwarder(target, budget(index), hosts.clone(), &mut cache)?;
-        index += 1;
+        let handler = build_selected_forwarder(
+            target,
+            root_fallback,
+            hosts.clone(),
+            &mut cache,
+            &budget,
+            &mut index,
+        )?;
         catalog.upsert(Name::root().into(), vec![handler.clone()]);
         root_handler = Some(handler);
     }
@@ -250,13 +306,20 @@ pub(crate) fn build_catalog(
             .cmp(&b.suffix.to_ascii_lowercase())
     });
     for route in ordered {
-        let handler = build_forwarder(&route.target, budget(index), hosts.clone(), &mut cache)?;
-        index += 1;
+        let handler = build_selected_forwarder(
+            &route.target,
+            route.fallback.as_ref(),
+            hosts.clone(),
+            &mut cache,
+            &budget,
+            &mut index,
+        )?;
         catalog.upsert(Name::from_str(&route.suffix)?.into(), vec![handler]);
     }
 
-    // An explicit `Default {}` is an alias of the root handler: same Arc, same
-    // resolver, same cache, no extra registration and no extra capacity slice.
+    // An explicit `Default {}` is an alias of the WHOLE root handler: same Arc,
+    // same primary and fallback resolvers, same caches, no extra registration
+    // and no extra capacity slice. It is never an implicit error fallback.
     for route in config
         .upstream_routes
         .iter()
@@ -494,9 +557,33 @@ fn reject_self_loop(candidate: &SocketAddr, bound: &SocketAddr, what: &str) -> R
     Ok(())
 }
 
+/// Same actual-address guard for any selected group, primary or fallback.
+fn reject_target_self_loop(target: &RouteTarget, bound: SocketAddr, what: &str) -> Result<()> {
+    match target {
+        RouteTarget::Default {} => {}
+        RouteTarget::Plain { upstreams } => {
+            for raw in upstreams {
+                let addr = SocketAddr::from_str(raw).expect("upstream validated");
+                let candidate = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+                reject_self_loop(&candidate, &bound, what)?;
+            }
+        }
+        RouteTarget::Encrypted { upstreams } => {
+            for spec in upstreams {
+                let candidate = encrypted_upstream_addr(spec)?;
+                let label = format!("{} encrypted upstream in {what}", spec.scheme());
+                reject_self_loop(&candidate, &bound, &label)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Self-loop guard after the OS has assigned an ephemeral port. Every listener
-/// calls this with its ACTUAL bound address, and every root and route upstream
-/// is checked, so an isolated route pool cannot point back at any listener.
+/// calls this with its ACTUAL bound address (including DoH and the block-page
+/// listener through the shared `bound_addrs` list), and every root, route and
+/// explicit fallback upstream is checked. This is also called by reload's
+/// `check_candidate`, so a live-address loop cannot be published by reload.
 pub(crate) fn reject_upstream_self_loop(config: &Config, bound: SocketAddr) -> Result<()> {
     for upstream in config.upstreams() {
         reject_self_loop(&upstream, &bound, "upstream")?;
@@ -506,28 +593,15 @@ pub(crate) fn reject_upstream_self_loop(config: &Config, bound: SocketAddr) -> R
         let what = format!("{} encrypted upstream", spec.scheme());
         reject_self_loop(&candidate, &bound, &what)?;
     }
+    if let Some(fallback) = config.upstream_fallback.as_ref() {
+        reject_target_self_loop(fallback, bound, "root fallback")?;
+    }
     for route in &config.upstream_routes {
-        match &route.target {
-            RouteTarget::Default {} => {}
-            RouteTarget::Plain { upstreams } => {
-                let what = format!("upstream route '{}' upstream", route.suffix);
-                for raw in upstreams {
-                    let addr = SocketAddr::from_str(raw).expect("upstream validated");
-                    let candidate = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
-                    reject_self_loop(&candidate, &bound, &what)?;
-                }
-            }
-            RouteTarget::Encrypted { upstreams } => {
-                for spec in upstreams {
-                    let candidate = encrypted_upstream_addr(spec)?;
-                    let what = format!(
-                        "{} encrypted upstream in route '{}'",
-                        spec.scheme(),
-                        route.suffix
-                    );
-                    reject_self_loop(&candidate, &bound, &what)?;
-                }
-            }
+        let what = format!("upstream route '{}'", route.suffix);
+        reject_target_self_loop(&route.target, bound, &what)?;
+        if let Some(fallback) = route.fallback.as_ref() {
+            let fallback_what = format!("{what} fallback");
+            reject_target_self_loop(fallback, bound, &fallback_what)?;
         }
     }
     Ok(())
@@ -639,5 +713,84 @@ mod tests {
 
         let safe: SocketAddr = "127.0.0.1:15354".parse().unwrap();
         assert!(reject_upstream_self_loop(&config, safe).is_ok());
+    }
+
+    #[test]
+    fn fallback_resolvers_share_one_budget_and_cache_control() {
+        let config = Config::parse(
+            br#"{
+                "household_id": "11111111-2222-3333-4444-555555555555",
+                "policy_revision": 1,
+                "bind": {"address": "127.0.0.1", "port": 0},
+                "upstreams": ["127.0.0.1:5400"],
+                "upstream_fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                "upstream_routes": [
+                    {"suffix": "priv.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5402"]},
+                     "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5403"]}},
+                    {"suffix": "alt.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5404"]}},
+                    {"suffix": "def.example.", "target": {"mode": "default"}}
+                ],
+                "profiles": {"restricted": []},
+                "default_device_profile": "restricted"
+            }"#,
+        )
+        .unwrap();
+        let (catalog, cache) = build_catalog(&config, None).unwrap();
+        // Root, root fallback, priv primary, priv fallback, alt primary. The
+        // Default route aliases the whole root handler and consumes no slot.
+        assert_eq!(cache.len(), 5);
+
+        let root_name: hickory_server::proto::rr::LowerName = Name::root().into();
+        let root = catalog.find(&root_name).unwrap();
+        let alias_name: hickory_server::proto::rr::LowerName =
+            Name::from_str("def.example.").unwrap().into();
+        let alias = catalog.find(&alias_name).unwrap();
+        assert_eq!(root.len(), 1, "one Catalog handler per suffix");
+        assert_eq!(alias.len(), 1);
+        assert!(Arc::ptr_eq(&root[0], &alias[0]));
+
+        let total = config.cache.cache_size();
+        let sum: u64 = (0..cache.len())
+            .map(|index| partition_cache_budget(total, index, cache.len()))
+            .sum();
+        assert_eq!(sum, total, "fallback groups must not multiply the budget");
+        assert_eq!(cache.configured_cache_entries(), total);
+    }
+
+    #[test]
+    fn self_loop_guard_covers_explicit_fallback_groups() {
+        let config = Config::parse(
+            br#"{
+                "household_id": "11111111-2222-3333-4444-555555555555",
+                "policy_revision": 1,
+                "bind": {"address": "127.0.0.1", "port": 0},
+                "upstreams": ["127.0.0.1:5400"],
+                "upstream_fallback": {"mode": "plain", "upstreams": ["127.0.0.1:15353"]},
+                "upstream_routes": [{
+                    "suffix": "priv.example.",
+                    "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                    "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:15353"]}
+                }],
+                "profiles": {"restricted": []},
+                "default_device_profile": "restricted"
+            }"#,
+        )
+        .unwrap();
+        let bound: SocketAddr = "127.0.0.1:15353".parse().unwrap();
+        let error = reject_upstream_self_loop(&config, bound)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("root fallback"), "{error}");
+
+        let mut route_only = config.clone();
+        route_only.upstream_fallback = None;
+        let error = reject_upstream_self_loop(&route_only, bound)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fallback"), "{error}");
+        assert!(error.contains("priv.example."), "{error}");
+
+        let safe: SocketAddr = "127.0.0.1:15354".parse().unwrap();
+        assert!(reject_upstream_self_loop(&route_only, safe).is_ok());
     }
 }

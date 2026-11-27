@@ -201,8 +201,9 @@ the certificate `server_name`, an optional bounded `ca_pem`, and for DoH an
 explicit `path`. DoQ has no path: the maintained Hickory QUIC client selects the
 single `doq` ALPN from the shared rustls config and negotiates TLS 1.3 through
 the library, with no early data and no custom verifier. Mixing plaintext and
-encrypted upstreams is rejected; an encrypted route never adds a plaintext or
-system resolver, never uses opportunistic encryption, and has no fallback.
+encrypted upstreams is rejected; an encrypted root or route primary never adds
+a plaintext or system resolver, never uses opportunistic encryption, and never
+has a fallback (see "Explicit fallback" below).
 The bootstrap is a literal address so the verification hostname is never
 resolved a second time; for DoT the name is used for verification (SNI is
 disabled upstream), for DoH it is also the TLS SNI with HTTP/2 ALPN, and for DoQ
@@ -240,7 +241,9 @@ an encrypted group may contain DoT, DoH and DoQ. A route's explicit group is nev
 added to the root pool, so a private resolver cannot receive ordinary default
 traffic. There is no route id, ordinal or registry: `Catalog::find` does the
 one maintained longest-label-suffix selection. Unmatched names fall through to
-the single root handler; an upstream failure never falls back to another group.
+the single root handler; a DNS error never falls back to another group. Only
+the explicit fallback described below is consulted, and only on a typed
+unreachable error from a plaintext primary.
 
 All forwarders share one configured `cache.max_entries` response-count budget:
 it is partitioned once across the root group and the explicit groups in
@@ -251,6 +254,50 @@ still evicts eventually, so this is not an instantaneous hard bound. One
 targets are followed through the selected `ZoneHandler::lookup`, so the same
 route (or a local authoritative zone, with no network) is honoured for target
 glue as for any other forward query.
+
+## Explicit fallback (plaintext primary only)
+
+UP-04 adds one optional, operator-declared fallback group. Root uses
+`upstream_fallback`; a route uses a `fallback` key beside its `suffix` and
+`target`. Both are the same closed `RouteTarget` shape used for primaries, are
+absent from older bundles and are omitted again when unset. A fallback may be
+plain or a verified encrypted upgrade, but it is never `{"mode":"default"}`
+(that would be an implicit root reuse), and a route whose primary is
+`default` or encrypted cannot declare one. An encrypted root primary likewise
+cannot declare a root fallback: the maintained resolver pool can return one
+aggregate `Timeout` after several peers, so the final `NetError` cannot prove
+that an earlier peer did not answer or that a TLS failure was the cause. An
+encrypted primary plus fallback is rejected by config validation rather than
+risking an authentication downgrade.
+
+One thin `ZoneHandler` wrapper calls the selected primary handler and, only on
+an elapsed primary-stage budget, a returned `NetError::Timeout`, or an `Io` kind of
+`ConnectionRefused`, `NetworkUnreachable`, `HostUnreachable`, `TimedOut` or
+`NotConnected`, calls the explicit fallback handler sequentially. There is no
+error-string parsing and no broad transport classifier: `NoConnections`,
+`ConnectionClosed`, `Busy`, integrity errors, unknown variants, and returned
+NXDOMAIN/NODATA/REFUSED/SERVFAIL are terminal. TLS/name/CA validation failures
+are terminal too. Both attempts share one fixed ceiling derived from the two
+existing 2s resolver budgets (4s overall); per-resolver concurrency options are
+unchanged, and no new timeout, health, queue or metrics knob is added. Because
+a pool reports an aggregate timeout, this decision does not claim visibility of
+every earlier peer response.
+
+Configured fallback replaces the primary's internal retry: each of its two
+sequential pools gets one 2-second attempt under the shared 4-second ceiling.
+Each whole lookup, including CNAME-following work, is capped at its half of
+the deadline so the secondary always retains its own stage budget. Without a
+configured fallback, the existing resolver retry setting is unchanged.
+
+The wrapper is the ONE handler registered at that suffix, so `Catalog::find`
+keeps one handler per name and SafeSearch target glue follows the same selected
+handler and fallback as an ordinary query. Every actual primary and fallback
+resolver is counted in the same single `cache.max_entries` partition and
+registered once in the one `CacheControl`; a `Default` alias shares the whole
+root handler and consumes no extra slot. Fallback upstreams go through the same
+configured and actual-bound self-loop checks as primaries, including reload's
+check against every live listener address. This source shape is not accepted
+until the focused real-socket tests and independent review pass.
 
 ## Explicit DNS-over-QUIC server listener
 
