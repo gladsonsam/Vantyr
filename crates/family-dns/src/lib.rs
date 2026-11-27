@@ -31,6 +31,7 @@ pub mod controller;
 pub mod dot;
 pub mod events;
 pub mod filter;
+pub mod filter_repair;
 pub mod handler;
 pub mod management;
 pub mod management_dto;

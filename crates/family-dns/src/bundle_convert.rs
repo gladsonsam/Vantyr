@@ -39,7 +39,7 @@ use crate::management_dto::{
     RefreshAckDto, RuntimeSettingsDto, ServiceCatalogDto, SubscriptionSourceDto,
 };
 
-const ENVELOPE_KEYS: &[&str] = &[
+pub(crate) const ENVELOPE_KEYS: &[&str] = &[
     "schema",
     "household_id",
     "worker_id",
@@ -131,7 +131,7 @@ pub struct Converted {
     pub source_config_version: u64,
 }
 
-fn check_exact_keys(value: &Value, expected: &[&str]) -> Result<(), ConvertError> {
+pub(crate) fn check_exact_keys(value: &Value, expected: &[&str]) -> Result<(), ConvertError> {
     let Some(map) = value.as_object() else {
         return Err(ConvertError::new("persisted envelope is not a JSON object"));
     };
@@ -244,8 +244,9 @@ fn convert_management(
 }
 
 /// Run every strict check the worker applies to a current bundle and envelope,
-/// without ever calling the counter-repair path.
-fn validate_current(envelope: &TypedSnapshot<Bundle>) -> Result<(), ConvertError> {
+/// without ever calling the counter-repair path. Shared with the offline
+/// filter-derivation repair so both tools agree on what a current bundle is.
+pub(crate) fn validate_current(envelope: &TypedSnapshot<Bundle>) -> Result<(), ConvertError> {
     if envelope.schema != SNAPSHOT_SCHEMA {
         return Err(ConvertError::new(
             "converted envelope schema is unsupported",

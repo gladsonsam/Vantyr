@@ -259,6 +259,25 @@ pub fn compile_from_material(
         }
         return Ok(None);
     };
+    let (snapshot, rederived) = checked_recompile(material, config)?;
+    if rederived != material.derivation {
+        return Err(FilterError::Invalid(
+            "recompiled filter does not match the persisted derivation".to_owned(),
+        ));
+    }
+    Ok(Some(snapshot))
+}
+
+/// The checked recompile shared by strict startup and the explicit offline
+/// repair tool. It validates material shape, ids/formats/origins, selected
+/// services and exact bytes/hash/catalog, compiles the persisted bytes once,
+/// and returns both the snapshot and the derivation the current compiler
+/// actually produces. The equality decision stays with each caller: startup
+/// demands equality, repair replaces only a stale derivation.
+fn checked_recompile(
+    material: &FilterMaterial,
+    config: &FilterConfig,
+) -> Result<(Arc<FilterSnapshot>, FilterDerivation), FilterError> {
     validate_material_shape(material)?;
 
     let ids = config.enabled_source_ids();
@@ -323,12 +342,20 @@ pub fn compile_from_material(
         &selected,
         material.derivation.revision,
     )?;
-    if derive(&snapshot, &selected, &catalog_version) != material.derivation {
-        return Err(FilterError::Invalid(
-            "recompiled filter does not match the persisted derivation".to_owned(),
-        ));
-    }
-    Ok(Some(snapshot))
+    let rederived = derive(&snapshot, &selected, &catalog_version);
+    Ok((snapshot, rederived))
+}
+
+/// Narrow, crate-private seam for the explicit stopped-writer repair tool.
+/// Recompiles the exact persisted bytes and reports the derivation the current
+/// compiler produces, without deciding whether to repair. No runtime caller
+/// uses this: startup keeps its strict equality check in `compile_from_material`.
+pub(crate) fn rederive_material(
+    material: &FilterMaterial,
+    config: &FilterConfig,
+) -> Result<FilterDerivation, FilterError> {
+    let (_snapshot, rederived) = checked_recompile(material, config)?;
+    Ok(rederived)
 }
 
 /// Shape, bounds and content-integrity checks that need no file IO. Called by

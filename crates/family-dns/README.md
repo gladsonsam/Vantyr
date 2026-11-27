@@ -340,6 +340,33 @@ set is rejected before a listener exists. There is no legacy counter migration
 or repair on load, and a generation overflow is an explicit error rather than
 a wrap.
 
+### Explicit stopped-writer derivation repair
+
+A bundle written by the historical compiler can carry a derivation that the
+current compiler reproduces differently from the same exact source bytes: the
+old bounded diagnostic list dropped a fatal entry before it could be counted.
+Startup keeps rejecting such a bundle; there is no on-load repair. With the
+writer **stopped** (a procedural precondition, not a tool-managed lock), an
+operator may run:
+
+```
+vantyr-dns-filter-repair --check <state-file>   # read-only report
+vantyr-dns-filter-repair --apply <state-file>   # explicit transition
+```
+
+`--check` reports whether the derivation differs and the before/after counters
+without writing anything. `--apply` acts only when they differ: it recompiles
+the exact persisted bytes (no source fetch and no file reload) and replaces
+only `policy.filter.derivation`. It advances `bundle_generation`,
+`filter_generation` and the envelope `highwater` by **one each**. This is a real
+generation change, not a silent repair: policy revision and publication, the
+whole config and policy/history, CAS-visible management state, source bytes and
+metadata, and the original `saved_at` are carried through untouched. The exact
+original bytes stay in a sibling `0600` backup. A derivation that already
+matches is a no-op: no write, no backup and no counter change. A bad hash,
+config drift, missing counter, counter overflow, existing backup, non-private
+file or symlink is refused with the state untouched.
+
 An **explicit** `--subscriptions <FILE>` (durable mode required) enables a
 single cancellable integrator loop that reuses the accepted
 `vantyr-network-subscriptions` fetchers. The small settings file holds source
