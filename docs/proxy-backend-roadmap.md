@@ -71,6 +71,15 @@ tests. No server delivery writer, live approval resolver, generation shutdown,
 trust installation or public protected-policy publication follows from Config
 carry. Those interfaces remain required acceptance work.
 
+## Protected policy authoring API
+
+The [household authoring contract](network-policy-authoring-api.md) is accepted
+locally after fresh security and root integration review. Strict nested HTTP
+inputs, exact approval carry, current-origin checks, CAS, inventory/ledger
+validation and explicit gateway pins passed a composed 215-case root run.
+Approve/revoke/detach and managed disable save revisions without claiming apply
+or enforcement. Dynamic runtime application and device trust remain open.
+
 ## Network alert integration
 
 A bounded network rule contract and pure matcher now pass 14 focused tests.

@@ -147,6 +147,11 @@ impl Http {
     pub(super) async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         Self::send(self.builder(reqwest::Method::POST, path).json(&body)).await
     }
+
+    /// Preserve duplicate raw JSON keys for deserialization-negative tests.
+    pub(super) async fn post_raw(&self, path: &str, body: String) -> (u16, Value) {
+        Self::send(self.builder(reqwest::Method::POST, path).body(body)).await
+    }
 }
 
 /// Cookie-free bearer worker. All internal details are private; sibling tests
@@ -244,7 +249,7 @@ async fn issue_worker_credential(http: &Http, hid: Uuid, gid: Uuid) -> (Uuid, St
 /// Build the complete OIDC-origin fixture. The trusted constructor writes the
 /// OIDC label on the exact dashboard session the receipt is pinned to; no
 /// positive origin row is seeded directly.
-pub(super) async fn fixture(pool: &PgPool, label: &str) -> Fixture {
+async fn setup_fixture(pool: &PgPool, label: &str) -> Fixture {
     let (base, server) = spawn_router(pool.clone()).await;
 
     let actor = insert_user(pool, label).await;
@@ -369,9 +374,44 @@ pub(super) async fn fixture(pool: &PgPool, label: &str) -> Fixture {
         gid,
         credential_id,
     };
+    f
+}
+
+/// Retained internal-source fixture for the earlier bounded delivery tests.
+pub(super) async fn fixture(pool: &PgPool, label: &str) -> Fixture {
+    let f = setup_fixture(pool, label).await;
     let published_at =
         DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
     seed_source_revision_one(&f, published_at).await;
+    f
+}
+
+/// Public-flow fixture: ordinary revision 1 is saved by the real admin HTTP
+/// endpoint. No internal protected builder or direct policy INSERT is used.
+/// Origin setup still uses the trusted test constructor, not callback crypto.
+pub(super) async fn public_fixture(pool: &PgPool, label: &str) -> Fixture {
+    let f = setup_fixture(pool, label).await;
+    let (status, body) = f
+        .http
+        .post(
+            &format!("/api/network/households/{}/policies", f.hid),
+            json!({
+                "baseline": [],
+                "device_profiles": {"restricted": []},
+                "person_rules": {},
+                "exceptions": [],
+                "default_effect": "deny",
+                "timezone": "Australia/Sydney",
+                "stale_after_secs": 3600,
+                "event_retention_secs": 86400
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "ordinary public publication failed: {body}");
+    assert_eq!(body["revision"], 1);
+    assert_eq!(body["status"], "saved");
+    let policy = stored(&f, 1).await;
+    assert!(policy.person_rules.is_empty() && policy.exceptions.is_empty());
     f
 }
 
@@ -853,4 +893,31 @@ async fn admin_pin_and_bearer_read_deliver_the_whole_typed_policy(pool: PgPool) 
         2,
         "reading never rewrites the pin"
     );
+}
+
+/// Exact retained policy/ledger/pin/audit bytes plus credential usage for HTTP
+/// rejection tests. This is inspection only and exposes no gateway secret.
+pub(super) async fn protected_write_snapshot(f: &Fixture) -> Value {
+    let policies: Vec<(i64, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT revision, body, body_sha256 FROM network_policies WHERE household_id=$1 ORDER BY revision",
+    ).bind(f.hid).fetch_all(&f.pool).await.unwrap();
+    let ledger: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(a) FROM network_policy_approvals a WHERE household_id=$1 ORDER BY id",
+    )
+    .bind(f.hid)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    let pins: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(d) FROM network_gateway_desired_policy d WHERE household_id=$1 ORDER BY gateway_id,kind",
+    ).bind(f.hid).fetch_all(&f.pool).await.unwrap();
+    let audit: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(a) FROM network_audit a WHERE household_id=$1 ORDER BY id",
+    )
+    .bind(f.hid)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    json!({"policies": policies, "ledger": ledger, "pins": pins,
+        "audit": audit, "last_used_at": used_at(f).await})
 }

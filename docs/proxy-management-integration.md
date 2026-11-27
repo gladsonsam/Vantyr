@@ -32,9 +32,12 @@ Policy history remains inspectable after its live authority expires or is
 revoked; worker delivery requires current exact-origin/approval authority.
 The assembled projection passed compilation and 193 unique selected cases across
 a 192-pass run with one setup timeout plus a separate affected-case pass.
-Approval and managed-disable routes remain unmounted and protected public
-publication remains closed. These results do not establish dynamic worker
-application or installed device trust.
+Protected publication and approval/revoke/detach/managed-disable routes now have
+a separate accepted [authoring contract](network-policy-authoring-api.md). Fresh
+assembled validation passed 215 selected cases in one run after security review
+and strict nested-input correction. Saved revisions still require explicit
+gateway pins. These results do not establish dynamic worker application or
+installed device trust.
 
 ## Current API
 

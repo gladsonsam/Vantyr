@@ -73,10 +73,11 @@ mod policy_approvals_api;
 mod policy_approvals_db;
 mod policy_approvals_dto;
 mod policy_approvals_service;
-mod policy_stored;
 mod policy_db;
 mod policy_dto;
+mod policy_http_input;
 mod policy_service;
+mod policy_stored;
 mod proxy_api;
 mod proxy_auth;
 mod proxy_db;
@@ -116,9 +117,9 @@ mod policy_tests;
 #[cfg(test)]
 mod proxy_e2e_tests;
 #[cfg(test)]
-mod proxy_origin_tests;
-#[cfg(test)]
 mod proxy_events_tests;
+#[cfg(test)]
+mod proxy_origin_tests;
 #[cfg(test)]
 mod proxy_tests;
 #[cfg(test)]
@@ -358,6 +359,25 @@ fn policy_routes() -> Router<Arc<AppState>> {
             "/network/households/{hid}/policies/diff",
             get(read_api::policy_diff),
         )
+        // Candidate authenticated policy management: literal segments precede
+        // the revision catch-all. All handlers reuse household admin + CSRF,
+        // and their services recheck locked authority and exact CAS intent.
+        .route(
+            "/network/households/{hid}/policies/approvals",
+            post(policy_approvals_api::approve),
+        )
+        .route(
+            "/network/households/{hid}/policies/approvals/detach",
+            post(policy_approvals_api::detach),
+        )
+        .route(
+            "/network/households/{hid}/policies/approvals/{approval_id}/revoke",
+            post(policy_approvals_api::revoke),
+        )
+        .route(
+            "/network/households/{hid}/policies/disable-device-profiles",
+            post(policy_api::disable_device_profiles),
+        )
         .route(
             "/network/households/{hid}/policies/{revision}",
             get(read_api::policy_revision),
@@ -406,3 +426,9 @@ mod policy_delivery_proxy_consumer_tests;
 
 #[cfg(test)]
 mod policy_delivery_account_invalidation_tests;
+
+#[cfg(test)]
+mod policy_public_http_tests;
+
+#[cfg(test)]
+mod policy_approval_http_tests;

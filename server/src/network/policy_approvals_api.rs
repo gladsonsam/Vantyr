@@ -1,5 +1,6 @@
-//! Staged approval management handlers. No routes are mounted by this module;
-//! public publication guards remain until the complete authority review/gates.
+//! Candidate approval management handlers. Router exposure is reviewed with
+//! the transaction-bound publication path; these handlers never trust caller
+//! approval metadata or infer an approver from a subject id.
 
 use std::{net::SocketAddr, sync::Arc};
 

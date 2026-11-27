@@ -5,8 +5,9 @@
 //! Caller-supplied `household_id`, `revision` and `published_at` are not fields
 //! here at all (unknown fields are rejected): those are server-assigned from
 //! the URL path, a monotonic household counter and the server clock. Person
-//! rules and exception payloads are explicitly refused in this slice because
-//! grants cannot be proven without verified-session integration.
+//! rules and exception payloads remain closed in the legacy pure builder.
+//! Locked services authorize protected layers before calling the structural
+//! builder; caller-supplied records alone never establish authority.
 
 use std::collections::BTreeSet;
 
@@ -84,7 +85,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PolicyField<T> {
 fn deserialize_person_rules_field<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<PolicyField<std::collections::BTreeMap<PersonId, Vec<Rule>>>, D::Error> {
-    vantyr_network_policy::deserialize_unique_btree_map(deserializer).map(PolicyField::present)
+    super::policy_http_input::deserialize_person_rules(deserializer).map(PolicyField::present)
+}
+
+fn deserialize_exceptions_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PolicyField<Vec<Exception>>, D::Error> {
+    super::policy_http_input::deserialize_exceptions(deserializer).map(PolicyField::present)
 }
 
 /// The policy content a scoped admin may submit. `expected_revision` is an
@@ -92,12 +99,13 @@ fn deserialize_person_rules_field<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyDraft {
+    #[serde(deserialize_with = "super::policy_http_input::deserialize_rules")]
     pub baseline: Vec<Rule>,
-    #[serde(deserialize_with = "vantyr_network_policy::deserialize_unique_btree_map")]
+    #[serde(deserialize_with = "super::policy_http_input::deserialize_profiles")]
     pub device_profiles: std::collections::BTreeMap<String, Vec<Rule>>,
     #[serde(default, deserialize_with = "deserialize_person_rules_field")]
     pub person_rules: PolicyField<std::collections::BTreeMap<PersonId, Vec<Rule>>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_exceptions_field")]
     pub exceptions: PolicyField<Vec<Exception>>,
     pub default_effect: Effect,
     pub timezone: String,
@@ -379,8 +387,8 @@ fn build_policy_inner(
         return Err(reject("the household default effect must be deny"));
     }
     if !authorized_layers && (!person_rules.is_empty() || !exceptions.is_empty()) {
-        // Ordinary publication remains closed until the authenticated
-        // approval/ledger checks are wired and reviewed on every consumer.
+        // The legacy pure builder cannot establish live protected authority.
+        // Locked services must prove it before using the authorized builder.
         // A caller-supplied person or exception record is not authority.
         return Err(reject(
             "person rules and exceptions are not supported in this slice",
@@ -400,8 +408,8 @@ fn build_policy_inner(
                 )
             })
     {
-        // Keep the ordinary public HTTP publication guard in place. The
-        // authenticated/internal path reuses the shared canonical validator.
+        // Keep the legacy pure builder closed to HTTP path matchers.
+        // The authorized service path reuses the shared canonical validator.
         return Err(reject(
             "HTTP path matchers are not yet supported by this publication API",
         ));

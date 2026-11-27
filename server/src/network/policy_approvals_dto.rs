@@ -19,7 +19,9 @@ pub(super) const MAX_APPROVAL_RULES: usize = 128;
 #[serde(deny_unknown_fields)]
 pub(super) struct ApproveExceptionBody {
     pub origin_session_id: Uuid,
+    #[serde(deserialize_with = "super::policy_http_input::deserialize_scope")]
     pub scope: ExceptionScope,
+    #[serde(deserialize_with = "super::policy_http_input::deserialize_rules")]
     pub rules: Vec<Rule>,
     pub duration_secs: u64,
     pub expected_revision: u64,

@@ -17,10 +17,12 @@ use vantyr_network_policy::Policy;
 use crate::error::{ApiError, ApiResult};
 
 use super::gateway_db;
+#[cfg(test)]
+use super::policy_dto::build_policy;
 use super::policy_dto::{
-    build_policy, canonical_bytes, digest, valid_revision, validate_device_profile_assignments,
-    DesiredPolicy, DesiredPolicyBody, PolicyDraft, PolicyReadResponse, PublishResponse,
-    RollbackBody, POLICY_SCHEMA_VERSION,
+    canonical_bytes, digest, valid_revision, validate_device_profile_assignments, DesiredPolicy,
+    DesiredPolicyBody, PolicyDraft, PolicyReadResponse, PublishResponse, RollbackBody,
+    POLICY_SCHEMA_VERSION,
 };
 use super::policy_stored::decode_stored_policy;
 use super::{authz, db, gateway_auth, policy_db, policy_dto};
@@ -411,7 +413,6 @@ pub async fn publish(
     let person_rules_present = draft.person_rules.is_present();
     let exceptions_present = draft.exceptions.is_present();
     let incoming_managed = draft.device_profile_assignments.is_some();
-    let mut policy = build_policy(draft, household_id, 1, now)?;
 
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, household_id).await?;
@@ -422,6 +423,23 @@ pub async fn publish(
     require_admin_on_conn(&mut tx, household_id, actor).await?;
     let current = policy_db::current_revision_on_conn(&mut tx, household_id).await?;
     let head = current_policy_shape_on_conn(&mut tx, household_id, current).await?;
+    // Typed request data is only a planning candidate. It is never persisted or
+    // returned until the transaction-bound origin proof, exact carry/CAS and
+    // inventory/ledger checks below authorize structural reconstruction.
+    let mut policy = Policy {
+        household_id,
+        revision: 1,
+        baseline: draft.baseline,
+        device_profiles: draft.device_profiles,
+        person_rules: draft.person_rules.into_value().unwrap_or_default(),
+        exceptions: draft.exceptions.into_value().unwrap_or_default(),
+        default_effect: draft.default_effect,
+        timezone: draft.timezone,
+        stale_after_secs: draft.stale_after_secs,
+        event_retention_secs: draft.event_retention_secs,
+        published_at: now,
+        device_profile_assignments: draft.device_profile_assignments,
+    };
     enforce_protected_layer_transition(
         head.as_ref(),
         &policy,
@@ -446,13 +464,33 @@ pub async fn publish(
     if let Some(head) = &head {
         participants.push(head);
     }
-    let plan = prepare_origin_plan(&mut tx, household_id, &participants, false).await?;
+    let plan = prepare_origin_plan(&mut tx, household_id, &participants, true).await?;
     let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
     let locks = plan.lock(&mut tx, now).await?;
+    // This check proves the private origin token belongs to THIS transaction,
+    // validates every subject/profile target and every exact immutable ledger
+    // grant under held origin/downstream locks. Generic drafts cannot mint or
+    // detach an exception: the exact-current transition already ran above.
     super::policy_approvals_service::validate_references_on_conn(&mut tx, &policy, &locks, now)
         .await?;
     let now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
-    policy.published_at = now;
+    policy = policy_dto::build_authorized_policy(
+        PolicyDraft {
+            baseline: policy.baseline,
+            device_profiles: policy.device_profiles,
+            person_rules: policy_dto::PolicyField::present(policy.person_rules),
+            exceptions: policy_dto::PolicyField::present(policy.exceptions),
+            default_effect: policy.default_effect,
+            timezone: policy.timezone,
+            stale_after_secs: policy.stale_after_secs,
+            event_retention_secs: policy.event_retention_secs,
+            expected_revision,
+            device_profile_assignments: policy.device_profile_assignments,
+        },
+        household_id,
+        revision as u64,
+        now,
+    )?;
     let bytes = canonical_bytes(&policy)?;
     if bytes.len() > policy_dto::MAX_POLICY_BYTES {
         return Err(ApiError::bad_request("canonical policy exceeds 64 KiB"));
