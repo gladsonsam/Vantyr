@@ -345,3 +345,74 @@ async fn origin_lookup_refuses_autocommit_without_retained_lock(pool: PgPool) {
         Err(sqlx::Error::Protocol(_))
     ));
 }
+
+#[sqlx::test(migrations = false)]
+async fn upgrade_preserves_legacy_dashboard_access_without_oidc_promotion(pool: PgPool) {
+    let all = sqlx::migrate!("./migrations");
+    let before = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            all.iter()
+                .filter(|migration| migration.version <= 88)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before.run(&pool).await.unwrap();
+    let owner = user(&pool).await;
+    sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token) VALUES ('pre-origin',$1,NOW()+INTERVAL '1 hour','csrf')")
+        .bind(owner).execute(&pool).await.unwrap();
+    super::super::identities::dashboard_identity_upsert(
+        &pool,
+        "https://idp.example/",
+        "linked-before-upgrade",
+        owner,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let original: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM dashboard_sessions s WHERE token_sha256_hex='pre-origin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    all.run(&pool).await.unwrap();
+    let recovered: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM dashboard_sessions s WHERE token_sha256_hex='pre-origin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (key, value) in original.as_object().unwrap() {
+        assert_eq!(
+            &recovered[key], value,
+            "upgrade must preserve legacy field {key}"
+        );
+    }
+    assert_eq!(recovered["authentication_method"], "unknown");
+    assert!(recovered["oidc_issuer"].is_null());
+    assert!(recovered["oidc_subject"].is_null());
+    assert!(recovered["authenticated_at"].is_null());
+    let legacy = dashboard_session_get_user_with_id(&pool, "pre-origin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.user_id, owner, "ordinary dashboard access survives");
+    assert!(checked(&pool, legacy.session_id, owner, Utc::now())
+        .await
+        .unwrap()
+        .is_none());
+    let fresh = oidc(&pool, owner, "post-upgrade").await;
+    assert_ne!(fresh, legacy.session_id);
+    assert!(checked(&pool, fresh, owner, Utc::now())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(checked(&pool, legacy.session_id, owner, Utc::now())
+        .await
+        .unwrap()
+        .is_none());
+}
