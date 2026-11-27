@@ -12,7 +12,7 @@ use family_policy::{
     evaluate, Action, Assignment, AssignmentRole, DecisionSource, Effect, EvaluationContext, Rule,
     RuleMatcher,
 };
-use family_proxy::auth::AuthState;
+use family_proxy::auth::{fixed_authority_source, AuthState};
 use family_proxy::credentials::{
     CredentialStore, HouseholdKind, VerifiedCredential, COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP,
 };
@@ -141,9 +141,8 @@ async fn credential_and_scoped_evidence_allow_http_without_leaking_either_to_ori
     let proxy = ProxyServer::start_with_session_auth(
         session_config(origin.addr, echo.addr),
         NoDnsResolver,
-        Arc::new(store),
+        fixed_authority_source(Arc::new(store), vec![assignment()]),
         Arc::new(verifier),
-        vec![assignment()],
     )
     .await
     .unwrap();
@@ -190,9 +189,8 @@ async fn revoked_credential_is_denied_before_any_egress() {
     let proxy = ProxyServer::start_with_session_auth(
         session_config(origin.addr, echo.addr),
         NoDnsResolver,
-        Arc::new(store),
+        fixed_authority_source(Arc::new(store), vec![assignment()]),
         Arc::new(verifier),
-        vec![assignment()],
     )
     .await
     .unwrap();
@@ -231,9 +229,8 @@ async fn revoked_and_replayed_evidence_deny_before_any_egress() {
     let proxy = ProxyServer::start_with_session_auth(
         session_config(origin.addr, echo.addr),
         NoDnsResolver,
-        Arc::new(store.clone()),
+        fixed_authority_source(Arc::new(store.clone()), vec![assignment()]),
         Arc::new(verifier.clone()),
-        vec![assignment()],
     )
     .await
     .unwrap();
@@ -287,9 +284,8 @@ async fn connect_tunnel_requires_matching_command_and_live_credential() {
     let proxy = ProxyServer::start_with_session_auth(
         session_config(origin.addr, echo.addr),
         NoDnsResolver,
-        Arc::new(store.clone()),
+        fixed_authority_source(Arc::new(store.clone()), vec![assignment()]),
         Arc::new(verifier),
-        vec![assignment()],
     )
     .await
     .unwrap();
@@ -337,9 +333,8 @@ async fn wrong_command_evidence_cannot_widen_a_connect() {
     let proxy = ProxyServer::start_with_session_auth(
         session_config(origin.addr, echo.addr),
         NoDnsResolver,
-        Arc::new(store),
+        fixed_authority_source(Arc::new(store), vec![assignment()]),
         Arc::new(verifier),
-        vec![assignment()],
     )
     .await
     .unwrap();
@@ -373,9 +368,8 @@ async fn verified_person_rules_require_correctly_scoped_evidence() {
     let auth = AuthState::with_session_auth(
         &config,
         Default::default(),
-        Arc::new(store),
+        fixed_authority_source(Arc::new(store), vec![assignment()]),
         Arc::new(verifier),
-        vec![assignment()],
     );
 
     let mut request = Request::builder()
@@ -393,6 +387,7 @@ async fn verified_person_rules_require_correctly_scoped_evidence() {
 
     let with = auth
         .authenticate_with_session(&request, Some(&raw), COMMAND_PROXY_HTTP, now())
+        .await
         .unwrap();
     let verified: VerifiedCredential = with.credential.clone().unwrap();
     assert_eq!(verified.device_id, device());
@@ -400,6 +395,7 @@ async fn verified_person_rules_require_correctly_scoped_evidence() {
 
     let without = auth
         .authenticate_with_session(&request, None, COMMAND_PROXY_HTTP, now())
+        .await
         .unwrap();
     assert!(
         without.verified.is_none(),
@@ -462,13 +458,14 @@ async fn concurrent_replay_yields_exactly_one_success() {
             let expectation = family_proxy::EvidenceExpectation {
                 household_id: household(),
                 device_id: device(),
+                credential_id: Uuid::new_v4(),
                 generation: GENERATION,
                 household_kind: HouseholdKind::Personal,
                 command: COMMAND_PROXY_HTTP,
                 assignments: &[],
             };
             barrier.wait().await;
-            verifier.verify(raw.as_bytes(), now(), &expectation)
+            verifier.verify(raw.as_bytes(), now(), &expectation).await
         }));
     }
     barrier.wait().await;
@@ -524,9 +521,8 @@ async fn present_evidence_is_single_use_even_for_a_policy_denied_request() {
     let proxy = ProxyServer::start_with_session_auth(
         session_config(origin.addr, echo.addr),
         NoDnsResolver,
-        Arc::new(store),
+        fixed_authority_source(Arc::new(store), vec![]),
         Arc::new(verifier.clone()),
-        vec![],
     )
     .await
     .unwrap();
@@ -548,13 +544,14 @@ async fn present_evidence_is_single_use_even_for_a_policy_denied_request() {
     let expectation = family_proxy::EvidenceExpectation {
         household_id: household(),
         device_id: device(),
+        credential_id: Uuid::new_v4(),
         generation: GENERATION,
         household_kind: HouseholdKind::Personal,
         command: COMMAND_PROXY_HTTP,
         assignments: &[],
     };
     assert_eq!(
-        verifier.verify(raw.as_bytes(), now(), &expectation),
+        verifier.verify(raw.as_bytes(), now(), &expectation).await,
         Err(EvidenceFailure::Replay),
         "a denied request must not return the one-time receipt to the caller"
     );
@@ -582,5 +579,67 @@ async fn default_worker_never_accepts_a_centrally_issued_credential() {
     .await;
     assert_eq!(status_line(&read_head(&mut client).await), 407);
     assert_eq!(origin.connections(), 0);
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn non_text_and_duplicate_evidence_deny_http_and_connect_before_egress() {
+    let origin = HttpOrigin::start().await;
+    let echo = EchoOrigin::start().await;
+    let store = CredentialStore::new();
+    let (id, secret) = issue(&store);
+    let verifier = LocalEvidenceVerifier::new();
+    let proxy = ProxyServer::start_with_session_auth(
+        session_config(origin.addr, echo.addr),
+        NoDnsResolver,
+        fixed_authority_source(Arc::new(store), vec![assignment()]),
+        Arc::new(verifier.clone()),
+    )
+    .await
+    .unwrap();
+    let auth = auth_header(id, secret.expose());
+    let target = format!("origin.test:{}", origin.addr.port());
+    for command in [COMMAND_PROXY_HTTP, COMMAND_PROXY_CONNECT] {
+        let raw = evidence_text(&verifier, &evidence(command, &format!("header-{command}")));
+        for duplicate in [false, true] {
+            let value = if duplicate {
+                format!("{raw}\r\n{SESSION_EVIDENCE_HEADER}: {{}}")
+            } else {
+                "non-text-marker".to_string()
+            };
+            let request = if command == COMMAND_PROXY_HTTP {
+                http_get(&auth, Some(&value), &target, "/")
+            } else {
+                connect_req(&auth, Some(&value), "echo.test", echo.addr.port())
+            };
+            let mut wire = request.into_bytes();
+            if !duplicate {
+                let marker = b"non-text-marker";
+                let at = wire
+                    .windows(marker.len())
+                    .position(|part| part == marker)
+                    .unwrap();
+                drop(wire.splice(at..at + marker.len(), [0xff]));
+            }
+            let mut client = connect(proxy.bind_addr()).await;
+            client.write_all(&wire).await.unwrap();
+            assert_eq!(status_line(&read_head(&mut client).await), 403);
+        }
+    }
+    assert_eq!(
+        origin.connections(),
+        0,
+        "invalid evidence must not contact HTTP origin"
+    );
+    assert_eq!(
+        echo.connections(),
+        0,
+        "invalid evidence must not open a tunnel"
+    );
+
+    // Genuine absence still selects the explicitly supported device-only path.
+    let mut client = connect(proxy.bind_addr()).await;
+    send(&mut client, &http_get(&auth, None, &target, "/")).await;
+    assert_eq!(status_line(&read_head(&mut client).await), 200);
     proxy.stop().await;
 }

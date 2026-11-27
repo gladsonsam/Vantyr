@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -106,6 +108,9 @@ pub enum EvidenceFailure {
     KindMismatch,
     NoVerifiedPerson,
     NoAssignment,
+    /// The authority attributed the receipt to a different credential than the
+    /// one that authenticated this request.
+    CredentialMismatch,
     BoundExceeded,
     DuplicateEvidence,
     NonceConflict,
@@ -129,6 +134,7 @@ impl EvidenceFailure {
             Self::KindMismatch => "evidence_kind_mismatch",
             Self::NoVerifiedPerson => "evidence_no_verified_person",
             Self::NoAssignment => "evidence_no_assignment",
+            Self::CredentialMismatch => "evidence_credential_mismatch",
             Self::BoundExceeded => "evidence_bound_exceeded",
             Self::DuplicateEvidence => "evidence_duplicate",
             Self::NonceConflict => "evidence_nonce_conflict",
@@ -151,6 +157,11 @@ impl std::error::Error for EvidenceFailure {}
 pub struct EvidenceExpectation<'a> {
     pub household_id: Uuid,
     pub device_id: Uuid,
+    /// Identifier of the credential that authenticated this exact request. A
+    /// remote authority must attribute the receipt to this credential, not
+    /// merely to an overlapping scope. This is worker-internal and is never
+    /// added to the canonical `SessionEvidence` wire shape.
+    pub credential_id: Uuid,
     pub generation: u64,
     pub household_kind: HouseholdKind,
     pub command: &'a str,
@@ -172,12 +183,15 @@ pub struct VerifiedIdentity {
 /// introspection endpoint; it must apply the same scope checks and return the
 /// same bounded failure codes. The worker never infers identity locally.
 pub trait SessionEvidenceVerifier: Send + Sync + fmt::Debug {
-    fn verify(
-        &self,
-        raw: &[u8],
+    /// Verify evidence asynchronously. The returned future is `Send` so a proxy
+    /// Tokio task can await a remote authority instead of blocking an executor
+    /// thread on synchronous IO.
+    fn verify<'a>(
+        &'a self,
+        raw: &'a [u8],
         now: DateTime<Utc>,
-        expected: &EvidenceExpectation<'_>,
-    ) -> Result<VerifiedIdentity, EvidenceFailure>;
+        expected: &'a EvidenceExpectation<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedIdentity, EvidenceFailure>> + Send + 'a>>;
 }
 
 /// Default-off verifier. No evidence is accepted, so no person rules can ever
@@ -186,13 +200,13 @@ pub trait SessionEvidenceVerifier: Send + Sync + fmt::Debug {
 pub struct NoEvidenceVerifier;
 
 impl SessionEvidenceVerifier for NoEvidenceVerifier {
-    fn verify(
-        &self,
-        _raw: &[u8],
+    fn verify<'a>(
+        &'a self,
+        _raw: &'a [u8],
         _now: DateTime<Utc>,
-        _expected: &EvidenceExpectation<'_>,
-    ) -> Result<VerifiedIdentity, EvidenceFailure> {
-        Err(EvidenceFailure::Unsupported)
+        _expected: &'a EvidenceExpectation<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedIdentity, EvidenceFailure>> + Send + 'a>> {
+        Box::pin(async { Err(EvidenceFailure::Unsupported) })
     }
 }
 
@@ -324,8 +338,11 @@ impl LocalEvidenceVerifier {
     }
 }
 
-impl SessionEvidenceVerifier for LocalEvidenceVerifier {
-    fn verify(
+impl LocalEvidenceVerifier {
+    /// The in-memory core. Kept synchronous and lock-local so the accepted
+    /// foundation behaviour is untouched; the async trait seam calls it inline
+    /// without any IO or thread handoff.
+    fn verify_sync(
         &self,
         raw: &[u8],
         now: DateTime<Utc>,
@@ -423,6 +440,19 @@ impl SessionEvidenceVerifier for LocalEvidenceVerifier {
     }
 }
 
+impl SessionEvidenceVerifier for LocalEvidenceVerifier {
+    fn verify<'a>(
+        &'a self,
+        raw: &'a [u8],
+        now: DateTime<Utc>,
+        expected: &'a EvidenceExpectation<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedIdentity, EvidenceFailure>> + Send + 'a>> {
+        // No IO is performed here; the boxed future keeps the trait uniformly
+        // asynchronous so a remote verifier can await without blocking Tokio.
+        Box::pin(async move { self.verify_sync(raw, now, expected) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +499,7 @@ mod tests {
         EvidenceExpectation {
             household_id: HouseholdId::parse_str(HOUSEHOLD).unwrap(),
             device_id: DeviceId::parse_str(DEVICE).unwrap(),
+            credential_id: Uuid::parse_str("cccccccc-dddd-eeee-ffff-000000000001").unwrap(),
             generation: 3,
             household_kind: HouseholdKind::Personal,
             command,
@@ -487,7 +518,7 @@ mod tests {
         let raw = verifier.issue(&ev).unwrap();
         let assignments = [assignment()];
         let verified = verifier
-            .verify(
+            .verify_sync(
                 &raw,
                 now(),
                 &expectation(SESSION_COMMAND_CONNECT, &assignments),
@@ -511,9 +542,9 @@ mod tests {
         let raw = verifier.issue(&ev).unwrap();
         let assignments = [assignment()];
         let exp = expectation(SESSION_COMMAND_HTTP, &assignments);
-        assert!(verifier.verify(&raw, now(), &exp).is_ok());
+        assert!(verifier.verify_sync(&raw, now(), &exp).is_ok());
         assert_eq!(
-            verifier.verify(&raw, now(), &exp),
+            verifier.verify_sync(&raw, now(), &exp),
             Err(EvidenceFailure::Replay),
             "a second use of the same nonce must fail"
         );
@@ -526,14 +557,14 @@ mod tests {
         let raw2 = verifier.issue(&ev2).unwrap();
         assert!(verifier.revoke(ev2.session_id, now()));
         assert_eq!(
-            verifier.verify(&raw2, now(), &exp),
+            verifier.verify_sync(&raw2, now(), &exp),
             Err(EvidenceFailure::Revoked)
         );
 
         let ev3 = evidence(None, SESSION_COMMAND_HTTP, "nonce-4");
         let raw3 = verifier.issue(&ev3).unwrap();
         assert_eq!(
-            verifier.verify(&raw3, ev3.expires_at, &exp),
+            verifier.verify_sync(&raw3, ev3.expires_at, &exp),
             Err(EvidenceFailure::Expired)
         );
     }
@@ -551,7 +582,7 @@ mod tests {
             *last = if *last == b'0' { b'1' } else { b'0' };
         }
         assert!(matches!(
-            verifier.verify(
+            verifier.verify_sync(
                 &tampered,
                 now(),
                 &expectation(SESSION_COMMAND_CONNECT, &assignments)
@@ -559,7 +590,7 @@ mod tests {
             Err(EvidenceFailure::Malformed | EvidenceFailure::InvalidDigest)
         ));
         assert_eq!(
-            verifier.verify(
+            verifier.verify_sync(
                 &raw,
                 now(),
                 &expectation(SESSION_COMMAND_HTTP, &assignments)
@@ -571,7 +602,7 @@ mod tests {
             ..expectation(SESSION_COMMAND_CONNECT, &assignments)
         };
         assert_eq!(
-            verifier.verify(&raw, now(), &wrong_household),
+            verifier.verify_sync(&raw, now(), &wrong_household),
             Err(EvidenceFailure::HouseholdMismatch)
         );
         let wrong_generation = EvidenceExpectation {
@@ -579,17 +610,17 @@ mod tests {
             ..expectation(SESSION_COMMAND_CONNECT, &assignments)
         };
         assert_eq!(
-            verifier.verify(&raw, now(), &wrong_generation),
+            verifier.verify_sync(&raw, now(), &wrong_generation),
             Err(EvidenceFailure::GenerationMismatch)
         );
         assert_eq!(
-            verifier.verify(&raw, now(), &expectation(SESSION_COMMAND_CONNECT, &[])),
+            verifier.verify_sync(&raw, now(), &expectation(SESSION_COMMAND_CONNECT, &[])),
             Err(EvidenceFailure::NoAssignment)
         );
 
         let unknown = LocalEvidenceVerifier::new();
         assert_eq!(
-            unknown.verify(
+            unknown.verify_sync(
                 &raw,
                 now(),
                 &expectation(SESSION_COMMAND_CONNECT, &assignments)
@@ -598,8 +629,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shared_kind_and_default_off_never_attribute_a_person() {
+    #[tokio::test]
+    async fn shared_kind_and_default_off_never_attribute_a_person() {
         let verifier = LocalEvidenceVerifier::new();
         let mut ev = evidence(
             Some(Uuid::parse_str(PERSON).unwrap()),
@@ -612,7 +643,7 @@ mod tests {
         let mut exp = expectation(SESSION_COMMAND_CONNECT, &assignments);
         exp.household_kind = HouseholdKind::Shared;
         assert_eq!(
-            verifier.verify(&raw, now(), &exp),
+            verifier.verify_sync(&raw, now(), &exp),
             Err(EvidenceFailure::KindMismatch),
             "a shared device must not attribute a verified person"
         );
@@ -621,7 +652,8 @@ mod tests {
         let no_person = evidence(None, SESSION_COMMAND_CONNECT, "nonce-7");
         let raw = verifier.issue(&no_person).unwrap();
         assert_eq!(
-            off.verify(&raw, now(), &expectation(SESSION_COMMAND_CONNECT, &[])),
+            off.verify(&raw, now(), &expectation(SESSION_COMMAND_CONNECT, &[]))
+                .await,
             Err(EvidenceFailure::Unsupported)
         );
     }
@@ -676,7 +708,7 @@ mod tests {
             let ev = ev_with(&format!("n{i:04}"), t, expires);
             let raw = verifier.issue(&ev).unwrap();
             verifier
-                .verify(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[]))
+                .verify_sync(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[]))
                 .unwrap();
             if i == 0 {
                 newest_raw = raw;
@@ -686,24 +718,24 @@ mod tests {
         // Pruning with zero retention must not touch still-live receipts.
         verifier.prune(t, 0);
         assert_eq!(
-            verifier.verify(&newest_raw, t, &exp),
+            verifier.verify_sync(&newest_raw, t, &exp),
             Err(EvidenceFailure::Replay),
             "a live recently consumed receipt must keep denying replay"
         );
         // Non-chronological expiry: only the two short-lived receipts go.
         verifier.prune(t + chrono::Duration::seconds(61), 0);
         assert_eq!(
-            verifier.verify(&newest_raw, t + chrono::Duration::seconds(61), &exp),
+            verifier.verify_sync(&newest_raw, t + chrono::Duration::seconds(61), &exp),
             Err(EvidenceFailure::Replay)
         );
         // Only after full expiry + retention is the replay state reclaimable.
         let after = t + chrono::Duration::seconds(601);
         verifier.prune(after, 0);
-        assert!(verifier.verify(&newest_raw, after, &exp).is_err());
+        assert!(verifier.verify_sync(&newest_raw, after, &exp).is_err());
         // A fresh receipt may reuse the nonce once the old one is safely gone.
         let fresh = ev_with("n0000", after, after + chrono::Duration::seconds(600));
         let fresh_raw = verifier.issue(&fresh).unwrap();
-        assert!(verifier.verify(&fresh_raw, after, &exp).is_ok());
+        assert!(verifier.verify_sync(&fresh_raw, after, &exp).is_ok());
     }
 
     #[test]
@@ -713,7 +745,7 @@ mod tests {
         let ev = ev_with("dup-nonce", t, t + chrono::Duration::seconds(600));
         let raw = verifier.issue(&ev).unwrap();
         assert!(verifier
-            .verify(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[]))
+            .verify_sync(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[]))
             .is_ok());
         // Same session id or same nonce must not silently create a fresh,
         // unconsumed receipt while the original is still registered.
@@ -724,7 +756,7 @@ mod tests {
             Err(EvidenceFailure::NonceConflict)
         );
         assert_eq!(
-            verifier.verify(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[])),
+            verifier.verify_sync(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[])),
             Err(EvidenceFailure::Replay)
         );
         // A revoked receipt also owns its nonce until safely pruned.
@@ -757,7 +789,7 @@ mod tests {
             }
         }
         let exp = expectation(SESSION_COMMAND_HTTP, &[]);
-        assert!(verifier.verify(&consumed_raw, t, &exp).is_ok());
+        assert!(verifier.verify_sync(&consumed_raw, t, &exp).is_ok());
         assert_eq!(
             verifier.issue(&ev_with("overflow", t, t + chrono::Duration::seconds(600))),
             Err(EvidenceFailure::BoundExceeded)
@@ -793,7 +825,7 @@ mod tests {
             let barrier = barrier.clone();
             verifiers.push(tokio::spawn(async move {
                 barrier.wait().await;
-                verifier.verify(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[]))
+                verifier.verify_sync(&raw, t, &expectation(SESSION_COMMAND_HTTP, &[]))
             }));
         }
         barrier.wait().await;

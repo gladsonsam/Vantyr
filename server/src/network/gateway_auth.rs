@@ -9,8 +9,8 @@
 //! The bearer shape, audience, command, capability allowlist and heartbeat time
 //! window are all bounded here, *before* any database work.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rand::Rng;
 use subtle::ConstantTimeEq;
@@ -32,13 +32,17 @@ pub const COMMAND_REPORT_DNS_STATUS: &str = "report_dns_status";
 /// Explicit, opt-in scope to submit bounded durable DNS event batches. Never
 /// added implicitly: existing credentials keep their original command set.
 pub const COMMAND_REPORT_DNS_EVENTS: &str = "report_dns_events";
-/// The complete command allowlist, mirrored by the migration 0081 CHECK.
+/// Explicit, opt-in scope for a PROXY worker to pull hash-only credential
+/// state and introspect single-use session evidence. Never implicit.
+pub const COMMAND_INTROSPECT_PROXY: &str = "introspect_proxy";
+/// The complete command allowlist, mirrored by the migration 0083 CHECK.
 pub const GATEWAY_COMMAND_ALLOWLIST: &[&str] = &[
     COMMAND_HEARTBEAT,
     COMMAND_READ_POLICY,
     COMMAND_READ_DNS_MANAGEMENT,
     COMMAND_REPORT_DNS_STATUS,
     COMMAND_REPORT_DNS_EVENTS,
+    COMMAND_INTROSPECT_PROXY,
 ];
 /// Matches the credential `cardinality(allowed_commands) BETWEEN 1 AND 8` CHECK.
 pub const MAX_COMMANDS: usize = 8;
@@ -190,14 +194,16 @@ mod tests {
         let b = new_secret();
         assert_ne!(a, b);
         assert_eq!(a.len(), 43);
-        assert!(a
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        );
         let hash = hash_secret(&a);
         assert_eq!(hash.len(), HASH_LEN);
-        assert!(hash
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        assert!(
+            hash.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
         assert!(verify_secret(&a, &hash));
         assert!(!verify_secret(&b, &hash));
         assert!(!verify_secret(&a, "not-a-hash"));

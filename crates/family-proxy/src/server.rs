@@ -18,9 +18,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
-use family_policy::{
-    evaluate, Action, Assignment, DeviceId, EvaluationContext, HouseholdId, Policy,
-};
+use family_policy::{evaluate, Action, DeviceId, EvaluationContext, HouseholdId, Policy};
 use rama::dns::client::resolver::DnsAddressResolver;
 use rama::extensions::{ExtensionsRef, Ingress};
 use rama::graceful::Shutdown;
@@ -47,16 +45,16 @@ use rama::{Layer, Service};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::auth::{proxy_authentication_required, AuthError, AuthState};
+use crate::auth::{proxy_authentication_required, AuthError, AuthState, AuthoritySnapshotSource};
 use crate::bound::{BoundedIngress, IngressTimeoutOff};
 use crate::config::Config;
-use crate::credentials::{CredentialStore, COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
+use crate::credentials::{COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
 use crate::egress::{EgressConnector, EgressPolicy};
 use crate::inspection::{
     HandshakeTimeoutConnector, InspectRelay, InspectionMode, InspectionModeMarker,
     InspectionRuntime, PrepareInspection, RelayLimits,
 };
-use crate::session_evidence::{SessionEvidenceVerifier, SESSION_EVIDENCE_HEADER};
+use crate::session_evidence::{EvidenceFailure, SessionEvidenceVerifier, SESSION_EVIDENCE_HEADER};
 use crate::timeout_body::deadline_body;
 
 type Upgrade = UpgradeService<rama::service::BoxService<Request, Response, Infallible>, Response>;
@@ -242,9 +240,8 @@ impl ProxyServer {
     pub async fn start_with_session_auth<R>(
         config: Config,
         resolver: R,
-        credentials: Arc<CredentialStore>,
+        authority: AuthoritySnapshotSource,
         evidence: Arc<dyn SessionEvidenceVerifier>,
-        assignments: Vec<Assignment>,
     ) -> Result<Self>
     where
         R: DnsAddressResolver + Clone + Send + Sync + 'static,
@@ -253,11 +250,23 @@ impl ProxyServer {
         let auth = AuthState::with_session_auth(
             &config,
             crate::auth::AuthPolicy::default(),
-            credentials,
+            authority,
             evidence,
-            assignments,
         );
         Self::start_with_upstream_tls(config, resolver, inspection, None, Some(auth)).await
+    }
+
+    /// Convenience opt-in seam for the system resolver. Callers that do not
+    /// need to inject a resolver avoid taking a direct dependency on Rama just
+    /// to name its type; the ordinary `start()` path is unchanged.
+    pub async fn start_with_session_auth_system(
+        config: Config,
+        authority: AuthoritySnapshotSource,
+        evidence: Arc<dyn SessionEvidenceVerifier>,
+    ) -> Result<Self> {
+        let resolver = rama::dns::client::HickoryDnsResolver::try_new_system()
+            .map_err(|error| anyhow::anyhow!("Hickory resolver init failed: {error}"))?;
+        Self::start_with_session_auth(config, resolver, authority, evidence).await
     }
 
     /// Test-only injection seam: an in-memory inspection signer and explicit
@@ -491,23 +500,31 @@ impl ProxyService {
         } else {
             COMMAND_PROXY_HTTP
         };
-        let evidence = request
-            .headers()
-            .get(SESSION_EVIDENCE_HEADER)
-            .and_then(|value| value.to_str().ok());
-        let client =
-            match self
-                .auth
-                .authenticate_with_session(&request, evidence, command, Utc::now())
-            {
-                Ok(client) => client,
-                // A presented but unverifiable receipt denies the whole request;
-                // it can never silently fall back to a person-bearing identity.
-                Err(AuthError::Evidence(failure)) => {
-                    return status(StatusCode::FORBIDDEN, failure.code())
-                }
-                Err(_) => return proxy_authentication_required(),
-            };
+        // A supplied receipt must remain distinct from absence. Evidence is
+        // one artifact: reject non-text and duplicate fields before any egress
+        // rather than selecting one value or downgrading to device-only auth.
+        let evidence_headers = request.headers().get_all(SESSION_EVIDENCE_HEADER);
+        let mut evidence_values = evidence_headers.iter();
+        let evidence = match evidence_values.next() {
+            Some(value) => match value.to_str() {
+                Ok(value) if evidence_values.next().is_none() => Some(value),
+                _ => return status(StatusCode::FORBIDDEN, EvidenceFailure::Malformed.code()),
+            },
+            None => None,
+        };
+        let client = match self
+            .auth
+            .authenticate_with_session(&request, evidence, command, Utc::now())
+            .await
+        {
+            Ok(client) => client,
+            // A presented but unverifiable receipt denies the whole request;
+            // it can never silently fall back to a person-bearing identity.
+            Err(AuthError::Evidence(failure)) => {
+                return status(StatusCode::FORBIDDEN, failure.code())
+            }
+            Err(_) => return proxy_authentication_required(),
+        };
         let Some((host, path)) = target(&request) else {
             return status(StatusCode::BAD_REQUEST, "missing request authority");
         };
