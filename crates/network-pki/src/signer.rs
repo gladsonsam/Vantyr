@@ -111,7 +111,8 @@ impl CaSigner {
         payload.validate()?;
         let key_pem = SecretString::from(payload.ca_key_pem.clone());
         let probe_key = KeyPair::from_pem(key_pem.expose_secret())?;
-        let computed = sha256_hex(&probe_key.subject_public_key_info());
+        let spki = probe_key.subject_public_key_info();
+        let computed = sha256_hex(&spki);
         drop(probe_key);
         if computed != payload.key_fingerprint_sha256 {
             return Err(PkiError::MetadataMismatch);
@@ -123,7 +124,14 @@ impl CaSigner {
             return Err(PkiError::MalformedVault);
         }
         let not_after_dt = parse_rfc3339(&payload.ca_not_after)?;
-        parse_rfc3339(&payload.ca_not_before)?;
+        let not_before_dt = parse_rfc3339(&payload.ca_not_before)?;
+        validate_recovered_certificate(payload, &cert_der, &spki, not_before_dt, not_after_dt)?;
+        // X.509 encodes whole seconds. Older authenticated payload timestamps
+        // may retain subsecond generation precision; never use that fraction
+        // to extend a recovered issuer's actual certificate lifetime.
+        let not_after_dt = not_after_dt
+            .replace_nanosecond(0)
+            .map_err(|_| PkiError::MetadataMismatch)?;
         Ok(Self {
             key_pem,
             ca_params: base_ca_params()?,
@@ -215,6 +223,64 @@ impl CaSigner {
     }
 }
 
+/// Bind all recovered public representations to the key and generated CA
+/// profile. Parsing and signature verification belong to the maintained X.509
+/// library; this function only compares the application's custody metadata.
+fn validate_recovered_certificate(
+    payload: &VaultPayload,
+    der: &[u8],
+    spki: &[u8],
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> Result<()> {
+    let mismatch = || PkiError::MetadataMismatch;
+    let (remainder, pem) =
+        x509_parser::pem::parse_x509_pem(payload.ca_cert_pem.as_bytes()).map_err(|_| mismatch())?;
+    if pem.label != "CERTIFICATE"
+        || !remainder.iter().all(u8::is_ascii_whitespace)
+        || pem.contents != der
+    {
+        return Err(mismatch());
+    }
+    let (remainder, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| mismatch())?;
+    if !remainder.is_empty()
+        || cert.public_key().raw != spki
+        || cert.subject() != cert.issuer()
+        || cert.validity().not_before.timestamp() != not_before.unix_timestamp()
+        || cert.validity().not_after.timestamp() != not_after.unix_timestamp()
+        || not_before >= not_after
+        // DER INTEGER encoding may omit leading zero octets that the original
+        // generated serial's display retained. Compare the same integer.
+        || hex_lower(cert.raw_serial()).trim_start_matches('0')
+            != payload.ca_serial_hex.trim_start_matches('0')
+    {
+        return Err(mismatch());
+    }
+    // The signer reconstructs this fixed DN when issuing leaves, so accepting
+    // a different CA subject would create an unusable chain despite a key match.
+    let subject = cert.subject();
+    let mut common_names = subject.iter_common_name();
+    let mut organizations = subject.iter_organization();
+    if subject.iter_attributes().count() != 2
+        || common_names.next().and_then(|value| value.as_str().ok())
+            != Some("Vantyr Network Inspection CA")
+        || common_names.next().is_some()
+        || organizations.next().and_then(|value| value.as_str().ok()) != Some("Vantyr Network")
+        || organizations.next().is_some()
+    {
+        return Err(mismatch());
+    }
+    let constraints = cert.basic_constraints().map_err(|_| mismatch())?;
+    let usage = cert.key_usage().map_err(|_| mismatch())?;
+    if !constraints
+        .is_some_and(|value| value.value.ca && value.value.path_len_constraint == Some(0))
+        || !usage.is_some_and(|value| value.value.key_cert_sign() && value.value.crl_sign())
+    {
+        return Err(mismatch());
+    }
+    cert.verify_signature(None).map_err(|_| mismatch())
+}
+
 /// Parameters that are identical between generation and recovery. Only the
 /// distinguished name, key usages and key identifier method are used when
 /// signing a leaf, so no CA parameter needs to be inferred from the certificate.
@@ -304,6 +370,126 @@ pub struct IssuedLeaf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery_payload(signer: &CaSigner) -> VaultPayload {
+        VaultPayload {
+            schema: crate::envelope::PAYLOAD_SCHEMA,
+            purpose: PURPOSE_ID.into(),
+            ca_key_pem: signer.key_pem.expose_secret().to_owned(),
+            ca_cert_pem: signer.cert_pem.clone(),
+            ca_cert_der_b64: base64::engine::general_purpose::STANDARD.encode(&signer.cert_der),
+            ca_serial_hex: signer.serial_hex.clone(),
+            ca_not_before: signer.not_before.clone(),
+            ca_not_after: signer.not_after.clone(),
+            key_fingerprint_sha256: signer.key_fingerprint.clone(),
+        }
+    }
+
+    #[test]
+    fn recovered_ca_rejects_inconsistent_public_representations() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let signer = CaSigner::generate(now, now + Duration::days(30)).unwrap();
+        let other = CaSigner::generate(now, now + Duration::days(30)).unwrap();
+        let mutations: [fn(&mut VaultPayload); 5] = [
+            |value| value.ca_serial_hex = "01".into(),
+            |value| value.ca_not_before = "2020-01-01T00:00:00Z".into(),
+            |value| value.ca_not_after = "2040-01-01T00:00:00Z".into(),
+            |value| value.ca_cert_pem.push_str("unexpected trailing input"),
+            |value| {
+                let mut bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&value.ca_cert_der_b64)
+                    .unwrap();
+                bytes.push(0);
+                value.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            },
+        ];
+        for mutate in mutations {
+            let mut payload = recovery_payload(&signer);
+            mutate(&mut payload);
+            assert!(matches!(
+                CaSigner::from_payload(&payload),
+                Err(PkiError::MetadataMismatch)
+            ));
+        }
+        // Matching PEM and DER from a different real CA must still fail the
+        // key binding even though the stored private-key fingerprint is valid.
+        let mut payload = recovery_payload(&signer);
+        payload.ca_cert_pem = other.cert_pem.clone();
+        payload.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(&other.cert_der);
+        payload.ca_serial_hex = other.serial_hex.clone();
+        assert!(matches!(
+            CaSigner::from_payload(&payload),
+            Err(PkiError::MetadataMismatch)
+        ));
+    }
+
+    #[test]
+    fn recovered_ca_rejects_signature_damage_and_non_ca_profile() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let signer = CaSigner::generate(now, now + Duration::days(30)).unwrap();
+        let mut payload = recovery_payload(&signer);
+        let mut damaged = signer.cert_der.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        // Keep the two public encodings identical so signature verification,
+        // rather than the PEM/DER comparison, must reject the corruption.
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&damaged);
+        payload.ca_cert_pem =
+            format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----\n");
+        payload.ca_cert_der_b64 = encoded;
+        assert!(matches!(
+            CaSigner::from_payload(&payload),
+            Err(PkiError::MetadataMismatch)
+        ));
+
+        let key = KeyPair::from_pem(signer.key_pem.expose_secret()).unwrap();
+        let mut params = signer.ca_params.clone();
+        params.is_ca = IsCa::ExplicitNoCa;
+        let non_ca = params.self_signed(&key).unwrap();
+        payload.ca_cert_pem = non_ca.pem();
+        payload.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(non_ca.der());
+        assert!(matches!(
+            CaSigner::from_payload(&payload),
+            Err(PkiError::MetadataMismatch)
+        ));
+    }
+
+    #[test]
+    fn recovered_ca_preserves_encodings_and_bounds_subsecond_expiry() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000)
+            .unwrap()
+            .replace_nanosecond(123_456_789)
+            .unwrap();
+        let signer = CaSigner::generate(now, now + Duration::days(30)).unwrap();
+        let recovered = CaSigner::from_payload(&recovery_payload(&signer)).unwrap();
+        assert_eq!(recovered.metadata(), signer.metadata());
+        assert_eq!(recovered.public_cert_der(), signer.public_cert_der());
+        assert_eq!(recovered.not_after_dt.nanosecond(), 0);
+        let request = LeafRequest {
+            dns_names: vec!["proxy.example.test".into()],
+            ip_addresses: vec![],
+            validity_secs: 1,
+            now: signer.not_after_dt - Duration::seconds(1),
+        };
+        assert!(matches!(
+            recovered.issue_server_leaf(request),
+            Err(PkiError::InvalidValidity)
+        ));
+    }
+
+    #[test]
+    fn recovered_ca_accepts_generated_serial_with_leading_zero_octet() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let signer = CaSigner::generate(now, now + Duration::days(30)).unwrap();
+        let key = KeyPair::from_pem(signer.key_pem.expose_secret()).unwrap();
+        let mut params = signer.ca_params.clone();
+        params.serial_number = Some(SerialNumber::from_slice(&[0, 1]));
+        let cert = params.self_signed(&key).unwrap();
+        let mut payload = recovery_payload(&signer);
+        payload.ca_serial_hex = "0001".into();
+        payload.ca_cert_pem = cert.pem();
+        payload.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(cert.der());
+        assert!(CaSigner::from_payload(&payload).is_ok());
+    }
 
     #[test]
     fn leaf_is_not_a_ca_and_has_expected_validity() {

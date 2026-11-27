@@ -122,9 +122,16 @@ Secret wrappers zeroize their owned values on drop. Temporary serialization,
 decryption, passphrase-read buffers and the plaintext vault payload also hold
 secret copies that are not guaranteed to be zeroized. This is not a claim of
 complete process-memory erasure. Recovery validates the encrypted envelope and
-key fingerprint but does not independently bind all certificate metadata to
-the recovered signing key; adding that consistency check remains hardening
-work. The maximum accepted scrypt work factor of 20 can require about 1 GiB
+binds the recovered key's SPKI to both the stored fingerprint and the parsed
+CA certificate. It also verifies the self-signature, fixed issuer/subject,
+CA constraints/signing usages, serial and validity metadata, and agreement of
+PEM and DER representations using the maintained X.509 parser and AWS-LC
+verifier. Older subsecond metadata is preserved, but recovered leaf issuance
+uses the certificate's whole-second expiry. This is consistency validation of
+an application-generated root, not arbitrary certificate import or a general
+certificate-path validator. The direct parser edge reuses pinned 0.18.1;
+no existing locked package, version or checksum is changed.
+The maximum accepted scrypt work factor of 20 can require about 1 GiB
 of memory, so operators on constrained hosts should choose a lower factor.
 
 No client trust bundle installation, no enrollment agent, no CRL/OCSP, no
