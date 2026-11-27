@@ -25,6 +25,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::json;
 use support::{assert_code, assert_flags, HOUSEHOLD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::client::TlsStream as DotTlsStream;
 
 const WORKER: &str = "dns-dot-listener-worker";
 const STAMP: &str = "2026-11-26T10:00:00Z";
@@ -160,14 +161,14 @@ fn config(plain_port: u16, dot: serde_json::Value) -> Vec<u8> {
     .unwrap()
 }
 
-/// A maintained rustls DoT client: real CA verification and real SNI. No
-/// custom verifier and no `dangerous()` configuration exists on this path.
-async fn dot_query(
+/// Open one maintained rustls DoT connection: real CA verification and real
+/// SNI, no custom verifier and no `dangerous()` configuration. Returning the
+/// stream lets a rotation test keep an established connection alive.
+async fn dot_connect(
     server: SocketAddr,
-    name: &str,
     ca_pem: &str,
     server_name: &str,
-) -> Result<Message, String> {
+) -> Result<DotTlsStream<tokio::net::TcpStream>, String> {
     let tcp = tokio::net::TcpStream::connect(server)
         .await
         .map_err(|error| error.to_string())?;
@@ -189,11 +190,17 @@ async fn dot_query(
     let sni = ServerName::try_from(server_name)
         .map_err(|error| error.to_string())?
         .to_owned();
-    let mut stream = connector
+    connector
         .connect(sni, tcp)
         .await
-        .map_err(|error| format!("tls handshake failed: {error}"))?;
+        .map_err(|error| format!("tls handshake failed: {error}"))
+}
 
+/// Exchange one question on an already established DoT stream.
+async fn dot_exchange(
+    stream: &mut DotTlsStream<tokio::net::TcpStream>,
+    name: &str,
+) -> Result<Message, String> {
     let mut message = Message::new(0x4a21, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
     message.metadata.checking_disabled = true;
@@ -218,6 +225,17 @@ async fn dot_query(
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     Message::from_vec(&buffer).map_err(|error| error.to_string())
+}
+
+/// A full fresh DoT query through a new verified connection.
+async fn dot_query(
+    server: SocketAddr,
+    name: &str,
+    ca_pem: &str,
+    server_name: &str,
+) -> Result<Message, String> {
+    let mut stream = dot_connect(server, ca_pem, server_name).await?;
+    dot_exchange(&mut stream, name).await
 }
 
 #[tokio::test]
@@ -772,5 +790,141 @@ async fn reload_rejects_dot_listener_transport_change() {
         before,
         "a rejected reload must not mutate persisted state"
     );
+    server.stop().await;
+}
+
+/// Real-CA verification across an in-place rotation at the same fixed paths:
+/// fresh handshakes move old CA -> new CA, an already established connection
+/// keeps its negotiated TLS state, durable bytes/status are untouched, and a
+/// durable restart loads the new disk keys with no stale-certificate fallback.
+#[tokio::test]
+async fn rotation_swaps_fresh_identities_and_restart_loads_new_disk_keys() {
+    let old = cert_for(&["dns.example.test"], false);
+    let new = cert_for(&["dns.example.test"], false);
+    let st = Fixture::new("rotation");
+    st.write_material(&old);
+    let (plain_port, dot_port) = two_free_ports();
+    fs::write(
+        &st.config,
+        config(
+            plain_port,
+            dot_spec(
+                dot_port,
+                st.cert.to_str().unwrap(),
+                st.key.to_str().unwrap(),
+                true,
+            ),
+        ),
+    )
+    .unwrap();
+    let options = || DurableOptions {
+        state_path: st.state.clone(),
+        worker_id: WORKER.to_owned(),
+        config_path: Some(st.config.clone()),
+        now: STAMP.parse().unwrap(),
+        hooks: None,
+    };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dot_port);
+    let server = DnsServer::start_durable(options()).await.unwrap();
+    let before = fs::read(&st.state).unwrap();
+    let status = server.status();
+
+    // An established connection on the old identity, and the fresh-handshake
+    // baseline: old trusted, new untrusted.
+    let mut established = dot_connect(addr, &old.ca_pem, "dns.example.test")
+        .await
+        .expect("old CA must verify before rotation");
+    dot_exchange(&mut established, "www.allowed.example.")
+        .await
+        .expect("old connection must answer before rotation");
+    assert!(dot_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
+        .await
+        .is_ok());
+    assert!(
+        dot_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
+            .await
+            .is_err(),
+        "new CA must not verify before rotation"
+    );
+
+    // Replace both files at the SAME configured paths, then rotate explicitly.
+    st.write_material(&new);
+    server
+        .reload_certificates()
+        .await
+        .expect("valid in-place material must rotate");
+
+    let allowed = dot_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
+        .await
+        .expect("new CA must verify a fresh handshake after rotation");
+    assert_code(&allowed, ResponseCode::NoError);
+    assert_flags(&allowed);
+    assert!(
+        dot_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
+            .await
+            .is_err(),
+        "old CA must fail a fresh handshake after rotation"
+    );
+    // TLS state already negotiated on the old connection is unchanged.
+    let still = dot_exchange(&mut established, "www.allowed.example.")
+        .await
+        .expect("an established connection must keep its TLS state");
+    assert_code(&still, ResponseCode::NoError);
+    assert_flags(&still);
+
+    // Rotation changes neither durable bytes nor any status counter.
+    assert_eq!(fs::read(&st.state).unwrap(), before);
+    assert_eq!(server.status(), status);
+    assert_eq!(server.local_config().dot_listener.as_ref().unwrap().cert_path, st.cert.to_str().unwrap());
+
+    server.stop().await;
+    drop(established);
+
+    // Restart from the same durable state: the new disk keys are authoritative.
+    let server = DnsServer::start_durable(options()).await.unwrap();
+    let allowed = dot_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
+        .await
+        .expect("restart must load the new disk keys");
+    assert_code(&allowed, ResponseCode::NoError);
+    assert_flags(&allowed);
+    assert!(
+        dot_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
+            .await
+            .is_err(),
+        "restart must not fall back to the superseded identity"
+    );
+    server.stop().await;
+}
+
+/// With no encrypted listener enabled there is nothing to read or flip, so an
+/// explicit rotation is a safe no-op (including when the paths do not exist).
+#[tokio::test]
+async fn rotation_without_enabled_listener_is_a_safe_noop() {
+    let (plain_port, dot_port) = two_free_ports();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&config(plain_port, dot_spec(dot_port, "/no/cert", "/no/key", false)))
+            .unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("dot_listener");
+    let server = DnsServer::start(Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap())
+        .await
+        .unwrap();
+    server.reload_certificates().await.unwrap();
+    server.stop().await;
+
+    // A present but disabled block is equally inert, even with bogus paths.
+    let (plain_port, dot_port) = two_free_ports();
+    let server = DnsServer::start(
+        Config::parse(&config(
+            plain_port,
+            dot_spec(dot_port, "/no/cert", "/no/key", false),
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    server.reload_certificates().await.unwrap();
     server.stop().await;
 }

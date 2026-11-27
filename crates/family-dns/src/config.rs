@@ -289,9 +289,10 @@ pub struct BindConfig {
 /// implicit enablement: a listener exists only when `enabled` is true AND both
 /// bounded paths are supplied. The bind is separate from the plaintext UDP/TCP
 /// bind (Hickory requires a different port); the same source-IP device mapping
-/// and immutable policy apply to decrypted queries. Certificate rotation is
-/// deliberately not supported here, so this whole block is transport identity
-/// and a reload that changes it is rejected.
+/// and immutable policy apply to decrypted queries. The whole block is
+/// transport identity: a reload that changes it is rejected. Only the key
+/// material at the fixed `cert_path`/`key_path` can be rotated in place by the
+/// explicit certificate operation; the paths and enablement cannot change.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DotListenerConfig {
@@ -313,7 +314,7 @@ pub struct DotListenerConfig {
 /// always the accepted socket address: `X-Forwarded-For` and other headers are
 /// never consulted, so per-client path identities and trusted-proxy mapping
 /// remain out of scope. Changing any field is a transport change rejected by
-/// reload; certificate rotation is not supported.
+/// reload; only the key material at the fixed paths can be rotated in place.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DohListenerConfig {
@@ -334,9 +335,9 @@ pub struct DohListenerConfig {
 /// client source is always the accepted QUIC connection address.
 ///
 /// The bind is UDP on its own port. The same `FilteringHandler`, immutable
-/// policy and source-IP device mapping apply to decrypted queries. Certificate
-/// rotation is not supported here, so this whole block is transport identity
-/// and a reload that changes any field is rejected.
+/// policy and source-IP device mapping apply to decrypted queries. The whole
+/// block is transport identity and a reload that changes any field is rejected;
+/// only the key material at the fixed paths can be rotated in place.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoqListenerConfig {

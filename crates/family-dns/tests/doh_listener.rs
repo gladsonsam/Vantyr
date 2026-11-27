@@ -848,3 +848,219 @@ fn doh_config_bounds_and_port_invariants_are_rejected() {
         "a disabled listener does not bind, so bind checks do not apply"
     );
 }
+
+/// Real-CA verified DoH GET and POST follow the in-place rotation at the fixed
+/// paths; the superseded CA no longer verifies a fresh handshake.
+#[tokio::test]
+async fn rotation_doh_get_and_post_follow_the_new_ca() {
+    let old = cert_for(&[HOSTNAME], false);
+    let new = cert_for(&[HOSTNAME], false);
+    let st = Fixture::new("rotation");
+    st.write_material(&old);
+    let (plain_port, doh_port) = two_free_ports();
+    fs::write(
+        &st.config,
+        config(
+            plain_port,
+            doh_spec(
+                doh_port,
+                st.cert.to_str().unwrap(),
+                st.key.to_str().unwrap(),
+                true,
+            ),
+            None,
+        ),
+    )
+    .unwrap();
+    let options = || DurableOptions {
+        state_path: st.state.clone(),
+        worker_id: WORKER.to_owned(),
+        config_path: Some(st.config.clone()),
+        now: STAMP.parse().unwrap(),
+        hooks: None,
+    };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doh_port);
+    let server = DnsServer::start_durable(options()).await.unwrap();
+    let before = fs::read(&st.state).unwrap();
+    let status = server.status();
+
+    for response in [
+        doh_get(addr, "www.allowed.example.", &old.ca_pem, HOSTNAME, PATH)
+            .await
+            .expect("old CA must verify before rotation"),
+        doh_post(
+            addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            HOSTNAME,
+            PATH,
+            "application/dns-message",
+        )
+        .await
+        .expect("old CA must verify a POST before rotation"),
+    ] {
+        assert_code(&response, ResponseCode::NoError);
+        assert_flags(&response);
+    }
+    assert!(doh_get(addr, "www.allowed.example.", &new.ca_pem, HOSTNAME, PATH)
+        .await
+        .is_err());
+
+    st.write_material(&new);
+    server
+        .reload_certificates()
+        .await
+        .expect("valid rotation must be applied");
+
+    for response in [
+        doh_get(addr, "www.allowed.example.", &new.ca_pem, HOSTNAME, PATH)
+            .await
+            .expect("new CA must verify a fresh GET after rotation"),
+        doh_post(
+            addr,
+            "www.allowed.example.",
+            &new.ca_pem,
+            HOSTNAME,
+            PATH,
+            "application/dns-message",
+        )
+        .await
+        .expect("new CA must verify a fresh POST after rotation"),
+    ] {
+        assert_code(&response, ResponseCode::NoError);
+        assert_flags(&response);
+    }
+    assert!(
+        doh_get(addr, "www.allowed.example.", &old.ca_pem, HOSTNAME, PATH)
+            .await
+            .is_err(),
+        "old CA must fail a fresh DoH handshake after rotation"
+    );
+    assert_eq!(fs::read(&st.state).unwrap(), before);
+    assert_eq!(server.status(), status);
+    server.stop().await;
+}
+
+/// One invalid listener identity rejects the whole candidate: because all
+/// three resolvers share one manager, DoT and DoH keep presenting the old
+/// identity when DoQ's candidate key is corrupted. Durable bytes and status
+/// stay unchanged, verified with real protocol queries.
+#[tokio::test]
+async fn rotation_invalid_listener_prevents_all_publication() {
+    let old = cert_for(&[HOSTNAME], false);
+    let new = cert_for(&[HOSTNAME], false);
+    let other = cert_for(&[HOSTNAME], false);
+    let st = Fixture::new("rotation-atomic");
+    st.write_material(&old);
+    let doq_cert = st.dir.join("doq.pem");
+    let doq_key = st.dir.join("doq.key");
+    fs::write(&doq_cert, &old.cert_pem).unwrap();
+    fs::write(&doq_key, &old.key_pem).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&doq_key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let holders: Vec<_> = (0..4)
+        .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap())
+        .collect();
+    let ports: Vec<u16> = holders
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect();
+    let (plain_port, dot_port, doh_port, doq_port) = (ports[0], ports[1], ports[2], ports[3]);
+    // Release the reservations before the worker binds the TCP listeners.
+    drop(holders);
+    let mut value: Value = serde_json::from_slice(&config(
+        plain_port,
+        doh_spec(
+            doh_port,
+            st.cert.to_str().unwrap(),
+            st.key.to_str().unwrap(),
+            true,
+        ),
+        Some(dot_spec(
+            dot_port,
+            st.cert.to_str().unwrap(),
+            st.key.to_str().unwrap(),
+        )),
+    ))
+    .unwrap();
+    value["doq_listener"] = json!({
+        "enabled": true,
+        "bind": { "address": "127.0.0.1", "port": doq_port },
+        "cert_path": doq_cert.to_str().unwrap(),
+        "key_path": doq_key.to_str().unwrap()
+    });
+    let bytes = serde_json::to_vec(&value).unwrap();
+    fs::write(&st.config, &bytes).unwrap();
+    let options = || DurableOptions {
+        state_path: st.state.clone(),
+        worker_id: WORKER.to_owned(),
+        config_path: Some(st.config.clone()),
+        now: STAMP.parse().unwrap(),
+        hooks: None,
+    };
+    let dot_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dot_port);
+    let doh_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doh_port);
+    let server = DnsServer::start_durable(options()).await.unwrap();
+    let before = fs::read(&st.state).unwrap();
+    let status = server.status();
+
+    // Baseline: old CA works on both live listeners, new CA does not.
+    for response in [
+        dot_query(dot_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME)
+            .await
+            .expect("old CA must verify DoT before rotation"),
+        doh_get(doh_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME, PATH)
+            .await
+            .expect("old CA must verify DoH before rotation"),
+    ] {
+        assert_code(&response, ResponseCode::NoError);
+        assert_flags(&response);
+    }
+
+    // Write a fully valid new set everywhere, then corrupt only DoQ's key with
+    // a different private key so the kept certificate no longer matches.
+    st.write_material(&new);
+    fs::write(&doq_cert, &new.cert_pem).unwrap();
+    fs::write(&doq_key, &other.key_pem).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&doq_key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(
+        server.reload_certificates().await.is_err(),
+        "one bad listener identity must reject the whole rotation"
+    );
+
+    // No swap occurred: both real listeners still present the old identity.
+    for response in [
+        dot_query(dot_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME)
+            .await
+            .expect("DoT must keep the old identity"),
+        doh_get(doh_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME, PATH)
+            .await
+            .expect("DoH must keep the old identity"),
+    ] {
+        assert_code(&response, ResponseCode::NoError);
+        assert_flags(&response);
+    }
+    assert!(
+        dot_query(dot_addr, "www.allowed.example.", &new.ca_pem, HOSTNAME)
+            .await
+            .is_err(),
+        "new CA must not be published by a rejected rotation"
+    );
+    assert!(
+        doh_get(doh_addr, "www.allowed.example.", &new.ca_pem, HOSTNAME, PATH)
+            .await
+            .is_err(),
+        "new CA must not be published by a rejected rotation"
+    );
+    assert_eq!(fs::read(&st.state).unwrap(), before);
+    assert_eq!(server.status(), status);
+    server.stop().await;
+}

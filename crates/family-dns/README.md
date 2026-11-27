@@ -274,9 +274,57 @@ the maintained library are documented here rather than reimplemented:
 - Endpoint release is asynchronous in the pinned library; `stop` currently
   does not prove that the UDP port is immediately available for restart.
 
-Not included: DNS-over-HTTP/3, DNSCrypt, atomic certificate rotation,
-per-client encrypted IDs, and any HTTP management or UI claim for this
-listener. Like the other encrypted listeners, it is operator config only.
+Not included: DNS-over-HTTP/3, DNSCrypt, per-client encrypted IDs, and any HTTP
+management or UI claim for this listener. Like the other encrypted listeners, it
+is operator config only.
+
+## Same-path certificate rotation (DoT / DoH / DoQ)
+
+An operator may rotate the server certificate and private key **in place** at
+the exact `cert_path`/`key_path` already selected for each enabled listener,
+without a restart, a rebind or a config edit. There is no new file format, CLI
+flag, HTTP route, ACME/issuer integration, trust-store change or dependency.
+
+Procedures:
+
+1. Replace the certificate and private key files **at the already configured
+   paths**, preserving the protected custody the startup check requires
+   (regular file, no symlink, bounded size, private key mode `0600`) and keeping
+   the same DNS identity in the leaf certificate. Write both files completely
+   before signalling; there is no partial-write tolerance.
+2. On Unix, send `SIGUSR1` to the worker, or call
+   `DnsServer::reload_certificates().await` directly. `SIGHUP` is unchanged and
+   remains the config/policy reload trigger; it does not rotate certificates.
+3. The operation re-reads the fixed paths from the **currently authoritative**
+   config and revalidates every enabled listener with the same maintained
+   protected-custody, X.509-validity and key-match checks used at startup. Only
+   after ALL candidates pass does it publish one immutable certificate set in a
+   single write lock. Any bad candidate rejects the entire operation: live
+   identities, durable bytes, policy revision, both generation counters and
+   status are unchanged.
+4. Operationally, verify a fresh full handshake with the new trust root and
+   confirm the old root no longer verifies a fresh connection. `SIGUSR1` is
+   logged as applied or rejected; there is no management/UI confirmation.
+
+Semantics and limits:
+
+- One shared resolver adapter serves all three listeners. The pinned TLS
+  versions, ALPN (`dot`, `h2`, `doq`) and disabled QUIC 0-RTT settings are kept
+  verbatim; no `ServerConfig` is rebuilt and no socket is rebound.
+- Existing connections keep the TLS state they negotiated. Full fresh
+  handshakes use the latest identity. TLS 1.2 resumed sessions may retain the
+  prior identity because rustls serves resumption from its own session store
+  and does not reconsult this resolver; resumption is deliberately left
+  enabled. No forced session revocation, blanket resumption disable or custom
+  session-cache framework is claimed.
+- Paths, binds, enablement, household identity and policy are not changed by
+  rotation; changing any of those remains a transport change handled by
+  `reload`/restart. An identical candidate is simply revalidated and swapped in
+  without advancing any counter or fingerprint.
+- No certificate bytes are persisted. On restart the operator files at the
+  configured paths are authoritative again; there is no stale-certificate
+  runtime fallback. Disabled listeners and a config with no encrypted listener
+  rotate as a safe no-op.
 
 ## Optional DNS management consumer
 

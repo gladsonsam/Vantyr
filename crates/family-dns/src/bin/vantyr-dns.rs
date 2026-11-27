@@ -45,8 +45,12 @@ HTTPS origin, credential FILE path and read-policy identities. The bearer secret
 is never accepted as a command-line argument. Without --controller there is no
 network control-plane contact; enrollment alone never configures this worker.
 On Unix, SIGHUP re-reads --config (bounded to 64 KiB) and performs one atomic
-reload; changes to the bind address or port require a full restart. No host
-resolver, DHCP, firewall or router setting is changed.";
+config reload; changes to the bind address or port require a full restart. On
+Unix, SIGUSR1 re-reads the certificate/key files at the paths in the currently
+selected config and rotates ALL encrypted listener identities in one atomic
+swap; it never changes config, paths or generations, and invalid material is
+rejected without disturbing the live identities. No host resolver, DHCP,
+firewall or router setting is changed.";
 
 #[derive(Default)]
 struct Args {
@@ -341,9 +345,12 @@ async fn run() -> Result<()> {
     {
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("cannot install SIGHUP handler")?;
+        let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+            .context("cannot install SIGUSR1 handler")?;
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,
+                // SIGHUP stays the config-reload trigger; it never rotates certs.
                 _ = hup.recv() => {
                     match &args.config {
                         Some(path) => {
@@ -358,6 +365,19 @@ async fn run() -> Result<()> {
                             }
                         }
                         None => eprintln!("Vantyr DNS: SIGHUP ignored; no --config path to reload"),
+                    }
+                }
+                // SIGUSR1 is the explicit certificate rotation trigger. It
+                // reuses the same owned server through the public API only;
+                // no signal PID registry or control route is introduced.
+                _ = usr1.recv() => {
+                    match server.reload_certificates().await {
+                        Ok(()) => eprintln!(
+                            "Vantyr DNS: certificate rotation applied to all enabled listeners"
+                        ),
+                        Err(error) => eprintln!(
+                            "Vantyr DNS: certificate rotation rejected; live identities unchanged: {error:#}"
+                        ),
                     }
                 }
             }

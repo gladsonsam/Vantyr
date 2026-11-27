@@ -35,7 +35,7 @@ use crate::bundle::{Bundle, BundleStore, BundleValidator};
 use crate::compile::compile;
 use crate::config::{read_bounded, Config};
 use crate::controller::{ControllerError, SyncCapability};
-use crate::dot::PreparedTls;
+use crate::dot::{CertResolverManager, PreparedTls};
 use crate::events::EventQueue;
 use crate::filter::{
     compile_from_material, empty_filter, material_identity, no_remote, prepare as prepare_filter,
@@ -167,6 +167,10 @@ pub struct DnsServer {
     task: Mutex<Option<JoinHandle<()>>>,
     observations: ObservationLog,
     current: SnapshotHandle,
+    /// Shared thin resolver adapter behind every encrypted listener. Held here
+    /// so the explicit operator rotation can flip all listener identities with
+    /// one infallible publish without rebuilding or re-registering any config.
+    tls_manager: CertResolverManager,
     store: Option<BundleStore>,
     subscriptions: Option<Arc<SubscriptionRuntime>>,
     /// Serialises ALL mutations (local reload, controller pull and material
@@ -448,6 +452,7 @@ impl DnsServer {
         // config, before any state write and before any bind. Do not reload
         // from the paths here: a second read would reopen the TOCTOU window
         // and could let a bad certificate fail after state was persisted.
+        let tls_manager = tls.manager.clone();
         let current: SnapshotHandle = Arc::new(RwLock::new(snapshot));
         let handler = FilteringHandler::with_events(current.clone(), events);
         let mut server = Server::new(handler);
@@ -538,6 +543,7 @@ impl DnsServer {
             task: Mutex::new(Some(task)),
             observations,
             current,
+            tls_manager,
             store,
             subscriptions,
             update: Mutex::new(()),
@@ -590,6 +596,45 @@ impl DnsServer {
         let bundle = self.next_bundle(&bundle, &active, filter_generation)?;
         let bundle = self.preserve_management(bundle, filter_generation)?;
         self.publish_bundle(bundle, now, filter, material, identity)
+    }
+
+    /// Rotate the TLS identities of ALL enabled encrypted listeners from the
+    /// operator-owned files named by the CURRENT authoritative config.
+    ///
+    /// This is an explicit operator operation (Unix `SIGUSR1` in the binary),
+    /// deliberately separate from `reload`/SIGHUP config reload: no config
+    /// file is re-read here, and this never changes the bound addresses, the
+    /// certificate/key paths, which listeners are enabled, the household
+    /// identity, the policy revision, either generation counter or any stored
+    /// bytes. No certificate bytes are copied into durable state; the operator
+    /// files remain authoritative on every restart.
+    ///
+    /// Every enabled identity is revalidated at its fixed path with the same
+    /// protected custody and maintained checks used at startup. A failure for
+    /// ANY listener rejects the whole candidate before the single publish, so
+    /// the entire live certificate set, durable bytes, policy revision,
+    /// generations and status are unchanged. An identical candidate is simply
+    /// revalidated and swapped in; there is no fingerprint or epoch counter.
+    ///
+    /// Fresh full handshakes use the newly published identity. Connections
+    /// already established keep the TLS state they negotiated. TLS 1.2 resumed
+    /// sessions may retain the prior identity, because rustls serves resumed
+    /// sessions from its own session storage and does not reconsult this
+    /// resolver; resumption is intentionally left enabled and no custom session
+    /// cache or forced revocation is claimed. Disabling or enabling a listener
+    /// cannot be done here (that is a transport change), and with no listener
+    /// enabled this is a safe no-op.
+    pub async fn reload_certificates(&self) -> Result<()> {
+        // The same update lock that serialises config reloads, controller pulls
+        // and material commits also serialises rotation. Queries never take it.
+        let _update = self.update.lock().unwrap_or_else(|p| p.into_inner());
+        let active = self.active_snapshot();
+        // `active.config` is the authoritative selection (bootstrap config or
+        // persisted bundle). Its cert/key paths are fixed for this operation.
+        let identities = crate::dot::load_identities(&active.config)?;
+        // ONE infallible swap; a bad candidate returned above never reaches it.
+        self.tls_manager.publish(identities);
+        Ok(())
     }
 
     fn next_filter_generation(

@@ -847,3 +847,86 @@ async fn doq_source_device_comes_from_the_accepted_socket_address() {
     );
     stop_released(&server).await;
 }
+
+/// Real-CA verified DoQ handshakes follow the in-place rotation; the old CA
+/// stops verifying fresh connections, durable bytes/status are untouched, and
+/// a durable restart loads the new disk keys.
+#[tokio::test]
+async fn rotation_doq_new_ca_succeeds_old_fails_and_restart_uses_new_keys() {
+    let old = cert_for(&["dns.example.test"], false);
+    let new = cert_for(&["dns.example.test"], false);
+    let st = Fixture::new("rotation");
+    st.write_material(&old);
+    let (plain_port, doq_port) = two_free_ports();
+    fs::write(
+        &st.config,
+        config(
+            plain_port,
+            doq_spec(
+                doq_port,
+                st.cert.to_str().unwrap(),
+                st.key.to_str().unwrap(),
+                true,
+            ),
+        ),
+    )
+    .unwrap();
+    let options = || DurableOptions {
+        state_path: st.state.clone(),
+        worker_id: WORKER.to_owned(),
+        config_path: Some(st.config.clone()),
+        now: STAMP.parse().unwrap(),
+        hooks: None,
+    };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doq_port);
+    let server = DnsServer::start_durable(options()).await.unwrap();
+    let before = fs::read(&st.state).unwrap();
+    let status = server.status();
+
+    let allowed = doq_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
+        .await
+        .expect("old CA must verify before rotation");
+    assert_code(&allowed, ResponseCode::NoError);
+    assert_flags(&allowed);
+    assert!(
+        doq_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
+            .await
+            .is_err(),
+        "new CA must not verify before rotation"
+    );
+
+    st.write_material(&new);
+    server
+        .reload_certificates()
+        .await
+        .expect("valid rotation must be applied");
+
+    let allowed = doq_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
+        .await
+        .expect("new CA must verify a fresh DoQ handshake after rotation");
+    assert_code(&allowed, ResponseCode::NoError);
+    assert_flags(&allowed);
+    assert!(
+        doq_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
+            .await
+            .is_err(),
+        "old CA must fail a fresh DoQ handshake after rotation"
+    );
+    assert_eq!(fs::read(&st.state).unwrap(), before);
+    assert_eq!(server.status(), status);
+
+    stop_released(&server).await;
+    let server = DnsServer::start_durable(options()).await.unwrap();
+    let allowed = doq_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
+        .await
+        .expect("restart must load the new disk keys");
+    assert_code(&allowed, ResponseCode::NoError);
+    assert_flags(&allowed);
+    assert!(
+        doq_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
+            .await
+            .is_err(),
+        "restart must not fall back to the superseded identity"
+    );
+    stop_released(&server).await;
+}
