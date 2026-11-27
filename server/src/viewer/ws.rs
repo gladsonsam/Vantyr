@@ -169,20 +169,19 @@ pub(crate) async fn refresh_viewer_session(
     let valid = if let Some(hash) = session_hash {
         match tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            users_db::sessions::dashboard_session_get_user(&state.db, hash),
+            users_db::sessions::dashboard_session_get_user_with_id(&state.db, hash),
         )
         .await
         {
-            Ok(Ok(Some((id, username, role, display_name, display_icon, csrf_token))))
-                if id == user.user_id =>
-            {
+            Ok(Ok(Some(origin))) if origin.user_id == user.user_id => {
                 *user = AuthUser {
-                    user_id: id,
-                    username,
-                    role,
-                    display_name,
-                    display_icon,
-                    csrf_token,
+                    dashboard_session_id: Some(origin.session_id),
+                    user_id: origin.user_id,
+                    username: origin.username,
+                    role: origin.role,
+                    display_name: origin.display_name,
+                    display_icon: origin.display_icon,
+                    csrf_token: origin.csrf_token,
                 };
                 true
             }

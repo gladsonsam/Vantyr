@@ -917,9 +917,13 @@ async fn expired_deleted_and_downgraded_dashboard_sessions_revoke_input(
                     .await?;
             }
             "downgraded" => {
-                sqlx::query("UPDATE dashboard_sessions SET expires_at=NOW()+INTERVAL '1 hour';")
+                // A new login gets a new immutable origin; expired sessions
+                // cannot be extended back into authority.
+                sqlx::query("DELETE FROM dashboard_sessions WHERE token_sha256_hex='session-hash'")
                     .execute(&s.db)
                     .await?;
+                sqlx::query("INSERT INTO dashboard_sessions(token_sha256_hex,user_id,expires_at,csrf_token) VALUES('session-hash',$1,NOW()+INTERVAL '1 hour','csrf')")
+                    .bind(actor.user_id).execute(&s.db).await?;
                 sqlx::query("UPDATE dashboard_users SET role='viewer'")
                     .execute(&s.db)
                     .await?;

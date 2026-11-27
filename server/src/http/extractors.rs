@@ -13,6 +13,8 @@ use crate::error::ApiError;
 
 #[derive(Clone, Debug)]
 pub struct AuthUser {
+    /// Exact dashboard session resolved by middleware; never supplied by a client.
+    pub dashboard_session_id: Option<i64>,
     pub user_id: uuid::Uuid,
     pub username: String,
     pub role: String, // 'admin' | 'operator' | 'viewer'
@@ -81,6 +83,7 @@ mod tests {
     fn parts_with_role(role: &str) -> Parts {
         let (mut parts, _) = axum::http::Request::new(()).into_parts();
         parts.extensions.insert(AuthUser {
+            dashboard_session_id: None,
             user_id: uuid::Uuid::nil(),
             username: "u".into(),
             role: role.into(),

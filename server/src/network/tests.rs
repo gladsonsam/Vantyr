@@ -143,6 +143,7 @@ async fn grant_admin(_base: &str, owner: &Http, hid: Uuid, user_id: Uuid) {
 
 fn actor(user_id: Uuid) -> crate::http::AuthUser {
     crate::http::AuthUser {
+        dashboard_session_id: None,
         user_id,
         username: "no-such-user".into(),
         role: "admin".into(),

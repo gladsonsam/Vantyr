@@ -55,8 +55,18 @@ pub async fn require_auth(
     };
 
     let token_hash = secrets::sha256_hex_bytes(token.as_bytes());
-    let user = match db::sessions::dashboard_session_get_user(&state.db, &token_hash).await {
-        Ok(Some((user_id, username, role, display_name, display_icon, csrf_token))) => {
+    let user = match db::sessions::dashboard_session_get_user_with_id(&state.db, &token_hash).await
+    {
+        Ok(Some(origin)) => {
+            let db::sessions::DashboardSessionUser {
+                session_id,
+                user_id,
+                username,
+                role,
+                display_name,
+                display_icon,
+                csrf_token,
+            } = origin;
             if request_requires_csrf_token(req.method()) {
                 let supplied = req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok());
                 if !csrf_header_matches(&csrf_token, supplied) {
@@ -70,6 +80,7 @@ pub async fn require_auth(
                 }
             }
             AuthUser {
+                dashboard_session_id: Some(session_id),
                 user_id,
                 username,
                 role,

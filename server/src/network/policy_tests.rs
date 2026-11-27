@@ -396,6 +396,7 @@ async fn concurrent_publish_allocates_distinct_monotonic_revisions(pool: PgPool)
     let hid = super::service::bootstrap_default_household(
         &pool,
         &crate::http::AuthUser {
+            dashboard_session_id: None,
             user_id: owner,
             username: "owner".into(),
             role: "admin".into(),

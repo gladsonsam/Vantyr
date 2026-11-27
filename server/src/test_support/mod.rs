@@ -18,6 +18,7 @@ use crate::state::{AppState, Settings};
 /// A dashboard admin; tests adjust `role` or `user_id` where they need another actor.
 pub fn admin() -> AuthUser {
     AuthUser {
+        dashboard_session_id: None,
         user_id: Uuid::new_v4(),
         username: "lifecycle-test".into(),
         role: "admin".into(),

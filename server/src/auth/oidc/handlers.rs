@@ -388,13 +388,15 @@ pub async fn oidc_callback(
     let token_hash = secrets::sha256_hex_bytes(token_plain.as_bytes());
     let csrf_token = new_dashboard_csrf_token();
     let expires_at = chrono::Utc::now() + chrono::Duration::days(1);
-    if let Err(e) = db::sessions::dashboard_session_create(
+    if let Err(e) = db::sessions::dashboard_oidc_session_create(
         &state.db,
         &token_hash,
         user_id,
         expires_at,
         ip_ref,
         &csrf_token,
+        &issuer,
+        &subject,
     )
     .await
     {
