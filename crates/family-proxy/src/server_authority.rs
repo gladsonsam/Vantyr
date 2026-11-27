@@ -311,6 +311,21 @@ impl fmt::Debug for RemoteCredentialStore {
 }
 
 impl RemoteCredentialStore {
+    /// Compiled only for crate unit tests; production constructors always use
+    /// the normal roots. Hostname verification remains enabled with a test CA.
+    #[cfg(test)]
+    pub(crate) fn new_test_tls(
+        base_url: &str,
+        bearer: String,
+        household_id: Uuid,
+        gateway_id: Uuid,
+        ttl_secs: u64,
+        roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> Result<Self> {
+        let mut store = Self::new(base_url, bearer, household_id, gateway_id, ttl_secs)?;
+        store.http = HttpBridge::with_test_tls_roots(roots);
+        Ok(store)
+    }
     pub fn new(
         base_url: &str,
         bearer: String,
@@ -444,6 +459,19 @@ impl fmt::Debug for HttpEvidenceVerifier {
 }
 
 impl HttpEvidenceVerifier {
+    #[cfg(test)]
+    pub(crate) fn new_test_tls(
+        base_url: &str,
+        bearer: String,
+        household_id: Uuid,
+        gateway_id: Uuid,
+        fresh: Arc<dyn Fn() -> bool + Send + Sync>,
+        roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> Result<Self> {
+        let mut verifier = Self::new(base_url, bearer, household_id, gateway_id, fresh)?;
+        verifier.http = HttpBridge::with_test_tls_roots(roots);
+        Ok(verifier)
+    }
     pub fn new(
         base_url: &str,
         bearer: String,

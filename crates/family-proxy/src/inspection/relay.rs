@@ -17,7 +17,7 @@ use rama::extensions::{Extension, ExtensionsRef};
 use rama::http::header::{self, HeaderName, HeaderValue};
 use rama::http::headers::{Connection, HeaderMapExt as _};
 use rama::http::layer::remove_header::{
-    remove_hop_by_hop_response_headers, RemoveRequestHeaderLayer,
+    remove_hop_by_hop_request_headers, remove_hop_by_hop_response_headers, RemoveRequestHeaderLayer,
 };
 use rama::http::layer::upgrade::Upgraded;
 use rama::http::proxy::mitm::HttpMitmRelay;
@@ -31,6 +31,8 @@ use rama::tls::rustls::server::TlsAcceptorService;
 use rama::tls::server::TlsServerConfig;
 use rama::{Layer, Service};
 
+use super::{InnerPolicyError, InspectPolicy};
+use crate::auth::{proxy_authentication_required, AuthError};
 use crate::config::canonical_host;
 use crate::session_evidence::SESSION_EVIDENCE_HEADER;
 use crate::timeout_body::deadline_body;
@@ -96,10 +98,16 @@ where
         // from this same pinned authority (explicit port included).
         let expected = target.0.canonicalize();
         let pinned_authority = expected.to_string();
+        let policy = bridge
+            .extensions()
+            .get_ref::<InspectPolicy>()
+            .cloned()
+            .ok_or_else(|| BoxError::from_static_str("inspection: missing policy context"))?;
 
         let middleware = InspectLayer {
             expected,
             pinned_authority,
+            policy,
             body_deadline: self.limits.body_deadline,
             max_body_bytes: self.limits.max_body_bytes,
         };
@@ -159,6 +167,7 @@ where
 struct InspectLayer {
     expected: HostWithPort,
     pinned_authority: String,
+    policy: InspectPolicy,
     body_deadline: Duration,
     max_body_bytes: usize,
 }
@@ -183,6 +192,7 @@ impl<S> Layer<S> for InspectLayer {
             inner,
             expected: self.expected.clone(),
             pinned_authority: self.pinned_authority.clone(),
+            policy: self.policy.clone(),
             body_deadline: self.body_deadline,
             max_body_bytes: self.max_body_bytes,
         }
@@ -194,6 +204,7 @@ struct InspectService<S> {
     inner: S,
     expected: HostWithPort,
     pinned_authority: String,
+    policy: InspectPolicy,
     body_deadline: Duration,
     max_body_bytes: usize,
 }
@@ -258,7 +269,46 @@ where
             return Ok(status(code, message));
         }
 
-        // Hop-by-hop and forwarding layers removed the metadata; remove the
+        let (decision, observation) = match self.policy.evaluate(
+            &request,
+            &self.expected.host.to_str(),
+            &self.pinned_authority,
+        ) {
+            Ok(result) => result,
+            Err(InnerPolicyError::Auth(error)) => {
+                let mut response = match error {
+                    AuthError::Evidence(failure) => status(StatusCode::FORBIDDEN, failure.code()),
+                    _ => proxy_authentication_required(),
+                };
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                return Ok(response);
+            }
+            Err(InnerPolicyError::InvalidPath) => {
+                let mut response = status(
+                    StatusCode::BAD_REQUEST,
+                    "inspected request path is ambiguous or out of bounds",
+                );
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                return Ok(response);
+            }
+        };
+        if !decision.allow {
+            self.policy.record(observation, Some(403));
+            let mut response = status(StatusCode::FORBIDDEN, &decision.reason_code);
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return Ok(response);
+        }
+
+        // Scrub before rebuilding the pinned Host. A client must not be able
+        // to remove that rebuilt authority by nominating Host in Connection.
+        remove_hop_by_hop_request_headers(request.headers_mut());
+        // Hop-by-hop and forwarding layers remove the metadata; remove the
         // proxy credential explicitly as well so there is no reliance on a
         // single layer's header list.
         request.headers_mut().remove(header::PROXY_AUTHORIZATION);
@@ -279,6 +329,7 @@ where
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<usize>().ok());
         if declared.is_some_and(|len| len > self.max_body_bytes) {
+            self.policy.record(observation, Some(413));
             let mut response = status(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit");
             response
                 .headers_mut()
@@ -289,14 +340,23 @@ where
         let (parts, body) = request.into_parts();
         let body = deadline_body(body.limited(self.max_body_bytes), self.body_deadline);
         let request = Request::from_parts(parts, body);
-        let mut response = self.inner.serve(request).await.map_err(Into::into)?;
+        let mut response = match self.inner.serve(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                self.policy.record(observation, None);
+                return Err(error.into());
+            }
+        };
         if response.headers().typed_try_get::<Connection>().is_err() {
+            self.policy.record(observation, Some(502));
             return Ok(status(
                 StatusCode::BAD_GATEWAY,
                 "malformed upstream Connection header",
             ));
         }
         remove_hop_by_hop_response_headers(response.headers_mut());
+        self.policy
+            .record(observation, Some(response.status().as_u16()));
         Ok(response.map(|body| deadline_body(body, self.body_deadline)))
     }
 }

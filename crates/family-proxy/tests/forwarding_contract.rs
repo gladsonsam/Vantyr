@@ -320,3 +320,43 @@ async fn connection_nominations_cannot_bypass_auth_or_evidence() {
     assert_eq!(origin.connections(), 1);
     proxy.stop().await;
 }
+
+#[tokio::test]
+async fn absolute_uri_controls_origin_host_even_when_host_is_nominated() {
+    let origin = HeaderOrigin::start("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let echo = EchoOrigin::start().await;
+    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let authority = authority(&origin);
+    for connection in ["close", "Host, close"] {
+        let request = format!(
+            "GET http://{authority}/allowed?token=not-recorded HTTP/1.1\r\nHost: unapproved.test:8443\r\nProxy-Authorization: {GOOD_AUTH}\r\nConnection: {connection}\r\n\r\n"
+        );
+        let response = exchange(proxy.bind_addr(), &request).await;
+        assert_eq!(status_line(&response), 200, "{response:?}");
+    }
+    let requests = origin.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!("host: {authority}\r\n")),
+            "{request:?}"
+        );
+        assert!(!lower.contains("unapproved.test"), "{request:?}");
+        assert!(!lower.contains("proxy-authorization"), "{request:?}");
+    }
+    let snapshot = proxy.observations().snapshot(chrono::Utc::now());
+    assert_eq!(snapshot.events.len(), 2);
+    assert!(!snapshot.history_complete);
+    for event in snapshot.events {
+        assert_eq!(
+            event.visibility,
+            family_proxy::observations::HttpVisibility::PlainHttp
+        );
+        assert_eq!(event.path, "/allowed");
+        assert_eq!(event.response_status, Some(200));
+        assert!(!event.origin.contains("unapproved.test"));
+        assert!(event.verified_person_id.is_none());
+    }
+    proxy.stop().await;
+}

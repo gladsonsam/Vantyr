@@ -364,3 +364,47 @@ pub fn evaluate(policy: &Policy, ctx: &EvaluationContext<'_>) -> Decision {
     d.allow = allow;
     d
 }
+
+/// Capability preflight for an authority whose paths cannot be seen through
+/// an opaque tunnel. This uses the same identity/scope selectors as evaluate;
+/// it is not an alternative decision engine. Both allow and deny URL rules
+/// need path visibility. Relevant scheduled rules are included conservatively
+/// so opening a tunnel before their schedule starts cannot bypass them.
+pub fn requires_http_inspection(policy: &Policy, ctx: &EvaluationContext<'_>) -> bool {
+    let host = match &ctx.action {
+        Action::HttpConnect { host } | Action::HttpRequest { host, .. } => host,
+        _ => return false,
+    };
+    let host = host.trim_end_matches('.');
+    let needs = |rule: &Rule| match &rule.matcher {
+        crate::RuleMatcher::HttpPathExact { host: scoped, .. }
+        | crate::RuleMatcher::HttpPathPrefix { host: scoped, .. } => {
+            scoped.trim_end_matches('.').eq_ignore_ascii_case(host)
+        }
+        _ => false,
+    };
+    if policy.baseline.iter().any(needs) {
+        return true;
+    }
+    if policy
+        .device_profiles
+        .get(&ctx.device.default_profile)
+        .is_some_and(|rules| rules.iter().any(needs))
+    {
+        return true;
+    }
+    let person = verified_person(ctx);
+    if person
+        .and_then(|id| policy.person_rules.get(&id))
+        .is_some_and(|rules| rules.iter().any(needs))
+    {
+        return true;
+    }
+    policy.exceptions.iter().any(|exception| {
+        exception.revoked_at.is_none()
+            && exception.approved_at <= ctx.now
+            && exception.expires_at > ctx.now
+            && exception.scope.matches(ctx.device.id, &ctx.action, person)
+            && exception.rules.iter().any(needs)
+    })
+}

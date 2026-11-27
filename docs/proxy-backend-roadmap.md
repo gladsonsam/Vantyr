@@ -160,9 +160,9 @@ The baseline worker README and server integration document record accepted
 focused gates, including the prior 99-test worker run and strict lint. They
 do not prove all features above or a whole-workspace pass. Known boundaries:
 established opaque tunnels are not retroactively revoked; inspected sessions
-are bounded but do not evaluate a new policy decision for every inner path;
-shared PKI recovered key/certificate metadata consistency needs its owner's
-separate follow-up. Default device policy and explicit authority remain
+were bounded without a policy decision for every inner path in the first
+foundation; the component batch below closes that inner-request gap. Shared PKI
+recovery consistency is owned and validated separately. Default device policy and explicit authority remain
 unchanged by this register.
 
 The first protocol/process batch passed `cargo test -p family-proxy --locked`:
@@ -177,10 +177,77 @@ fixture observations (fixed recovery delay and limited startup diagnostics)
 remain follow-ups. A test pass does not remove those potential false-negative
 paths or substitute for performance evidence.
 
-The load fixture passed Python compilation/help only. No binary probe, live
-controller, database, browser, host routing or trust-store gate was executed.
-The same source still lacks per-inner-request URL policy and managed enrollment.
+The matching debug binary for commit `ac721eeb` passed the bounded loopback
+fixture: 200/200 responses matched, six overload probes were refused without
+origin egress, six recovery requests succeeded, and both owned processes shut
+down cleanly with no forced cleanup. The run used bootstrap credentials and a
+pinned synthetic authority; it does not establish inspected TLS, central-auth,
+production throughput or stable peak resource usage. The single resource sample
+is not a peak measurement. TLS/managed enrollment performance remains required.
+
+## Managed inspection component evidence and remaining integration
+
+The managed inspection component batch passed 158 proxy tests (98 library,
+five binary smoke, eight forwarding, 19 inspection, 17 integration and 11
+session-auth) and the unchanged shared-policy suite passed 24 tests. Strict
+all-target clippy and scoped formatting checks passed. No doctest was run by
+the selected-target proxy gate. Thirteen integrated HTTPS authority-to-worker-
+to-inspected-origin tests cover positive and negative identity, freshness,
+assignment, replay and path-policy behavior. Independent source review found a
+personless-proof rejection; the correction and its real inspected regression
+passed after root rereview. Two other failed assertions were fixture scope/
+identifier errors; validation was corrected without weakening authorization or
+precedence. This is component evidence, not assembled server publication,
+managed device enrollment or whole-network acceptance.
+
+Typed host-scoped HTTP path rules and a distinct CONNECT action share the
+existing evaluator. CONNECT admission never invents a visited `/` path; an
+applicable URL rule requires inspection instead of an opaque escape. Inspected
+requests revalidate the original secret-free authorization against the current
+authority snapshot and evaluate each inner path. Credential rotation, removal,
+command loss, reassignment, snapshot staleness and original context expiry deny
+the next request after the relevant refresh or expiry. This is not immediate
+remote sign-out detection. A new CONNECT requires a fresh single-use receipt;
+managed client renewal/reconnection still needs implementation.
+
+Path matching canonicalizes a copy using the maintained URI implementation.
+The forwarded request is untouched. Ambiguous encoded delimiters and encoded
+dots are conservatively refused, including legal URLs that use encoded slash
+parameters; this availability limitation is explicit and is not complete origin
+normalization coverage. No query string, fragment, body or authorization header
+is recorded. Paths can themselves contain application-specific sensitive data;
+path collection is not proof that every secret can be recognized.
+
+Current observation storage is bounded and volatile. It derives retention from
+shared policy bounds, exposes drops/expiry, and always reports incomplete
+history. An owned sweep expires idle records on a periodic interval of at most
+60 seconds; access filters exact retention, and shutdown/drop discards records.
+Physical erasure is scheduled work, not an exact instantaneous deadline. The
+central durable ingestion/history slice is under implementation:
+explicit proxy-only worker command, immutable reported identity provenance,
+conflict-aware event and batch dedupe, saved household retention with count
+caps, household-granted reads and bounded cursors. These routes are not accepted
+frontend contracts until real PostgreSQL/HTTP negative tests pass. Worker upload,
+queue/restart reconciliation and full runtime status/control are still required.
+
+The controller candidate implements a normally verified TLS PUT transport and
+single-network guarded apply/verify/rollback. Only documented DNS override and
+gateway DHCP discovery fields may change. Unsupported shapes fail closed;
+external edits and unacknowledged writes can yield uncertain outcomes rather
+than automatic compensation. Static discovery content contains no credentials
+or trust material and is advisory. Durable secret custody, controller operation
+APIs, PAC delivery, managed device trust provisioning/renewal/recovery and actual
+device reports remain required. Controller authentication is separate from
+device trust. No live controller or host configuration has been changed.
+
+Shared policy publication must eventually carry HTTP-only and person/exception
+rules losslessly through the same engine, with coherent device-profile
+assignment. Current server/DNS reject-only arms are temporary contract guards,
+not final completion. Full parent workflow and coverage are unaccepted.
+
 Validation must use the single shared lease/lock, existing target directories,
 `CARGO_INCREMENTAL=0`, `--locked`, and sufficient free disk. Server commands
 also require `SQLX_OFFLINE=true`; database tests require a separately approved
-disposable database gate.
+disposable database gate. The new durable event and controller candidates have
+not run under Rust/database validation; their parser formatting and source
+reviews do not replace execution evidence.

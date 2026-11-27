@@ -88,6 +88,11 @@ pub struct InspectionConfig {
     /// Credential IDs for which inspection is actually enabled.
     #[serde(default)]
     pub enabled_client_ids: Vec<String>,
+    /// Explicit configured device scope for centrally authenticated clients.
+    /// Empty by default. Device identity must come from accepted credentials,
+    /// never an address or a header supplied by the connecting client.
+    #[serde(default)]
+    pub enabled_device_ids: Vec<String>,
     /// Narrow expiring opt-outs, scoped to a credential.
     #[serde(default)]
     pub exceptions: Vec<InspectionException>,
@@ -103,6 +108,7 @@ impl Default for InspectionConfig {
             leaf_validity_secs: default_leaf_validity_secs(),
             handshake_timeout_secs: default_handshake_timeout_secs(),
             enabled_client_ids: Vec::new(),
+            enabled_device_ids: Vec::new(),
             exceptions: Vec::new(),
         }
     }
@@ -118,9 +124,21 @@ impl InspectionConfig {
         client_ids: &BTreeSet<String>,
         destinations: &[(String, u16)],
     ) -> Result<()> {
+        self.validate_with_devices(client_ids, &BTreeSet::new(), destinations)
+    }
+
+    pub(crate) fn validate_with_devices(
+        &self,
+        client_ids: &BTreeSet<String>,
+        device_ids: &BTreeSet<Uuid>,
+        destinations: &[(String, u16)],
+    ) -> Result<()> {
         if !self.enabled {
             // A disabled feature must have no dormant scopes or exceptions.
-            if !self.enabled_client_ids.is_empty() || !self.exceptions.is_empty() {
+            if !self.enabled_client_ids.is_empty()
+                || !self.enabled_device_ids.is_empty()
+                || !self.exceptions.is_empty()
+            {
                 bail!("inspection is disabled but scopes or exceptions are configured");
             }
             return Ok(());
@@ -138,12 +156,21 @@ impl InspectionConfig {
             bail!("inspection.handshake_timeout_secs is out of range");
         }
 
-        if self.enabled_client_ids.is_empty()
+        if (self.enabled_client_ids.is_empty() && self.enabled_device_ids.is_empty())
             || self.enabled_client_ids.len() > MAX_ENABLED_CLIENT_IDS
+            || self.enabled_device_ids.len() > MAX_ENABLED_CLIENT_IDS
         {
             bail!(
                 "inspection.enabled_client_ids must contain 1..={MAX_ENABLED_CLIENT_IDS} entries"
             );
+        }
+        let mut seen_devices = BTreeSet::new();
+        for id in &self.enabled_device_ids {
+            let id = Uuid::from_str(id)
+                .map_err(|_| anyhow::anyhow!("inspection device id is not a UUID"))?;
+            if !device_ids.contains(&id) || !seen_devices.insert(id) {
+                bail!("inspection device scope must name unique configured devices");
+            }
         }
         let mut seen_clients = BTreeSet::new();
         for id in &self.enabled_client_ids {
@@ -288,5 +315,33 @@ mod tests {
         assert!(cfg.validate(&clients(), &approved).is_err());
         cfg.exceptions[0].expires_at = "2000-01-01T00:00:00Z".into();
         assert!(cfg.validate(&clients(), &approved).is_ok());
+    }
+    #[test]
+    fn authoritative_device_scope_is_explicit_known_bounded_and_default_empty() {
+        let device = Uuid::new_v4();
+        let devices = [device].into_iter().collect();
+        let mut config = InspectionConfig {
+            enabled: true,
+            ca_dir: "/tmp/test-ca".into(),
+            secret_file_path: "/tmp/test-secret".into(),
+            enabled_device_ids: vec![device.to_string()],
+            ..Default::default()
+        };
+        assert!(InspectionConfig::default().enabled_device_ids.is_empty());
+        assert!(config
+            .validate_with_devices(&clients(), &devices, &destinations())
+            .is_ok());
+        assert!(config
+            .validate_with_devices(&clients(), &BTreeSet::new(), &destinations())
+            .is_err());
+        config.enabled_device_ids.push(device.to_string());
+        assert!(config
+            .validate_with_devices(&clients(), &devices, &destinations())
+            .is_err());
+        config.enabled_device_ids.pop();
+        config.enabled = false;
+        assert!(config
+            .validate_with_devices(&clients(), &devices, &destinations())
+            .is_err());
     }
 }

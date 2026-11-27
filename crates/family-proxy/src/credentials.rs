@@ -405,6 +405,63 @@ impl CredentialStore {
         })
     }
 
+    /// Revalidate an ALREADY-BOUND credential against the current hash-only
+    /// authority, with no presented secret and no evidence. This is the
+    /// secret-free seam used to re-check an inspected CONNECT on every
+    /// decrypted request; it is crate-private and is deliberately NOT a public
+    /// authentication API.
+    ///
+    /// No digest comparison happens here because no secret exists at this
+    /// point. Original secret verification stays exclusively in [`Self::verify`]
+    /// and remains constant-time. Rotation, revocation, expiry, removal and any
+    /// change to the captured household / device / kind / command are observed
+    /// from the current records, and the prior binding generation is preserved
+    /// on success so a rotated-away session cannot be silently re-bound.
+    pub(crate) fn revalidate_bound(
+        &self,
+        prior: &VerifiedCredential,
+        scope: &CredentialScope<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<VerifiedCredential, CredentialFailure> {
+        if self.freshness.as_ref().is_some_and(|gate| !gate()) {
+            return Err(CredentialFailure::Unknown);
+        }
+        let records = self.records.lock().expect("credential store lock");
+        let record = records.get(&prior.id).ok_or(CredentialFailure::Unknown)?;
+        if record.revoked_at.is_some() {
+            return Err(CredentialFailure::Revoked);
+        }
+        if now >= record.expires_at || now < record.issued_at {
+            return Err(CredentialFailure::Expired);
+        }
+        // A sync may not silently move a captured binding to a different
+        // household, device or kind, and may not widen the configured device set.
+        if record.household_id != scope.household_id || record.household_id != prior.household_id {
+            return Err(CredentialFailure::WrongHousehold);
+        }
+        if record.device_id != prior.device_id || !scope.allowed_devices.contains(&record.device_id)
+        {
+            return Err(CredentialFailure::WrongDevice);
+        }
+        if record.audience != PROXY_CREDENTIAL_AUDIENCE {
+            return Err(CredentialFailure::WrongAudience);
+        }
+        if record.household_kind != prior.household_kind {
+            return Err(CredentialFailure::WrongKind);
+        }
+        // Rotation bumps the authoritative generation. A captured proof from
+        // the previous generation must deny rather than be re-bound.
+        if record.generation != prior.generation {
+            return Err(CredentialFailure::GenerationMismatch);
+        }
+        // Re-check the ORIGINAL command fixed at CONNECT, not one derived from
+        // an inner request, so an inspected tunnel cannot widen its scope.
+        if prior.command != scope.command || !record.commands.contains(scope.command) {
+            return Err(CredentialFailure::CommandNotAllowed);
+        }
+        Ok(prior.clone())
+    }
+
     /// Rotate one credential: a new secret, a new digest and a bumped binding
     /// generation. Everything issued under the previous generation is invalid.
     pub fn rotate(
@@ -850,5 +907,206 @@ mod tests {
         );
         assert!(store.rotate(active, 3600, later).is_ok());
         let _ = short;
+    }
+
+    /// A captured binding is revalidated WITHOUT any secret. These tests build
+    /// the prior `VerifiedCredential` directly so no plaintext or digest is
+    /// anywhere in the revalidation call.
+    fn bound(id: Uuid, generation: u64, command: &str) -> VerifiedCredential {
+        VerifiedCredential {
+            id,
+            household_id: Uuid::parse_str(HOUSEHOLD).unwrap(),
+            device_id: Uuid::parse_str(DEVICE).unwrap(),
+            generation,
+            household_kind: HouseholdKind::Personal,
+            command: command.to_owned(),
+        }
+    }
+
+    fn authoritative(
+        id: Uuid,
+        generation: u64,
+        scopes: &[&str],
+        expires_at: DateTime<Utc>,
+        revoked_at: Option<DateTime<Utc>>,
+    ) -> AuthoritativeCredential {
+        AuthoritativeCredential {
+            id,
+            household_id: Uuid::parse_str(HOUSEHOLD).unwrap(),
+            device_id: Uuid::parse_str(DEVICE).unwrap(),
+            // The digest is irrelevant to revalidation; no secret is presented.
+            secret_hash: "a".repeat(DIGEST_CHARS),
+            binding_generation: generation,
+            household_kind: HouseholdKind::Personal,
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            issued_at: now(),
+            expires_at,
+            revoked_at,
+        }
+    }
+
+    #[test]
+    fn revalidate_bound_uses_no_secret_and_preserves_the_generation() {
+        let store = CredentialStore::new();
+        let device = Uuid::parse_str(DEVICE).unwrap();
+        let devices: BTreeSet<Uuid> = [device].into_iter().collect();
+        let (id, secret) = store
+            .issue(
+                Uuid::parse_str(HOUSEHOLD).unwrap(),
+                device,
+                7,
+                HouseholdKind::Personal,
+                &[COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP],
+                3600,
+                now(),
+            )
+            .unwrap();
+        let prior = bound(id, 7, COMMAND_PROXY_CONNECT);
+        let scope = scope(&devices, COMMAND_PROXY_CONNECT);
+
+        let current = store.revalidate_bound(&prior, &scope, now()).unwrap();
+        assert_eq!(current, prior, "a fresh binding must be returned unchanged");
+        assert_eq!(current.generation, 7);
+        assert_eq!(current.command, COMMAND_PROXY_CONNECT);
+
+        // Original constant-time verification is untouched: the same secret
+        // still authenticates after a secret-free revalidation.
+        let presented = PresentedCredential::from_basic(&basic(id, secret.expose())).unwrap();
+        assert!(store.verify(&presented, &scope, now()).is_ok());
+    }
+
+    #[test]
+    fn revalidate_bound_denies_removed_revoked_expired_and_rotated() {
+        let store = CredentialStore::new();
+        let device = Uuid::parse_str(DEVICE).unwrap();
+        let devices: BTreeSet<Uuid> = [device].into_iter().collect();
+        let (id, _) = store
+            .issue(
+                Uuid::parse_str(HOUSEHOLD).unwrap(),
+                device,
+                7,
+                HouseholdKind::Personal,
+                &[COMMAND_PROXY_CONNECT],
+                3600,
+                now(),
+            )
+            .unwrap();
+        let prior = bound(id, 7, COMMAND_PROXY_CONNECT);
+        let scope = scope(&devices, COMMAND_PROXY_CONNECT);
+
+        assert_eq!(
+            store.revalidate_bound(&prior, &scope, now()),
+            Ok(prior.clone())
+        );
+
+        // A sync that removes the record denies.
+        store.load_authoritative(vec![]).unwrap();
+        assert_eq!(
+            store.revalidate_bound(&prior, &scope, now()),
+            Err(CredentialFailure::Unknown)
+        );
+
+        // Revocation, expiry and rotation are each observed from current state.
+        store
+            .load_authoritative(vec![authoritative(
+                id,
+                7,
+                &[COMMAND_PROXY_CONNECT],
+                now() + chrono::Duration::seconds(3600),
+                Some(now()),
+            )])
+            .unwrap();
+        assert_eq!(
+            store.revalidate_bound(&prior, &scope, now()),
+            Err(CredentialFailure::Revoked)
+        );
+        store
+            .load_authoritative(vec![authoritative(
+                id,
+                7,
+                &[COMMAND_PROXY_CONNECT],
+                now(),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            store.revalidate_bound(&prior, &scope, now()),
+            Err(CredentialFailure::Expired)
+        );
+        store
+            .load_authoritative(vec![authoritative(
+                id,
+                8,
+                &[COMMAND_PROXY_CONNECT],
+                now() + chrono::Duration::seconds(3600),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            store.revalidate_bound(&prior, &scope, now()),
+            Err(CredentialFailure::GenerationMismatch)
+        );
+    }
+
+    #[test]
+    fn revalidate_bound_denies_wrong_scope_without_a_secret() {
+        let store = CredentialStore::new();
+        let device = Uuid::parse_str(DEVICE).unwrap();
+        let devices: BTreeSet<Uuid> = [device].into_iter().collect();
+        let id = Uuid::new_v4();
+        let prior = bound(id, 7, COMMAND_PROXY_CONNECT);
+
+        // Same binding but the refreshed credential no longer carries the
+        // original proxy.connect command: the captured scope cannot widen.
+        store
+            .load_authoritative(vec![authoritative(
+                id,
+                7,
+                &[COMMAND_PROXY_HTTP],
+                now() + chrono::Duration::seconds(3600),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            store.revalidate_bound(&prior, &scope(&devices, COMMAND_PROXY_CONNECT), now()),
+            Err(CredentialFailure::CommandNotAllowed)
+        );
+
+        // Household, device and kind drift are each denied.
+        let wrong_household = CredentialScope {
+            household_id: Uuid::new_v4(),
+            allowed_devices: &devices,
+            command: COMMAND_PROXY_CONNECT,
+        };
+        assert_eq!(
+            store.revalidate_bound(&prior, &wrong_household, now()),
+            Err(CredentialFailure::WrongHousehold)
+        );
+        let no_device = CredentialScope {
+            household_id: Uuid::parse_str(HOUSEHOLD).unwrap(),
+            allowed_devices: &BTreeSet::new(),
+            command: COMMAND_PROXY_CONNECT,
+        };
+        assert_eq!(
+            store.revalidate_bound(&prior, &no_device, now()),
+            Err(CredentialFailure::WrongDevice)
+        );
+        let wrong_kind = VerifiedCredential {
+            household_kind: HouseholdKind::Shared,
+            ..prior
+        };
+        store
+            .load_authoritative(vec![authoritative(
+                id,
+                7,
+                &[COMMAND_PROXY_CONNECT],
+                now() + chrono::Duration::seconds(3600),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            store.revalidate_bound(&wrong_kind, &scope(&devices, COMMAND_PROXY_CONNECT), now()),
+            Err(CredentialFailure::WrongKind)
+        );
     }
 }

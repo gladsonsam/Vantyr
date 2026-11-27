@@ -259,6 +259,7 @@ fn sensitive_field(event: &Event) -> Option<&'static str> {
     let mut fields: Vec<(&'static str, &str)> = Vec::with_capacity(9);
     match &event.action {
         Action::DnsResolve { name } => fields.push(("action.name", name)),
+        Action::HttpConnect { host } => fields.push(("action.host", host)),
         Action::HttpRequest { host, path } => {
             fields.push(("action.host", host));
             fields.push(("action.path", path));

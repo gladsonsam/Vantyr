@@ -211,9 +211,21 @@ pub enum ActionKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    DnsResolve { name: String },
-    HttpRequest { host: String, path: String },
-    AppLaunch { exe: String },
+    DnsResolve {
+        name: String,
+    },
+    HttpRequest {
+        host: String,
+        path: String,
+    },
+    /// Tunnel admission has an authority but no observed HTTP path. URL path
+    /// rules apply only to later decrypted HttpRequest actions.
+    HttpConnect {
+        host: String,
+    },
+    AppLaunch {
+        exe: String,
+    },
     ScreenTime,
 }
 
@@ -222,6 +234,7 @@ impl Action {
         match self {
             Self::DnsResolve { .. } => ActionKind::Dns,
             Self::HttpRequest { .. } => ActionKind::Http,
+            Self::HttpConnect { .. } => ActionKind::Http,
             Self::AppLaunch { .. } => ActionKind::App,
             Self::ScreenTime => ActionKind::ScreenTime,
         }
@@ -235,6 +248,49 @@ pub enum RuleMatcher {
     HostExact(String),
     Category(String),
     Any,
+    /// HTTP-only. Matches one host and the exact canonical percent-encoded
+    /// path bytes. The query is not part of the match: the caller supplies a
+    /// canonical path with query and fragment removed. Never matches a DNS,
+    /// App or ScreenTime action.
+    HttpPathExact {
+        host: String,
+        path: String,
+    },
+    /// HTTP-only. Matches one host and a segment-boundary prefix of the
+    /// canonical percent-encoded path bytes: `/feed` matches `/feed` and
+    /// `/feed/x` but not `/feedback`. Never matches a DNS, App or ScreenTime
+    /// action.
+    HttpPathPrefix {
+        host: String,
+        path: String,
+    },
+}
+
+/// Host comparison shared by the existing domain matchers and the HTTP path
+/// matchers. A single trailing dot and ASCII case are normalised; no other
+/// transformation is performed.
+fn normalized_host(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// True when `prefix` covers only whole segments of `path`: either the whole
+/// path is the prefix, or the next path byte is `/`. One trailing `/` on the
+/// prefix is ignored, so `/feed/` behaves as `/feed` and cannot silently
+/// under-match `/feed/x`. Matching is on canonical percent-encoded bytes, so
+/// no decoding or case folding happens here.
+///
+/// Exposed so an enforcing caller can check the same boundary rule on bytes it
+/// has canonicalised itself.
+pub fn segment_boundary_prefix(path: &[u8], prefix: &[u8]) -> bool {
+    if prefix == b"/" {
+        return path.starts_with(b"/");
+    }
+    let prefix = match prefix {
+        [head @ .., b'/'] if !head.is_empty() => head,
+        _ => prefix,
+    };
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'))
 }
 
 impl RuleMatcher {
@@ -242,13 +298,14 @@ impl RuleMatcher {
         let (host, path) = match action {
             Action::DnsResolve { name } => (name.as_str(), ""),
             Action::HttpRequest { host, path } => (host.as_str(), path.as_str()),
+            Action::HttpConnect { host } => (host.as_str(), ""),
             Action::AppLaunch { exe } => (exe.as_str(), ""),
             Action::ScreenTime => ("", ""),
         };
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let host = normalized_host(host);
         match self {
             Self::Any => true,
-            Self::HostExact(want) => host == want.trim_end_matches('.').to_ascii_lowercase(),
+            Self::HostExact(want) => host == normalized_host(want),
             Self::DomainSuffix(suffix) => {
                 let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
                 host == suffix || host.ends_with(&format!(".{suffix}"))
@@ -257,6 +314,25 @@ impl RuleMatcher {
             // pure engine accepts the category tag carried on the action's host
             // field for now; production feeds are separate product work.
             Self::Category(category) => path.eq_ignore_ascii_case(category),
+            // The slice above is "" for non-HTTP actions, so the explicit
+            // action-kind guard is what keeps path rules out of DNS/App/
+            // ScreenTime evaluation. Bytes are compared as supplied.
+            Self::HttpPathExact {
+                host: want_host,
+                path: want_path,
+            } => {
+                matches!(action, Action::HttpRequest { .. })
+                    && host == normalized_host(want_host)
+                    && path.as_bytes() == want_path.as_bytes()
+            }
+            Self::HttpPathPrefix {
+                host: want_host,
+                path: want_path,
+            } => {
+                matches!(action, Action::HttpRequest { .. })
+                    && host == normalized_host(want_host)
+                    && segment_boundary_prefix(path.as_bytes(), want_path.as_bytes())
+            }
         }
     }
 }

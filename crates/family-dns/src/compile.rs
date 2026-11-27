@@ -54,6 +54,9 @@ fn rule_spec(rule: &Rule) -> Result<RuleSpec, CompileError> {
         RuleMatcher::Category(_) => {
             return Err(unsupported("category matchers are not supported"));
         }
+        RuleMatcher::HttpPathExact { .. } | RuleMatcher::HttpPathPrefix { .. } => {
+            return Err(unsupported("HTTP path matchers cannot be enforced by DNS"));
+        }
     };
     let schedule = rule.schedule.as_ref().map(|schedule| ScheduleSpec {
         weekdays: schedule.weekdays.clone(),

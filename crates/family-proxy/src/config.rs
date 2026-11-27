@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use family_policy::{
     Capability, Device, DeviceId, DeviceKind, Effect, HouseholdId, Policy, Rule, RuleMatcher,
 };
+use rama::net::uri::Uri;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -35,6 +36,8 @@ pub const MAX_DESTINATIONS: usize = 64;
 pub const MAX_LABEL_LEN: usize = 128;
 pub const MAX_TOKEN_LEN: usize = 256;
 pub const MAX_NAME_LEN: usize = 253;
+/// Bound on both the configured HTTP rule path and its canonical form.
+pub const MAX_PATH_LEN: usize = 2048;
 pub const MAX_REASON_LEN: usize = 256;
 pub const MAX_TIMEZONE_LEN: usize = 64;
 pub const MAX_CONNECTIONS: usize = 4096;
@@ -145,8 +148,10 @@ impl BindConfig {
     }
 }
 
-/// A domain rule. Exact host and suffix matchers are the only syntax here;
-/// there is no external list parser or category feed.
+/// A rule as written in worker config. Host/suffix variants keep the original
+/// domain syntax. HTTP path variants are host-scoped and accepted only as bare
+/// canonical paths; the adapter supplies the request path in the same byte
+/// form at evaluation time. There is no external list parser or category feed.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSpec {
@@ -162,14 +167,8 @@ pub struct RuleSpec {
 pub enum MatchSpec {
     Exact { value: String },
     Suffix { value: String },
-}
-
-impl MatchSpec {
-    fn value(&self) -> &str {
-        match self {
-            Self::Exact { value } | Self::Suffix { value } => value,
-        }
-    }
+    HttpPathExact { host: String, path: String },
+    HttpPathPrefix { host: String, path: String },
 }
 
 /// A device is selected by the credential that authenticated. Source IPs are
@@ -391,9 +390,17 @@ impl Config {
                 bail!("profile {profile} exceeds {MAX_RULES_PER_PROFILE} rules");
             }
             for rule in rules {
-                let value = rule.matcher.value();
-                if value.is_empty() || value.len() > MAX_NAME_LEN {
-                    bail!("rule value must be 1..={MAX_NAME_LEN} characters");
+                match &rule.matcher {
+                    MatchSpec::Exact { value } | MatchSpec::Suffix { value } => {
+                        if value.is_empty() || value.len() > MAX_NAME_LEN {
+                            bail!("rule value must be 1..={MAX_NAME_LEN} characters");
+                        }
+                    }
+                    MatchSpec::HttpPathExact { host, path }
+                    | MatchSpec::HttpPathPrefix { host, path } => {
+                        map_rule_host(host)?;
+                        map_rule_path(path)?;
+                    }
                 }
                 if let Some(reason) = &rule.reason {
                     if reason.len() > MAX_REASON_LEN {
@@ -508,7 +515,7 @@ impl Config {
         // Inspection exceptions may only opt an already approved destination
         // out of inspection; they can never introduce one.
         self.inspection
-            .validate(&inspection_client_ids, &approved)?;
+            .validate_with_devices(&inspection_client_ids, &device_ids, &approved)?;
         Ok(())
     }
 
@@ -553,6 +560,16 @@ impl Config {
                             }
                             MatchSpec::Suffix { value } => {
                                 RuleMatcher::DomainSuffix(value.to_ascii_lowercase())
+                            }
+                            MatchSpec::HttpPathExact { host, path } => RuleMatcher::HttpPathExact {
+                                host: map_rule_host(host).expect("host validated"),
+                                path: map_rule_path(path).expect("path validated"),
+                            },
+                            MatchSpec::HttpPathPrefix { host, path } => {
+                                RuleMatcher::HttpPathPrefix {
+                                    host: map_rule_host(host).expect("host validated"),
+                                    path: map_rule_path(path).expect("path validated"),
+                                }
                             }
                         };
                         Rule {
@@ -629,6 +646,102 @@ impl Config {
 /// Lowercase, dot-stripped form used for exact destination approvals.
 pub fn canonical_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Canonical host for an HTTP path rule. A host is required; scheme,
+/// authority, delimiters, escapes and whitespace are refused rather than
+/// guessed at. The result uses the same ASCII-case/trailing-dot form as the
+/// policy host matchers.
+pub fn map_rule_host(host: &str) -> Result<String> {
+    let host = canonical_host(host);
+    if host.is_empty() || host.len() > MAX_NAME_LEN {
+        bail!("rule host must be 1..={MAX_NAME_LEN} bytes");
+    }
+    if host.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b':' | b'%')
+    }) {
+        bail!("rule host contains a forbidden byte");
+    }
+    if host.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+    }) {
+        bail!("rule host is not a valid domain name");
+    }
+    Ok(host)
+}
+
+/// Canonicalise a configured HTTP rule path into the exact bytes the matcher
+/// compares.
+///
+/// The value must be a bare absolute path: one leading `/`, no scheme,
+/// authority, query, fragment, backslash, whitespace or control byte. It is
+/// then run through the maintained URI canonicalizer on a synthetic origin,
+/// so unreserved escapes are decoded, remaining escapes get uppercase hex,
+/// and dot segments collapse. That is the same byte form the proxy adapter
+/// supplies for a request path, so no hand-built decoder is involved.
+///
+/// Delimiter escapes that an origin could decode differently (`%2F` slash,
+/// `%5C` backslash, `%3F` query, `%23` fragment, `%2E` encoded dot, `%25` percent for
+/// double-decoding) are rejected. A conservative refusal is preferred to a
+/// rule that could silently mean something else downstream.
+pub fn map_rule_path(path: &str) -> Result<String> {
+    if path.is_empty() || path.len() > MAX_PATH_LEN {
+        bail!("rule path must be 1..={MAX_PATH_LEN} bytes");
+    }
+    if !path.starts_with('/') || path.starts_with("//") {
+        bail!("rule path must be an absolute path with one leading slash");
+    }
+    if path.contains('?') || path.contains('#') {
+        bail!("rule path must not contain a scheme, authority, query or fragment");
+    }
+    if path
+        .bytes()
+        .any(|b| b == b'\\' || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("rule path contains a forbidden byte");
+    }
+
+    // Detect encoded dots before canonicalization decodes unreserved bytes.
+    // An origin may treat encoded dot segments differently from RFC syntax
+    // normalization, so do not authorize a different forwarded path that way.
+    let encoded_upper = path.to_ascii_uppercase();
+    if ["%2F", "%5C", "%3F", "%23", "%25", "%2E"]
+        .iter()
+        .any(|escape| encoded_upper.contains(escape))
+    {
+        bail!("rule path uses an ambiguous encoded delimiter or dot");
+    }
+    let synthetic = format!("http://vantyr.invalid{path}");
+    let parsed = Uri::parse_strict(synthetic)
+        .map_err(|err| anyhow::anyhow!("rule path is not a valid path: {err}"))?;
+    let canonical = parsed
+        .canonicalize()
+        .path()
+        .map(|p| p.as_encoded_str().into_owned())
+        .ok_or_else(|| anyhow::anyhow!("rule path has no canonical path"))?;
+    if canonical.is_empty() || canonical.len() > MAX_PATH_LEN || !canonical.starts_with('/') {
+        bail!("canonical rule path is out of bounds");
+    }
+    if rama::net::uri::util::percent_encoding::percent_decode_str(&canonical)
+        .any(|byte| byte.is_ascii_control())
+    {
+        bail!("rule path contains an encoded control byte");
+    }
+    let upper = canonical.to_ascii_uppercase();
+    for escape in ["%2F", "%5C", "%3F", "%23", "%25"] {
+        if upper.contains(escape) {
+            bail!("rule path uses an ambiguous encoded delimiter ({escape})");
+        }
+    }
+    Ok(canonical)
 }
 
 /// Conservative public-address check. Private, loopback, link-local,
@@ -811,5 +924,128 @@ mod tests {
             assert!(Config::load(&path).is_ok(), "0600 config must load");
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    use family_policy::{evaluate, Action, DecisionSource, EvaluationContext};
+
+    fn config_with_rules(rules: serde_json::Value) -> Result<Config> {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["profiles"]["restricted"] = rules;
+        Config::parse(&serde_json::to_vec(&value).unwrap())
+    }
+
+    fn path_rule(kind: &str, host: &str, path: &str) -> serde_json::Value {
+        serde_json::json!([{
+            "effect": "deny",
+            "match": { "type": kind, "host": host, "path": path }
+        }])
+    }
+
+    #[test]
+    fn http_path_rules_map_through_maintained_canonicalization() {
+        let config = config_with_rules(serde_json::json!([
+            {
+                "effect": "deny",
+                "match": { "type": "http_path_exact", "host": "Social.Example.", "path": "/exa%6Dple" }
+            },
+            {
+                "effect": "deny",
+                "match": { "type": "http_path_prefix", "host": "social.example", "path": "/a/./b/../feed" }
+            }
+        ]))
+        .unwrap();
+        let policy = config.policy(Utc::now());
+        let rules = &policy.device_profiles["restricted"];
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].matcher,
+            RuleMatcher::HttpPathExact {
+                host: "social.example".into(),
+                path: "/example".into(),
+            }
+        );
+        assert_eq!(
+            rules[1].matcher,
+            RuleMatcher::HttpPathPrefix {
+                host: "social.example".into(),
+                path: "/a/feed".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn http_path_rules_reject_scheme_authority_query_and_fragment() {
+        for bad in ["http://evil/x", "//evil/x", "/x?key=1", "/x#frag"] {
+            assert!(
+                config_with_rules(path_rule("http_path_exact", "social.example", bad)).is_err(),
+                "accepted path {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_path_rules_reject_control_backslash_and_ambiguous_escapes() {
+        for bad in [
+            "/a\\b",
+            "/a\nb",
+            "/a%2Fb",
+            "/a%2fb",
+            "/a%5Cb",
+            "/a%3Fb",
+            "/a%23b",
+            "/a%25b",
+            "/a%252Fb",
+            "/a%ZZb",
+            "/a b",
+            "/a/%2e%2e/feed",
+            "/a%00b",
+        ] {
+            assert!(
+                config_with_rules(path_rule("http_path_prefix", "social.example", bad)).is_err(),
+                "accepted path {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_path_rules_reject_oversize_host_and_path() {
+        let long_path = format!("/{}", "a".repeat(MAX_PATH_LEN));
+        assert!(
+            config_with_rules(path_rule("http_path_exact", "social.example", &long_path)).is_err()
+        );
+        let long_host = "a".repeat(MAX_NAME_LEN + 1);
+        assert!(config_with_rules(path_rule("http_path_prefix", &long_host, "/feed")).is_err());
+    }
+
+    #[test]
+    fn built_path_rules_are_http_only_and_end_to_end_matchable() {
+        let config =
+            config_with_rules(path_rule("http_path_exact", "social.example", "/feed")).unwrap();
+        let policy = config.policy(Utc::now());
+        let device = config.device_for(&config.clients[0]);
+        let now = Utc::now();
+        let mut ctx = EvaluationContext {
+            now,
+            device: &device,
+            session: None,
+            assignments: &[],
+            connections: &[],
+            action: Action::DnsResolve {
+                name: "social.example".into(),
+            },
+            heartbeat_ttl_secs: Config::heartbeat_ttl_secs(),
+        };
+        let dns = evaluate(&policy, &ctx);
+        assert!(!dns.allow);
+        assert_eq!(dns.applied_rule, None, "a path rule must not fire on DNS");
+        assert_eq!(dns.source, DecisionSource::HouseholdDefault);
+
+        ctx.action = Action::HttpRequest {
+            host: "social.example".into(),
+            path: "/feed".into(),
+        };
+        let http = evaluate(&policy, &ctx);
+        assert!(!http.allow);
+        assert_eq!(http.applied_rule.as_deref(), Some("restricted-0"));
     }
 }

@@ -23,6 +23,7 @@ pub mod config;
 pub mod credentials;
 pub mod egress;
 pub mod inspection;
+pub mod observations;
 pub mod server;
 pub mod server_authority;
 pub mod session_evidence;
@@ -50,3 +51,6 @@ pub use session_evidence::{
     SessionEvidence, SessionEvidenceVerifier, VerifiedIdentity, SESSION_EVIDENCE_AUDIENCE,
     SESSION_EVIDENCE_HEADER,
 };
+
+#[cfg(test)]
+mod managed_inspection_tests;

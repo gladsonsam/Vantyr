@@ -4,8 +4,8 @@
 //! HTTP client. Authentication runs before any egress is attempted; policy is
 //! evaluated from the accepted core for the authenticated device default.
 //! Credentials are stripped by Rama's header layer before an ordinary request
-//! reaches the origin. There is no MITM: an established CONNECT is an opaque
-//! end-to-end TLS tunnel that the client validates itself.
+//! reaches the origin. Explicitly enrolled inspection can terminate CONNECT
+//! TLS and independently verify the upstream; other tunnels remain opaque.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
-use family_policy::{evaluate, Action, DeviceId, EvaluationContext, HouseholdId, Policy};
+use family_policy::{
+    evaluate, requires_http_inspection, Action, DeviceId, EvaluationContext, HouseholdId, Policy,
+};
 use rama::dns::client::resolver::DnsAddressResolver;
 use rama::error::BoxErrorExt as _;
 use rama::extensions::{ExtensionsRef, Ingress};
@@ -34,6 +36,7 @@ use rama::http::matcher::MethodMatcher;
 use rama::http::server::HttpServer;
 use rama::http::BodyLimitLayer;
 use rama::http::{Body, HeaderValue, Request, Response, StatusCode, Version};
+use rama::net::address::{HostWithOptPort, OptPort};
 use rama::net::client::{ConnectorService, EstablishedClientConnection};
 use rama::net::proxy::{FirstByteTimeoutStart, IoForwardService};
 use rama::net::ConnectorTargetInputExt as _;
@@ -53,9 +56,10 @@ use crate::config::Config;
 use crate::credentials::{COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
 use crate::egress::{EgressConnector, EgressPolicy};
 use crate::inspection::{
-    HandshakeTimeoutConnector, InspectRelay, InspectionMode, InspectionModeMarker,
+    HandshakeTimeoutConnector, InspectPolicy, InspectRelay, InspectionMode, InspectionModeMarker,
     InspectionRuntime, PrepareInspection, RelayLimits,
 };
+use crate::observations::{HttpObservation, HttpVisibility, ObservationPruner, ProxyObservations};
 use crate::session_evidence::{EvidenceFailure, SessionEvidenceVerifier, SESSION_EVIDENCE_HEADER};
 use crate::timeout_body::deadline_body;
 
@@ -95,6 +99,7 @@ struct ProxyService {
     heartbeat_ttl_secs: u64,
     max_body_bytes: usize,
     body_deadline: Duration,
+    observations: ProxyObservations,
 }
 
 /// A transport-level concurrency gate. A full proxy drops the connection
@@ -155,7 +160,15 @@ where
     type Output = Response;
     type Error = ForwardError;
 
-    async fn serve(&self, request: Request<B>) -> Result<Response, Self::Error> {
+    async fn serve(&self, mut request: Request<B>) -> Result<Response, Self::Error> {
+        // This runs after hop-header removal. In absolute-form, the URI is
+        // authoritative: replace a caller's Host (or restore a nominated Host)
+        // from the same authority used by policy and the egress connector.
+        if let Some(authority) = request.uri().authority() {
+            let host = HeaderValue::from_str(&authority.to_string())
+                .map_err(|error| ForwardError::Upstream(error.into()))?;
+            request.headers_mut().insert(header::HOST, host);
+        }
         match tokio::time::timeout(self.deadline, async {
             let EstablishedClientConnection { input, conn } = self
                 .connector
@@ -244,6 +257,8 @@ pub struct ProxyServer {
     trigger: Option<oneshot::Sender<()>>,
     shutdown: Option<Shutdown>,
     task: JoinHandle<()>,
+    observations: ProxyObservations,
+    observation_pruner: ObservationPruner,
 }
 
 impl ProxyServer {
@@ -317,6 +332,34 @@ impl ProxyServer {
     {
         Self::start_with_upstream_tls(config, resolver, inspection, Some(upstream_trust), None)
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_session_auth_test_tls<R>(
+        config: Config,
+        resolver: R,
+        inspection: InspectionRuntime,
+        upstream_trust: TlsClientConfig,
+        authority: AuthoritySnapshotSource,
+        evidence: Arc<dyn SessionEvidenceVerifier>,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
+        let auth = AuthState::with_session_auth(
+            &config,
+            crate::auth::AuthPolicy::default(),
+            authority,
+            evidence,
+        );
+        Self::start_with_upstream_tls(
+            config,
+            resolver,
+            inspection,
+            Some(upstream_trust),
+            Some(auth),
+        )
+        .await
     }
 
     async fn start_with_upstream_tls<R>(
@@ -452,6 +495,7 @@ impl ProxyServer {
                 (device.id.clone(), built)
             })
             .collect();
+        let observations = ProxyObservations::new(policy.event_retention_secs);
         let service = ProxyService {
             auth: Arc::new(auth_override.unwrap_or_else(|| AuthState::new(&config))),
             policy,
@@ -463,6 +507,7 @@ impl ProxyServer {
             heartbeat_ttl_secs: Config::heartbeat_ttl_secs(),
             max_body_bytes: limits.max_body_bytes,
             body_deadline: Duration::from_secs(limits.request_timeout_secs),
+            observations: observations.clone(),
         };
 
         let mut http_server = HttpServer::new_http1(exec.clone());
@@ -492,16 +537,26 @@ impl ProxyServer {
         // `TcpListener::serve` observes the graceful executor's guard and
         // stops accepting when shutdown is triggered.
         let task = tokio::spawn(tcp.serve(limited));
+        let observation_pruner = observations.start_pruner();
         Ok(Self {
             bind_addr,
             trigger: Some(trigger),
             shutdown: Some(shutdown),
             task,
+            observations,
+            observation_pruner,
         })
     }
 
     pub fn bind_addr(&self) -> SocketAddr {
         self.bind_addr
+    }
+
+    /// In-memory worker evidence only. The owning application must authorize
+    /// household/device access; this is not a public HTTP endpoint or proof
+    /// that all traffic used the worker.
+    pub fn observations(&self) -> ProxyObservations {
+        self.observations.clone()
     }
 
     /// Trigger shutdown and wait (bounded) for connection tasks and tunnels
@@ -514,6 +569,7 @@ impl ProxyServer {
             let _ = shutdown.shutdown_with_limit(Duration::from_secs(2)).await;
         }
         self.task.abort();
+        self.observation_pruner.stop().await;
     }
 }
 
@@ -596,12 +652,25 @@ impl ProxyService {
             // A presented but unverifiable receipt denies the whole request;
             // it can never silently fall back to a person-bearing identity.
             Err(AuthError::Evidence(failure)) => {
-                return status(StatusCode::FORBIDDEN, failure.code())
+                return status(StatusCode::FORBIDDEN, failure.code());
             }
             Err(_) => return proxy_authentication_required(),
         };
         let Some((host, path)) = target(&request) else {
             return status(StatusCode::BAD_REQUEST, "missing request authority");
+        };
+        let path = if is_connect {
+            path
+        } else {
+            match crate::config::map_rule_path(&path) {
+                Ok(path) => path,
+                Err(_) => {
+                    return status(
+                        StatusCode::BAD_REQUEST,
+                        "request path is ambiguous or out of bounds",
+                    );
+                }
+            }
         };
         let Some(base_device) = self.devices.get(&client.device_id) else {
             return status(
@@ -633,14 +702,46 @@ impl ProxyService {
                     .map(|v| v.assignments.as_slice())
                     .unwrap_or(&[]),
                 connections: &[],
-                action: Action::HttpRequest {
-                    host: host.clone(),
-                    path,
+                action: if is_connect {
+                    Action::HttpConnect { host: host.clone() }
+                } else {
+                    Action::HttpRequest {
+                        host: host.clone(),
+                        path: path.clone(),
+                    }
                 },
                 heartbeat_ttl_secs: self.heartbeat_ttl_secs,
             },
         );
+        let observation = if !is_connect {
+            let target = request.connector_target_with_default_port(80);
+            target.map(|target| HttpObservation {
+                at: Utc::now(),
+                household_id: self.policy.household_id,
+                device_id: device.id,
+                credential_id: client.id,
+                verified_person_id: client.verified.as_ref().and_then(|v| v.person),
+                visibility: HttpVisibility::PlainHttp,
+                method: if request.method().as_str().len() <= 16 {
+                    request.method().as_str().into()
+                } else {
+                    "OTHER".into()
+                },
+                origin: format!("http://{target}"),
+                path,
+                allowed: decision.allow,
+                reason_code: decision.reason_code.clone(),
+                response_status: None,
+                policy_revision: self.policy.revision,
+            })
+        } else {
+            None
+        };
         if !decision.allow {
+            if let Some(mut observation) = observation {
+                observation.response_status = Some(403);
+                self.observations.record(observation, Utc::now());
+            }
             // Reason codes are static policy identifiers, not secrets.
             return status(StatusCode::FORBIDDEN, &decision.reason_code);
         }
@@ -654,6 +755,10 @@ impl ProxyService {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<usize>().ok());
         if declared.is_some_and(|len| len > self.max_body_bytes) {
+            if let Some(mut observation) = observation {
+                observation.response_status = Some(413);
+                self.observations.record(observation, Utc::now());
+            }
             let mut response = status(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit");
             response
                 .headers_mut()
@@ -668,13 +773,47 @@ impl ProxyService {
             let Some(target) = request.connector_target_with_default_port(443) else {
                 return status(StatusCode::BAD_REQUEST, "missing CONNECT authority");
             };
-            let mode = self.inspection.mode_for(
+            let mode = self.inspection.mode_for_authenticated(
                 &client.id,
+                client
+                    .credential
+                    .as_ref()
+                    .map(|credential| credential.device_id),
                 &target.host.to_str(),
                 target.port,
                 Utc::now(),
             );
+            if mode == InspectionMode::Opaque
+                && requires_http_inspection(
+                    &self.policy,
+                    &EvaluationContext {
+                        now: Utc::now(),
+                        device: &device,
+                        session: client.verified.as_ref().map(|v| &v.session),
+                        assignments: client
+                            .verified
+                            .as_ref()
+                            .map(|v| v.assignments.as_slice())
+                            .unwrap_or(&[]),
+                        connections: &[],
+                        action: Action::HttpConnect { host: host.clone() },
+                        heartbeat_ttl_secs: self.heartbeat_ttl_secs,
+                    },
+                )
+            {
+                return status(StatusCode::FORBIDDEN, "inspection_required_by_url_policy");
+            }
             request.extensions().insert(InspectionModeMarker(mode));
+            if mode == InspectionMode::Inspect {
+                request.extensions().insert(InspectPolicy::new(
+                    self.auth.clone(),
+                    &client,
+                    self.policy.clone(),
+                    device,
+                    self.observations.clone(),
+                    self.heartbeat_ttl_secs,
+                ));
+            }
             return match mode {
                 InspectionMode::Opaque => match self.upgrade.serve(request).await {
                     Ok(response) => response,
@@ -705,7 +844,7 @@ impl ProxyService {
             let (parts, body) = request.into_parts();
             let body = deadline_body(body.limited(self.max_body_bytes), self.body_deadline);
             let request = Request::from_parts(parts, body);
-            return match self.forward.serve(request).await {
+            let response = match self.forward.serve(request).await {
                 // The response body is streamed after `conn.serve` returned;
                 // bound that stream too, or a stalled body escapes the
                 // request deadline entirely.
@@ -722,8 +861,10 @@ impl ProxyService {
                         .insert(header::CONNECTION, HeaderValue::from_static("close"));
                     response
                 }
-                Err(ForwardError::Upstream(error)) => {
-                    tracing::warn!(error = ?error, "upstream request failed");
+                Err(ForwardError::Upstream(_error)) => {
+                    // Engine errors may contain request details. Keep default
+                    // diagnostics free of raw URLs, headers and credentials.
+                    tracing::warn!("upstream request failed");
                     let mut response = status(StatusCode::BAD_GATEWAY, "upstream request failed");
                     response
                         .headers_mut()
@@ -731,6 +872,15 @@ impl ProxyService {
                     response
                 }
             };
+            if let Some(mut observation) = observation {
+                observation.response_status = Some(response.status().as_u16());
+                self.observations.record(observation, Utc::now());
+            }
+            return response;
+        }
+        if let Some(mut observation) = observation {
+            observation.response_status = Some(405);
+            self.observations.record(observation, Utc::now());
         }
         status(StatusCode::METHOD_NOT_ALLOWED, "unsupported proxy method")
     }
@@ -746,26 +896,29 @@ impl Service<Request> for ProxyService {
 }
 
 fn target(request: &Request) -> Option<(String, String)> {
-    let host = request
-        .uri()
-        .host()
-        .map(|host| host.to_string())
-        .or_else(|| {
-            request
-                .headers()
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| {
-                    value
-                        .rsplit_once('@')
-                        .map(|(_, tail)| tail)
-                        .unwrap_or(value)
-                        .split(':')
-                        .next()
-                        .unwrap_or(value)
-                        .to_owned()
-                })
-        })?;
+    if request.uri().fragment().is_some() {
+        return None;
+    }
+    let host = match request.uri().authority() {
+        Some(authority) => {
+            if authority.userinfo().is_some() || matches!(authority.port(), OptPort::Empty) {
+                return None;
+            }
+            authority.host().to_str().into_owned()
+        }
+        None => {
+            let mut values = request.headers().get_all(header::HOST).iter();
+            let value = values.next()?.to_str().ok()?;
+            if values.next().is_some() {
+                return None;
+            }
+            let authority = HostWithOptPort::try_from(value).ok()?;
+            if matches!(authority.port, OptPort::Empty) {
+                return None;
+            }
+            authority.host.to_str().into_owned()
+        }
+    };
     let path = request
         .uri()
         .path()

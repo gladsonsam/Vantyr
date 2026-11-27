@@ -17,6 +17,7 @@ use vantyr_network_pki::CaSigner;
 
 use super::leaf::{issue_leaf, server_config};
 use super::relay::PreparedInspect;
+use super::InspectPolicy;
 use super::{InspectionMode, InspectionModeMarker};
 
 #[derive(Clone)]
@@ -63,6 +64,16 @@ where
                 "missing CONNECT authority for inspection",
             ));
         };
+        let policy = request
+            .extensions()
+            .get_ref::<InspectPolicy>()
+            .cloned()
+            .ok_or_else(|| {
+                status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "inspection authorization context is missing",
+                )
+            })?;
         let leaf = issue_leaf(&self.signer, &target, self.leaf_validity_secs).map_err(|error| {
             tracing::warn!(error = ?error, "inspection leaf issuance failed");
             status(
@@ -83,6 +94,7 @@ where
         // `UpgradeOutput.extensions` is public and reaches `Upgraded`.
         let output = self.inner.serve(request).await?;
         output.extensions.insert(PreparedInspect { config });
+        output.extensions.insert(policy);
         Ok(output)
     }
 }

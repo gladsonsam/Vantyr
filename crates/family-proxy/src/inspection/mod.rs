@@ -10,6 +10,7 @@
 pub mod config;
 mod connector;
 mod leaf;
+mod policy;
 mod prepare;
 mod relay;
 
@@ -17,6 +18,7 @@ pub use config::{InspectionConfig, InspectionException};
 
 pub(crate) use connector::HandshakeTimeoutConnector;
 pub(crate) use leaf::install_crypto_provider;
+pub(crate) use policy::{InnerPolicyError, InspectPolicy};
 pub(crate) use prepare::PrepareInspection;
 pub(crate) use relay::{InspectRelay, RelayLimits};
 
@@ -63,6 +65,7 @@ pub struct CompiledException {
 pub struct InspectionRuntime {
     pub(crate) signer: Option<Arc<CaSigner>>,
     pub(crate) enabled_client_ids: BTreeSet<Uuid>,
+    pub(crate) enabled_device_ids: BTreeSet<Uuid>,
     pub(crate) exceptions: Vec<CompiledException>,
     pub(crate) leaf_validity_secs: u64,
     pub(crate) handshake_timeout: Duration,
@@ -74,11 +77,20 @@ impl InspectionRuntime {
     pub fn from_config(config: &Config) -> Result<Self> {
         let inspection = &config.inspection;
         let (client_ids, destinations) = cross_refs(config);
-        inspection.validate(&client_ids, &destinations)?;
+        inspection.validate_with_devices(
+            &client_ids,
+            &config
+                .devices
+                .iter()
+                .map(|d| Uuid::from_str(&d.id).expect("validated device"))
+                .collect(),
+            &destinations,
+        )?;
         if !inspection.enabled {
             return Ok(Self {
                 signer: None,
                 enabled_client_ids: BTreeSet::new(),
+                enabled_device_ids: BTreeSet::new(),
                 exceptions: Vec::new(),
                 leaf_validity_secs: inspection.leaf_validity_secs,
                 handshake_timeout: Duration::from_secs(inspection.handshake_timeout_secs),
@@ -101,6 +113,11 @@ impl InspectionRuntime {
                 .enabled_client_ids
                 .iter()
                 .map(|id| Uuid::from_str(id).expect("client id validated"))
+                .collect(),
+            enabled_device_ids: inspection
+                .enabled_device_ids
+                .iter()
+                .map(|id| Uuid::from_str(id).expect("device id validated"))
                 .collect(),
             exceptions: inspection
                 .exceptions
@@ -129,7 +146,15 @@ impl InspectionRuntime {
             bail!("test seam requires inspection to be enabled");
         }
         let (client_ids, destinations) = cross_refs(config);
-        inspection.validate(&client_ids, &destinations)?;
+        inspection.validate_with_devices(
+            &client_ids,
+            &config
+                .devices
+                .iter()
+                .map(|d| Uuid::from_str(&d.id).expect("validated device"))
+                .collect(),
+            &destinations,
+        )?;
         install_crypto_provider();
         Ok(Self {
             signer: Some(Arc::new(signer)),
@@ -137,6 +162,11 @@ impl InspectionRuntime {
                 .enabled_client_ids
                 .iter()
                 .map(|id| Uuid::from_str(id).expect("client id validated"))
+                .collect(),
+            enabled_device_ids: inspection
+                .enabled_device_ids
+                .iter()
+                .map(|id| Uuid::from_str(id).expect("device id validated"))
                 .collect(),
             exceptions: inspection
                 .exceptions
@@ -158,6 +188,7 @@ impl InspectionRuntime {
     /// Select the opaque path only for credentials that are not inspected, or
     /// for a not-expired, client-scoped, exact host:port exception. An expired
     /// exception goes back to inspection, and no branch changes the destination.
+    #[cfg(test)]
     pub(crate) fn mode_for(
         &self,
         client_id: &Uuid,
@@ -165,7 +196,21 @@ impl InspectionRuntime {
         port: u16,
         now: DateTime<Utc>,
     ) -> InspectionMode {
-        if self.signer.is_none() || !self.enabled_client_ids.contains(client_id) {
+        self.mode_for_authenticated(client_id, None, host, port, now)
+    }
+
+    pub(crate) fn mode_for_authenticated(
+        &self,
+        client_id: &Uuid,
+        device_id: Option<Uuid>,
+        host: &str,
+        port: u16,
+        now: DateTime<Utc>,
+    ) -> InspectionMode {
+        if self.signer.is_none()
+            || !(self.enabled_client_ids.contains(client_id)
+                || device_id.is_some_and(|id| self.enabled_device_ids.contains(&id)))
+        {
             return InspectionMode::Opaque;
         }
         let host = canonical_host(host);
@@ -203,6 +248,7 @@ mod tests {
             enabled_client_ids: [Uuid::parse_str("22222222-3333-4444-5555-666666666666").unwrap()]
                 .into_iter()
                 .collect(),
+            enabled_device_ids: BTreeSet::new(),
             exceptions,
             leaf_validity_secs: 300,
             handshake_timeout: Duration::from_secs(10),
@@ -254,6 +300,36 @@ mod tests {
             rt.mode_for(&id, "origin.test", 18443, now + Duration::from_secs(61)),
             InspectionMode::Inspect,
             "expired exception returns to inspection"
+        );
+    }
+    #[test]
+    fn device_scope_needs_an_authoritative_device_argument_and_matching_id() {
+        let mut rt = runtime(Vec::new());
+        rt.enabled_client_ids.clear();
+        let device = Uuid::new_v4();
+        rt.enabled_device_ids.insert(device);
+        let now = time::OffsetDateTime::now_utc();
+        rt.signer = Some(Arc::new(
+            CaSigner::generate(now, now + time::Duration::days(1)).unwrap(),
+        ));
+        let client = Uuid::new_v4();
+        assert_eq!(
+            rt.mode_for_authenticated(&client, None, "origin.test", 443, Utc::now()),
+            InspectionMode::Opaque
+        );
+        assert_eq!(
+            rt.mode_for_authenticated(
+                &client,
+                Some(Uuid::new_v4()),
+                "origin.test",
+                443,
+                Utc::now()
+            ),
+            InspectionMode::Opaque
+        );
+        assert_eq!(
+            rt.mode_for_authenticated(&client, Some(device), "origin.test", 443, Utc::now()),
+            InspectionMode::Inspect
         );
     }
 }

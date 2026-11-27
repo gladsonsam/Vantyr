@@ -188,6 +188,11 @@ fn validate_matcher(matcher: &RuleMatcher) -> ApiResult<()> {
         // are refused explicitly rather than stored/silently ignored.
         RuleMatcher::Category(_) => Err(reject("category matchers are not supported")),
         RuleMatcher::Any => Err(reject("any matchers are not supported")),
+        // Worker URL rules are not yet part of this management publication
+        // contract. Reject explicitly until typed delivery is implemented.
+        RuleMatcher::HttpPathExact { .. } | RuleMatcher::HttpPathPrefix { .. } => Err(reject(
+            "HTTP path matchers are not yet supported by this publication API",
+        )),
     }
 }
 

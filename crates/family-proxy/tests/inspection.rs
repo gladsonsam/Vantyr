@@ -843,20 +843,185 @@ async fn inspected_scheme_and_connection_fields_fail_before_origin_http() {
 #[tokio::test]
 async fn inspected_origin_response_hop_fields_are_removed_or_rejected() {
     for (origin_response, expected) in [
-        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Injected, close\r\nX-Injected: private\r\nProxy-Authenticate: Basic realm=origin\r\nX-Keep: visible\r\n\r\nok", 200),
-        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Injected;\r\nX-Injected: private\r\n\r\nok", 502),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Injected, close\r\nX-Injected: private\r\nProxy-Authenticate: Basic realm=origin\r\nX-Keep: visible\r\n\r\nok",
+            200,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Injected;\r\nX-Injected: private\r\n\r\nok",
+            502,
+        ),
     ] {
         let origin_ca = ca();
-        let origin = TlsOrigin::start_with_response(&origin_ca, "origin.test", origin_response).await;
+        let origin =
+            TlsOrigin::start_with_response(&origin_ca, "origin.test", origin_response).await;
         let inspection_ca = ca();
         let root = inspection_ca.public_cert_der().to_vec();
-        let proxy = start_inspected(config_with(origin.addr, 60, serde_json::json!([])), inspection_ca, &origin_ca).await;
-        let response = inspected_request(proxy.bind_addr(), origin.addr.port(), &root, "origin.test", &inner_request_for(origin.addr.port(), "")).await.expect("verified inspected connection");
+        let proxy = start_inspected(
+            config_with(origin.addr, 60, serde_json::json!([])),
+            inspection_ca,
+            &origin_ca,
+        )
+        .await;
+        let response = inspected_request(
+            proxy.bind_addr(),
+            origin.addr.port(),
+            &root,
+            "origin.test",
+            &inner_request_for(origin.addr.port(), ""),
+        )
+        .await
+        .expect("verified inspected connection");
         assert_eq!(status_line(&response), expected, "{response:?}");
         let lower = response.to_ascii_lowercase();
         assert!(!lower.contains("x-injected"), "{response:?}");
         assert!(!lower.contains("proxy-authenticate"), "{response:?}");
-        if expected == 200 { assert!(lower.contains("x-keep: visible")); }
+        if expected == 200 {
+            assert!(lower.contains("x-keep: visible"));
+        }
         proxy.stop().await;
     }
+}
+
+#[tokio::test]
+async fn inspected_connection_nomination_cannot_remove_the_pinned_host() {
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let root = inspection_ca.public_cert_der().to_vec();
+    let proxy = start_inspected(
+        config_with(origin.addr, 60, serde_json::json!([])),
+        inspection_ca,
+        &origin_ca,
+    )
+    .await;
+    let response = inspected_request(
+        proxy.bind_addr(),
+        origin.addr.port(),
+        &root,
+        "origin.test",
+        &inner_request_for(origin.addr.port(), "Connection: Host"),
+    )
+    .await
+    .expect("verified inspected connection");
+    assert_eq!(status_line(&response), 200, "{response:?}");
+    let requests = origin.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains(&format!("host: origin.test:{}\r\n", origin.addr.port())),
+        "{:?}",
+        requests[0]
+    );
+    assert_eq!(origin.accepts(), 1);
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn url_policy_separates_connect_from_actual_homepage_and_redacts_query_evidence() {
+    use family_policy::Effect;
+    use family_proxy::{MatchSpec, RuleSpec};
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let root = inspection_ca.public_cert_der().to_vec();
+    let mut config = config_with(origin.addr, 60, serde_json::json!([]));
+    config
+        .profiles
+        .get_mut("restricted")
+        .unwrap()
+        .push(RuleSpec {
+            effect: Effect::Deny,
+            matcher: MatchSpec::HttpPathExact {
+                host: "origin.test".into(),
+                path: "/".into(),
+            },
+            reason: None,
+        });
+    config
+        .profiles
+        .get_mut("restricted")
+        .unwrap()
+        .push(RuleSpec {
+            effect: Effect::Deny,
+            matcher: MatchSpec::HttpPathPrefix {
+                host: "origin.test".into(),
+                path: "/blocked".into(),
+            },
+            reason: None,
+        });
+    let proxy = start_inspected(config, inspection_ca, &origin_ca).await;
+    for (path, expected) in [
+        ("/feed?token=private-query-value", 200),
+        ("/", 403),
+        ("/blocked/item", 403),
+        ("/blocked%2Fitem", 400),
+    ] {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: origin.test:{}\r\n\r\n",
+            origin.addr.port()
+        );
+        let response = inspected_request(
+            proxy.bind_addr(),
+            origin.addr.port(),
+            &root,
+            "origin.test",
+            &request,
+        )
+        .await
+        .expect("CONNECT admission and verified TLS");
+        assert_eq!(status_line(&response), expected, "{response:?}");
+    }
+    assert_eq!(
+        origin.http_hits(),
+        1,
+        "only the allowed actual path reaches origin"
+    );
+    let events = proxy.observations().snapshot(chrono::Utc::now());
+    assert_eq!(events.events.len(), 3);
+    assert!(!events.history_complete);
+    assert_eq!(events.events[0].path, "/feed");
+    assert!(events.events[0].allowed);
+    assert_eq!(events.events[0].response_status, Some(200));
+    assert!(events
+        .events
+        .iter()
+        .all(|event| event.verified_person_id.is_none()));
+    let rendered = format!("{events:?}");
+    assert!(!rendered.contains("private-query-value"));
+    assert!(!rendered.contains(GOOD_AUTH));
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn opaque_tunnel_cannot_bypass_applicable_url_policy() {
+    use family_policy::Effect;
+    use family_proxy::{MatchSpec, RuleSpec};
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let mut config = config_with(origin.addr, 60, serde_json::json!([]));
+    config.inspection.enabled = false;
+    config.inspection.enabled_client_ids.clear();
+    config
+        .profiles
+        .get_mut("restricted")
+        .unwrap()
+        .push(RuleSpec {
+            effect: Effect::Deny,
+            matcher: MatchSpec::HttpPathExact {
+                host: "origin.test".into(),
+                path: "/".into(),
+            },
+            reason: None,
+        });
+    let proxy = ProxyServer::start_with(config, NoDnsResolver)
+        .await
+        .unwrap();
+    let mut stream = raw_connect(proxy.bind_addr(), origin.addr.port()).await;
+    let response = read_head(&mut stream).await;
+    assert_eq!(status_line(&response), 403, "{response:?}");
+    assert!(response.contains("inspection_required_by_url_policy"));
+    assert_eq!(origin.accepts(), 0);
+    proxy.stop().await;
 }

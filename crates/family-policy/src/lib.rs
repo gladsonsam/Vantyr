@@ -8,7 +8,7 @@ pub mod eval;
 pub mod model;
 pub mod store;
 
-pub use eval::{evaluate, EvaluationContext};
+pub use eval::{evaluate, requires_http_inspection, EvaluationContext};
 pub use model::*;
 pub use store::{Actor, AuthError, PolicyStore, PublicationStatus, PublishedPolicy};
 
@@ -1114,5 +1114,336 @@ mod tests {
             correlation_id: None,
             enforcing_component: "dns-worker".into(),
         }
+    }
+
+    fn path_rule(id: &str, effect: Effect, host: &str, path: &str, prefix: bool) -> Rule {
+        Rule {
+            id: id.to_owned(),
+            effect,
+            matcher: if prefix {
+                RuleMatcher::HttpPathPrefix {
+                    host: host.to_owned(),
+                    path: path.to_owned(),
+                }
+            } else {
+                RuleMatcher::HttpPathExact {
+                    host: host.to_owned(),
+                    path: path.to_owned(),
+                }
+            },
+            schedule: None,
+            reason: format!("{id} applied"),
+        }
+    }
+
+    fn http_action(host: &str, path: &str) -> Action {
+        Action::HttpRequest {
+            host: host.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn http_ctx(f: &Fixture, now: DateTime<Utc>, action: Action) -> EvaluationContext<'_> {
+        EvaluationContext {
+            now,
+            device: &f.pc,
+            session: None,
+            assignments: &[],
+            connections: &[],
+            action,
+            heartbeat_ttl_secs: 90,
+        }
+    }
+
+    #[test]
+    fn http_path_exact_is_byte_exact_case_sensitive_and_host_scoped() {
+        let exact = RuleMatcher::HttpPathExact {
+            host: "social.example".into(),
+            path: "/feed".into(),
+        };
+        assert!(exact.matches(&http_action("social.example", "/feed")));
+        // Host canonicalisation matches the existing domain semantics: ASCII
+        // case and one trailing dot are ignored.
+        assert!(exact.matches(&http_action("SOCIAL.EXAMPLE.", "/feed")));
+        // Path bytes are compared exactly and case-sensitively; no decoding,
+        // slash folding or trailing-slash tolerance happens in the matcher.
+        assert!(!exact.matches(&http_action("social.example", "/Feed")));
+        assert!(!exact.matches(&http_action("social.example", "/feed/")));
+        assert!(!exact.matches(&http_action("social.example", "/feed/x")));
+        // A different host never matches, even with identical path bytes.
+        assert!(!exact.matches(&http_action("other.example", "/feed")));
+        // The matcher does not parse a query: the adapter supplies a canonical
+        // path with the query already removed. A query-bearing string is just
+        // different bytes and does not match.
+        assert!(!exact.matches(&http_action("social.example", "/feed?x=1")));
+
+        // Reserved escapes stay encoded bytes; they are never decoded here.
+        let escaped = RuleMatcher::HttpPathExact {
+            host: "social.example".into(),
+            path: "/a%2Fb".into(),
+        };
+        assert!(escaped.matches(&http_action("social.example", "/a%2Fb")));
+        assert!(!escaped.matches(&http_action("social.example", "/a/b")));
+    }
+
+    #[test]
+    fn http_path_prefix_matches_only_on_segment_boundaries() {
+        let root = RuleMatcher::HttpPathPrefix {
+            host: "social.example".into(),
+            path: "/".into(),
+        };
+        assert!(root.matches(&http_action("social.example", "/")));
+        assert!(root.matches(&http_action("social.example", "/feed/x")));
+        assert!(!root.matches(&http_action("social.example", "feed")));
+        let prefix = RuleMatcher::HttpPathPrefix {
+            host: "social.example".into(),
+            path: "/feed".into(),
+        };
+        for path in ["/feed", "/feed/", "/feed/x", "/feed/x/y"] {
+            assert!(
+                prefix.matches(&http_action("social.example", path)),
+                "{path}"
+            );
+        }
+        for path in ["/feedback", "/feedX", "/fee", "/", "/feed-x"] {
+            assert!(
+                !prefix.matches(&http_action("social.example", path)),
+                "{path} must not match"
+            );
+        }
+        assert!(!prefix.matches(&http_action("other.example", "/feed/x")));
+        assert!(!prefix.matches(&http_action("social.example", "/Feed/x")));
+
+        // A trailing slash on the configured prefix is ignored, so a deny
+        // rule cannot silently under-match a real child path.
+        let prefix_slash = RuleMatcher::HttpPathPrefix {
+            host: "social.example".into(),
+            path: "/feed/".into(),
+        };
+        assert!(prefix_slash.matches(&http_action("social.example", "/feed")));
+        assert!(prefix_slash.matches(&http_action("social.example", "/feed/x")));
+        assert!(!prefix_slash.matches(&http_action("social.example", "/feedback")));
+    }
+
+    #[test]
+    fn http_path_matchers_never_match_dns_app_or_screentime() {
+        let matchers = [
+            RuleMatcher::HttpPathExact {
+                host: "social.example".into(),
+                path: "/feed".into(),
+            },
+            RuleMatcher::HttpPathPrefix {
+                host: "social.example".into(),
+                path: "/feed".into(),
+            },
+        ];
+        let non_http = [
+            Action::DnsResolve {
+                name: "social.example".into(),
+            },
+            Action::AppLaunch {
+                exe: "/usr/bin/social".into(),
+            },
+            Action::ScreenTime,
+        ];
+        for matcher in &matchers {
+            for action in &non_http {
+                assert!(!matcher.matches(action), "{matcher:?} matched {action:?}");
+            }
+        }
+        // Existing domain semantics are untouched by the new variants.
+        assert!(RuleMatcher::HostExact("social.example".into()).matches(&non_http[0]));
+        assert!(RuleMatcher::DomainSuffix("example".into()).matches(&non_http[0]));
+        assert!(RuleMatcher::Any.matches(&non_http[2]));
+    }
+
+    #[test]
+    fn path_rules_do_not_change_dns_decisions() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = policy(&f, now, vec![], vec![]);
+        p.default_effect = Effect::Allow;
+        p.device_profiles.insert(
+            "family".into(),
+            vec![path_rule(
+                "path-deny",
+                Effect::Deny,
+                "social.example",
+                "/feed",
+                true,
+            )],
+        );
+        let ctx = EvaluationContext {
+            now,
+            device: &f.pc,
+            session: None,
+            assignments: &[],
+            connections: &[],
+            action: Action::DnsResolve {
+                name: "social.example".into(),
+            },
+            heartbeat_ttl_secs: 90,
+        };
+        let d = evaluate(&p, &ctx);
+        assert!(
+            d.allow,
+            "a DNS name must not be matched by an HTTP path deny"
+        );
+        assert_eq!(d.source, DecisionSource::HouseholdDefault);
+    }
+
+    #[test]
+    fn path_rules_obey_same_layer_deny_precedence_and_non_overridable_baseline() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let action = http_action("social.example", "/feed/x");
+
+        // Within one layer a matching deny wins over a matching allow, in
+        // either declaration order.
+        for reversed in [false, true] {
+            let mut p = policy(&f, now, vec![], vec![]);
+            let mut rules = vec![
+                path_rule("path-allow", Effect::Allow, "social.example", "/feed", true),
+                path_rule(
+                    "path-deny",
+                    Effect::Deny,
+                    "social.example",
+                    "/feed/x",
+                    false,
+                ),
+            ];
+            if reversed {
+                rules.reverse();
+            }
+            p.device_profiles.insert("family".into(), rules);
+            let d = evaluate(&p, &http_ctx(&f, now, action.clone()));
+            assert!(!d.allow);
+            assert_eq!(d.applied_rule.as_deref(), Some("path-deny"));
+        }
+
+        // An inapplicable deny (different host) must not block the allow.
+        let mut p = policy(&f, now, vec![], vec![]);
+        p.device_profiles.insert(
+            "family".into(),
+            vec![
+                path_rule("path-allow", Effect::Allow, "social.example", "/feed", true),
+                path_rule(
+                    "path-deny-elsewhere",
+                    Effect::Deny,
+                    "other.example",
+                    "/feed",
+                    true,
+                ),
+            ],
+        );
+        let d = evaluate(&p, &http_ctx(&f, now, action.clone()));
+        assert!(d.allow);
+        assert_eq!(d.applied_rule.as_deref(), Some("path-allow"));
+
+        // A safety-baseline path deny is not overridden by an exception allow.
+        let mut exception = Exception {
+            id: "path-exception".into(),
+            approver: f.parent.id,
+            approved_at: now,
+            scope: ExceptionScope::Device(f.pc.id),
+            rules: vec![path_rule(
+                "exception-allow",
+                Effect::Allow,
+                "social.example",
+                "/feed",
+                true,
+            )],
+            expires_at: now + chrono::Duration::hours(1),
+            revoked_at: None,
+        };
+        let mut p = policy(&f, now, vec![], vec![exception.clone()]);
+        p.baseline = vec![path_rule(
+            "baseline-deny",
+            Effect::Deny,
+            "social.example",
+            "/feed",
+            true,
+        )];
+        let d = evaluate(&p, &http_ctx(&f, now, action.clone()));
+        assert!(!d.allow);
+        assert_eq!(d.source, DecisionSource::SafetyBaseline);
+        assert_eq!(d.applied_rule.as_deref(), Some("baseline-deny"));
+
+        // The same exception allow applies once the conflicting baseline is
+        // removed, and stays out when its device scope does not match.
+        let mut p = policy(&f, now, vec![], vec![exception.clone()]);
+        p.baseline = vec![];
+        p.device_profiles.insert(
+            "family".into(),
+            vec![path_rule(
+                "device-deny",
+                Effect::Deny,
+                "social.example",
+                "/feed",
+                true,
+            )],
+        );
+        let d = evaluate(&p, &http_ctx(&f, now, action.clone()));
+        assert!(d.allow);
+        assert_eq!(d.source, DecisionSource::AuthorizedException);
+        assert_eq!(d.applied_rule.as_deref(), Some("exception-allow"));
+
+        exception.scope = ExceptionScope::Device(f.tablet.id);
+        let p = policy(&f, now, vec![], vec![exception]);
+        let d = evaluate(&p, &http_ctx(&f, now, action));
+        assert!(!d.allow);
+        assert_eq!(d.source, DecisionSource::DeviceDefault);
+    }
+    #[test]
+    fn homepage_path_denial_does_not_fabricate_a_connect_path() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = policy(&f, now, vec![], vec![]);
+        p.device_profiles.insert(
+            f.pc.default_profile.clone(),
+            vec![
+                rule("domain-allow", Effect::Allow, "social.example"),
+                Rule {
+                    id: "homepage-deny".into(),
+                    effect: Effect::Deny,
+                    matcher: RuleMatcher::HttpPathExact {
+                        host: "social.example".into(),
+                        path: "/".into(),
+                    },
+                    schedule: None,
+                    reason: "homepage".into(),
+                },
+            ],
+        );
+        let connect = http_ctx(
+            &f,
+            now,
+            Action::HttpConnect {
+                host: "social.example".into(),
+            },
+        );
+        assert!(evaluate(&p, &connect).allow);
+        assert!(requires_http_inspection(&p, &connect));
+        assert!(!evaluate(&p, &http_ctx(&f, now, http_action("social.example", "/"))).allow);
+        assert!(
+            evaluate(
+                &p,
+                &http_ctx(&f, now, http_action("social.example", "/feed"))
+            )
+            .allow
+        );
+        assert!(!requires_http_inspection(
+            &p,
+            &http_ctx(
+                &f,
+                now,
+                Action::DnsResolve {
+                    name: "social.example".into()
+                }
+            )
+        ));
+        p.baseline
+            .push(rule("domain-deny", Effect::Deny, "social.example"));
+        assert!(!evaluate(&p, &connect).allow);
     }
 }

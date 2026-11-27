@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::credentials::{
     CredentialFailure, CredentialScope, CredentialStore, HouseholdKind, PresentedCredential,
-    VerifiedCredential,
+    VerifiedCredential, COMMAND_PROXY_CONNECT,
 };
 use crate::session_evidence::{
     EvidenceExpectation, EvidenceFailure, NoEvidenceVerifier, SessionEvidenceVerifier,
@@ -161,6 +161,99 @@ impl AuthError {
             Self::Credential(failure) => failure.code(),
             Self::Evidence(failure) => failure.code(),
         }
+    }
+}
+
+/// Opaque, secret-free capture of a successful CONNECT authorization. It can be
+/// built ONLY from an [`AuthenticatedClient`] that already passed
+/// authentication; no Basic header, evidence receipt, nonce or token is ever
+/// retained. Crate-private: the inspection wiring captures this at CONNECT and
+/// carries it into the decrypted request path.
+#[derive(Clone)]
+pub(crate) struct InspectedAuthorization {
+    id: Uuid,
+    device_id: String,
+    profile: Option<String>,
+    credential: Option<VerifiedCredential>,
+    /// Command fixed at CONNECT (always `proxy_connect`). Every decrypted
+    /// request re-checks THIS command, never one derived from an inner request.
+    command: String,
+    /// True only for a centrally issued (server-auth) capture. A bootstrap
+    /// capture can never satisfy authority-only revalidation.
+    authority_backed: bool,
+}
+
+impl fmt::Debug for InspectedAuthorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InspectedAuthorization")
+            .field("id", &self.id)
+            .field("has_credential", &self.credential.is_some())
+            .field("authority_backed", &self.authority_backed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InspectedAuthorization {
+    /// Configured device this authorization was authenticated for. The policy
+    /// mapping for decrypted requests uses this, not an inner-request header.
+    pub(crate) fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Immutable static profile override from config, if any. Centrally issued
+    /// authorizations have none and use the device default.
+    pub(crate) fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    /// The fixed original command scope captured at CONNECT.
+    pub(crate) fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// Whether this proof came from the centrally issued authority path.
+    pub(crate) fn is_authority_backed(&self) -> bool {
+        self.authority_backed
+    }
+}
+
+/// Opaque, secret-free capture of the person identity presented at CONNECT.
+/// Built from the same successful [`AuthenticatedClient`]; it holds the
+/// already-verified session and assignments, never raw evidence bytes.
+#[derive(Clone)]
+pub(crate) struct InspectedIdentity {
+    verified: Option<VerifiedIdentity>,
+}
+
+impl fmt::Debug for InspectedIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InspectedIdentity")
+            .field("has_verified_person", &self.verified.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthenticatedClient {
+    /// Capture the secret-free authorization + identity halves of a successful
+    /// authentication. This is the ONLY constructor for the inspected types and
+    /// never copies the token, a Basic header, evidence bytes or a receipt.
+    pub(crate) fn capture_inspected(&self) -> (InspectedAuthorization, InspectedIdentity) {
+        let authority_backed = self.credential.is_some();
+        (
+            InspectedAuthorization {
+                id: self.id,
+                device_id: self.device_id.clone(),
+                profile: self.profile.clone(),
+                credential: self.credential.clone(),
+                // This seam is for inspected CONNECT only. Fixing the original
+                // command here prevents an inner request from widening scope.
+                command: COMMAND_PROXY_CONNECT.to_owned(),
+                authority_backed,
+            },
+            InspectedIdentity {
+                verified: self.verified.clone(),
+            },
+        )
     }
 }
 
@@ -425,6 +518,117 @@ impl AuthState {
         })
     }
 
+    /// Revalidate a captured inspected CONNECT on EVERY decrypted HTTP request
+    /// against ONE fresh authority snapshot.
+    ///
+    /// This is a current-state check only: no secret, evidence receipt or
+    /// introspection endpoint is involved. A receipt is never re-consumed and a
+    /// remote authority is never re-questioned, so a second inner request does
+    /// not depend on the single-use evidence surviving.
+    ///
+    /// Returns a current clone of the verified identity, with assignments taken
+    /// from the fresh snapshot, when a person was presented at CONNECT; `None`
+    /// when the CONNECT was device-only; or an explicit fixed [`AuthError`]. A
+    /// person that was presented but is no longer valid DENIES: it is never
+    /// downgraded to a person-less device default.
+    pub(crate) fn revalidate_inspected(
+        &self,
+        authorization: &InspectedAuthorization,
+        identity: &InspectedIdentity,
+        now: DateTime<Utc>,
+    ) -> Result<Option<VerifiedIdentity>, AuthError> {
+        // Server-auth never falls back to a configured bootstrap client, even
+        // when that client is still present in the immutable config.
+        if self.authority_only && !authorization.is_authority_backed() {
+            return Err(AuthError::Invalid);
+        }
+        if !authorization.is_authority_backed() {
+            // Immutable bootstrap client/device/profile: already authenticated
+            // at CONNECT and never carries a verified person. No fresh authority
+            // applies to it, so no presented person can silently appear here.
+            if identity.verified.is_some() {
+                return Err(AuthError::Evidence(EvidenceFailure::Unsupported));
+            }
+            return Ok(None);
+        }
+
+        let source = self.authority.as_ref().ok_or(AuthError::Missing)?;
+        // Exactly one snapshot drives the credential, device and assignment
+        // checks, so a concurrent sync cannot split them. A stale generation
+        // denies instead of trusting a partial authority set.
+        let snapshot = (source)()
+            .filter(|snapshot| snapshot.fresh())
+            .ok_or(AuthError::Credential(CredentialFailure::Unknown))?;
+
+        let prior = authorization
+            .credential
+            .as_ref()
+            .ok_or(AuthError::Credential(CredentialFailure::Unknown))?;
+        let allowed_devices: BTreeSet<Uuid> = self.device_kinds.keys().copied().collect();
+        let scope = CredentialScope {
+            household_id: self.household_id,
+            allowed_devices: &allowed_devices,
+            command: authorization.command(),
+        };
+        let current = snapshot
+            .credentials
+            .revalidate_bound(prior, &scope, now)
+            .map_err(AuthError::Credential)?;
+
+        // The configured device must still exist with the authority-issued
+        // kind, and the captured device binding must not have moved.
+        if self.device_kinds.get(&current.device_id) != Some(&current.household_kind) {
+            return Err(AuthError::Credential(CredentialFailure::WrongKind));
+        }
+        if current.device_id.to_string() != authorization.device_id {
+            return Err(AuthError::Credential(CredentialFailure::WrongDevice));
+        }
+
+        match identity.verified.as_ref() {
+            // Device-only CONNECT: the device default applies to inner requests.
+            // No authority-issued person is invented here.
+            None => Ok(None),
+            Some(prior_verified) => {
+                // Session freshness travels with the captured proof. No receipt
+                // is re-consumed and no new introspection call is made.
+                let session = &prior_verified.session;
+                if session.revoked {
+                    return Err(AuthError::Evidence(EvidenceFailure::Revoked));
+                }
+                if !session.valid_at(now)
+                    || session.device_id != current.device_id
+                    || session.verified_person != prior_verified.person
+                {
+                    return Err(AuthError::Evidence(EvidenceFailure::Expired));
+                }
+                let Some(person) = prior_verified.person else {
+                    // A valid personless proof is distinct from no proof: keep
+                    // its bounded session lifetime and unknown-viewer context.
+                    // Fresh assignments must never invent a person for it.
+                    let mut current_identity = prior_verified.clone();
+                    current_identity.assignments.clear();
+                    return Ok(Some(current_identity));
+                };
+                // Current, active assignments for this person + device from the
+                // fresh snapshot. A removal denies rather than downgrading.
+                let assignments: Vec<Assignment> = snapshot
+                    .assignments
+                    .iter()
+                    .filter(|a| {
+                        a.active && a.person_id == person && a.device_id == current.device_id
+                    })
+                    .cloned()
+                    .collect();
+                if assignments.is_empty() {
+                    return Err(AuthError::Evidence(EvidenceFailure::NoAssignment));
+                }
+                let mut current_identity = prior_verified.clone();
+                current_identity.assignments = assignments;
+                Ok(Some(current_identity))
+            }
+        }
+    }
+
     /// Authenticate a request from its `Proxy-Authorization` header.
     pub fn authenticate<B>(&self, request: &Request<B>) -> Result<&AuthenticatedClient, AuthError> {
         let Some(ProxyAuthorization(basic)) =
@@ -528,6 +732,11 @@ pub fn proxy_authentication_required() -> rama::http::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::{AuthoritativeCredential, COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
+    use crate::session_evidence::{
+        LocalEvidenceVerifier, SessionEvidence, EVIDENCE_SCHEMA, SESSION_EVIDENCE_AUDIENCE,
+    };
+    use family_policy::AssignmentRole;
     use rama::http::header::PROXY_AUTHORIZATION;
     use rama::http::Request;
 
@@ -955,5 +1164,441 @@ mod tests {
             )
             .await
             .is_ok());
+    }
+
+    // ---- Inspected-session identity revalidation seams ----
+
+    const HH: &str = "11111111-2222-3333-4444-555555555555";
+    const DEV: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const PERSON: &str = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-27T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn person() -> Uuid {
+        Uuid::parse_str(PERSON).unwrap()
+    }
+
+    fn personal_config() -> Config {
+        // A person is admissible only on a non-shared device.
+        let mut config = Config::parse(VALID.as_bytes()).unwrap();
+        config.devices[0].shared = false;
+        config
+    }
+
+    fn active_assignment() -> Assignment {
+        Assignment {
+            id: Uuid::new_v4(),
+            person_id: person(),
+            device_id: Uuid::parse_str(DEV).unwrap(),
+            role: AssignmentRole::Member,
+            active: true,
+        }
+    }
+
+    fn connect_evidence(nonce: &str, generation: u64) -> SessionEvidence {
+        SessionEvidence {
+            schema: EVIDENCE_SCHEMA,
+            session_id: Uuid::new_v4(),
+            household_id: Uuid::parse_str(HH).unwrap(),
+            device_id: Uuid::parse_str(DEV).unwrap(),
+            verified_person: Some(person()),
+            binding_generation: generation,
+            household_kind: HouseholdKind::Personal,
+            audience: SESSION_EVIDENCE_AUDIENCE.to_owned(),
+            command: COMMAND_PROXY_CONNECT.to_owned(),
+            issued_at: fixed_now(),
+            expires_at: fixed_now() + Duration::from_secs(600),
+            nonce: nonce.to_owned(),
+        }
+    }
+
+    fn connect_request(id: Uuid, secret: &str, raw: &str) -> Request<()> {
+        let mut request = Request::new(());
+        let basic = Basic::try_from(format!("{id}:{secret}").as_str()).unwrap();
+        request
+            .headers_mut()
+            .typed_insert(ProxyAuthorization(basic));
+        request.headers_mut().insert(
+            rama::http::HeaderName::from_static("x-vantyr-session-evidence"),
+            HeaderValue::from_str(raw).unwrap(),
+        );
+        request
+    }
+
+    fn snapshot(store: Arc<CredentialStore>, assignments: Vec<Assignment>) -> AuthoritySnapshot {
+        AuthoritySnapshot::new(store, Arc::new(assignments), Duration::from_secs(3600))
+    }
+
+    fn snapshot_source(current: Arc<Mutex<AuthoritySnapshot>>) -> AuthoritySnapshotSource {
+        Arc::new(move || Some(current.lock().expect("snapshot lock").clone()))
+    }
+
+    /// One successful CONNECT with real, single-use evidence, captured into the
+    /// opaque proof. The fixture keeps the mutable store/snapshot so a test can
+    /// simulate a later sync before revalidating the SAME captured proof.
+    struct Fixture {
+        auth: AuthState,
+        authorization: InspectedAuthorization,
+        identity: InspectedIdentity,
+        store: Arc<CredentialStore>,
+        current: Arc<Mutex<AuthoritySnapshot>>,
+        verifier: LocalEvidenceVerifier,
+        id: Uuid,
+        secret: String,
+        raw: String,
+    }
+
+    async fn fixture(generation: u64, nonce: &str, assignments: Vec<Assignment>) -> Fixture {
+        let store = Arc::new(CredentialStore::new());
+        let verifier = LocalEvidenceVerifier::new();
+        let (id, secret) = store
+            .issue(
+                Uuid::parse_str(HH).unwrap(),
+                Uuid::parse_str(DEV).unwrap(),
+                generation,
+                HouseholdKind::Personal,
+                &[COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP],
+                3600,
+                fixed_now(),
+            )
+            .unwrap();
+        let ev = connect_evidence(nonce, generation);
+        let raw = String::from_utf8(verifier.issue(&ev).unwrap()).unwrap();
+        let current = Arc::new(Mutex::new(snapshot(Arc::clone(&store), assignments)));
+        let auth = AuthState::with_session_auth(
+            &personal_config(),
+            AuthPolicy::default(),
+            snapshot_source(Arc::clone(&current)),
+            Arc::new(verifier.clone()),
+        );
+        let request = connect_request(id, secret.expose(), &raw);
+        let client = auth
+            .authenticate_with_session(&request, Some(&raw), COMMAND_PROXY_CONNECT, fixed_now())
+            .await
+            .unwrap();
+        assert!(client.verified.is_some(), "CONNECT must verify a person");
+        let (authorization, identity) = client.capture_inspected();
+        Fixture {
+            auth,
+            authorization,
+            identity,
+            store,
+            current,
+            verifier,
+            id,
+            secret: secret.expose().to_owned(),
+            raw,
+        }
+    }
+
+    #[tokio::test]
+    async fn revalidation_succeeds_on_fresh_unchanged_and_refreshed_sync() {
+        let f = fixture(7, "reval-nonce-1", vec![active_assignment()]).await;
+        let first = f
+            .auth
+            .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+            .unwrap()
+            .expect("a presented person must stay present");
+        assert_eq!(first.person, Some(person()));
+        assert_eq!(first.assignments.len(), 1);
+        assert_eq!(
+            first.session.expires_at,
+            fixed_now() + Duration::from_secs(600)
+        );
+
+        // An unrelated fresh sync publishes new credential/assignment Arcs with
+        // the same content: every inner request still succeeds.
+        *f.current.lock().unwrap() = snapshot(Arc::clone(&f.store), vec![active_assignment()]);
+        let second = f
+            .auth
+            .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+            .unwrap()
+            .expect("a fresh unaffected sync must not change identity");
+        assert_eq!(second.person, Some(person()));
+        assert_eq!(second.assignments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn revalidation_denies_removed_revoked_rotated_stale_and_out_of_scope() {
+        // Removed by a sync.
+        let f = fixture(7, "reval-nonce-2", vec![active_assignment()]).await;
+        f.store.load_authoritative(vec![]).unwrap();
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::Unknown)
+        );
+
+        // Revoked after CONNECT.
+        let f = fixture(7, "reval-nonce-3", vec![active_assignment()]).await;
+        assert!(f.store.revoke(f.id, fixed_now()));
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::Revoked)
+        );
+
+        // Rotated: generation bumps, so the captured proof is stale.
+        let f = fixture(7, "reval-nonce-4", vec![active_assignment()]).await;
+        f.store.rotate(f.id, 3600, fixed_now()).unwrap();
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::GenerationMismatch)
+        );
+
+        // Stale authority generation denies instead of trusting a partial set.
+        let f = fixture(7, "reval-nonce-5", vec![active_assignment()]).await;
+        *f.current.lock().unwrap() = AuthoritySnapshot::with_synced_at(
+            Arc::clone(&f.store),
+            Arc::new(vec![active_assignment()]),
+            Instant::now() - Duration::from_secs(7200),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::Unknown)
+        );
+
+        // A refreshed credential that dropped the original proxy.connect scope.
+        let f = fixture(7, "reval-nonce-6", vec![active_assignment()]).await;
+        f.store
+            .load_authoritative(vec![AuthoritativeCredential {
+                id: f.id,
+                household_id: Uuid::parse_str(HH).unwrap(),
+                device_id: Uuid::parse_str(DEV).unwrap(),
+                secret_hash: "a".repeat(crate::credentials::DIGEST_CHARS),
+                binding_generation: 7,
+                household_kind: HouseholdKind::Personal,
+                scopes: vec![COMMAND_PROXY_HTTP.to_owned()],
+                issued_at: fixed_now(),
+                expires_at: fixed_now() + Duration::from_secs(3600),
+                revoked_at: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::CommandNotAllowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidation_denies_assignment_removal_and_session_expiry_without_downgrade() {
+        // The current assignment set is consulted on every inner request.
+        let f = fixture(7, "reval-nonce-7", vec![active_assignment()]).await;
+        let mut inactive = active_assignment();
+        inactive.active = false;
+        *f.current.lock().unwrap() = snapshot(Arc::clone(&f.store), vec![inactive]);
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Evidence(EvidenceFailure::NoAssignment)
+        );
+
+        // A presented person whose verified session expired denies rather than
+        // silently reverting to a person-less device default.
+        let f = fixture(7, "reval-nonce-8", vec![active_assignment()]).await;
+        let expired = fixed_now() + Duration::from_secs(601);
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, expired)
+                .unwrap_err(),
+            AuthError::Evidence(EvidenceFailure::Expired)
+        );
+        assert!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, expired)
+                .is_err(),
+            "an invalid presented person must DENY, never Ok(None)"
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidation_never_reconsumes_evidence_or_calls_an_authority() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        /// Revalidation must not touch the evidence verifier at all. Any call
+        /// here is a defect: it would re-consume a single-use receipt or open a
+        /// new introspection endpoint.
+        #[derive(Debug)]
+        struct NoCallsVerifier;
+
+        impl SessionEvidenceVerifier for NoCallsVerifier {
+            fn verify<'a>(
+                &'a self,
+                _raw: &'a [u8],
+                _now: DateTime<Utc>,
+                _expected: &'a EvidenceExpectation<'a>,
+            ) -> Pin<Box<dyn Future<Output = Result<VerifiedIdentity, EvidenceFailure>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    panic!("revalidation must not re-question the evidence authority")
+                })
+            }
+        }
+
+        let f = fixture(7, "reval-nonce-9", vec![active_assignment()]).await;
+        // Revalidate the SAME captured proof many times: a receipt-consuming or
+        // introspecting implementation would fail on the second call.
+        for _ in 0..3 {
+            assert!(f
+                .auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .is_ok());
+        }
+        // Supply a valid current assignment so replay, rather than an earlier
+        // scope failure, is the condition this assertion actually exercises.
+        let replay_assignments = [active_assignment()];
+        // The receipt was consumed exactly once at CONNECT and stays consumed.
+        let expectation = EvidenceExpectation {
+            household_id: Uuid::parse_str(HH).unwrap(),
+            device_id: Uuid::parse_str(DEV).unwrap(),
+            credential_id: f.id,
+            generation: 7,
+            household_kind: HouseholdKind::Personal,
+            command: COMMAND_PROXY_CONNECT,
+            assignments: &replay_assignments,
+        };
+        assert_eq!(
+            f.verifier
+                .verify(f.raw.as_bytes(), fixed_now(), &expectation)
+                .await,
+            Err(EvidenceFailure::Replay)
+        );
+
+        // Swapping in a verifier that panics on any call does not affect
+        // revalidation: no evidence/authority call is made on the inner path.
+        let no_calls = AuthState::with_session_auth(
+            &personal_config(),
+            AuthPolicy::default(),
+            snapshot_source(Arc::clone(&f.current)),
+            Arc::new(NoCallsVerifier),
+        );
+        assert!(no_calls
+            .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+            .is_ok());
+
+        // Original secret verification still works; revalidation never sees a
+        // secret and never changes the constant-time verify path.
+        let presented = PresentedCredential::from_basic(
+            &Basic::try_from(format!("{}:{}", f.id, f.secret).as_str()).unwrap(),
+        )
+        .unwrap();
+        let scope_devices: BTreeSet<Uuid> = [Uuid::parse_str(DEV).unwrap()].into_iter().collect();
+        let scope = CredentialScope {
+            household_id: Uuid::parse_str(HH).unwrap(),
+            allowed_devices: &scope_devices,
+            command: COMMAND_PROXY_CONNECT,
+        };
+        assert!(f.store.verify(&presented, &scope, fixed_now()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn device_only_inspected_connect_stays_personless_but_rechecks_credential() {
+        let store = Arc::new(CredentialStore::new());
+        let (id, secret) = store
+            .issue(
+                Uuid::parse_str(HH).unwrap(),
+                Uuid::parse_str(DEV).unwrap(),
+                7,
+                HouseholdKind::Personal,
+                &[COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP],
+                3600,
+                fixed_now(),
+            )
+            .unwrap();
+        let current = Arc::new(Mutex::new(snapshot(
+            Arc::clone(&store),
+            vec![active_assignment()],
+        )));
+        let auth = AuthState::with_session_auth(
+            &personal_config(),
+            AuthPolicy::default(),
+            snapshot_source(Arc::clone(&current)),
+            Arc::new(NoEvidenceVerifier),
+        );
+        let mut request = Request::new(());
+        let basic = Basic::try_from(format!("{id}:{}", secret.expose()).as_str()).unwrap();
+        request
+            .headers_mut()
+            .typed_insert(ProxyAuthorization(basic));
+        let client = auth
+            .authenticate_with_session(&request, None, COMMAND_PROXY_CONNECT, fixed_now())
+            .await
+            .unwrap();
+        assert!(client.verified.is_none(), "a binding alone is not a person");
+        let (authorization, identity) = client.capture_inspected();
+        assert_eq!(
+            auth.revalidate_inspected(&authorization, &identity, fixed_now())
+                .unwrap(),
+            None,
+            "no person is invented for a device-only CONNECT"
+        );
+        assert!(store.revoke(id, fixed_now()));
+        assert_eq!(
+            auth.revalidate_inspected(&authorization, &identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::Revoked)
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_capture_is_immutable_and_never_falls_back_into_server_auth() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        let bootstrap = AuthState::new(&config);
+        let client = bootstrap.authenticate(&request(TOKEN)).unwrap().clone();
+        let (authorization, identity) = client.capture_inspected();
+        assert!(!authorization.is_authority_backed());
+        assert_eq!(
+            authorization.device_id(),
+            config.clients[0].device_id.as_str()
+        );
+        assert_eq!(authorization.command(), COMMAND_PROXY_CONNECT);
+        assert_eq!(authorization.profile(), None);
+
+        // Bootstrap mode uses the immutable configured client/device/profile;
+        // device-default policy applies to decrypted requests.
+        assert_eq!(
+            bootstrap
+                .revalidate_inspected(&authorization, &identity, fixed_now())
+                .unwrap(),
+            None
+        );
+
+        // Server-auth mode must not fall back to that bootstrap capture.
+        let server_auth = AuthState::with_session_auth(
+            &config,
+            AuthPolicy::default(),
+            fixed_authority_source(Arc::new(CredentialStore::new()), vec![]),
+            Arc::new(NoEvidenceVerifier),
+        );
+        assert_eq!(
+            server_auth
+                .revalidate_inspected(&authorization, &identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Invalid
+        );
+
+        // An explicit static profile is carried verbatim for the lead's policy
+        // mapping and is never read from an inner request.
+        let mut profiled = Config::parse(VALID.as_bytes()).unwrap();
+        profiled.clients[0].profile = Some("restricted".to_owned());
+        let profiled_auth = AuthState::new(&profiled);
+        let profiled_client = profiled_auth.authenticate(&request(TOKEN)).unwrap().clone();
+        let (profiled_authorization, _) = profiled_client.capture_inspected();
+        assert_eq!(profiled_authorization.profile(), Some("restricted"));
     }
 }
