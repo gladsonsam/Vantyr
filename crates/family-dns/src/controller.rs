@@ -687,6 +687,7 @@ mod tests {
         use chrono::TimeZone;
         use std::collections::BTreeMap;
         let policy = Policy {
+            device_profile_assignments: None,
             household_id: Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
             revision: 3,
             baseline: Vec::new(),

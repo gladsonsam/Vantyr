@@ -261,6 +261,57 @@ fn draft_from(value: Value) -> PolicyDraft {
     serde_json::from_value(value).expect("test body is a valid typed draft")
 }
 
+// ─── Managed device-profile assignments ──────────────────────────────────────
+
+fn by_device_json(entries: &[(Uuid, &str)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (id, profile) in entries {
+        map.insert(id.to_string(), Value::String((*profile).to_string()));
+    }
+    Value::Object(map)
+}
+
+fn managed_body(by_device: Value, fallback: &str) -> Value {
+    let mut body = policy_body();
+    // An assigned profile may carry an allow; the fallback stays deny-only.
+    body["device_profiles"]["kids"] = json!([{
+        "id": "kids-allow",
+        "effect": "allow",
+        "matcher": { "domain_suffix": "kids.example" },
+        "schedule": null,
+        "reason": "kids profile"
+    }]);
+    body["device_profile_assignments"] = json!({
+        "by_device": by_device,
+        "fallback_profile": fallback
+    });
+    body
+}
+
+async fn create_device(http: &Http, hid: Uuid, key: &str) -> Uuid {
+    let (status, body) = http
+        .post(
+            &format!("/api/network/households/{hid}/devices"),
+            json!({ "canonical_key": key, "label": "Managed device", "device_type": "tv" }),
+        )
+        .await;
+    assert_eq!(status, 200, "device create failed: {body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+async fn assign_and_read(http: &Http, base: &str, hid: Uuid, revision: u64) -> (Uuid, Worker) {
+    let gid = create_gateway(http, hid, "dns", "DNS").await;
+    let (_cid, token) = issue(http, hid, gid, json!({ "commands": ["read_policy"] })).await;
+    let (status, body) = http
+        .put(
+            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+            json!({ "revision": revision }),
+        )
+        .await;
+    assert_eq!(status, 200, "desired set failed: {body}");
+    (gid, Worker::new(base, token))
+}
+
 // ─── Admin authorization / CSRF / household scoping ─────────────────────────
 
 #[sqlx::test]
@@ -755,5 +806,295 @@ async fn bounded_history_keeps_pinned_versions_and_never_claims_enforcement(pool
     ] {
         assert_eq!(admin.post(&path, json!({})).await.0, 404);
     }
+    handle.abort();
+}
+
+// ─── Managed assignments: enable, CAS, unassign-all, digest ──────────────────
+
+#[sqlx::test]
+async fn managed_assignments_publish_read_digest_and_cas(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "managed-device-one").await;
+
+    // First revision: current head is 0, so no CAS token is needed to enable.
+    let mut first = managed_body(by_device_json(&[(device, "kids")]), "family");
+    first["expected_revision"] = Value::Null;
+    let (status, body) = publish(&admin, hid, first).await;
+    assert_eq!(status, 200, "managed publish failed: {body}");
+    assert_eq!(body["revision"], 1);
+
+    let (gid, worker) = assign_and_read(&admin, &base, hid, 1).await;
+    let (status, read) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(status, 200, "scoped read failed: {read}");
+    assert_eq!(
+        read["policy"]["device_profile_assignments"]["by_device"][device.to_string()],
+        "kids"
+    );
+    assert_eq!(
+        read["policy"]["device_profile_assignments"]["fallback_profile"],
+        "family"
+    );
+    let policy: vantyr_network_policy::Policy =
+        serde_json::from_value(read["policy"].clone()).unwrap();
+    let canonical = super::policy_dto::canonical_bytes(&policy).unwrap();
+    assert_eq!(
+        read["body_sha256"],
+        crate::auth::secrets::sha256_hex_bytes(&canonical)
+    );
+    let text = serde_json::to_string(&read).unwrap();
+    for forbidden in ["applied", "enforced", "token", "secret_hash"] {
+        assert!(!text.contains(forbidden), "read leaks {forbidden}");
+    }
+
+    // Empty map with a matching token is an explicit unassign-all, not a
+    // disable: the managed block stays and devices resolve to fallback.
+    let mut unassign = managed_body(by_device_json(&[]), "family");
+    unassign["expected_revision"] = json!(1);
+    let (status, body) = publish(&admin, hid, unassign).await;
+    assert_eq!(status, 200, "unassign-all failed: {body}");
+    assert_eq!(body["revision"], 2);
+    let (status, _) = admin
+        .put(
+            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (_, read2) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(read2["revision"], 2);
+    assert_eq!(
+        read2["policy"]["device_profile_assignments"]["by_device"]
+            .as_object()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        read2["policy"]["device_profile_assignments"]["fallback_profile"],
+        "family"
+    );
+
+    // Managed transitions refuse a missing or stale token without any write.
+    let missing = managed_body(by_device_json(&[]), "family");
+    assert_eq!(publish(&admin, hid, missing).await.0, 409);
+    let mut stale = managed_body(by_device_json(&[]), "family");
+    stale["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, stale).await.0, 409);
+    let (_, list) = admin
+        .get(&format!("/api/network/households/{hid}/policies"))
+        .await;
+    assert_eq!(list["count"].as_u64().unwrap(), 2);
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn managed_assignments_refuse_downgrade_and_foreign_refs(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let other = create_household(&admin, "Other").await;
+    let device = create_device(&admin, hid, "local-device").await;
+    let foreign_device = create_device(&admin, other, "foreign-device").await;
+
+    let mut first = managed_body(by_device_json(&[(device, "kids")]), "family");
+    first["expected_revision"] = Value::Null;
+    assert_eq!(publish(&admin, hid, first).await.0, 200);
+    let (gid, worker) = assign_and_read(&admin, &base, hid, 1).await;
+
+    // Old clients omit the field entirely; JSON null is equivalent. Under a
+    // managed head both are conflicts, never a restore of local selection.
+    let (status, body) = admin
+        .post(
+            &format!("/api/network/households/{hid}/policies"),
+            policy_body(),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let mut nulled = policy_body();
+    nulled["device_profile_assignments"] = Value::Null;
+    let (status, body) = admin
+        .post(&format!("/api/network/households/{hid}/policies"), nulled)
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let (_, list) = admin
+        .get(&format!("/api/network/households/{hid}/policies"))
+        .await;
+    assert_eq!(list["count"].as_u64().unwrap(), 1);
+    let (_, read) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(read["revision"], 1);
+    assert_eq!(
+        read["policy"]["device_profile_assignments"]["by_device"][device.to_string()],
+        "kids"
+    );
+    assert_eq!(read["policy"]["default_effect"], "deny");
+
+    // Cross-household and nil device targets, undefined names and an
+    // allow-bearing fallback are each refused with CAS supplied.
+    let cases = vec![
+        managed_body(by_device_json(&[(foreign_device, "kids")]), "family"),
+        managed_body(by_device_json(&[(Uuid::nil(), "kids")]), "family"),
+        managed_body(by_device_json(&[(device, "ghost")]), "family"),
+        managed_body(by_device_json(&[(device, "kids")]), "ghost"),
+        managed_body(by_device_json(&[(device, "kids")]), "kids"),
+    ];
+    for mut body in cases {
+        body["expected_revision"] = json!(1);
+        assert_eq!(publish(&admin, hid, body).await.0, 400);
+    }
+    let many: Vec<(Uuid, &str)> = (0..=super::policy_dto::MAX_DEVICE_PROFILE_ASSIGNMENTS)
+        .map(|_| (Uuid::new_v4(), "kids"))
+        .collect();
+    let mut over = managed_body(by_device_json(&many), "family");
+    over["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, over).await.0, 400);
+    // Unknown-field rejection is preserved alongside the new field.
+    let mut forged = managed_body(by_device_json(&[(device, "kids")]), "family");
+    forged["expected_revision"] = json!(1);
+    forged["revision"] = json!(99);
+    assert_eq!(publish(&admin, hid, forged).await.0, 400);
+
+    // Whole-draft replacement: removing a profile that an assignment still
+    // names is refused; removing an unused one is a clean replacement.
+    let mut removed_in_use = managed_body(by_device_json(&[(device, "kids")]), "family");
+    removed_in_use["device_profiles"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kids");
+    removed_in_use["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, removed_in_use).await.0, 400);
+    let mut removed_unused = policy_body();
+    removed_unused["device_profile_assignments"] =
+        json!({ "by_device": {}, "fallback_profile": "family" });
+    removed_unused["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, removed_unused).await.0, 200);
+    let (_, list2) = admin
+        .get(&format!("/api/network/households/{hid}/policies"))
+        .await;
+    assert_eq!(list2["count"].as_u64().unwrap(), 2);
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn managed_rollback_and_desired_repin_revalidate_inventory(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "owner", "admin").await;
+    let (at, ac) = session_for(&pool, owner, "owner").await;
+    let admin = Http::new(&base, at, ac);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let device = create_device(&admin, hid, "rollback-device").await;
+
+    // rev1 legacy None, rev2 managed Some, rev3 managed empty map.
+    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
+    let mut enable = managed_body(by_device_json(&[(device, "kids")]), "family");
+    enable["expected_revision"] = json!(1);
+    assert_eq!(publish(&admin, hid, enable).await.0, 200);
+    let mut unassign = managed_body(by_device_json(&[]), "family");
+    unassign["expected_revision"] = json!(2);
+    assert_eq!(publish(&admin, hid, unassign).await.0, 200);
+
+    let (gid, worker) = assign_and_read(&admin, &base, hid, 3).await;
+    // Desired selection is also a delivery boundary: a legacy revision must
+    // not erase managed selection for a newly starting worker.
+    let (status, rejected) = admin
+        .put(
+            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+            json!({ "revision": 1 }),
+        )
+        .await;
+    assert_eq!(status, 409, "{rejected}");
+    let (_, still_desired) = admin
+        .get(&format!(
+            "/api/network/households/{hid}/gateways/{gid}/desired-policy"
+        ))
+        .await;
+    assert_eq!(still_desired["desired"]["revision"], 3);
+    // Managed head cannot roll back into the legacy None revision.
+    let (status, body) = admin
+        .post(
+            &format!("/api/network/households/{hid}/policies/rollback"),
+            json!({ "source_revision": 1, "expected_revision": 3 }),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+
+    // Managed -> managed rollback keeps the assignment block and digest.
+    let (status, body) = admin
+        .post(
+            &format!("/api/network/households/{hid}/policies/rollback"),
+            json!({ "source_revision": 2, "expected_revision": 3 }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["revision"], 4);
+    let (status, _) = admin
+        .put(
+            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+            json!({ "revision": 4 }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (_, read) = worker.read(read_body(hid, gid, "dns")).await;
+    assert_eq!(read["revision"], 4);
+    assert_eq!(
+        read["policy"]["device_profile_assignments"]["by_device"][device.to_string()],
+        "kids"
+    );
+    let policy: vantyr_network_policy::Policy =
+        serde_json::from_value(read["policy"].clone()).unwrap();
+    let canonical = super::policy_dto::canonical_bytes(&policy).unwrap();
+    assert_eq!(
+        read["body_sha256"],
+        crate::auth::secrets::sha256_hex_bytes(&canonical)
+    );
+
+    // Clear current/desired references before deleting the device.
+    let mut unassign_again = managed_body(by_device_json(&[]), "family");
+    unassign_again["expected_revision"] = json!(4);
+    assert_eq!(publish(&admin, hid, unassign_again).await.0, 200);
+    let (status, _) = admin
+        .put(
+            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+            json!({ "revision": 5 }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, body) = admin
+        .delete(&format!("/api/network/households/{hid}/devices/{device}"))
+        .await;
+    assert_eq!(status, 200, "device delete failed: {body}");
+
+    // Re-pinning the historical managed revision would revive a deleted
+    // device; desired_set and rollback must both reject it.
+    let (status, body) = admin
+        .put(
+            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(status, 400, "desired repin failed: {body}");
+    let (status, body) = admin
+        .post(
+            &format!("/api/network/households/{hid}/policies/rollback"),
+            json!({ "source_revision": 2, "expected_revision": 5 }),
+        )
+        .await;
+    assert_eq!(status, 400, "rollback of deleted device failed: {body}");
+
+    let (_, desired) = admin
+        .get(&format!(
+            "/api/network/households/{hid}/gateways/{gid}/desired-policy"
+        ))
+        .await;
+    assert_eq!(desired["desired"]["revision"], 5);
+    let (_, list) = admin
+        .get(&format!("/api/network/households/{hid}/policies"))
+        .await;
+    assert_eq!(list["count"].as_u64().unwrap(), 5);
     handle.abort();
 }

@@ -38,6 +38,7 @@ fn main() {
         }],
     );
     let policy = Policy {
+        device_profile_assignments: None,
         household_id: device.household_id,
         revision: 1,
         baseline: vec![],

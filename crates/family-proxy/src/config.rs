@@ -18,7 +18,8 @@ use std::str::FromStr;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use family_policy::{
-    Capability, Device, DeviceId, DeviceKind, Effect, HouseholdId, Policy, Rule, RuleMatcher,
+    Capability, Device, DeviceId, DeviceKind, DeviceProfileAssignments, Effect, HouseholdId,
+    Policy, Rule, RuleMatcher,
 };
 use rama::net::uri::Uri;
 use serde::Deserialize;
@@ -307,6 +308,12 @@ pub struct Config {
     /// OPTIONAL HTTPS inspection. Off by default; never widens a destination.
     #[serde(default)]
     pub inspection: InspectionConfig,
+    /// OPTIONAL server-managed device-layer profile selection. `None` keeps the
+    /// previous local device-default semantics and canonical policy bytes.
+    /// `Some` is carried into the built policy losslessly; the shared engine,
+    /// not this worker, applies the selector at the device rule layer.
+    #[serde(default)]
+    pub device_profile_assignments: Option<DeviceProfileAssignments>,
 }
 
 impl Config {
@@ -409,8 +416,12 @@ impl Config {
                 }
             }
         }
-        if !self.profiles.contains_key(&self.default_device_profile) {
-            bail!("default_device_profile is not defined");
+        if self.default_device_profile.is_empty()
+            || self.default_device_profile.len() > MAX_LABEL_LEN
+            || (self.device_profile_assignments.is_none()
+                && !self.profiles.contains_key(&self.default_device_profile))
+        {
+            bail!("default_device_profile is invalid or not defined");
         }
 
         if self.devices.is_empty() || self.devices.len() > MAX_DEVICES {
@@ -425,7 +436,8 @@ impl Config {
             }
             if device.default_profile.is_empty()
                 || device.default_profile.len() > MAX_LABEL_LEN
-                || !self.profiles.contains_key(&device.default_profile)
+                || (self.device_profile_assignments.is_none()
+                    && !self.profiles.contains_key(&device.default_profile))
             {
                 bail!("device {} uses an undefined profile", device.id);
             }
@@ -468,8 +480,12 @@ impl Config {
                 bail!("client {} refers to an undefined device", client.id);
             }
             if let Some(profile) = &client.profile {
-                if !self.profiles.contains_key(profile) {
-                    bail!("client {} uses an undefined profile", client.id);
+                if profile.is_empty()
+                    || profile.len() > MAX_LABEL_LEN
+                    || (self.device_profile_assignments.is_none()
+                        && !self.profiles.contains_key(profile))
+                {
+                    bail!("client {} uses an invalid or undefined profile", client.id);
                 }
             }
         }
@@ -510,6 +526,17 @@ impl Config {
                     }
                 }
             }
+        }
+
+        // Validate the complete household policy map, including bindings for
+        // devices served by another worker. Server publication validates UUIDs
+        // against household inventory; this worker never creates identities
+        // from extra map entries. An unknown local source uses the declared
+        // restrictive fallback through the shared selector.
+        if self.device_profile_assignments.is_some() {
+            self.policy(DateTime::<Utc>::UNIX_EPOCH)
+                .validate_device_profile_assignments()
+                .map_err(|msg| anyhow::anyhow!("device_profile_assignments: {msg}"))?;
         }
 
         // Inspection exceptions may only opt an already approved destination
@@ -600,6 +627,10 @@ impl Config {
             stale_after_secs: self.stale_after_secs,
             event_retention_secs: EVENT_RETENTION_SECS,
             published_at: now,
+            // Lossless carry. The shared engine reads this same selector at the
+            // device rule layer, so no parallel map is built here and the local
+            // device defaults remain untouched as the pre-existing behaviour.
+            device_profile_assignments: self.device_profile_assignments.clone(),
         }
     }
 

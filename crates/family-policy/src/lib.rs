@@ -162,6 +162,7 @@ mod tests {
             vec![rule("parent-allow-social", Effect::Allow, "social.example")],
         );
         Policy {
+            device_profile_assignments: None,
             household_id: f.household.id,
             revision: 1,
             baseline: vec![rule("safety-malware", Effect::Deny, "malware.example")],
@@ -1445,5 +1446,340 @@ mod tests {
         p.baseline
             .push(rule("domain-deny", Effect::Deny, "social.example"));
         assert!(!evaluate(&p, &connect).allow);
+    }
+
+    fn managed_policy(f: &Fixture, now: DateTime<Utc>) -> Policy {
+        let mut p = policy(f, now, vec![], vec![]);
+        p.device_profiles.insert(
+            "family".into(),
+            vec![rule("old-local-open", Effect::Allow, "games.example")],
+        );
+        p.device_profiles.insert(
+            "limited".into(),
+            vec![
+                rule("fallback-games", Effect::Deny, "games.example"),
+                rule("fallback-social", Effect::Deny, "social.example"),
+            ],
+        );
+        p.device_profiles.insert(
+            "school".into(),
+            vec![rule("managed-open", Effect::Allow, "games.example")],
+        );
+        p.device_profile_assignments = Some(DeviceProfileAssignments {
+            by_device: BTreeMap::new(),
+            fallback_profile: "limited".into(),
+        });
+        p
+    }
+
+    #[test]
+    fn managed_selection_and_unassignment_never_return_to_local_allow() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = managed_policy(&f, now);
+        let ctx = http_ctx(&f, now, http_action("games.example", "/"));
+        assert!(p.validate_device_profile_assignments().is_ok());
+        assert!(!evaluate(&p, &ctx).allow);
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .insert(f.pc.id, "school".into());
+        let assigned = evaluate(&p, &ctx);
+        assert!(assigned.allow);
+        assert_eq!(assigned.effective_identity, EffectiveIdentity::SharedDevice);
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .remove(&f.pc.id);
+        assert!(!evaluate(&p, &ctx).allow);
+        p.device_profile_assignments = None;
+        assert!(
+            evaluate(&p, &ctx).allow,
+            "None retains legacy local selection"
+        );
+    }
+
+    #[test]
+    fn managed_unknown_and_nil_devices_keep_explicit_fallback_and_identity() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let p = managed_policy(&f, now);
+        for id in [Uuid::nil(), Uuid::new_v4()] {
+            let mut device = f.pc.clone();
+            device.id = id;
+            device.shared = false;
+            let mut ctx = http_ctx(&f, now, http_action("games.example", "/"));
+            ctx.device = &device;
+            let result = evaluate(&p, &ctx);
+            assert!(!result.allow);
+            assert_eq!(result.effective_identity, EffectiveIdentity::Unknown);
+        }
+    }
+
+    #[test]
+    fn invalid_managed_references_reject_even_unused_entries_and_exception_allows() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let original = managed_policy(&f, now);
+        let mut variants = Vec::new();
+        let mut p = original.clone();
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .fallback_profile = "absent".into();
+        variants.push(p);
+        let mut p = original.clone();
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .insert(Uuid::new_v4(), "absent".into());
+        variants.push(p);
+        let mut p = original.clone();
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .insert(Uuid::nil(), "school".into());
+        variants.push(p);
+        let mut p = original.clone();
+        p.default_effect = Effect::Allow;
+        variants.push(p);
+        let mut p = original;
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .fallback_profile = "school".into();
+        variants.push(p);
+        for mut p in variants {
+            p.exceptions.push(Exception {
+                id: "exception".into(),
+                approver: f.parent.id,
+                approved_at: now,
+                scope: ExceptionScope::Device(f.pc.id),
+                rules: vec![rule("allow", Effect::Allow, "games.example")],
+                expires_at: now + chrono::Duration::minutes(5),
+                revoked_at: None,
+            });
+            assert!(p.validate_device_profile_assignments().is_err());
+            assert_eq!(
+                evaluate(&p, &http_ctx(&f, now, http_action("games.example", "/"))).reason_code,
+                "invalid_managed_device_profiles"
+            );
+            assert!(matches!(
+                PolicyStore::new(p),
+                Err(AuthError::InvalidDeviceProfiles)
+            ));
+        }
+    }
+
+    #[test]
+    fn managed_map_cap_is_checked_without_unbounded_selection() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = managed_policy(&f, now);
+        let map = &mut p.device_profile_assignments.as_mut().unwrap().by_device;
+        for n in 1..=MAX_DEVICE_PROFILE_ASSIGNMENTS {
+            map.insert(Uuid::from_u128(n as u128), "school".into());
+        }
+        assert!(p.validate_device_profile_assignments().is_ok());
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .insert(Uuid::from_u128(257), "school".into());
+        assert!(p.validate_device_profile_assignments().is_err());
+    }
+
+    #[test]
+    fn managed_fallback_keeps_verified_person_precedence_but_not_assertions() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let p = managed_policy(&f, now);
+        let verified = session(
+            &f,
+            Some(f.parent.id),
+            SessionSource::AgentOsUser,
+            Assurance::Verified,
+            now,
+        );
+        let asserted = Session {
+            assurance: Assurance::Asserted,
+            ..verified.clone()
+        };
+        let mismatched = Session {
+            device_id: f.tablet.id,
+            ..verified.clone()
+        };
+        let mut ctx = http_ctx(&f, now, http_action("social.example", "/"));
+        ctx.assignments = std::slice::from_ref(&f.assignment);
+        ctx.session = Some(&verified);
+        assert_eq!(evaluate(&p, &ctx).source, DecisionSource::VerifiedPerson);
+        assert!(evaluate(&p, &ctx).allow);
+        ctx.session = Some(&asserted);
+        let result = evaluate(&p, &ctx);
+        assert!(!result.allow);
+        assert_eq!(result.effective_identity, EffectiveIdentity::SharedDevice);
+        ctx.session = Some(&mismatched);
+        assert!(!evaluate(&p, &ctx).allow);
+    }
+
+    #[test]
+    fn managed_fallback_keeps_exception_baseline_and_stale_precedence() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = managed_policy(&f, now);
+        p.exceptions.push(Exception {
+            id: "exception".into(),
+            approver: f.parent.id,
+            approved_at: now,
+            scope: ExceptionScope::Device(f.pc.id),
+            rules: vec![rule("temporary-open", Effect::Allow, "games.example")],
+            expires_at: now + chrono::Duration::minutes(30),
+            revoked_at: None,
+        });
+        let ctx = http_ctx(&f, now, http_action("games.example", "/"));
+        assert_eq!(
+            evaluate(&p, &ctx).source,
+            DecisionSource::AuthorizedException
+        );
+        p.baseline
+            .push(rule("final-deny", Effect::Deny, "games.example"));
+        assert_eq!(evaluate(&p, &ctx).source, DecisionSource::SafetyBaseline);
+        p.baseline.pop();
+        for mode in 0..3 {
+            let mut candidate = p.clone();
+            if mode == 0 {
+                candidate.exceptions[0].revoked_at = Some(now);
+            }
+            if mode == 1 {
+                candidate.exceptions[0].expires_at = now;
+            }
+            if mode == 2 {
+                candidate.exceptions[0].scope = ExceptionScope::Device(f.tablet.id);
+            }
+            assert!(!evaluate(&candidate, &ctx).allow);
+        }
+        let later = http_ctx(
+            &f,
+            now + chrono::Duration::seconds(3601),
+            http_action("games.example", "/"),
+        );
+        assert_eq!(
+            evaluate(&p, &later).source,
+            DecisionSource::StalePolicyFailClosed
+        );
+    }
+
+    #[test]
+    fn managed_scheduled_fallback_deny_stays_closed_outside_windows_and_dst_fold() {
+        let now = ts("2026-11-01T05:00:00Z");
+        let f = fixture(now);
+        let mut p = managed_policy(&f, now);
+        p.stale_after_secs = 86400;
+        p.device_profiles.get_mut("limited").unwrap()[0].schedule = Some(Schedule {
+            weekdays: vec![6],
+            start_minute: 60,
+            end_minute: 120,
+            timezone: "America/New_York".into(),
+        });
+        for instant in ["2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"] {
+            let result = evaluate(
+                &p,
+                &http_ctx(&f, ts(instant), http_action("games.example", "/")),
+            );
+            assert!(!result.allow);
+            assert_eq!(result.source, DecisionSource::DeviceDefault);
+        }
+        let result = evaluate(
+            &p,
+            &http_ctx(
+                &f,
+                ts("2026-11-01T07:30:00Z"),
+                http_action("games.example", "/"),
+            ),
+        );
+        assert!(!result.allow);
+        assert_eq!(result.source, DecisionSource::HouseholdDefault);
+    }
+
+    #[test]
+    fn managed_http_inspection_preflight_uses_same_profile_as_evaluation() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = managed_policy(&f, now);
+        p.device_profiles.get_mut("school").unwrap().push(path_rule(
+            "path-deny",
+            Effect::Deny,
+            "games.example",
+            "/restricted",
+            true,
+        ));
+        let ctx = http_ctx(
+            &f,
+            now,
+            Action::HttpConnect {
+                host: "games.example".into(),
+            },
+        );
+        assert!(!requires_http_inspection(&p, &ctx));
+        p.device_profile_assignments
+            .as_mut()
+            .unwrap()
+            .by_device
+            .insert(f.pc.id, "school".into());
+        assert!(requires_http_inspection(&p, &ctx));
+        assert!(evaluate(&p, &ctx).allow);
+        assert!(
+            !evaluate(
+                &p,
+                &http_ctx(&f, now, http_action("games.example", "/restricted/child"))
+            )
+            .allow
+        );
+    }
+
+    #[test]
+    fn managed_name_bounds_and_invalid_inspection_are_fail_closed() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        for name in [
+            String::new(),
+            "x".repeat(65),
+            "has space".to_owned(),
+            "control\n".to_owned(),
+            "non-ascii-é".to_owned(),
+        ] {
+            let mut p = managed_policy(&f, now);
+            p.device_profiles.insert(name.clone(), Vec::new());
+            p.device_profile_assignments
+                .as_mut()
+                .unwrap()
+                .fallback_profile = name;
+            assert!(p.validate_device_profile_assignments().is_err());
+            assert!(!evaluate(&p, &http_ctx(&f, now, http_action("games.example", "/"))).allow);
+            assert!(requires_http_inspection(
+                &p,
+                &http_ctx(
+                    &f,
+                    now,
+                    Action::HttpConnect {
+                        host: "games.example".into()
+                    }
+                )
+            ));
+            assert!(!requires_http_inspection(
+                &p,
+                &http_ctx(
+                    &f,
+                    now,
+                    Action::DnsResolve {
+                        name: "games.example".into()
+                    }
+                )
+            ));
+        }
     }
 }

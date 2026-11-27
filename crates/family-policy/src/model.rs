@@ -412,6 +412,20 @@ impl Exception {
     }
 }
 
+/// Maximum number of explicit managed device-profile bindings in one policy.
+pub const MAX_DEVICE_PROFILE_ASSIGNMENTS: usize = 256;
+pub const MAX_MANAGED_PROFILE_NAME_BYTES: usize = 64;
+
+/// Server-managed selection at the existing device rule layer. This does not
+/// establish a person identity, assurance, device ownership or adulthood.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceProfileAssignments {
+    pub by_device: std::collections::BTreeMap<DeviceId, String>,
+    /// Explicit existing deny-only profile for every unmapped/unknown device.
+    pub fallback_profile: String,
+}
+
 /// A versioned household baseline plus device/person rules and exceptions.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Policy {
@@ -420,7 +434,8 @@ pub struct Policy {
     /// Non-overridable safety rules. Only `Deny` belongs here; the evaluator
     /// ignores any `Allow` in the baseline so an exception cannot weaken it.
     pub baseline: Vec<Rule>,
-    /// Keyed by `Device::default_profile`.
+    /// Keyed by profile name; selection uses the managed map when present,
+    /// otherwise the local `Device::default_profile`.
     pub device_profiles: std::collections::BTreeMap<String, Vec<Rule>>,
     /// Keyed by verified person. Only consulted with a verified, active session.
     pub person_rules: std::collections::BTreeMap<PersonId, Vec<Rule>>,
@@ -434,6 +449,70 @@ pub struct Policy {
     /// the existing retention convention in the server must not be reused here.
     pub event_retention_secs: u64,
     pub published_at: DateTime<Utc>,
+    /// None preserves local profile selection and the previous canonical bytes.
+    /// Some is persisted losslessly by each worker's strict configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_profile_assignments: Option<DeviceProfileAssignments>,
+}
+
+impl Policy {
+    /// Validate managed references independently of a particular action. Scope
+    /// membership in household inventory is checked by the publishing server.
+    pub fn validate_device_profile_assignments(&self) -> Result<(), &'static str> {
+        let Some(assignments) = &self.device_profile_assignments else {
+            return Ok(());
+        };
+        if self.default_effect != Effect::Deny {
+            return Err("managed profiles require household default deny");
+        }
+        if assignments.by_device.len() > MAX_DEVICE_PROFILE_ASSIGNMENTS {
+            return Err("too many managed device profile assignments");
+        }
+        let valid_name = |name: &str| {
+            !name.is_empty()
+                && name.len() <= MAX_MANAGED_PROFILE_NAME_BYTES
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        };
+        if !valid_name(&assignments.fallback_profile) {
+            return Err("invalid managed fallback profile name");
+        }
+        let fallback = self
+            .device_profiles
+            .get(&assignments.fallback_profile)
+            .ok_or("managed fallback profile does not exist")?;
+        if fallback.iter().any(|rule| rule.effect != Effect::Deny) {
+            return Err("managed fallback profile must contain only deny rules");
+        }
+        for (device, profile) in &assignments.by_device {
+            if device.is_nil() {
+                return Err("managed device id must not be nil");
+            }
+            if !valid_name(profile) {
+                return Err("invalid managed device profile name");
+            }
+            if !self.device_profiles.contains_key(profile) {
+                return Err("managed device profile does not exist");
+            }
+        }
+        Ok(())
+    }
+
+    /// One selector shared by evaluation and opaque-tunnel capability preflight.
+    /// It changes only profile selection at the device layer. Higher layers
+    /// retain their existing authenticated identity/exception precedence.
+    pub fn effective_device_profile<'a>(&'a self, device: &'a Device) -> &'a str {
+        match &self.device_profile_assignments {
+            Some(assignments) => assignments
+                .by_device
+                .get(&device.id)
+                .filter(|_| !device.id.is_nil())
+                .map(String::as_str)
+                .unwrap_or(&assignments.fallback_profile),
+            None => &device.default_profile,
+        }
+    }
 }
 
 /// A separate credential family for DNS/proxy gateways. This is deliberately

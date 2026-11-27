@@ -73,6 +73,9 @@ pub trait Validator<T> {
 /// Shape checks that every `Policy` payload must pass, regardless of whether
 /// it is stored alone or inside a larger bundle.
 pub fn check_policy_shape(policy: &Policy) -> Result<(), LkgError> {
+    policy
+        .validate_device_profile_assignments()
+        .map_err(|error| LkgError::Unsupported(error.to_owned()))?;
     if policy.revision == 0 {
         return Err(LkgError::InvalidRevision);
     }
@@ -556,6 +559,7 @@ mod tests {
 
     fn policy(household_id: HouseholdId, revision: u64, rule_id: &str) -> Policy {
         Policy {
+            device_profile_assignments: None,
             household_id,
             revision,
             baseline: vec![rule(rule_id)],

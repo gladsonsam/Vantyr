@@ -204,14 +204,12 @@ fn consistency(
             ));
         }
     }
-    // DNS has no verified identity path: a persisted bundle must stay in the
-    // fail-closed shape this worker can actually enforce.
-    if policy.default_effect != Effect::Deny
-        || !policy.person_rules.is_empty()
-        || !policy.exceptions.is_empty()
-    {
+    // Structural validation above and exact reconstruction below cover every
+    // carried rule/scope. DNS still supplies no verified person session; do
+    // not discard shared content to enforce that decision-time boundary.
+    if policy.default_effect != Effect::Deny {
         return Err(LkgError::Unsupported(
-            "DNS bundle must keep deny-by-default and no person/exception rules".into(),
+            "DNS bundle must keep deny-by-default".into(),
         ));
     }
     if config.policy_at(policy.published_at) != *policy {

@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
-use vantyr_network_policy::{Effect, Exception, PersonId, Policy, Rule, RuleMatcher};
+use vantyr_network_policy::{
+    DeviceProfileAssignments, Effect, Exception, PersonId, Policy, Rule, RuleMatcher,
+};
 
 use crate::error::{ApiError, ApiResult};
 
@@ -38,6 +40,9 @@ pub const MAX_TIMEZONE_LEN: usize = 64;
 pub const MAX_DOMAIN_LEN: usize = 253;
 /// `stale_after_secs` is bounded independently of event retention.
 pub const MAX_STALE_SECS: u64 = 30 * 24 * 60 * 60;
+/// Managed `by_device` entries are capped independently of profile count.
+#[cfg(test)]
+pub use vantyr_network_policy::MAX_DEVICE_PROFILE_ASSIGNMENTS;
 
 /// The server-side maximum revision that fits the BIGINT storage column.
 pub fn valid_revision(value: u64) -> bool {
@@ -63,6 +68,11 @@ pub struct PolicyDraft {
     pub event_retention_secs: u64,
     #[serde(default)]
     pub expected_revision: Option<u64>,
+    /// Server-managed per-device profile overrides. Omitted or JSON null is
+    /// `None`: legacy bytes and local worker selection are preserved. Once a
+    /// household is managed, omission/null is a 409, never a silent downgrade.
+    #[serde(default)]
+    pub device_profile_assignments: Option<DeviceProfileAssignments>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +160,19 @@ fn bounded_id(raw: &str, what: &'static str) -> ApiResult<()> {
         || raw.chars().any(char::is_whitespace)
     {
         return Err(reject(what));
+    }
+    Ok(())
+}
+
+/// The `Device::default_profile` id grammar, reused for profile keys and for
+/// both names referenced by a managed assignment.
+fn bounded_profile_id(raw: &str, what: &'static str) -> ApiResult<()> {
+    bounded_id(raw, what)?;
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(reject("profile id contains unsupported characters"));
     }
     Ok(())
 }
@@ -286,13 +309,7 @@ pub fn build_policy(
         validate_rule(rule, true, &mut seen_ids)?;
     }
     for (profile, rules) in &draft.device_profiles {
-        bounded_id(profile, "profile id must be 1..=64 non-blank chars")?;
-        if !profile
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-        {
-            return Err(reject("profile id contains unsupported characters"));
-        }
+        bounded_profile_id(profile, "profile id must be 1..=64 non-blank chars")?;
         if rules.len() > MAX_RULES_PER_PROFILE {
             return Err(reject("too many rules in a device profile"));
         }
@@ -317,13 +334,28 @@ pub fn build_policy(
         timezone: draft.timezone,
         stale_after_secs: draft.stale_after_secs,
         event_retention_secs: draft.event_retention_secs,
+        // Moved in verbatim. The shared model skips `None` on serialisation,
+        // so legacy canonical bytes are unchanged.
+        device_profile_assignments: draft.device_profile_assignments,
         published_at,
     };
+    validate_device_profile_assignments(&policy)?;
     let bytes = canonical_bytes(&policy)?;
     if bytes.len() > MAX_POLICY_BYTES {
         return Err(reject("canonical policy exceeds 64 KiB"));
     }
     Ok(policy)
+}
+
+/// Pure structural validation of managed assignments on a WHOLE canonical
+/// Policy candidate. `None` is a no-op. Household membership of each device is
+/// checked separately, under the household lock, by the service.
+///
+/// A publish is a whole-draft replacement: removing a profile while any
+/// assignment still names it is rejected, while removing a device entry is a
+/// valid unassignment whose device resolves to `fallback_profile` at runtime.
+pub(super) fn validate_device_profile_assignments(policy: &Policy) -> ApiResult<()> {
+    policy.validate_device_profile_assignments().map_err(reject)
 }
 
 /// Deterministic canonical bytes of the typed Policy (BTreeMap order is
@@ -353,7 +385,33 @@ mod tests {
             stale_after_secs: 3600,
             event_retention_secs: 86400,
             expected_revision: None,
+            device_profile_assignments: None,
         }
+    }
+
+    fn managed(by_device: Vec<(Uuid, &str)>, fallback: &str) -> DeviceProfileAssignments {
+        DeviceProfileAssignments {
+            by_device: by_device
+                .into_iter()
+                .map(|(id, profile)| (id, profile.to_string()))
+                .collect(),
+            fallback_profile: fallback.to_string(),
+        }
+    }
+
+    fn managed_draft(by_device: Vec<(Uuid, &str)>, fallback: &str) -> PolicyDraft {
+        let mut d = draft();
+        d.device_profiles.insert("family".into(), vec![]);
+        d.device_profiles.insert(
+            "kids".into(),
+            vec![rule(
+                "kids-allow",
+                Effect::Allow,
+                RuleMatcher::DomainSuffix("kids.example".into()),
+            )],
+        );
+        d.device_profile_assignments = Some(managed(by_device, fallback));
+        d
     }
 
     fn rule(id: &str, effect: Effect, matcher: RuleMatcher) -> Rule {
@@ -408,5 +466,131 @@ mod tests {
         let person = Uuid::new_v4();
         d.person_rules.insert(person, vec![]);
         assert!(build_policy(d, Uuid::new_v4(), 1, Utc::now()).is_err());
+    }
+
+    #[test]
+    fn none_assignments_keep_legacy_canonical_shape() {
+        let p = build_policy(draft(), Uuid::new_v4(), 1, Utc::now()).unwrap();
+        let bytes = canonical_bytes(&p).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("device_profile_assignments"));
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value.get("device_profile_assignments").is_none());
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "baseline",
+                "default_effect",
+                "device_profiles",
+                "event_retention_secs",
+                "exceptions",
+                "household_id",
+                "person_rules",
+                "published_at",
+                "revision",
+                "stale_after_secs",
+                "timezone",
+            ]
+        );
+        assert!(!digest(&bytes).is_empty());
+    }
+
+    #[test]
+    fn managed_assignments_validate_refs_bounds_and_deny_only_fallback() {
+        let device = Uuid::new_v4();
+        // Valid: fallback is deny-only; an assigned profile may carry allows.
+        let p = build_policy(
+            managed_draft(vec![(device, "kids")], "family"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .unwrap();
+        let assignments = p.device_profile_assignments.as_ref().unwrap();
+        assert_eq!(assignments.by_device.get(&device).unwrap(), "kids");
+        assert_eq!(assignments.fallback_profile, "family");
+        let bytes = canonical_bytes(&p).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .contains("device_profile_assignments"));
+
+        // Empty map is an explicit unassign-all, not a disable.
+        let p = build_policy(
+            managed_draft(vec![], "family"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(p
+            .device_profile_assignments
+            .as_ref()
+            .unwrap()
+            .by_device
+            .is_empty());
+
+        // Nil device, undefined names, allow-bearing fallback and over-cap all
+        // reject the whole draft with no partial policy.
+        assert!(build_policy(
+            managed_draft(vec![(Uuid::nil(), "kids")], "family"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .is_err());
+        assert!(build_policy(
+            managed_draft(vec![(device, "ghost")], "family"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .is_err());
+        assert!(build_policy(
+            managed_draft(vec![(device, "kids")], "ghost"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .is_err());
+        assert!(build_policy(
+            managed_draft(vec![(device, "kids")], "kids"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .is_err());
+        let over_cap: Vec<(Uuid, &str)> = (0..=MAX_DEVICE_PROFILE_ASSIGNMENTS)
+            .map(|_| (Uuid::new_v4(), "kids"))
+            .collect();
+        assert!(build_policy(
+            managed_draft(over_cap, "family"),
+            Uuid::new_v4(),
+            1,
+            Utc::now(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn managed_assignment_object_requires_both_fields_and_rejects_unknown_members() {
+        for value in [
+            serde_json::json!({"by_device":{}}),
+            serde_json::json!({"fallback_profile":"family"}),
+            serde_json::json!({"by_device":{},"fallback_profile":"family","disable":true}),
+        ] {
+            assert!(serde_json::from_value::<DeviceProfileAssignments>(value).is_err());
+        }
+        let assignment: DeviceProfileAssignments = serde_json::from_value(serde_json::json!({
+            "by_device":{},"fallback_profile":"family"
+        }))
+        .unwrap();
+        assert!(assignment.by_device.is_empty());
     }
 }

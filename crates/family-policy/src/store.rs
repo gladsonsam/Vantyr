@@ -34,11 +34,13 @@ pub enum AuthError {
     InvalidCredential,
     CanaryFailed,
     InvalidRetention,
+    InvalidDeviceProfiles,
 }
 
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidDeviceProfiles => write!(f, "invalid managed device profile assignments"),
             Self::Forbidden => write!(f, "independent network privilege required"),
             Self::StaleRevision => write!(f, "policy revision is not current"),
             Self::RevisionOverflow => write!(f, "policy revision counter overflowed"),
@@ -317,6 +319,9 @@ impl PolicyStore {
     }
 
     fn check_retention(policy: &Policy) -> Result<(), AuthError> {
+        policy
+            .validate_device_profile_assignments()
+            .map_err(|_| AuthError::InvalidDeviceProfiles)?;
         if policy.event_retention_secs == 0
             || policy.event_retention_secs > MAX_NETWORK_EVENT_RETENTION_SECS
         {

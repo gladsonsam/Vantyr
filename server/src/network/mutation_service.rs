@@ -194,13 +194,34 @@ delete_mutator!(
     delete_person_on_conn,
     "person not found in this household"
 );
-delete_mutator!(
-    delete_device,
-    device_for_delete_on_conn,
-    mutation_db::device_refs_on_conn,
-    delete_device_on_conn,
-    "device not found in this household"
-);
+pub async fn delete_device(
+    pool: &PgPool,
+    user_id: Uuid,
+    household_id: Uuid,
+    id: Uuid,
+) -> ApiResult<()> {
+    let mut tx = pool.begin().await?;
+    db::lock_household(&mut tx, household_id).await?;
+    require_admin_conn(&mut tx, user_id, household_id).await?;
+    if !mutation_db::device_for_delete_on_conn(&mut tx, household_id, id).await? {
+        return Err(scoped_not_found("device not found in this household"));
+    }
+    super::policy_service::require_device_unreferenced_in_policies_on_conn(
+        &mut tx,
+        household_id,
+        id,
+    )
+    .await?;
+    if let Some(reason) = mutation_db::device_refs_on_conn(&mut tx, household_id, id)
+        .await?
+        .reason()
+    {
+        return Err(ApiError::conflict(reason));
+    }
+    mutation_db::delete_device_on_conn(&mut tx, household_id, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
 pub async fn delete_assignment(
     pool: &PgPool,

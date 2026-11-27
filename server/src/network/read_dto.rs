@@ -491,6 +491,7 @@ mod tests {
             body_sha256: "0".repeat(64),
             body_bytes: 2,
             policy: Policy {
+                device_profile_assignments: None,
                 household_id: Uuid::nil(),
                 revision,
                 baseline: vec![],

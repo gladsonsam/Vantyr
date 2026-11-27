@@ -16,8 +16,8 @@ use std::str::FromStr;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use family_policy::{
-    Capability, Device, DeviceId, DeviceKind, Effect, HouseholdId, Policy, Rule, RuleMatcher,
-    Schedule,
+    ActionKind, Capability, Device, DeviceId, DeviceKind, DeviceProfileAssignments, Effect,
+    Exception, ExceptionScope, HouseholdId, PersonId, Policy, Rule, RuleMatcher, Schedule,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,20 @@ pub const MAX_REASON_LEN: usize = 256;
 /// Rule ids are server-assigned in the shared policy; this mirrors its cap.
 pub const MAX_ID_LEN: usize = 64;
 pub const MAX_TIMEZONE_LEN: usize = 64;
+/// Bounded canonical HTTP path carried inside an HTTP-only rule. The DNS worker
+/// never evaluates these rules; it only carries the exact bytes for the shared
+/// evaluator and the inspecting worker. This mirrors family-proxy config
+/// MAX_PATH_LEN (2048); the separate inspection-config 4096 constant bounds
+/// filesystem paths for custody files, not HTTP request or rule paths.
+pub const MAX_HTTP_PATH_LEN: usize = 2048;
+/// Bounded typed carries for controller person rules and authorized exceptions.
+/// DNS has no verified person at query time. Person rules and person-scoped
+/// exceptions cannot be selected from a source IP; device-scoped exceptions
+/// retain the existing shared scope/time precedence without inferring a person.
+pub const MAX_PERSON_RULES: usize = MAX_DEVICES;
+pub const MAX_RULES_PER_PERSON: usize = MAX_RULES_PER_PROFILE;
+pub const MAX_EXCEPTIONS: usize = 64;
+pub const MAX_RULES_PER_EXCEPTION: usize = MAX_RULES_PER_PROFILE;
 /// Bounded PEM string carried inside the one durable bundle (not a path).
 pub const MAX_CA_PEM_BYTES: usize = 16 * 1024;
 pub const MAX_DOH_PATH_LEN: usize = 256;
@@ -189,13 +203,20 @@ fn validate_rule_spec(
             bail!("rule reason in {place} is unbounded or contains control chars");
         }
     }
-    if let Some(value) = rule.matcher.value() {
-        if value.is_empty()
-            || value.len() > MAX_NAME_LEN
-            || value.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            bail!("rule value in {place} must be 1..={MAX_NAME_LEN} characters");
+    match &rule.matcher {
+        MatchSpec::Exact { value } | MatchSpec::Suffix { value } => {
+            if value.is_empty()
+                || value.len() > MAX_NAME_LEN
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                bail!("rule value in {place} must be 1..={MAX_NAME_LEN} characters");
+            }
         }
+        MatchSpec::HttpPathExact { host, path } | MatchSpec::HttpPathPrefix { host, path } => {
+            validate_http_host(host)?;
+            validate_http_path(path)?;
+        }
+        MatchSpec::Any => {}
     }
     if let Some(schedule) = &rule.schedule {
         schedule.validate(place)?;
@@ -218,6 +239,17 @@ fn build_rule(spec: &RuleSpec, place: &str, index: usize) -> Rule {
         MatchSpec::Exact { value } => RuleMatcher::HostExact(value.clone()),
         MatchSpec::Suffix { value } => RuleMatcher::DomainSuffix(value.clone()),
         MatchSpec::Any => RuleMatcher::Any,
+        // Carried byte-for-byte: the shared matcher owns the HTTP-only action
+        // guard and segment-boundary semantics. This worker neither evaluates
+        // nor rewrites the path.
+        MatchSpec::HttpPathExact { host, path } => RuleMatcher::HttpPathExact {
+            host: host.clone(),
+            path: path.clone(),
+        },
+        MatchSpec::HttpPathPrefix { host, path } => RuleMatcher::HttpPathPrefix {
+            host: host.clone(),
+            path: path.clone(),
+        },
     };
     let schedule = spec.schedule.as_ref().map(|schedule| Schedule {
         weekdays: schedule.weekdays.clone(),
@@ -238,6 +270,79 @@ fn build_rule(spec: &RuleSpec, place: &str, index: usize) -> Rule {
             .clone()
             .unwrap_or_else(|| format!("{place} rule {index}")),
     }
+}
+
+/// Profile names are weak labels: bounded and syntactically checked everywhere,
+/// including under managed assignments where the old membership check is
+/// bypassed. A managed reference is never allowed to smuggle an unbounded name.
+fn validate_profile_name(name: &str, place: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_LABEL_LEN {
+        bail!("profile name in {place} must be 1..={MAX_LABEL_LEN} characters");
+    }
+    Ok(())
+}
+
+/// Validate one carried exception structurally. Approver authority is NOT
+/// inferred from this worker's config: DNS has no person inventory. It fails
+/// closed on id format, scope references, counts and time ordering only, and
+/// leaves current-validity to the shared evaluator's `valid_at`.
+fn validate_exception_spec(
+    spec: &ExceptionSpec,
+    index: usize,
+    seen_rule_ids: &mut BTreeSet<String>,
+    seen_exception_ids: &mut BTreeSet<String>,
+) -> Result<()> {
+    let place = format!("exception {index}");
+    if spec.id.is_empty()
+        || spec.id.len() > MAX_ID_LEN
+        || spec.id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("{place} id must be 1..={MAX_ID_LEN} non-blank characters");
+    }
+    if !seen_exception_ids.insert(spec.id.clone()) {
+        bail!("exception ids must be unique within a policy");
+    }
+    let approver = PersonId::from_str(&spec.approver)
+        .map_err(|_| anyhow::anyhow!("{place} approver is not a UUID"))?;
+    if approver.is_nil() {
+        bail!("{place} approver must not be the nil UUID");
+    }
+    // Format and scope-shape checks use the shared type directly. No person
+    // inventory exists in DNS, so a valid UUID is not an authority claim.
+    let scope = spec.scope.to_shared()?;
+    let scoped_id = match scope {
+        ExceptionScope::Device(id) | ExceptionScope::Person(id) => id,
+        ExceptionScope::DeviceAction { device_id, .. } => device_id,
+    };
+    if scoped_id.is_nil() {
+        bail!("exception scope must not name the nil UUID");
+    }
+    if spec.rules.len() > MAX_RULES_PER_EXCEPTION {
+        bail!("{place} exceeds {MAX_RULES_PER_EXCEPTION} rules");
+    }
+    for rule in &spec.rules {
+        validate_rule_spec(rule, false, seen_rule_ids, &place)?;
+    }
+    if spec.approved_at >= spec.expires_at {
+        bail!("{place} expiry must be strictly after approval");
+    }
+    if let Some(revoked) = spec.revoked_at {
+        if revoked < spec.approved_at {
+            bail!("{place} revocation must not precede approval");
+        }
+    }
+    Ok(())
+}
+
+/// Validate the entire household map without requiring every inventory device
+/// to have a local source mapping. Extra map entries create no local devices.
+fn validate_managed_assignments(config: &Config) -> Result<()> {
+    // All rule/UUID fields have already been validated before this call.
+    // A fixed construction timestamp is validation-only and never published.
+    config
+        .policy_at(DateTime::<Utc>::UNIX_EPOCH)
+        .validate_device_profile_assignments()
+        .map_err(anyhow::Error::msg)
 }
 
 fn default_loopback() -> String {
@@ -543,6 +648,84 @@ impl ScheduleSpec {
     }
 }
 
+/// Typed scope carry for one shared exception. IDs are strings in config so a
+/// controller-authored UUID survives serialization exactly; `policy_at` parses
+/// them once validation has proved their format. The shared identity semantics
+/// are unchanged: a `Person` scope still needs a verified session to match,
+/// which DNS never supplies.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExceptionScopeSpec {
+    Device {
+        device_id: String,
+    },
+    Person {
+        person_id: String,
+    },
+    DeviceAction {
+        device_id: String,
+        action: ActionKind,
+    },
+}
+
+impl ExceptionScopeSpec {
+    fn to_shared(&self) -> Result<ExceptionScope> {
+        match self {
+            Self::Device { device_id } => Ok(ExceptionScope::Device(
+                DeviceId::from_str(device_id)
+                    .map_err(|_| anyhow::anyhow!("exception device scope is not a UUID"))?,
+            )),
+            Self::Person { person_id } => Ok(ExceptionScope::Person(
+                PersonId::from_str(person_id)
+                    .map_err(|_| anyhow::anyhow!("exception person scope is not a UUID"))?,
+            )),
+            Self::DeviceAction { device_id, action } => Ok(ExceptionScope::DeviceAction {
+                device_id: DeviceId::from_str(device_id)
+                    .map_err(|_| anyhow::anyhow!("exception device scope is not a UUID"))?,
+                action: *action,
+            }),
+        }
+    }
+}
+
+/// Bounded, lossless carry for one shared authorized exception. Approver and
+/// scope are carried, never inferred from the local device inventory: this
+/// worker has no person inventory and cannot establish approval authority, so
+/// it only fails closed on format, scope references, counts and time ordering.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExceptionSpec {
+    pub id: String,
+    pub approver: String,
+    pub approved_at: DateTime<Utc>,
+    pub scope: ExceptionScopeSpec,
+    pub rules: Vec<RuleSpec>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl ExceptionSpec {
+    fn to_shared(&self) -> Result<Exception> {
+        let rules = self
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| build_rule(rule, &format!("exception-{}", self.id), index))
+            .collect();
+        Ok(Exception {
+            id: self.id.clone(),
+            approver: PersonId::from_str(&self.approver)
+                .map_err(|_| anyhow::anyhow!("exception approver is not a UUID"))?,
+            approved_at: self.approved_at,
+            scope: self.scope.to_shared()?,
+            rules,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatchSpec {
@@ -555,15 +738,82 @@ pub enum MatchSpec {
     /// Matches every name. Only useful with `Deny` under a deny-by-default
     /// policy; accepted so a core `Any` rule is never silently dropped.
     Any,
+    /// HTTP-only. The host and canonical path bytes are carried unchanged into
+    /// `RuleMatcher::HttpPathExact`; this worker never evaluates an HTTP action
+    /// and never reinterprets a URL. Validation is shape and bounds only.
+    HttpPathExact {
+        host: String,
+        path: String,
+    },
+    /// HTTP-only segment-boundary prefix. Carried unchanged into
+    /// `RuleMatcher::HttpPathPrefix`; no decoding, case folding or path
+    /// canonicalisation happens here.
+    HttpPathPrefix {
+        host: String,
+        path: String,
+    },
 }
 
-impl MatchSpec {
-    fn value(&self) -> Option<&str> {
-        match self {
-            Self::Exact { value } | Self::Suffix { value } => Some(value),
-            Self::Any => None,
+/// Validate an HTTP rule host without resolving or rewriting it. A single
+/// trailing dot is tolerated because the shared matcher normalises one; every
+/// label is otherwise a plain DNS label. No lookup, wildcard expansion or
+/// percent decoding is performed in the DNS worker.
+fn validate_http_host(host: &str) -> Result<()> {
+    if host.is_empty()
+        || host.len() > MAX_NAME_LEN
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '%' || c == '*')
+    {
+        bail!("HTTP rule host must be 1..={MAX_NAME_LEN} plain DNS-name characters");
+    }
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    if bare.is_empty() {
+        bail!("HTTP rule host must have at least one label");
+    }
+    for label in bare.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            bail!("HTTP rule host has an invalid DNS label");
         }
     }
+    Ok(())
+}
+
+/// Validate the shape of a canonical HTTP rule path. The bytes are carried
+/// unchanged to the shared matcher: no canonicalisation, decoding or dot-segment
+/// collapse is done here, because DNS never sees an HTTP request. Delimiter
+/// escapes an origin could decode differently are refused conservatively.
+fn validate_http_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.len() > MAX_HTTP_PATH_LEN {
+        bail!("HTTP rule path must be 1..={MAX_HTTP_PATH_LEN} bytes");
+    }
+    if !path.starts_with('/') || path.starts_with("//") {
+        bail!("HTTP rule path must be absolute with exactly one leading slash");
+    }
+    if path.contains('?') || path.contains('#') || path.contains('\\') {
+        bail!("HTTP rule path must not contain a query, fragment or backslash");
+    }
+    if path
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("HTTP rule path contains a control or whitespace byte");
+    }
+    let upper = path.to_ascii_uppercase();
+    if ["%2F", "%5C", "%3F", "%23", "%25", "%2E"]
+        .iter()
+        .any(|escape| upper.contains(escape))
+    {
+        bail!("HTTP rule path uses an ambiguous encoded delimiter or dot");
+    }
+    Ok(())
 }
 
 /// One verified encrypted upstream. The bootstrap address is a literal IP so
@@ -1789,6 +2039,23 @@ pub struct Config {
     pub default_device_profile: String,
     #[serde(default)]
     pub devices: Vec<DeviceConfig>,
+    /// Optional controller-managed device-to-profile assignments. The matching
+    /// optional field on the shared `Policy` is carried here losslessly. Omitted
+    /// bytes deserialize to `None` and the field is omitted again on
+    /// serialization, so an older bundle round-trips unchanged; a strict older
+    /// reader rejects a config that carries `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_profile_assignments: Option<DeviceProfileAssignments>,
+    /// Verified-person rules keyed by UUID string. Bounded and omitted when
+    /// empty. DNS never has a verified person, but the rules are carried for
+    /// the one shared evaluator and for exact `policy_at` equality.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub person_rules: BTreeMap<String, Vec<RuleSpec>>,
+    /// Authorized temporary exceptions. Bounded and omitted when empty; every
+    /// field is validated locally even though DNS cannot establish approver
+    /// authority from its own inventory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<ExceptionSpec>,
     /// Bounded filter settings. Absent in older configs; an empty value keeps
     /// the worker exactly as it was before list filtering existed.
     #[serde(default)]
@@ -2099,9 +2366,7 @@ impl Config {
             bail!("profiles must contain 1..={MAX_PROFILES} entries");
         }
         for (profile, rules) in &self.profiles {
-            if profile.is_empty() || profile.len() > MAX_LABEL_LEN {
-                bail!("profile name must be 1..={MAX_LABEL_LEN} characters");
-            }
+            validate_profile_name(profile, "profiles")?;
             if rules.len() > MAX_RULES_PER_PROFILE {
                 bail!("profile {profile} exceeds {MAX_RULES_PER_PROFILE} rules");
             }
@@ -2109,7 +2374,13 @@ impl Config {
                 validate_rule_spec(rule, false, &mut seen_ids, profile)?;
             }
         }
-        if !self.profiles.contains_key(&self.default_device_profile) {
+        // Profile names stay syntactically bounded even under managed
+        // assignments. Only the old membership requirement is bypassed there:
+        // the assignment map, not the local template, selects the profile.
+        validate_profile_name(&self.default_device_profile, "default_device_profile")?;
+        if self.device_profile_assignments.is_none()
+            && !self.profiles.contains_key(&self.default_device_profile)
+        {
             bail!(
                 "default_device_profile '{}' is not defined",
                 self.default_device_profile
@@ -2160,7 +2431,10 @@ impl Config {
                     bail!("device label exceeds {MAX_LABEL_LEN} characters");
                 }
             }
-            if !self.profiles.contains_key(&device.default_profile) {
+            validate_profile_name(&device.default_profile, "device profile")?;
+            if self.device_profile_assignments.is_none()
+                && !self.profiles.contains_key(&device.default_profile)
+            {
                 bail!(
                     "device {} uses undefined profile '{}'",
                     device.id,
@@ -2176,6 +2450,44 @@ impl Config {
         }
         if total_ranges > MAX_SOURCE_RANGES {
             bail!("at most {MAX_SOURCE_RANGES} source ranges are allowed");
+        }
+
+        // Person keys are UUIDs, carried for the shared evaluator only. DNS
+        // has no verified person, so no key is inferred from a device or IP.
+        if self.person_rules.len() > MAX_PERSON_RULES {
+            bail!("at most {MAX_PERSON_RULES} person rule sets are allowed");
+        }
+        let mut seen_person_ids = BTreeSet::new();
+        for (person, rules) in &self.person_rules {
+            let id = PersonId::from_str(person)
+                .map_err(|_| anyhow::anyhow!("person rule key is not a UUID"))?;
+            if id.is_nil() {
+                bail!("person rule key must not be the nil UUID");
+            }
+            if !seen_person_ids.insert(id) {
+                bail!("person rule UUIDs must be unique regardless of spelling");
+            }
+            if rules.len() > MAX_RULES_PER_PERSON {
+                bail!("person {person} exceeds {MAX_RULES_PER_PERSON} rules");
+            }
+            for rule in rules {
+                validate_rule_spec(rule, false, &mut seen_ids, person)?;
+            }
+        }
+
+        if self.exceptions.len() > MAX_EXCEPTIONS {
+            bail!("at most {MAX_EXCEPTIONS} exceptions are allowed");
+        }
+        let mut seen_exception_ids = BTreeSet::new();
+        for (index, exception) in self.exceptions.iter().enumerate() {
+            validate_exception_spec(exception, index, &mut seen_ids, &mut seen_exception_ids)?;
+        }
+
+        // Managed references are always checked, including when some rule in
+        // the candidate would allow the name. There is no hardcoded profile
+        // name and no local adult-profile fallthrough.
+        if self.device_profile_assignments.is_some() {
+            validate_managed_assignments(self)?;
         }
 
         if let DenyConfig::Sinkhole { ipv4, ipv6, ttl } = &self.deny {
@@ -2590,10 +2902,10 @@ impl Config {
         Ok(())
     }
 
-    /// Build the accepted policy value consumed by the policy evaluator.
-    /// There are no sessions, assignments, exceptions or person rules here:
-    /// DNS never sees a verified identity, so no untrusted field can select a
-    /// person-specific profile.
+    /// Build the accepted policy value consumed by the one shared evaluator.
+    /// DNS has no verified session, so person rules and person-scoped
+    /// exceptions can never be selected here, but every carried field is
+    /// reproduced exactly for bundle equality and for the inspecting worker.
     pub fn policy(&self, now: DateTime<Utc>) -> Policy {
         self.policy_at(now)
     }
@@ -2617,14 +2929,35 @@ impl Config {
                 .collect();
             device_profiles.insert(profile.clone(), built);
         }
+        let person_rules = self
+            .person_rules
+            .iter()
+            .map(|(person, rules)| {
+                let built = rules
+                    .iter()
+                    .enumerate()
+                    .map(|(index, rule)| build_rule(rule, person, index))
+                    .collect();
+                (
+                    PersonId::from_str(person).expect("person key validated"),
+                    built,
+                )
+            })
+            .collect();
+        let exceptions = self
+            .exceptions
+            .iter()
+            .map(|exception| exception.to_shared().expect("exception validated"))
+            .collect();
         Policy {
             household_id: HouseholdId::from_str(&self.household_id)
                 .expect("household_id validated"),
             revision: self.policy_revision,
             baseline,
             device_profiles,
-            person_rules: BTreeMap::new(),
-            exceptions: Vec::new(),
+            person_rules,
+            exceptions,
+            device_profile_assignments: self.device_profile_assignments.clone(),
             // Defaults fail closed; only explicit device/profile allow rules
             // can open a name up.
             default_effect: Effect::Deny,
@@ -2904,6 +3237,77 @@ mod tests {
                 "invalid admission accepted: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn http_path_rules_are_validated_and_mapped_without_rewriting() {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["profiles"]["restricted"] = serde_json::json!([{
+            "id": "http-1",
+            "effect": "deny",
+            "match": { "type": "http_path_exact", "host": "social.example", "path": "/feed/recent" },
+            "reason": "http only"
+        }]);
+        let config = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let policy = config.policy_at(Utc::now());
+        assert_eq!(
+            policy.device_profiles["restricted"][0].matcher,
+            RuleMatcher::HttpPathExact {
+                host: "social.example".into(),
+                path: "/feed/recent".into()
+            }
+        );
+
+        for bad in [
+            serde_json::json!({ "type": "http_path_exact", "host": "bad host", "path": "/feed" }),
+            serde_json::json!({ "type": "http_path_prefix", "host": "social.example", "path": "/feed?x=1" }),
+            serde_json::json!({ "type": "http_path_prefix", "host": "social.example", "path": "/feed%2Fx" }),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+            value["profiles"]["restricted"] = serde_json::json!([{
+                "id": "http-1", "effect": "deny", "match": bad, "reason": "http"
+            }]);
+            assert!(Config::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn carried_person_and_exception_fields_fail_closed_on_structure() {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["person_rules"] = serde_json::json!({
+            "bbbbbbbb-cccc-dddd-eeee-ffffffffffff": [{
+                "id": "person-1", "effect": "allow",
+                "match": { "type": "suffix", "value": "example" }, "reason": "verified"
+            }]
+        });
+        value["exceptions"] = serde_json::json!([{
+            "id": "e1",
+            "approver": "cccccccc-dddd-eeee-ffff-000000000000",
+            "approved_at": "2026-01-01T00:00:00Z",
+            "scope": { "type": "device_action", "device_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "action": "dns" },
+            "rules": [],
+            "expires_at": "2026-01-02T00:00:00Z"
+        }]);
+        let config = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let policy = config.policy_at(Utc::now());
+        assert_eq!(policy.person_rules.len(), 1);
+        assert_eq!(policy.exceptions.len(), 1);
+        assert_eq!(policy.exceptions[0].rules.len(), 0);
+
+        let mut duplicate_person = value.clone();
+        duplicate_person["person_rules"]["BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF"] =
+            serde_json::json!([]);
+        assert!(Config::parse(&serde_json::to_vec(&duplicate_person).unwrap()).is_err());
+        let mut bad = value.clone();
+        bad["exceptions"][0]["approver"] = serde_json::json!("not-a-uuid");
+        assert!(Config::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        let mut bad = value.clone();
+        bad["exceptions"][0]["scope"]["device_id"] =
+            serde_json::json!("00000000-0000-0000-0000-000000000000");
+        assert!(Config::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        let mut bad = value.clone();
+        bad["exceptions"][0]["expires_at"] = serde_json::json!("2025-12-31T00:00:00Z");
+        assert!(Config::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
     }
 
     #[test]

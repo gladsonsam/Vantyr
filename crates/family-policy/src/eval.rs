@@ -236,6 +236,13 @@ pub fn evaluate(policy: &Policy, ctx: &EvaluationContext<'_>) -> Decision {
         return immediate("household_mismatch", DecisionSource::HouseholdDefault);
     }
 
+    if policy.validate_device_profile_assignments().is_err() {
+        return immediate(
+            "invalid_managed_device_profiles",
+            DecisionSource::HouseholdDefault,
+        );
+    }
+
     let person = verified_person(ctx);
     let identity = effective_identity(ctx, person);
 
@@ -331,7 +338,10 @@ pub fn evaluate(policy: &Policy, ctx: &EvaluationContext<'_>) -> Decision {
     }
 
     // 4. Device default profile (this is the shared/TV/unknown path).
-    if let Some(rules) = policy.device_profiles.get(&ctx.device.default_profile) {
+    if let Some(rules) = policy
+        .device_profiles
+        .get(policy.effective_device_profile(ctx.device))
+    {
         if let Some(rule) = pick(rules, ctx) {
             let mut d = decision(
                 rule.effect == Effect::Allow,
@@ -375,6 +385,9 @@ pub fn requires_http_inspection(policy: &Policy, ctx: &EvaluationContext<'_>) ->
         Action::HttpConnect { host } | Action::HttpRequest { host, .. } => host,
         _ => return false,
     };
+    if policy.validate_device_profile_assignments().is_err() {
+        return true;
+    }
     let host = host.trim_end_matches('.');
     let needs = |rule: &Rule| match &rule.matcher {
         crate::RuleMatcher::HttpPathExact { host: scoped, .. }
@@ -388,7 +401,7 @@ pub fn requires_http_inspection(policy: &Policy, ctx: &EvaluationContext<'_>) ->
     }
     if policy
         .device_profiles
-        .get(&ctx.device.default_profile)
+        .get(policy.effective_device_profile(ctx.device))
         .is_some_and(|rules| rules.iter().any(needs))
     {
         return true;

@@ -953,3 +953,220 @@ async fn default_profile_selection_is_atomic_and_preserves_nullable_notes(pool: 
     assert!(note.is_none(), "explicit null must clear the note");
     handle.abort();
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn managed_profile_policy_pins_prevent_device_deletion_until_explicit_unassignment(
+    pool: PgPool,
+) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "managed-profile-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "managed-profile-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Managed home").await;
+    let device = create_device(&admin, hid, "managed-device").await;
+    let gid = create_gateway(&admin, hid).await;
+    let policies = format!("/api/network/households/{hid}/policies");
+    let desired = format!("/api/network/households/{hid}/gateways/{gid}/desired-policy");
+    let device_path = format!("/api/network/households/{hid}/devices/{device}");
+    let mut body = policy_body();
+    body["device_profiles"] = json!({"limited": []});
+    body["device_profile_assignments"] = json!({
+        "by_device": {(device.to_string()): "limited"}, "fallback_profile": "limited"
+    });
+    let (status, saved) = admin.post(&policies, body.clone()).await;
+    assert_eq!(status, 200, "{saved}");
+    let first = saved["revision"].as_u64().unwrap();
+    assert_eq!(admin.delete(&device_path).await.0, 409);
+    assert_eq!(admin.put(&desired, json!({"revision":first})).await.0, 200);
+
+    body["device_profile_assignments"]["by_device"] = json!({});
+    body["expected_revision"] = json!(first);
+    let (status, saved) = admin.post(&policies, body).await;
+    assert_eq!(status, 200, "{saved}");
+    let second = saved["revision"].as_u64().unwrap();
+    assert_eq!(
+        admin.delete(&device_path).await.0,
+        409,
+        "older desired revision still references the device"
+    );
+    assert_eq!(admin.put(&desired, json!({"revision":second})).await.0, 200);
+    assert_eq!(admin.delete(&device_path).await.0, 200);
+    let (status, response) = admin
+        .post(
+            &format!("{policies}/rollback"),
+            json!({"source_revision":first,"expected_revision":second}),
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "rollback must revalidate deleted inventory: {response}"
+    );
+    let latest: i64 =
+        sqlx::query_scalar("SELECT MAX(revision) FROM network_policies WHERE household_id = $1")
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(latest, second as i64);
+    handle.abort();
+}
+
+async fn damaged_pinned_policy_cannot_release_device(pool: PgPool, older_desired: bool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "damaged-policy-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "damaged-policy-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Integrity home").await;
+    let device = create_device(&admin, hid, "integrity-device").await;
+    let policies = format!("/api/network/households/{hid}/policies");
+    let mut body = policy_body();
+    body["device_profiles"] = json!({"limited": []});
+    body["device_profile_assignments"] = json!({
+        "by_device": {(device.to_string()): "limited"}, "fallback_profile": "limited"
+    });
+    let (status, first) = admin.post(&policies, body.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    let revision = first["revision"].as_i64().unwrap();
+    let head = if older_desired {
+        let gid = create_gateway(&admin, hid).await;
+        assert_eq!(
+            admin
+                .put(
+                    &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
+                    json!({"revision":revision}),
+                )
+                .await
+                .0,
+            200
+        );
+        body["device_profile_assignments"]["by_device"] = json!({});
+        body["expected_revision"] = json!(revision);
+        let (status, next) = admin.post(&policies, body).await;
+        assert_eq!(status, 200, "{next}");
+        next["revision"].as_i64().unwrap()
+    } else {
+        revision
+    };
+    let original: (Vec<u8>, String) = sqlx::query_as(
+        "SELECT body, body_sha256 FROM network_policies WHERE household_id = $1 AND revision = $2",
+    )
+    .bind(hid)
+    .bind(revision)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let original_value: Value = serde_json::from_slice(&original.0).unwrap();
+    let audit_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM network_audit WHERE household_id = $1")
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for mode in 0..3 {
+        let mut corrupted = original_value.clone();
+        match mode {
+            0 => {
+                corrupted
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("device_profile_assignments");
+            }
+            1 => corrupted["device_profile_assignments"] = Value::Null,
+            _ => {
+                corrupted["device_profile_assignments"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("by_device");
+            }
+        }
+        let damaged = serde_json::to_vec(&corrupted).unwrap();
+        // Inject damage only in this isolated test database. The immutable
+        // policy trigger is restored in the same transaction before HTTP runs;
+        // rollback also restores it if fixture construction fails.
+        let mut damage_tx = pool.begin().await.unwrap();
+        let original_guard_enabled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid = 'network_policies'::regclass AND tgname = 'network_policies_no_update' AND tgenabled = 'O')",
+        )
+        .fetch_one(&mut *damage_tx)
+        .await
+        .unwrap();
+        assert!(
+            original_guard_enabled,
+            "production immutable trigger must be enabled"
+        );
+        sqlx::query("ALTER TABLE network_policies DISABLE TRIGGER network_policies_no_update")
+            .execute(&mut *damage_tx)
+            .await
+            .unwrap();
+        // Deliberately retain the old checksum: the service must not repair it.
+        sqlx::query(
+            "UPDATE network_policies SET body = $3 WHERE household_id = $1 AND revision = $2",
+        )
+        .bind(hid)
+        .bind(revision)
+        .bind(&damaged)
+        .execute(&mut *damage_tx)
+        .await
+        .unwrap();
+        sqlx::query("ALTER TABLE network_policies ENABLE TRIGGER network_policies_no_update")
+            .execute(&mut *damage_tx)
+            .await
+            .unwrap();
+        damage_tx.commit().await.unwrap();
+        let immutable_guard_enabled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid = 'network_policies'::regclass AND tgname = 'network_policies_no_update' AND tgenabled = 'O')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(immutable_guard_enabled, original_guard_enabled);
+        let (status, rejected) = admin
+            .delete(&format!("/api/network/households/{hid}/devices/{device}"))
+            .await;
+        assert_eq!(status, 409, "damaged policy allowed deletion: {rejected}");
+        assert!(rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("stored policy"));
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM network_devices WHERE household_id = $1 AND id = $2)",
+        )
+        .bind(hid)
+        .bind(device)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(exists);
+        let retained: (Vec<u8>, String) = sqlx::query_as(
+            "SELECT body, body_sha256 FROM network_policies WHERE household_id = $1 AND revision = $2",
+        ).bind(hid).bind(revision).fetch_one(&pool).await.unwrap();
+        assert_eq!(retained.0, damaged);
+        assert_eq!(retained.1, original.1);
+        let current: i64 = sqlx::query_scalar(
+            "SELECT MAX(revision) FROM network_policies WHERE household_id = $1",
+        )
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(current, head);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM network_audit WHERE household_id = $1")
+                .bind(hid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audits, audit_before);
+    }
+    handle.abort();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn damaged_current_policy_refuses_device_delete_without_repair(pool: PgPool) {
+    damaged_pinned_policy_cannot_release_device(pool, false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn damaged_older_desired_policy_refuses_device_delete_without_repair(pool: PgPool) {
+    damaged_pinned_policy_cannot_release_device(pool, true).await;
+}

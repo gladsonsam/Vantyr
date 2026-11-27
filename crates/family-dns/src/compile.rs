@@ -11,9 +11,9 @@
 
 use std::fmt;
 
-use family_policy::{Effect, Policy, Rule, RuleMatcher};
+use family_policy::{Effect, Exception, ExceptionScope, Policy, Rule, RuleMatcher};
 
-use crate::config::{Config, MatchSpec, RuleSpec, ScheduleSpec};
+use crate::config::{Config, ExceptionScopeSpec, ExceptionSpec, MatchSpec, RuleSpec, ScheduleSpec};
 
 /// Why a controller policy cannot be enforced by this DNS worker. These are
 /// capability limits, not transport failures.
@@ -49,13 +49,22 @@ fn rule_spec(rule: &Rule) -> Result<RuleSpec, CompileError> {
             value: value.clone(),
         },
         RuleMatcher::Any => MatchSpec::Any,
+        // HTTP path rules are not evaluated by DNS, but they are carried
+        // byte-for-byte so the whole controller policy survives compilation.
+        // The shared matcher owns the HTTP-only action guard and the
+        // segment-boundary semantics; nothing is reinterpreted here.
+        RuleMatcher::HttpPathExact { host, path } => MatchSpec::HttpPathExact {
+            host: host.clone(),
+            path: path.clone(),
+        },
+        RuleMatcher::HttpPathPrefix { host, path } => MatchSpec::HttpPathPrefix {
+            host: host.clone(),
+            path: path.clone(),
+        },
         // There is no verified classifier in this worker. Never drop or
         // reinterpret a category: refuse the whole policy instead.
         RuleMatcher::Category(_) => {
             return Err(unsupported("category matchers are not supported"));
-        }
-        RuleMatcher::HttpPathExact { .. } | RuleMatcher::HttpPathPrefix { .. } => {
-            return Err(unsupported("HTTP path matchers cannot be enforced by DNS"));
         }
     };
     let schedule = rule.schedule.as_ref().map(|schedule| ScheduleSpec {
@@ -73,19 +82,49 @@ fn rule_spec(rule: &Rule) -> Result<RuleSpec, CompileError> {
     })
 }
 
+/// Carry one shared exception losslessly. The approver is persisted, never
+/// invented from this worker's device inventory; the shared evaluator still
+/// requires a verified person before a person-scoped exception can match.
+fn exception_spec(exception: &Exception) -> Result<ExceptionSpec, CompileError> {
+    let scope = match &exception.scope {
+        ExceptionScope::Device(device_id) => ExceptionScopeSpec::Device {
+            device_id: device_id.to_string(),
+        },
+        ExceptionScope::Person(person_id) => ExceptionScopeSpec::Person {
+            person_id: person_id.to_string(),
+        },
+        ExceptionScope::DeviceAction { device_id, action } => ExceptionScopeSpec::DeviceAction {
+            device_id: device_id.to_string(),
+            action: *action,
+        },
+    };
+    Ok(ExceptionSpec {
+        id: exception.id.clone(),
+        approver: exception.approver.to_string(),
+        approved_at: exception.approved_at,
+        scope,
+        rules: exception
+            .rules
+            .iter()
+            .map(rule_spec)
+            .collect::<Result<Vec<_>, _>>()?,
+        expires_at: exception.expires_at,
+        revoked_at: exception.revoked_at,
+    })
+}
+
 /// Compile the controller policy onto the worker's local transport config.
 /// The local config is never allowed to override policy content: it only
 /// supplies listener, upstreams, local zones, deny mode and device/IP mapping.
 pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
-    // DNS sees only a source IP. It cannot prove a person is present, so any
-    // grant that depends on a verified session is refused, not silently
-    // ignored.
-    if !policy.person_rules.is_empty() {
-        return Err(unsupported("person rules need a verified identity"));
-    }
-    if !policy.exceptions.is_empty() {
-        return Err(unsupported("exceptions need a verified approver"));
-    }
+    // DNS sees only a source IP, so the shared evaluator can never activate a
+    // person rule here. That is a decision-time fact, not a publication
+    // boundary: the rules and authorized exceptions are carried losslessly and
+    // the maintained evaluator keeps their baseline/exception/person
+    // precedence for workers that do have verified sessions.
+    policy
+        .validate_device_profile_assignments()
+        .map_err(unsupported)?;
     if policy.default_effect != Effect::Deny {
         return Err(unsupported("the household default effect must be deny"));
     }
@@ -99,24 +138,29 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         ));
     }
 
-    // A device/profile name is weak local evidence. If the controller policy
-    // does not define every name a local template uses, this worker cannot
-    // select a profile for that client; keep the old bundle instead.
-    if !policy
-        .device_profiles
-        .contains_key(&base.default_device_profile)
-    {
-        return Err(unsupported(format!(
-            "default profile '{}' is absent from the controller policy",
-            base.default_device_profile
-        )));
-    }
-    for device in &base.devices {
-        if !policy.device_profiles.contains_key(&device.default_profile) {
+    // The old local-template membership check only applies when there are no
+    // managed assignments. With assignments the shared evaluator's device
+    // layer selects the profile from the map or the declared fallback, so a
+    // legacy `default_profile` string is not a selection input. Profile name
+    // syntax, device UUID uniqueness and every assignment reference are still
+    // validated by `candidate.validate()` below.
+    if policy.device_profile_assignments.is_none() {
+        if !policy
+            .device_profiles
+            .contains_key(&base.default_device_profile)
+        {
             return Err(unsupported(format!(
-                "device '{}' uses profile '{}' which is absent from the controller policy",
-                device.id, device.default_profile
+                "default profile '{}' is absent from the controller policy",
+                base.default_device_profile
             )));
+        }
+        for device in &base.devices {
+            if !policy.device_profiles.contains_key(&device.default_profile) {
+                return Err(unsupported(format!(
+                    "device '{}' uses profile '{}' which is absent from the controller policy",
+                    device.id, device.default_profile
+                )));
+            }
         }
     }
 
@@ -130,6 +174,19 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         let compiled = rules.iter().map(rule_spec).collect::<Result<Vec<_>, _>>()?;
         profiles.insert(name.clone(), compiled);
     }
+    let person_rules = policy
+        .person_rules
+        .iter()
+        .map(|(person, rules)| {
+            let compiled = rules.iter().map(rule_spec).collect::<Result<Vec<_>, _>>()?;
+            Ok((person.to_string(), compiled))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, CompileError>>()?;
+    let exceptions = policy
+        .exceptions
+        .iter()
+        .map(exception_spec)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let candidate = Config {
         household_id: policy.household_id.to_string(),
@@ -166,6 +223,9 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         safe_search: base.safe_search.clone(),
         default_device_profile: base.default_device_profile.clone(),
         devices: base.devices.clone(),
+        device_profile_assignments: policy.device_profile_assignments.clone(),
+        person_rules,
+        exceptions,
         // Current local filtering settings travel with every other local
         // field. A controller pull must never revert a local filter change.
         filter: base.filter.clone(),
@@ -270,6 +330,7 @@ mod tests {
             device_profiles: profiles,
             person_rules: BTreeMap::new(),
             exceptions: Vec::new(),
+            device_profile_assignments: None,
             default_effect: Effect::Deny,
             timezone: "Australia/Sydney".into(),
             stale_after_secs: 3600,
@@ -386,30 +447,49 @@ mod tests {
     }
 
     #[test]
-    fn unverifiable_grants_and_category_rules_are_rejected_not_ignored() {
+    fn unverifiable_grants_are_carried_losslessly_not_dropped() {
         let base = base();
         let mut policy = sample_policy();
-        policy.person_rules.insert(Uuid::new_v4(), Vec::new());
-        assert!(matches!(
-            compile(&base, &policy),
-            Err(CompileError::Unsupported(_))
-        ));
-
-        let mut policy = sample_policy();
-        policy.exceptions.push(family_policy::Exception {
+        let person = Uuid::new_v4();
+        policy.person_rules.insert(
+            person,
+            vec![Rule {
+                id: "person-allow".into(),
+                effect: Effect::Allow,
+                matcher: RuleMatcher::HostExact("kid.example".into()),
+                schedule: None,
+                reason: "verified only".into(),
+            }],
+        );
+        let approver = Uuid::new_v4();
+        policy.exceptions.push(Exception {
             id: "exception".into(),
-            approver: Uuid::new_v4(),
+            approver,
             approved_at: policy.published_at,
-            scope: family_policy::ExceptionScope::Device(Uuid::parse_str(DEVICE).unwrap()),
-            rules: Vec::new(),
+            scope: family_policy::ExceptionScope::DeviceAction {
+                device_id: Uuid::parse_str(DEVICE).unwrap(),
+                action: family_policy::ActionKind::Dns,
+            },
+            rules: vec![Rule {
+                id: "exception-allow".into(),
+                effect: Effect::Allow,
+                matcher: RuleMatcher::DomainSuffix("example".into()),
+                schedule: None,
+                reason: "temporary".into(),
+            }],
             expires_at: policy.published_at + chrono::Duration::hours(1),
             revoked_at: None,
         });
-        assert!(matches!(
-            compile(&base, &policy),
-            Err(CompileError::Unsupported(_))
-        ));
+        let compiled = compile(&base, &policy).unwrap();
+        assert_eq!(compiled.policy_at(policy.published_at), policy);
+        assert!(compiled.person_rules.contains_key(&person.to_string()));
+        assert_eq!(compiled.exceptions.len(), 1);
+        assert_eq!(compiled.exceptions[0].approver, approver.to_string());
+    }
 
+    #[test]
+    fn category_rules_are_rejected_not_ignored() {
+        let base = base();
         let mut policy = sample_policy();
         if let Some(rules) = policy.device_profiles.get_mut("adult") {
             rules[0].matcher = RuleMatcher::Category("social".into());
@@ -418,6 +498,85 @@ mod tests {
             compile(&base, &policy),
             Err(CompileError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn http_path_rules_are_carried_byte_for_byte() {
+        let base = base();
+        let mut policy = sample_policy();
+        if let Some(rules) = policy.device_profiles.get_mut("adult") {
+            rules.push(Rule {
+                id: "http-exact".into(),
+                effect: Effect::Deny,
+                matcher: RuleMatcher::HttpPathExact {
+                    host: "social.example".into(),
+                    path: "/feed/recent".into(),
+                },
+                schedule: None,
+                reason: "http only".into(),
+            });
+            rules.push(Rule {
+                id: "http-prefix".into(),
+                effect: Effect::Deny,
+                matcher: RuleMatcher::HttpPathPrefix {
+                    host: "social.example".into(),
+                    path: "/feed".into(),
+                },
+                schedule: None,
+                reason: "http only".into(),
+            });
+        }
+        let compiled = compile(&base, &policy).unwrap();
+        assert_eq!(compiled.policy_at(policy.published_at), policy);
+    }
+
+    #[test]
+    fn managed_assignments_bypass_only_the_legacy_membership_check() {
+        let mut base = base();
+        base.profiles.insert("restricted".to_owned(), Vec::new());
+        base.default_device_profile = "absent-locally".into();
+        base.devices[0].default_profile = "also-absent".into();
+        assert!(
+            base.validate().is_err(),
+            "control: legacy membership still checked"
+        );
+        base.device_profile_assignments = Some(family_policy::DeviceProfileAssignments {
+            by_device: BTreeMap::from([(Uuid::parse_str(DEVICE).unwrap(), "adult".into())]),
+            fallback_profile: "restricted".into(),
+        });
+        base.validate().unwrap();
+        // Syntax is still enforced: an empty mapped profile name is invalid
+        // even though the membership check is bypassed.
+        let mut bad = base.clone();
+        let mut assignments = bad.device_profile_assignments.clone().unwrap();
+        assignments
+            .by_device
+            .insert(Uuid::parse_str(DEVICE).unwrap(), String::new());
+        bad.device_profile_assignments = Some(assignments);
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_assignment_references_reject_the_whole_candidate() {
+        let base = base();
+        let mut policy = sample_policy();
+        policy
+            .device_profiles
+            .insert("restricted".to_owned(), Vec::new());
+        policy.device_profile_assignments = Some(family_policy::DeviceProfileAssignments {
+            by_device: BTreeMap::from([(Uuid::new_v4(), "absent-profile".into())]),
+            fallback_profile: "restricted".into(),
+        });
+        assert!(compile(&base, &policy).is_err());
+
+        let mut policy = sample_policy();
+        // "adult" contains an allow rule, so it cannot be the restrictive
+        // fallback for an unmapped device.
+        policy.device_profile_assignments = Some(family_policy::DeviceProfileAssignments {
+            by_device: BTreeMap::new(),
+            fallback_profile: "adult".into(),
+        });
+        assert!(compile(&base, &policy).is_err());
     }
 
     #[test]

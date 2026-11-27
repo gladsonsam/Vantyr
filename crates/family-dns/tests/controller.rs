@@ -294,6 +294,7 @@ fn policy(revision: u64, published_at: chrono::DateTime<Utc>, deny_www: bool) ->
         )],
     );
     Policy {
+        device_profile_assignments: None,
         household_id: Uuid::parse_str(HOUSEHOLD).unwrap(),
         revision,
         baseline: Vec::new(),
@@ -459,19 +460,54 @@ async fn mismatches_rejections_and_outage_keep_last_known_good() {
         ));
     }
 
-    // Unverifiable person rules, category rules and an older revision are
-    // refused without touching the served version.
+    // Invalid person key, unsupported category rules and an older revision
+    // are refused without touching the served version. Valid person rules are
+    // carried by the separate full-policy delivery test.
     let mut person = response(policy(9, now, true));
-    person
-        .policy
-        .person_rules
-        .insert(Uuid::new_v4(), Vec::new());
+    person.policy.person_rules.insert(Uuid::nil(), Vec::new());
     person.body_sha256 = policy_digest(&person.policy).unwrap();
     *mock.response.lock().unwrap() = person;
     assert!(matches!(
         sync_once(&server, &client, now).await,
+        Err(ControllerError::Integrity(_))
+    ));
+    for reversed_time in [false, true] {
+        let mut invalid = policy(9, now, true);
+        invalid.exceptions.push(family_policy::Exception {
+            id: "invalid-exception".into(),
+            approver: if reversed_time {
+                Uuid::new_v4()
+            } else {
+                Uuid::nil()
+            },
+            approved_at: now,
+            scope: family_policy::ExceptionScope::Person(Uuid::new_v4()),
+            rules: Vec::new(),
+            expires_at: if reversed_time {
+                now - ChronoDuration::minutes(1)
+            } else {
+                now + ChronoDuration::minutes(5)
+            },
+            revoked_at: None,
+        });
+        *mock.response.lock().unwrap() = response(invalid);
+        assert!(matches!(
+            sync_once(&server, &client, now).await,
+            Err(ControllerError::Integrity(_))
+        ));
+        assert_eq!(fs::read(&st.bundle).unwrap(), committed);
+    }
+    let mut invalid_assignment = policy(9, now, true);
+    invalid_assignment.device_profile_assignments = Some(family_policy::DeviceProfileAssignments {
+        by_device: std::collections::BTreeMap::from([(Uuid::new_v4(), "undefined".into())]),
+        fallback_profile: "restricted".into(),
+    });
+    *mock.response.lock().unwrap() = response(invalid_assignment);
+    assert!(matches!(
+        sync_once(&server, &client, now).await,
         Err(ControllerError::Unsupported(_))
     ));
+    assert_eq!(fs::read(&st.bundle).unwrap(), committed);
     let mut category = response(policy(9, now, true));
     if let Some(rules) = category.policy.device_profiles.get_mut("adult") {
         rules[0].matcher = RuleMatcher::Category("social".into());
@@ -867,4 +903,117 @@ async fn poll_has_one_in_flight_pull_and_stops_cleanly() {
         .ok()
         .expect("poll task joined on stop");
     server.stop().await;
+}
+
+#[tokio::test]
+async fn managed_household_policy_pulls_losslessly_over_tls_and_survives_offline_restart() {
+    let now = Utc::now();
+    let device = Uuid::parse_str(support::MAPPED_DEVICE).unwrap();
+    let extra_inventory_device = Uuid::new_v4();
+    let person = Uuid::new_v4();
+    let mut published = policy(8, now, false);
+    published.device_profile_assignments = Some(family_policy::DeviceProfileAssignments {
+        by_device: std::collections::BTreeMap::from([
+            (device, "restricted".to_owned()),
+            (extra_inventory_device, "adult".to_owned()),
+        ]),
+        fallback_profile: "restricted".to_owned(),
+    });
+    published
+        .device_profiles
+        .get_mut("adult")
+        .unwrap()
+        .push(rule(
+            "http-path-carry",
+            Effect::Deny,
+            RuleMatcher::HttpPathPrefix {
+                host: "social.example".into(),
+                path: "/feed".into(),
+            },
+        ));
+    published.person_rules.insert(
+        person,
+        vec![rule(
+            "verified-person-only",
+            Effect::Allow,
+            RuleMatcher::DomainSuffix("example".into()),
+        )],
+    );
+    published.exceptions.push(family_policy::Exception {
+        id: "person-scope-carry".into(),
+        approver: Uuid::new_v4(),
+        approved_at: now,
+        scope: family_policy::ExceptionScope::Person(person),
+        rules: vec![rule(
+            "person-exception",
+            Effect::Allow,
+            RuleMatcher::DomainSuffix("example".into()),
+        )],
+        expires_at: now + ChronoDuration::minutes(30),
+        revoked_at: None,
+    });
+    let (origin, ca, mock, _guard) = spawn_controller(response(published.clone())).await;
+    let st = new_state(&origin, &ca);
+    let server = start_server(&st).await;
+    let initial: Value = serde_json::from_slice(&fs::read(&st.bundle).unwrap()).unwrap();
+    let local_device_count = initial["policy"]["config"]["devices"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        sync_once(&server, &client(&st), now).await.unwrap(),
+        SyncCapability::AppliedLocally { revision: 8 }
+    );
+    assert_eq!(server.published_at(), now);
+    for tcp in [false, true] {
+        assert_code(
+            &answer(&server, "www.lab.example.", tcp).await,
+            ResponseCode::NXDomain,
+        );
+        let unknown = if tcp {
+            tcp_query(
+                "127.0.0.3".parse().unwrap(),
+                server.bind_addr(),
+                "www.lab.example.",
+                RecordType::A,
+            )
+            .await
+        } else {
+            udp_query(
+                "127.0.0.3".parse().unwrap(),
+                server.bind_addr(),
+                "www.lab.example.",
+                RecordType::A,
+            )
+            .await
+        };
+        assert_code(&unknown, ResponseCode::NXDomain);
+    }
+    let disk: Value = serde_json::from_slice(&fs::read(&st.bundle).unwrap()).unwrap();
+    let carried: Policy = serde_json::from_value(disk["policy"]["policy"].clone()).unwrap();
+    let config: family_dns::Config =
+        serde_json::from_value(disk["policy"]["config"].clone()).unwrap();
+    assert_eq!(carried, published);
+    assert_eq!(config.policy_at(now), published);
+    assert_eq!(config.devices.len(), local_device_count);
+    assert!(config
+        .devices
+        .iter()
+        .all(|entry| entry.id != extra_inventory_device.to_string()));
+    assert!(!server.observations().iter().any(|entry| matches!(
+        &entry.identity,
+        family_policy::EffectiveIdentity::VerifiedPerson(_)
+    )));
+    server.stop().await;
+    let committed = fs::read(&st.bundle).unwrap();
+    *mock.status.lock().unwrap() = Some(503);
+    let restarted = start_server(&st).await;
+    assert_eq!(restarted.revision(), 8);
+    assert_eq!(restarted.published_at(), now);
+    assert_eq!(fs::read(&st.bundle).unwrap(), committed);
+    assert_code(
+        &answer(&restarted, "www.lab.example.", false).await,
+        ResponseCode::NXDomain,
+    );
+    restarted.stop().await;
 }
