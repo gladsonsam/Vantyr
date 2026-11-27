@@ -296,8 +296,10 @@ resolver is counted in the same single `cache.max_entries` partition and
 registered once in the one `CacheControl`; a `Default` alias shares the whole
 root handler and consumes no extra slot. Fallback upstreams go through the same
 configured and actual-bound self-loop checks as primaries, including reload's
-check against every live listener address. This source shape is not accepted
-until the focused real-socket tests and independent review pass.
+check against every live listener address. This bounded plaintext-primary slice
+passed the focused real-socket tests, strict DNS/server lint and independent
+source review. Encrypted-primary fallback, HTTP configuration and health modes
+remain outside its acceptance.
 
 ## Explicit DNS-over-QUIC server listener
 
