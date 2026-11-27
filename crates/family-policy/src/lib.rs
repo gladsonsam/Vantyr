@@ -380,6 +380,63 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_exceptions_prefer_deny_and_ignore_inapplicable_denies() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let make_exception = |id: &str, effect| Exception {
+            id: id.into(),
+            approver: f.parent.id,
+            approved_at: now,
+            scope: ExceptionScope::Device(f.tablet.id),
+            rules: vec![rule(id, effect, "social.example")],
+            expires_at: now + chrono::Duration::minutes(30),
+            revoked_at: None,
+        };
+        let allow = make_exception("allow-social", Effect::Allow);
+        let deny = make_exception("deny-social", Effect::Deny);
+        let mut expired = deny.clone();
+        expired.expires_at = now;
+        let mut revoked = deny.clone();
+        revoked.revoked_at = Some(now);
+        let mut unscoped = deny.clone();
+        unscoped.scope = ExceptionScope::Device(f.pc.id);
+        let mut future = deny.clone();
+        future.approved_at = now + chrono::Duration::minutes(1);
+        let ctx = EvaluationContext {
+            now,
+            device: &f.tablet,
+            session: None,
+            assignments: &[],
+            connections: &[],
+            action: Action::DnsResolve {
+                name: "social.example".into(),
+            },
+            heartbeat_ttl_secs: 90,
+        };
+        for exceptions in [vec![allow.clone(), deny.clone()], vec![deny, allow.clone()]] {
+            let p = policy(&f, now, vec![], exceptions);
+            let result = evaluate(&p, &ctx);
+            assert!(!result.allow);
+            assert_eq!(result.reason_code, "exception_deny");
+            assert_eq!(result.source, DecisionSource::AuthorizedException);
+            assert_eq!(result.applied_rule.as_deref(), Some("deny-social"));
+        }
+        let later_allow = make_exception("later-allow", Effect::Allow);
+        for exceptions in [
+            vec![allow.clone()],
+            vec![allow.clone(), later_allow],
+            vec![expired, revoked, unscoped, future, allow],
+        ] {
+            let p = policy(&f, now, vec![], exceptions);
+            let result = evaluate(&p, &ctx);
+            assert!(result.allow);
+            assert_eq!(result.reason_code, "exception_allow");
+            assert_eq!(result.source, DecisionSource::AuthorizedException);
+            assert_eq!(result.applied_rule.as_deref(), Some("allow-social"));
+        }
+    }
+
+    #[test]
     fn safety_baseline_is_non_overridable() {
         let now = ts("2026-11-26T10:00:00Z");
         let f = fixture(now);

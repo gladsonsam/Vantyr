@@ -274,6 +274,7 @@ pub fn evaluate(policy: &Policy, ctx: &EvaluationContext<'_>) -> Decision {
     }
 
     // 2. Scoped, authenticated, expiring exceptions.
+    let mut exception_rule = None;
     for exception in &policy.exceptions {
         if !exception.valid_at(ctx.now)
             || !exception.scope.matches(ctx.device.id, &ctx.action, person)
@@ -281,21 +282,30 @@ pub fn evaluate(policy: &Policy, ctx: &EvaluationContext<'_>) -> Decision {
             continue;
         }
         if let Some(rule) = pick(&exception.rules, ctx) {
-            let mut d = decision(
-                rule.effect == Effect::Allow,
-                if rule.effect == Effect::Allow {
-                    "exception_allow"
-                } else {
-                    "exception_deny"
-                },
-                DecisionSource::AuthorizedException,
-                Some(rule),
-                ctx,
-                identity.clone(),
-            );
-            d.policy_revision = policy.revision;
-            return d;
+            // Exceptions share one precedence layer. Keep the first allow
+            // only provisionally; a deny in any applicable exception wins.
+            if rule.effect == Effect::Deny {
+                exception_rule = Some(rule);
+                break;
+            }
+            exception_rule.get_or_insert(rule);
         }
+    }
+    if let Some(rule) = exception_rule {
+        let mut d = decision(
+            rule.effect == Effect::Allow,
+            if rule.effect == Effect::Allow {
+                "exception_allow"
+            } else {
+                "exception_deny"
+            },
+            DecisionSource::AuthorizedException,
+            Some(rule),
+            ctx,
+            identity.clone(),
+        );
+        d.policy_revision = policy.revision;
+        return d;
     }
 
     // 3. Verified person rules. Asserted identities never reach this layer.
