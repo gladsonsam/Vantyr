@@ -149,6 +149,9 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         deny: base.deny.clone(),
         upstreams: base.upstreams.clone(),
         encrypted_upstreams: base.encrypted_upstreams.clone(),
+        // Per-suffix upstream routes are operator-local transport settings. A
+        // controller pull must never drop or replace them.
+        upstream_routes: base.upstream_routes.clone(),
         local_zones: base.local_zones.clone(),
         // Exact answer overrides are local operator settings. A controller
         // pull must never silently drop or replace them.
@@ -274,10 +277,25 @@ mod tests {
         assert_eq!(compiled.bind.address, base.bind.address);
         assert_eq!(compiled.deny, base.deny);
         assert_eq!(compiled.upstreams, base.upstreams);
+        assert_eq!(compiled.upstream_routes, base.upstream_routes);
         assert_eq!(compiled.local_zones, base.local_zones);
         assert_eq!(compiled.rewrites, base.rewrites);
         assert_eq!(compiled.devices, base.devices);
         assert_eq!(compiled.event_retention_secs, Some(86_400));
+    }
+
+    #[test]
+    fn controller_pull_preserves_explicit_upstream_routes() {
+        let mut base = base();
+        base.upstream_routes = vec![crate::config::RouteSpec {
+            suffix: "priv.example.".into(),
+            target: crate::config::RouteTarget::Plain {
+                upstreams: vec!["127.0.0.1:5401".into()],
+            },
+        }];
+        let compiled = compile(&base, &sample_policy()).unwrap();
+        assert_eq!(compiled.upstream_routes, base.upstream_routes);
+        assert!(!compiled.upstream_routes[0].target.is_default());
     }
 
     #[test]

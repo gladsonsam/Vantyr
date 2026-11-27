@@ -22,6 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use family_dns::{Config, DnsServer};
 use hickory_server::proto::op::{Message, ResponseCode};
 use hickory_server::proto::rr::{RData, RecordType};
+use serde_json::{json, Value};
 use support::{addresses, assert_code, cname_targets, tcp_query, udp_query};
 
 const HOUSEHOLD: &str = "11111111-2222-3333-4444-555555555555";
@@ -1013,4 +1014,103 @@ async fn device_override_survives_durable_restart_with_changed_external_config()
     assert_eq!(std::fs::read(&state_path).unwrap(), saved);
     restarted.stop().await;
     upstream.stop().await;
+}
+
+/// Inject operator-local settings into a generated worker config without
+/// changing the shared template used by the existing tests.
+fn with_settings(config: &str, settings: Value) -> String {
+    let mut value: Value = serde_json::from_str(config).unwrap();
+    for (key, field) in settings.as_object().unwrap() {
+        value[key.clone()] = field.clone();
+    }
+    serde_json::to_string(&value).unwrap()
+}
+
+/// The canonical target is followed through its OWN route, not the pool that
+/// answered the original question name. Stopping that route fails closed: the
+/// root pool's conflicting glue is never used as a fallback.
+#[tokio::test]
+async fn canonical_target_glue_uses_target_name_route_and_fails_closed() {
+    let root = DnsServer::start(Config::parse(upstream_config(0).as_bytes()).unwrap())
+        .await
+        .unwrap();
+    let private = DnsServer::start(
+        Config::parse(
+            upstream_config(0)
+                .replace("192.0.2.120", "192.0.2.121")
+                .as_bytes(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let settings = json!({
+        "upstream_routes": [{
+            "suffix": GOOGLE_TARGET,
+            "target": {"mode": "plain", "upstreams": [private.bind_addr().to_string()]}
+        }],
+        // No warm cache may hide the stopped route on the second query.
+        "cache": {"max_entries": 0}
+    });
+    let config = with_settings(&worker_config(root.bind_addr(), GOOGLE_ONLY, ""), settings);
+    let worker = DnsServer::start(Config::parse(config.as_bytes()).unwrap())
+        .await
+        .unwrap();
+    let addr = worker.bind_addr();
+
+    let answer = udp_query(source(), addr, "www.google.com.", RecordType::A).await;
+    assert_code(&answer, ResponseCode::NoError);
+    assert!(cname_targets(&answer).contains(&GOOGLE_TARGET.to_owned()));
+    assert!(
+        addresses(&answer).contains(&v4(121)),
+        "target glue did not come from the route: {:?}",
+        answer.answers
+    );
+    assert!(addresses_owned_by(&answer, GOOGLE_TARGET));
+
+    private.stop().await;
+    let failed = udp_query(source(), addr, "www.google.com.", RecordType::A).await;
+    assert_code(&failed, ResponseCode::ServFail);
+    assert!(
+        !addresses(&failed).contains(&v4(120)),
+        "target lookup fell back to the root pool"
+    );
+
+    worker.stop().await;
+    root.stop().await;
+}
+
+/// An authoritative local zone for the canonical target is honoured by the
+/// selected ZoneHandler itself: the glue resolves even with no upstream alive,
+/// because the local handler never egresses.
+#[tokio::test]
+async fn canonical_target_in_a_local_zone_needs_no_upstream() {
+    let root = DnsServer::start(Config::parse(upstream_config(0).as_bytes()).unwrap())
+        .await
+        .unwrap();
+    let settings = json!({
+        "local_zones": {
+            (GOOGLE_TARGET): [{
+                "type": "a", "name": GOOGLE_TARGET, "ttl": 60, "addr": "192.0.2.122"
+            }]
+        }
+    });
+    let config = with_settings(&worker_config(root.bind_addr(), GOOGLE_ONLY, ""), settings);
+    let worker = DnsServer::start(Config::parse(config.as_bytes()).unwrap())
+        .await
+        .unwrap();
+    let addr = worker.bind_addr();
+
+    let answer = tcp_query(source(), addr, "www.google.com.", RecordType::A).await;
+    assert_code(&answer, ResponseCode::NoError);
+    assert!(cname_targets(&answer).contains(&GOOGLE_TARGET.to_owned()));
+    assert!(addresses(&answer).contains(&v4(122)));
+    assert!(addresses_owned_by(&answer, GOOGLE_TARGET));
+
+    root.stop().await;
+    let still = udp_query(source(), addr, "www.google.com.", RecordType::A).await;
+    assert_code(&still, ResponseCode::NoError);
+    assert!(addresses(&still).contains(&v4(122)));
+    worker.stop().await;
 }

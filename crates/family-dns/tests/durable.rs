@@ -404,14 +404,7 @@ async fn restart_loads_the_bundle_and_ignores_a_changed_config() {
     // A genuinely newer revision is still accepted after the restart.
     restarted
         .reload(
-            cfg(
-                0,
-                43,
-                "192.0.2.20",
-                "192.0.2.21",
-                Some("2026-11-26T11:00:00Z"),
-            )
-            .as_bytes(),
+            cfg(0, 43, "192.0.2.20", "192.0.2.21", Some(policy_stamp())).as_bytes(),
             now,
         )
         .unwrap();

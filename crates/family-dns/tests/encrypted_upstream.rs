@@ -31,7 +31,14 @@ use serde_json::json;
 use support::{assert_code, assert_flags, tcp_query, udp_query, HOUSEHOLD};
 
 const WORKER: &str = "dns-encrypted-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Socket queries use the wall clock; one per-process publication instant
+// keeps fixture policies fresh without changing production expiry rules.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 const ANSWER: &str = "192.0.2.77";
 /// Upper bound for the production DoQ release gate used by the mock upstreams.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -203,7 +210,7 @@ fn fixture(name: &str) -> Fixture {
 fn config(port: u16, revision: u64, spec: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": revision,
         "bind": { "address": "127.0.0.1", "port": port },
         "deny": { "mode": "nxdomain" },
@@ -298,7 +305,7 @@ fn write_upstream_material(st: &Fixture, cert: &Cert) -> (String, String) {
 fn doq_upstream_config(plain_port: u16, doq_port: u16, cert_path: &str, key_path: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "household_id": HOUSEHOLD,
-        "policy_published_at": STAMP,
+        "policy_published_at": policy_stamp(),
         "policy_revision": 2,
         "bind": { "address": "127.0.0.1", "port": plain_port },
         "deny": { "mode": "nxdomain" },
@@ -564,7 +571,7 @@ async fn failed_reload_and_controller_pull_keep_the_encrypted_route() {
     let st = fixture("reload-controller");
     let valid = config(0, 2, dot_spec(port, "dns.example.test", Some(&ca)));
     fs::write(&st.config, &valid).unwrap();
-    let server = DnsServer::start_durable(options(&st, STAMP.parse().unwrap()))
+    let server = DnsServer::start_durable(options(&st, policy_stamp().parse().unwrap()))
         .await
         .unwrap();
     assert_answered(&answer(&server).await);
@@ -577,7 +584,7 @@ async fn failed_reload_and_controller_pull_keep_the_encrypted_route() {
     // A controller policy update preserves the local encrypted upstream.
     let mut local = server.local_config();
     local.policy_revision = 4;
-    let policy = local.policy_at(STAMP.parse().unwrap());
+    let policy = local.policy_at(policy_stamp().parse().unwrap());
     assert!(matches!(
         server.apply_controller_policy(&policy, Utc::now()).unwrap(),
         SyncCapability::AppliedLocally { revision: 4 }
@@ -592,7 +599,7 @@ async fn durable_restart_keeps_encrypted_route_after_external_config_change() {
     let st = fixture("restart");
     let valid = config(0, 2, dot_spec(port, "dns.example.test", Some(&ca)));
     fs::write(&st.config, &valid).unwrap();
-    let server = DnsServer::start_durable(options(&st, STAMP.parse().unwrap()))
+    let server = DnsServer::start_durable(options(&st, policy_stamp().parse().unwrap()))
         .await
         .unwrap();
     assert_answered(&answer(&server).await);
@@ -616,7 +623,7 @@ async fn durable_restart_keeps_encrypted_route_after_external_config_change() {
         .unwrap();
     assert_eq!(
         restarted.published_at(),
-        STAMP.parse::<DateTime<Utc>>().unwrap()
+        policy_stamp().parse::<DateTime<Utc>>().unwrap()
     );
     assert_eq!(restarted.revision(), 2);
     assert_answered(&answer(&restarted).await);
@@ -885,7 +892,7 @@ async fn doq_failed_reload_and_controller_pull_keep_the_route() {
     let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
     let valid = config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem)));
     fs::write(&st.config, &valid).unwrap();
-    let server = DnsServer::start_durable(options(&st, STAMP.parse().unwrap()))
+    let server = DnsServer::start_durable(options(&st, policy_stamp().parse().unwrap()))
         .await
         .unwrap();
     assert_answered(&answer(&server).await);
@@ -896,7 +903,7 @@ async fn doq_failed_reload_and_controller_pull_keep_the_route() {
 
     let mut local = server.local_config();
     local.policy_revision = 4;
-    let policy = local.policy_at(STAMP.parse().unwrap());
+    let policy = local.policy_at(policy_stamp().parse().unwrap());
     assert!(matches!(
         server.apply_controller_policy(&policy, Utc::now()).unwrap(),
         SyncCapability::AppliedLocally { revision: 4 }
@@ -920,7 +927,7 @@ async fn doq_durable_restart_keeps_route_after_external_config_change() {
     let (doq_port, upstream) = spawn_doq_upstream(&st, &cert).await;
     let valid = config(0, 2, doq_spec(doq_port, name, Some(&cert.ca_pem)));
     fs::write(&st.config, &valid).unwrap();
-    let server = DnsServer::start_durable(options(&st, STAMP.parse().unwrap()))
+    let server = DnsServer::start_durable(options(&st, policy_stamp().parse().unwrap()))
         .await
         .unwrap();
     assert_answered(&answer(&server).await);
@@ -942,7 +949,7 @@ async fn doq_durable_restart_keeps_route_after_external_config_change() {
         .unwrap();
     assert_eq!(
         restarted.published_at(),
-        STAMP.parse::<DateTime<Utc>>().unwrap()
+        policy_stamp().parse::<DateTime<Utc>>().unwrap()
     );
     assert_eq!(restarted.revision(), 2);
     assert_answered(&answer(&restarted).await);

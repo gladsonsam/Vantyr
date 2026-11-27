@@ -297,7 +297,15 @@ impl FilteringHandler {
                 _ => &[RecordType::A, RecordType::AAAA],
             };
             for rtype in types {
-                for record in snapshot.cache.lookup_records(target, *rtype).await? {
+                // One maintained Catalog longest-suffix selection, then the
+                // selected ZoneHandler's own lookup. This is the same path a
+                // normal forward query for the canonical target takes, so a
+                // route (or an authoritative local zone) is honoured without a
+                // resolver registry, a second suffix walk or a root fallback.
+                for record in
+                    crate::upstream::lookup_target_records(&snapshot.catalog, target, *rtype)
+                        .await?
+                {
                     message.answers.push(record);
                 }
             }

@@ -19,7 +19,14 @@ use serde_json::{json, Value};
 use support::{assert_code, udp_query, HOUSEHOLD};
 
 const WORKER: &str = "dns-migration-worker";
-const STAMP: &str = "2026-11-26T10:00:00Z";
+// Socket queries use the wall clock; one per-process publication instant
+// keeps fixture policies fresh without changing production expiry rules.
+fn policy_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .as_str()
+}
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 type Mutation = Box<dyn Fn(&mut Value)>;
@@ -46,7 +53,7 @@ impl Fixture {
             state_path: self.state.clone(),
             worker_id: WORKER.to_owned(),
             config_path: Some(self.config.clone()),
-            now: STAMP.parse::<DateTime<Utc>>().unwrap(),
+            now: policy_stamp().parse::<DateTime<Utc>>().unwrap(),
             hooks: None,
         }
     }
@@ -77,10 +84,11 @@ fn fixture(name: &str, with_filter: bool) -> Fixture {
     } else {
         String::new()
     };
+    let published_stamp = policy_stamp();
     let cfg = format!(
         r#"{{
   "household_id": "{HOUSEHOLD}",
-  "policy_published_at": "{STAMP}",
+  "policy_published_at": "{published_stamp}",
   "policy_revision": 3,
   "bind": {{ "address": "127.0.0.1", "port": 0 }},
   "deny": {{ "mode": "nxdomain" }},
@@ -269,7 +277,7 @@ async fn stale_basis_cannot_restore_superseded_local_material() {
     // the old basis and keeps current local fields/material.
     let mut policy_config = server.local_config();
     policy_config.policy_revision = 5;
-    let policy = policy_config.policy_at(STAMP.parse().unwrap());
+    let policy = policy_config.policy_at(policy_stamp().parse().unwrap());
     assert!(matches!(
         server.apply_controller_policy(&policy, Utc::now()).unwrap(),
         SyncCapability::AppliedLocally { revision: 5 }

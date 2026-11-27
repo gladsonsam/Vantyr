@@ -217,8 +217,39 @@ plain/system fallback flag exists. All upstreams share one 8-entry cap; invalid
 URLs, hostnames, zero ports, self-loops (including mapped IPs), malformed CA
 material and oversized values are rejected before any listener binds. The
 settings live in the one durable bundle, are preserved by controller pulls and
-local reloads, and are recompiled unchanged after restart. Per-domain routing,
-fallback, and H3 or DNSCrypt **upstreams** are not part of this slice.
+local reloads, and are recompiled unchanged after restart. H3 and DNSCrypt
+**upstreams** are not part of this slice.
+
+## Per-suffix upstream routes
+
+`upstream_routes` is an optional, empty-by-default array of
+`{ "suffix": "...", "target": { ... } }`. It is omitted from serialised bytes
+when empty, so a bundle written before routes existed still round-trips
+unchanged. The suffix is a non-root, wildcard-free fully qualified name;
+duplicates are folded to lower case, and a route at or below an authoritative
+`local_zones` origin is rejected so no name in that zone can egress. An
+ancestor of a local zone is accepted because the maintained `Catalog` still
+selects the more-specific local handler.
+
+Each `target` is a closed tagged group: `{"mode":"default"}` is the **explicit**
+return-to-root marker (and requires a configured root pool),
+`{"mode":"plain","upstreams":[...]}` uses literal `IP:port` servers, and
+`{"mode":"encrypted","upstreams":[...]}` uses the same verified DoT/DoH/DoQ
+specs as the root pool. A specific group may not mix transports and is never
+added to the root pool, so a private resolver cannot receive ordinary default
+traffic. There is no route id, ordinal or registry: `Catalog::find` does the
+one maintained longest-label-suffix selection. Unmatched names fall through to
+the single root handler; an upstream failure never falls back to another group.
+
+All forwarders share one configured `cache.max_entries` response-count budget:
+it is partitioned once across the root group and the explicit groups in
+canonical suffix order, and `Default` aliases add no capacity of their own.
+The configured capacities sum to `max_entries`; the maintained Hickory cache
+still evicts eventually, so this is not an instantaneous hard bound. One
+`CacheControl` handle clears every registered resolver. SafeSearch canonical
+targets are followed through the selected `ZoneHandler::lookup`, so the same
+route (or a local authoritative zone, with no network) is honoured for target
+glue as for any other forward query.
 
 ## Explicit DNS-over-QUIC server listener
 

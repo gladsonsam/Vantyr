@@ -21,12 +21,12 @@ use hickory_server::net::runtime::TokioRuntimeProvider;
 use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, CNAME as CnameData, SOA};
 use hickory_server::proto::rr::{Name, RData, Record, RecordSet, RecordType, RrKey};
 use hickory_server::store::in_memory::InMemoryZoneHandler;
-use hickory_server::zone_handler::{AxfrPolicy, Catalog, ZoneType};
+use hickory_server::zone_handler::{AxfrPolicy, Catalog, ZoneHandler, ZoneType};
 use vantyr_network_filter::FilterSnapshot;
 
 use crate::config::{
-    forwards_to_self, CacheConfig, Config, DenyConfig, DohListenerConfig, DoqListenerConfig,
-    DotListenerConfig, RecordSpec, SinkholePageListenerConfig,
+    forwards_to_self, normalize_ip, CacheConfig, Config, DenyConfig, DohListenerConfig,
+    DoqListenerConfig, DotListenerConfig, RecordSpec, RouteTarget, SinkholePageListenerConfig,
 };
 use crate::filter::FilterMaterial;
 use crate::management::ManagementState;
@@ -140,35 +140,132 @@ pub(crate) fn resolver_options(cache: &CacheConfig) -> ResolverOpts {
     options
 }
 
+/// Deterministic partition of the ONE configured response-count budget.
+/// Root is index 0, then explicit route groups in canonical suffix order;
+/// `Default {}` aliases are not groups and are excluded from `count`. The
+/// configured capacities sum to exactly `total` (or zero when disabled).
+/// This is a configured admission budget, not a claim of an instantaneous hard
+/// bound: the maintained Hickory cache evicts eventually, not synchronously.
+pub(crate) fn partition_cache_budget(total: u64, index: usize, count: usize) -> u64 {
+    if count == 0 || total == 0 {
+        return 0;
+    }
+    let (n, i) = (count as u64, index as u64);
+    total / n + if i < total % n { 1 } else { 0 }
+}
+
+/// Build one isolated forwarder and register its maintained resolver exactly
+/// once. A `Default {}` marker has no resolver of its own: the caller clones
+/// the root handler into the Catalog at that suffix instead.
+fn build_forwarder(
+    target: &RouteTarget,
+    options: ResolverOpts,
+    hosts: Option<Arc<Hosts>>,
+    cache: &mut CacheControl,
+) -> Result<Arc<dyn ZoneHandler>> {
+    match target {
+        RouteTarget::Plain { upstreams } => {
+            let addrs: Vec<SocketAddr> = upstreams
+                .iter()
+                .map(|raw| {
+                    let addr = SocketAddr::from_str(raw).expect("upstream validated");
+                    SocketAddr::new(normalize_ip(addr.ip()), addr.port())
+                })
+                .collect();
+            let handler = Arc::new(PlaintextZoneHandler::with_hosts(&addrs, options, hosts)?);
+            cache.register(handler.resolver());
+            Ok(handler)
+        }
+        RouteTarget::Encrypted { upstreams } => {
+            let handler = Arc::new(EncryptedZoneHandler::with_hosts(upstreams, options, hosts)?);
+            cache.register(handler.resolver());
+            Ok(handler)
+        }
+        RouteTarget::Default {} => {
+            anyhow::bail!("default marker reuses the root handler and has no resolver")
+        }
+    }
+}
+
 /// Build a complete catalog atomically. Construction always goes through a
 /// validated config; a failure leaves any running snapshot untouched. Returns
-/// the catalog together with the one clear handle shared by both resolver
-/// paths. `hosts` is a test seam using Hickory's maintained `Hosts` table.
+/// the catalog together with the one clear handle shared by every forwarder.
+/// `hosts` is a test seam using Hickory's maintained `Hosts` table.
 pub(crate) fn build_catalog(
     config: &Config,
     hosts: Option<Arc<Hosts>>,
 ) -> Result<(Catalog, CacheControl)> {
     let mut catalog = Catalog::new();
     let mut cache = CacheControl::default();
+    // Authoritative local zones are registered first at their own origins, so
+    // Catalog longest-suffix selection keeps every name in them off any
+    // upstream. Config validation forbids a route at or below such a zone.
     for (origin, records) in &config.local_zones {
         let origin = Name::from_str(origin)?;
         let handler = local_zone_handler(&origin, records)?;
         catalog.upsert(origin.into(), vec![Arc::new(handler)]);
     }
-    let options = resolver_options(&config.cache);
-    let upstreams = config.upstreams();
-    if !upstreams.is_empty() {
-        let handler = PlaintextZoneHandler::with_hosts(&upstreams, options.clone(), hosts.clone())?;
-        cache.register(handler.resolver());
-        catalog.upsert(Name::root().into(), vec![Arc::new(handler)]);
+
+    let base_options = resolver_options(&config.cache);
+    let explicit: Vec<&crate::config::RouteSpec> = config
+        .upstream_routes
+        .iter()
+        .filter(|route| !route.target.is_default())
+        .collect();
+    let has_root = !config.upstreams.is_empty() || !config.encrypted_upstreams.is_empty();
+    let group_count = usize::from(has_root) + explicit.len();
+    let budget = |index: usize| {
+        let mut options = base_options.clone();
+        options.cache_size = partition_cache_budget(config.cache.cache_size(), index, group_count);
+        options
+    };
+
+    // Root pool first. Mixing plaintext and encrypted is already rejected by
+    // validation, so at most one of these branches can run.
+    let mut root_handler: Option<Arc<dyn ZoneHandler>> = None;
+    let mut index = 0usize;
+    let root_target = if !config.upstreams.is_empty() {
+        Some(RouteTarget::Plain {
+            upstreams: config.upstreams.clone(),
+        })
+    } else if !config.encrypted_upstreams.is_empty() {
+        Some(RouteTarget::Encrypted {
+            upstreams: config.encrypted_upstreams.clone(),
+        })
+    } else {
+        None
+    };
+    if let Some(target) = root_target.as_ref() {
+        let handler = build_forwarder(target, budget(index), hosts.clone(), &mut cache)?;
+        index += 1;
+        catalog.upsert(Name::root().into(), vec![handler.clone()]);
+        root_handler = Some(handler);
     }
-    if !config.encrypted_upstreams.is_empty() {
-        // Config validation forbids mixing plaintext and encrypted upstreams,
-        // so this is an isolated verified route, never a silent fallback.
-        let handler =
-            EncryptedZoneHandler::with_hosts(&config.encrypted_upstreams, options, hosts)?;
-        cache.register(handler.resolver());
-        catalog.upsert(Name::root().into(), vec![Arc::new(handler)]);
+
+    // Explicit groups in canonical suffix order. Each owns an isolated pool.
+    let mut ordered = explicit;
+    ordered.sort_by(|a, b| {
+        a.suffix
+            .to_ascii_lowercase()
+            .cmp(&b.suffix.to_ascii_lowercase())
+    });
+    for route in ordered {
+        let handler = build_forwarder(&route.target, budget(index), hosts.clone(), &mut cache)?;
+        index += 1;
+        catalog.upsert(Name::from_str(&route.suffix)?.into(), vec![handler]);
+    }
+
+    // An explicit `Default {}` is an alias of the root handler: same Arc, same
+    // resolver, same cache, no extra registration and no extra capacity slice.
+    for route in config
+        .upstream_routes
+        .iter()
+        .filter(|route| route.target.is_default())
+    {
+        let handler = root_handler
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("default route requires a root upstream pool"))?;
+        catalog.upsert(Name::from_str(&route.suffix)?.into(), vec![handler.clone()]);
     }
     Ok((catalog, cache))
 }
@@ -376,22 +473,53 @@ fn same_sinkhole_page_listener(
     }
 }
 
-/// Self-loop guard after the OS has assigned an ephemeral port.
+fn encrypted_upstream_addr(spec: &crate::config::EncryptedUpstreamSpec) -> Result<SocketAddr> {
+    let ip = std::net::IpAddr::from_str(spec.bootstrap())
+        .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
+    Ok(SocketAddr::new(normalize_ip(ip), spec.port()))
+}
+
+fn reject_self_loop(candidate: &SocketAddr, bound: &SocketAddr, what: &str) -> Result<()> {
+    if forwards_to_self(candidate, bound) {
+        anyhow::bail!("{what} points back at the bound listener {bound}");
+    }
+    Ok(())
+}
+
+/// Self-loop guard after the OS has assigned an ephemeral port. Every listener
+/// calls this with its ACTUAL bound address, and every root and route upstream
+/// is checked, so an isolated route pool cannot point back at any listener.
 pub(crate) fn reject_upstream_self_loop(config: &Config, bound: SocketAddr) -> Result<()> {
     for upstream in config.upstreams() {
-        if forwards_to_self(&upstream, &bound) {
-            anyhow::bail!("upstream {upstream} points back at the bound listener {bound}");
-        }
+        reject_self_loop(&upstream, &bound, "upstream")?;
     }
     for spec in &config.encrypted_upstreams {
-        let ip = std::net::IpAddr::from_str(spec.bootstrap())
-            .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
-        let candidate = SocketAddr::new(crate::config::normalize_ip(ip), spec.port());
-        if forwards_to_self(&candidate, &bound) {
-            anyhow::bail!(
-                "{} encrypted upstream points back at the bound listener {bound}",
-                spec.scheme()
-            );
+        let candidate = encrypted_upstream_addr(spec)?;
+        let what = format!("{} encrypted upstream", spec.scheme());
+        reject_self_loop(&candidate, &bound, &what)?;
+    }
+    for route in &config.upstream_routes {
+        match &route.target {
+            RouteTarget::Default {} => {}
+            RouteTarget::Plain { upstreams } => {
+                let what = format!("upstream route '{}' upstream", route.suffix);
+                for raw in upstreams {
+                    let addr = SocketAddr::from_str(raw).expect("upstream validated");
+                    let candidate = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+                    reject_self_loop(&candidate, &bound, &what)?;
+                }
+            }
+            RouteTarget::Encrypted { upstreams } => {
+                for spec in upstreams {
+                    let candidate = encrypted_upstream_addr(spec)?;
+                    let what = format!(
+                        "{} encrypted upstream in route '{}'",
+                        spec.scheme(),
+                        route.suffix
+                    );
+                    reject_self_loop(&candidate, &bound, &what)?;
+                }
+            }
         }
     }
     Ok(())
@@ -450,5 +578,51 @@ mod tests {
         assert_eq!(first.revision, second.revision);
         assert_eq!(first.published_at, now);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn route_cache_budget_partitions_one_total_without_multiplying() {
+        for (total, count) in [(0, 3), (2, 3), (3, 3), (10, 3), (17, 4), (1, 8)] {
+            let sum: u64 = (0..count)
+                .map(|index| partition_cache_budget(total, index, count))
+                .sum();
+            assert_eq!(sum, total, "budget {total} across {count} groups");
+        }
+        // Root first, then canonical suffix order: the remainder is handed out
+        // deterministically, never grown by the number of routes.
+        assert_eq!(partition_cache_budget(10, 0, 3), 4);
+        assert_eq!(partition_cache_budget(10, 1, 3), 3);
+        assert_eq!(partition_cache_budget(10, 2, 3), 3);
+        assert_eq!(partition_cache_budget(0, 0, 3), 0);
+        assert_eq!(partition_cache_budget(10, 0, 0), 0);
+    }
+
+    #[test]
+    fn self_loop_guard_covers_every_route_pool_at_the_actual_bind() {
+        let config = Config::parse(
+            br#"{
+                "household_id": "11111111-2222-3333-4444-555555555555",
+                "policy_revision": 1,
+                "bind": {"address": "127.0.0.1", "port": 0},
+                "profiles": {"restricted": []},
+                "default_device_profile": "restricted",
+                "upstream_routes": [
+                    {"suffix": "priv.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:15353"]}},
+                    {"suffix": "sec.example.", "target": {"mode": "encrypted", "upstreams": [
+                        {"scheme": "dot", "bootstrap": "127.0.0.1", "port": 15353, "server_name": "dns.example.test"}
+                    ]}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let bound: SocketAddr = "127.0.0.1:15353".parse().unwrap();
+        let error = reject_upstream_self_loop(&config, bound)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("priv.example."), "{error}");
+        assert!(!error.contains("sec.example."), "{error}");
+
+        let safe: SocketAddr = "127.0.0.1:15354".parse().unwrap();
+        assert!(reject_upstream_self_loop(&config, safe).is_ok());
     }
 }

@@ -7,10 +7,12 @@
 //! NameServerConfig and a maintained rustls client config, with a thin
 //! ZoneHandler that forwards through a Resolver built with explicit options.
 //!
-//! Both plaintext and encrypted paths use the SAME `ResolverOpts` (cache size,
-//! TTL bounds, hosts-file mode) and both register their resolver with one
+//! Every root or route forwarder uses the SAME `ResolverOpts` shape (partitioned
+//! cache size, TTL bounds, hosts-file mode) and registers its resolver with one
 //! `CacheControl` handle. That handle is the only cache-clear operation in this
-//! crate; it is a runtime primitive, not a dashboard API.
+//! crate; it is a runtime primitive, not a dashboard API. Canonical SafeSearch
+//! targets are followed through the maintained `Catalog` and the selected
+//! `ZoneHandler`, never through a second resolver or a resolver registry.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -24,7 +26,8 @@ use hickory_server::net::runtime::TokioRuntimeProvider;
 use hickory_server::proto::rr::{LowerName, Name, Record, RecordType};
 use hickory_server::server::Request;
 use hickory_server::zone_handler::{
-    AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler, ZoneType,
+    AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupError, LookupOptions, ZoneHandler,
+    ZoneType,
 };
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
@@ -51,25 +54,38 @@ impl CacheControl {
             resolver.clear_cache();
         }
     }
+}
 
-    /// Resolve one name with the SAME maintained resolver and shared cache as
-    /// ordinary forwarding. This exists so an official SafeSearch canonical
-    /// target can be followed into real A/AAAA glue before an answer is
-    /// released; it introduces no second engine, transport or TLS path.
-    pub(crate) async fn lookup_records(
-        &self,
-        name: &Name,
-        rtype: RecordType,
-    ) -> Result<Vec<Record>> {
-        let resolver = self.resolvers.first().ok_or_else(|| {
-            anyhow::anyhow!("no configured upstream resolver for a SafeSearch target")
-        })?;
-        let lookup = resolver
-            .lookup(name.clone(), rtype)
-            .await
-            .map_err(|error| anyhow::anyhow!("SafeSearch target lookup failed: {error}"))?;
-        Ok(lookup.answers().to_vec())
+/// Follow an official SafeSearch canonical target through the SAME maintained
+/// routing decision and SAME selected zone handler that ordinary forwarding
+/// uses. `Catalog::find` is the one longest-DNS-label-suffix selector; calling
+/// `lookup` on its handler also honours a local authoritative target without
+/// any network egress. There is no resolver map, no second suffix walk, no
+/// custom DNS resolver and no root fallback: a Skip, an error, no handler or a
+/// chained (multiple) handler fails closed so the caller returns SERVFAIL.
+pub(crate) async fn lookup_target_records(
+    catalog: &Catalog,
+    name: &Name,
+    rtype: RecordType,
+) -> Result<Vec<Record>> {
+    let lower: LowerName = name.clone().into();
+    let handlers = catalog
+        .find(&lower)
+        .ok_or_else(|| anyhow::anyhow!("no zone handler routes SafeSearch target {name}"))?;
+    if handlers.len() != 1 {
+        bail!(
+            "SafeSearch target {name} resolves to {} zone handlers",
+            handlers.len()
+        );
     }
+    let result = handlers[0]
+        .lookup(&lower, rtype, None, LookupOptions::default())
+        .await
+        .map_result()
+        .ok_or_else(|| anyhow::anyhow!("zone handler skipped SafeSearch target {name}"))?;
+    let lookup =
+        result.map_err(|error| anyhow::anyhow!("SafeSearch target lookup failed: {error}"))?;
+    Ok(lookup.iter().cloned().collect())
 }
 
 /// Build a resolver from explicit name servers and options. `hosts` is an

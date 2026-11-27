@@ -29,6 +29,9 @@ use vantyr_network_subscriptions::config::{
 /// Hard cap on the configuration file itself (bytes).
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub const MAX_UPSTREAMS: usize = 8;
+/// Hard bound on operator-declared per-suffix upstream routes. Routes are keyed
+/// only by their DNS suffix; there is no id or indirection registry.
+pub const MAX_UPSTREAM_ROUTES: usize = 16;
 pub const MAX_ZONES: usize = 32;
 pub const MAX_RECORDS_PER_ZONE: usize = 512;
 /// Bound on operator-configured exact-domain answer overrides.
@@ -620,6 +623,138 @@ impl EncryptedUpstreamSpec {
             Self::Doq { .. } => "doq",
         }
     }
+}
+
+/// The upstream group a suffix route uses. Closed, explicitly tagged, and
+/// validated only from the operator config. `Default` is an exact marker for
+/// the root pool, not an error fallback: it requires a configured root pool and
+/// never silently retries another group. `Plain` and `Encrypted` are isolated
+/// pools that never receive ordinary default traffic.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RouteTarget {
+    Default {},
+    Plain {
+        upstreams: Vec<String>,
+    },
+    Encrypted {
+        upstreams: Vec<EncryptedUpstreamSpec>,
+    },
+}
+
+impl RouteTarget {
+    /// True only for the explicit return-to-root marker.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default {})
+    }
+
+    pub(crate) fn upstream_count(&self) -> usize {
+        match self {
+            Self::Default {} => 0,
+            Self::Plain { upstreams } => upstreams.len(),
+            Self::Encrypted { upstreams } => upstreams.len(),
+        }
+    }
+}
+
+/// One operator-declared suffix route. The suffix is a fully qualified DNS
+/// name; the maintained `Catalog` longest-label-suffix selection decides which
+/// route answers a name. No id, ordinal or registry is introduced.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSpec {
+    pub suffix: String,
+    pub target: RouteTarget,
+}
+
+/// Validate one literal plaintext group with exactly the root rules. `what`
+/// is the diagnostic label ("upstream" for the root pool), so the shared
+/// checks produce the same messages for root and for a route.
+fn validate_plaintext_upstreams(
+    upstreams: &[String],
+    what: &str,
+    bind: &BindConfig,
+) -> Result<Vec<SocketAddr>> {
+    let mut seen = BTreeSet::new();
+    let mut canonical = Vec::with_capacity(upstreams.len());
+    for raw in upstreams {
+        let addr = SocketAddr::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("{what} '{raw}' must be an IP:port literal"))?;
+        if addr.port() == 0 {
+            bail!("{what} port must not be zero");
+        }
+        let normalized = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+        if !seen.insert(normalized) {
+            bail!("duplicate {what} {addr}");
+        }
+        // A configured port lets us reject the self-loop before binding,
+        // including the IPv4-mapped/IPv4 direction in either order.
+        if bind.port != 0 && forwards_to_self(&addr, &bind.configured_addr()) {
+            bail!("{what} {addr} points back at the listener");
+        }
+        canonical.push(normalized);
+    }
+    Ok(canonical)
+}
+
+/// Validate one verified encrypted group with exactly the root trust, name,
+/// path and self-loop rules. `what` is the diagnostic label for root or route.
+fn validate_encrypted_upstreams(
+    specs: &[EncryptedUpstreamSpec],
+    what: &str,
+    bind: &BindConfig,
+) -> Result<()> {
+    for spec in specs {
+        let bootstrap = spec.bootstrap();
+        if bootstrap.contains("://")
+            || bootstrap.contains('@')
+            || bootstrap.contains('?')
+            || bootstrap.contains('#')
+        {
+            bail!("{what} bootstrap must be an IP literal, not a URL");
+        }
+        let ip = IpAddr::from_str(bootstrap)
+            .map_err(|_| anyhow::anyhow!("{what} bootstrap must be an IP literal"))?;
+        let port = spec.port();
+        if port == 0 {
+            bail!("{what} port must not be zero");
+        }
+        if bind.port != 0
+            && forwards_to_self(
+                &SocketAddr::new(normalize_ip(ip), port),
+                &bind.configured_addr(),
+            )
+        {
+            bail!("{what} points back at the listener");
+        }
+        let name = spec.server_name();
+        if name.is_empty()
+            || name.len() > MAX_NAME_LEN
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || name.contains("://")
+            || name.contains('@')
+        {
+            bail!("{what} server_name is invalid");
+        }
+        if let EncryptedUpstreamSpec::Doh { path, .. } = spec {
+            if path.is_empty()
+                || path.len() > MAX_DOH_PATH_LEN
+                || !path.starts_with('/')
+                || path.chars().any(|c| c.is_control() || c.is_whitespace())
+                || path.contains('?')
+                || path.contains('#')
+                || path.contains('@')
+            {
+                bail!("{what} DoH path is invalid");
+            }
+        }
+        if let Some(pem) = spec.ca_pem() {
+            if pem.len() > MAX_CA_PEM_BYTES || pem.contains('\0') || pem.contains("PRIVATE KEY") {
+                bail!("{what} CA material is invalid or oversized");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A device is selected by explicitly configured source IPs or CIDR source
@@ -1238,6 +1373,12 @@ pub struct Config {
     /// UDP/TCP `upstreams`.
     #[serde(default)]
     pub encrypted_upstreams: Vec<EncryptedUpstreamSpec>,
+    /// Optional per-suffix upstream routes. Absent in older bundles; the empty
+    /// value is omitted again on serialisation so an old config round-trips
+    /// byte-for-byte. Each route owns an isolated pool; `Default {}` is the
+    /// only return-to-root form and requires a configured root pool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_routes: Vec<RouteSpec>,
     #[serde(default)]
     pub local_zones: BTreeMap<String, Vec<RecordSpec>>,
     /// Exact-owner answer overrides. Unlike `local_zones`, an override does
@@ -1349,73 +1490,68 @@ impl Config {
         if !self.upstreams.is_empty() && !self.encrypted_upstreams.is_empty() {
             bail!("mixing plaintext and encrypted upstreams is not allowed");
         }
-        for spec in &self.encrypted_upstreams {
-            let bootstrap = spec.bootstrap();
-            if bootstrap.contains("://")
-                || bootstrap.contains('@')
-                || bootstrap.contains('?')
-                || bootstrap.contains('#')
-            {
-                bail!("encrypted upstream bootstrap must be an IP literal, not a URL");
-            }
-            let ip = IpAddr::from_str(bootstrap).map_err(|_| {
-                anyhow::anyhow!("encrypted upstream bootstrap must be an IP literal")
-            })?;
-            let port = spec.port();
-            if port == 0 {
-                bail!("encrypted upstream port must not be zero");
-            }
-            if self.bind.port != 0
-                && forwards_to_self(
-                    &SocketAddr::new(normalize_ip(ip), port),
-                    &self.bind.configured_addr(),
-                )
-            {
-                bail!("encrypted upstream points back at the listener");
-            }
-            let name = spec.server_name();
-            if name.is_empty()
-                || name.len() > MAX_NAME_LEN
-                || name.chars().any(|c| c.is_control() || c.is_whitespace())
-                || name.contains("://")
-                || name.contains('@')
-            {
-                bail!("encrypted upstream server_name is invalid");
-            }
-            if let EncryptedUpstreamSpec::Doh { path, .. } = spec {
-                if path.is_empty()
-                    || path.len() > MAX_DOH_PATH_LEN
-                    || !path.starts_with('/')
-                    || path.chars().any(|c| c.is_control() || c.is_whitespace())
-                    || path.contains('?')
-                    || path.contains('#')
-                    || path.contains('@')
-                {
-                    bail!("encrypted upstream DoH path is invalid");
-                }
-            }
-            if let Some(pem) = spec.ca_pem() {
-                if pem.len() > MAX_CA_PEM_BYTES || pem.contains('\0') || pem.contains("PRIVATE KEY")
-                {
-                    bail!("encrypted upstream CA material is invalid or oversized");
-                }
-            }
+        validate_encrypted_upstreams(&self.encrypted_upstreams, "encrypted upstream", &self.bind)?;
+        validate_plaintext_upstreams(&self.upstreams, "upstream", &self.bind)?;
+
+        // Per-suffix routes. Each is an isolated group; the explicit `Default`
+        // marker is the only way back to the root pool and is never an error
+        // fallback. Suffixes are keyed by folded name, with no id or registry.
+        if self.upstream_routes.len() > MAX_UPSTREAM_ROUTES {
+            bail!("at most {MAX_UPSTREAM_ROUTES} upstream routes are allowed");
         }
-        let mut seen_upstreams = BTreeSet::new();
-        for raw in &self.upstreams {
-            let addr = SocketAddr::from_str(raw)
-                .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
-            if addr.port() == 0 {
-                bail!("upstream port must not be zero");
+        let root_pool = !self.upstreams.is_empty() || !self.encrypted_upstreams.is_empty();
+        let mut seen_route_suffixes = BTreeSet::new();
+        for route in &self.upstream_routes {
+            let suffix = &route.suffix;
+            if suffix.len() > MAX_NAME_LEN
+                || !suffix.ends_with('.')
+                || suffix == "."
+                || suffix.contains('*')
+                || !suffix.is_ascii()
+                || suffix
+                    .trim_end_matches('.')
+                    .split('.')
+                    .any(|label| label.is_empty() || label.len() > MAX_LABEL_LEN)
+                || hickory_server::proto::rr::Name::from_str(suffix).is_err()
+            {
+                bail!("upstream route suffix '{suffix}' must be a wildcard-free, non-root FQDN");
             }
-            let canonical = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
-            if !seen_upstreams.insert(canonical) {
-                bail!("duplicate upstream {addr}");
+            let folded = suffix.to_ascii_lowercase();
+            if !seen_route_suffixes.insert(folded.clone()) {
+                bail!("duplicate upstream route suffix '{suffix}'");
             }
-            // A configured port lets us reject the self-loop before binding,
-            // including the IPv4-mapped/IPv4 direction in either order.
-            if self.bind.port != 0 && forwards_to_self(&addr, &self.bind.configured_addr()) {
-                bail!("upstream {addr} points back at the listener");
+            // A route at or below an authoritative local zone would let a
+            // name in that zone egress. An ancestor of a local zone is fine:
+            // the maintained Catalog still selects the more-specific zone.
+            for origin in self.local_zones.keys() {
+                let zone = origin.to_ascii_lowercase();
+                if folded == zone || folded.ends_with(&format!(".{zone}")) {
+                    bail!("upstream route suffix '{suffix}' is inside authoritative local zone {origin}");
+                }
+            }
+            if route.target.upstream_count() > MAX_UPSTREAMS {
+                bail!("upstream route '{suffix}' has more than {MAX_UPSTREAMS} upstreams");
+            }
+            match &route.target {
+                RouteTarget::Default {} => {
+                    if !root_pool {
+                        bail!("upstream route '{suffix}' uses default mode without a configured root upstream pool");
+                    }
+                }
+                RouteTarget::Plain { upstreams } => {
+                    if upstreams.is_empty() {
+                        bail!("upstream route '{suffix}' has an empty plaintext group");
+                    }
+                    let what = format!("upstream route '{suffix}' upstream");
+                    validate_plaintext_upstreams(upstreams, &what, &self.bind)?;
+                }
+                RouteTarget::Encrypted { upstreams } => {
+                    if upstreams.is_empty() {
+                        bail!("upstream route '{suffix}' has an empty encrypted group");
+                    }
+                    let what = format!("encrypted upstream in route '{suffix}'");
+                    validate_encrypted_upstreams(upstreams, &what, &self.bind)?;
+                }
             }
         }
 
@@ -2855,5 +2991,143 @@ mod tests {
                 "malformed device safe_search accepted: {bad}"
             );
         }
+    }
+
+    fn with_routes(zones: Option<serde_json::Value>, routes: serde_json::Value) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["upstream_routes"] = routes;
+        if let Some(zones) = zones {
+            value["local_zones"] = zones;
+        }
+        serde_json::to_string(&value).unwrap()
+    }
+
+    #[test]
+    fn omitted_upstream_routes_keep_old_bundle_bytes_stable() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert!(config.upstream_routes.is_empty());
+        let bytes = serde_json::to_vec(&config).unwrap();
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("upstream_routes"),
+            "an omitted route set must not appear in re-serialised bytes"
+        );
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn explicit_route_groups_are_parsed_and_default_marker_is_closed() {
+        let config = Config::parse(
+            with_routes(
+                None,
+                serde_json::json!([
+                    {"suffix": "priv.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}},
+                    {"suffix": "SECURE.EXAMPLE.", "target": {"mode": "encrypted", "upstreams": [
+                        {"scheme": "dot", "bootstrap": "127.0.0.1", "port": 853, "server_name": "dns.example.test"}
+                    ]}},
+                    {"suffix": "fallback.example.", "target": {"mode": "default"}}
+                ]),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(config.upstream_routes.len(), 3);
+        assert!(!config.upstream_routes[0].target.is_default());
+        assert!(config.upstream_routes[2].target.is_default());
+        assert_eq!(config.upstream_routes[0].target.upstream_count(), 1);
+
+        for bad in [
+            serde_json::json!([{"suffix": "x.example.", "target": {"mode": "plain", "upstreams": [], "nope": 1}}]),
+            serde_json::json!([{"suffix": "x.example.", "target": {"mode": "bogus"}}]),
+            serde_json::json!([{"suffix": "x.example.", "target": {"mode": "default", "upstreams": []}}]),
+            serde_json::json!([{"suffix": "x.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}, "extra": 1}]),
+        ] {
+            assert!(
+                Config::parse(with_routes(None, bad.clone()).as_bytes()).is_err(),
+                "invalid route group accepted: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_suffix_is_folded_and_may_not_own_an_authoritative_zone() {
+        // Case-folded duplicate suffixes are rejected.
+        let duplicate = serde_json::json!([
+            {"suffix": "Priv.Example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}},
+            {"suffix": "priv.example.", "target": {"mode": "plain", "upstreams": ["127.0.0.1:5402"]}}
+        ]);
+        assert!(Config::parse(with_routes(None, duplicate).as_bytes()).is_err());
+
+        let zones = serde_json::json!({"lab.example.": []});
+        for suffix in ["lab.example.", "host.lab.example."] {
+            let inside = serde_json::json!([{
+                "suffix": suffix,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+            }]);
+            assert!(
+                Config::parse(with_routes(Some(zones.clone()), inside).as_bytes()).is_err(),
+                "route inside authoritative zone accepted: {suffix}"
+            );
+        }
+        // An ancestor of a local zone keeps the local handler selected by the
+        // maintained Catalog, so it is accepted.
+        let ancestor = serde_json::json!([{
+            "suffix": "example.",
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+        }]);
+        assert!(Config::parse(with_routes(Some(zones), ancestor).as_bytes()).is_ok());
+
+        for suffix in [".", "*.example.", "not-a-fqdn"] {
+            let bad = serde_json::json!([{
+                "suffix": suffix,
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+            }]);
+            assert!(
+                Config::parse(with_routes(None, bad).as_bytes()).is_err(),
+                "invalid route suffix accepted: {suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_upstreams_share_root_limits_and_default_requires_root_pool() {
+        // The shared helper rejects the same malformed upstreams a route gets.
+        for upstreams in [
+            serde_json::json!(["not-an-address"]),
+            serde_json::json!(["127.0.0.1:0"]),
+            serde_json::json!(["127.0.0.1:5401", "127.0.0.1:5401"]),
+            // Configured bind port is 15353 in VALID.
+            serde_json::json!(["127.0.0.1:15353"]),
+        ] {
+            let routes = serde_json::json!([{
+                "suffix": "priv.example.",
+                "target": {"mode": "plain", "upstreams": upstreams}
+            }]);
+            assert!(
+                Config::parse(with_routes(None, routes).as_bytes()).is_err(),
+                "invalid route upstream accepted: {upstreams}"
+            );
+        }
+        let encrypted = serde_json::json!([{
+            "suffix": "priv.example.",
+            "target": {"mode": "encrypted", "upstreams": [
+                {"scheme": "doh", "bootstrap": "not-an-ip", "port": 443, "server_name": "dns.example.test", "path": "/dns-query"}
+            ]}
+        }]);
+        assert!(Config::parse(with_routes(None, encrypted).as_bytes()).is_err());
+
+        // An explicit Default with no root pool is rejected; it is not an
+        // implicit fallback to some other route.
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value.as_object_mut().unwrap().remove("upstreams");
+        value["upstream_routes"] = serde_json::json!([{
+            "suffix": "fallback.example.",
+            "target": {"mode": "default"}
+        }]);
+        assert!(Config::parse(serde_json::to_string(&value).unwrap().as_bytes()).is_err());
     }
 }
