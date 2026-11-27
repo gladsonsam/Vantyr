@@ -19,7 +19,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -31,7 +31,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -59,15 +59,16 @@ h1{font-size:1.25rem;margin:0 0 .75rem}p{margin:0}</style></head>\
 
 /// The worker handle is owned by `DnsServer`. Its task accepts at most
 /// `MAX_CONNECTIONS` concurrent connections, each serving exactly one request
-/// with a hard deadline. Dropping or stopping it cancels and joins every task.
+/// with a hard deadline. Explicit stop cancels and joins every task; Drop
+/// requests cancellation without waiting for completion.
 pub(crate) struct SinkholePageListener {
     cancel: CancellationToken,
     bound: SocketAddr,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
-// The task slot is taken at most once, off the request path, and the std
-// mutex is never held across an `.await`.
+// The async mutex serializes shutdown callers through the completed join. It
+// is never used on the request path.
 impl SinkholePageListener {
     /// Bind the TCP socket exactly once, before any task is published. The
     /// caller must check the returned ACTUAL address against the duplicate and
@@ -101,10 +102,11 @@ impl SinkholePageListener {
     /// connection, then join the task. Idempotent for shared-callers.
     pub(crate) async fn stop(&self) {
         self.cancel.cancel();
-        let task = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(task) = task {
-            let _ = task.await;
+        let mut task = self.task.lock().await;
+        if let Some(handle) = task.as_mut() {
+            let _ = handle.await;
         }
+        *task = None;
     }
 }
 
@@ -184,14 +186,14 @@ fn fixed_response(status: StatusCode, with_body: bool) -> Response<Full<Bytes>> 
     let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     let headers = response.headers_mut();
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        headers.insert(hyper::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    }
     headers.insert(
         hyper::header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    headers.insert(
-        CONTENT_LENGTH,
-        HeaderValue::from(PAGE_BODY.len() as u64),
-    );
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(PAGE_BODY.len() as u64));
     headers.insert(
         hyper::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
@@ -243,4 +245,44 @@ async fn page_service(request: Request<Incoming>) -> Result<Response<Full<Bytes>
         StatusCode::METHOD_NOT_ALLOWED
     };
     Ok(fixed_response(status, method != Method::HEAD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_stop_callers_wait_for_the_same_task() {
+        let (release, finished) = tokio::sync::oneshot::channel();
+        let page = Arc::new(SinkholePageListener {
+            cancel: CancellationToken::new(),
+            bound: "127.0.0.1:0".parse().unwrap(),
+            task: Mutex::new(Some(tokio::spawn(async move {
+                let _ = finished.await;
+            }))),
+        });
+        let first_page = Arc::clone(&page);
+        let mut first = tokio::spawn(async move { first_page.stop().await });
+        page.cancel.cancelled().await;
+        let second_page = Arc::clone(&page);
+        let mut second = tokio::spawn(async move { second_page.stop().await });
+        // Neither caller may report completion before the accept task exits.
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut first)
+            .await
+            .is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut second)
+            .await
+            .is_err());
+        // Cancelling one waiter must not detach the task from the other one.
+        first.abort();
+        let _ = first.await;
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut second)
+            .await
+            .is_err());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

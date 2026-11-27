@@ -15,8 +15,8 @@ use chrono::Utc;
 use family_dns::{Config, DnsServer, DurableOptions, ReloadError};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
-use hyper::header::HeaderMap;
 use hyper::client::conn::http1::handshake;
+use hyper::header::HeaderMap;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
@@ -95,8 +95,13 @@ async fn send(
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
-    let request = builder.body(Empty::<Bytes>::new()).map_err(|e| e.to_string())?;
-    let response = sender.send_request(request).await.map_err(|e| e.to_string())?;
+    let request = builder
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| e.to_string())?;
     let status = response.status();
     let response_headers = response.headers().clone();
     let body = BodyExt::collect(response.into_body())
@@ -175,9 +180,7 @@ async fn get_gets_fixed_403_page_and_head_has_no_body_with_matching_length() {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), page);
     assert_eq!(server.sinkhole_page_bound_addr(), Some(addr));
 
-    let (status, headers, body) = send(addr, Method::GET, local(), &[])
-        .await
-        .unwrap();
+    let (status, headers, body) = send(addr, Method::GET, local(), &[]).await.unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.starts_with(b"<!doctype html>"));
     assert!(String::from_utf8_lossy(&body).contains("Access blocked"));
@@ -197,13 +200,16 @@ async fn get_gets_fixed_403_page_and_head_has_no_body_with_matching_length() {
     assert!(!headers.contains_key("access-control-allow-origin"));
     assert!(!headers.contains_key("www-authenticate"));
 
-    let (head_status, head_headers, head_body) = send(addr, Method::HEAD, local(), &[])
-        .await
-        .unwrap();
+    let (head_status, head_headers, head_body) =
+        send(addr, Method::HEAD, local(), &[]).await.unwrap();
     assert_eq!(head_status, StatusCode::FORBIDDEN);
     assert!(head_body.is_empty());
     assert_eq!(
-        head_headers.get("content-length").unwrap().to_str().unwrap(),
+        head_headers
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         body.len().to_string()
     );
     assert_eq!(
@@ -245,7 +251,10 @@ async fn hostile_headers_host_and_query_produce_the_identical_page() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, baseline, "every request must return the same fixed bytes");
+    assert_eq!(
+        body, baseline,
+        "every request must return the same fixed bytes"
+    );
     let text = String::from_utf8_lossy(&body);
     for leaked in [
         "secret",
@@ -255,7 +264,10 @@ async fn hostile_headers_host_and_query_produce_the_identical_page() {
         "secret-token",
         "evil",
     ] {
-        assert!(!text.contains(leaked), "request data was reflected: {leaked}");
+        assert!(
+            !text.contains(leaked),
+            "request data was reflected: {leaked}"
+        );
     }
     assert!(!headers.contains_key("set-cookie"));
     assert!(!headers.contains_key("access-control-allow-origin"));
@@ -278,8 +290,9 @@ async fn other_methods_body_framing_oversized_head_and_uri_are_rejected() {
     .unwrap();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), page);
 
-    let (status, _, _) = send(addr, Method::PUT, local(), &[]).await.unwrap();
+    let (status, headers, _) = send(addr, Method::PUT, local(), &[]).await.unwrap();
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get(hyper::header::ALLOW).unwrap(), "GET, HEAD");
 
     // Declared body with no body bytes: rejected before any drain, with a
     // fixed bad-request status and no request data in the response.
@@ -383,29 +396,17 @@ async fn disabled_page_binds_nothing() {
 
 #[test]
 fn bind_guards_reject_privileged_public_unspecified_multicast_and_broadcast() {
-    let base = config(
-        15353,
-        Some(page_spec(80, true, false)),
-        sinkhole_deny(),
-    );
+    let base = config(15353, Some(page_spec(80, true, false)), sinkhole_deny());
     let error = Config::parse(&base).unwrap_err().to_string();
     assert!(error.contains("allow_privileged_port"), "{error}");
 
     // A privileged port other than 80 stays forbidden even with the opt-in.
-    let other = config(
-        15353,
-        Some(page_spec(81, true, true)),
-        sinkhole_deny(),
-    );
+    let other = config(15353, Some(page_spec(81, true, true)), sinkhole_deny());
     assert!(Config::parse(&other).is_err());
 
     // Port 80 is accepted by validation with the explicit opt-in. No socket is
     // opened here: privileged binds are never performed by these tests.
-    let allowed = config(
-        15353,
-        Some(page_spec(80, true, true)),
-        sinkhole_deny(),
-    );
+    let allowed = config(15353, Some(page_spec(80, true, true)), sinkhole_deny());
     assert!(Config::parse(&allowed).is_ok());
 
     // Port zero is the bounded loopback test seam.
@@ -433,12 +434,7 @@ fn bind_guards_reject_privileged_public_unspecified_multicast_and_broadcast() {
         "enabled": true,
         "bind": { "address": "10.0.0.5", "port": 15354 }
     });
-    assert!(Config::parse(&config(
-        15353,
-        Some(private_doc.clone()),
-        sinkhole_deny()
-    ))
-    .is_err());
+    assert!(Config::parse(&config(15353, Some(private_doc.clone()), sinkhole_deny())).is_err());
     let mut opted = private_doc;
     opted["bind"]["allow_non_loopback"] = json!(true);
     assert!(Config::parse(&config(15353, Some(opted), sinkhole_deny())).is_ok());
@@ -447,11 +443,7 @@ fn bind_guards_reject_privileged_public_unspecified_multicast_and_broadcast() {
 #[tokio::test]
 async fn same_port_duplicate_and_binding_failure_roll_back_startup() {
     // Config-level duplicate with the plaintext listener.
-    let duplicate = config(
-        15353,
-        Some(page_spec(15353, true, false)),
-        sinkhole_deny(),
-    );
+    let duplicate = config(15353, Some(page_spec(15353, true, false)), sinkhole_deny());
     assert!(Config::parse(&duplicate).is_err());
 
     // Config-level duplicate with an enabled DoT listener (paths validated,
@@ -523,11 +515,7 @@ async fn durable_cold_start_and_restart_use_the_selected_persisted_page_config()
         let c = free_port();
         (a, b, c)
     };
-    let bootstrap = config(
-        plain,
-        Some(page_spec(page, true, false)),
-        sinkhole_deny(),
-    );
+    let bootstrap = config(plain, Some(page_spec(page, true, false)), sinkhole_deny());
     fs::write(&fixture.config, &bootstrap).unwrap();
     let server = DnsServer::start_durable(durable_options(&fixture))
         .await
@@ -558,7 +546,11 @@ async fn durable_cold_start_and_restart_use_the_selected_persisted_page_config()
         "a restart must not rewrite the last good state"
     );
     let (status, _, _) = send(addr, Method::GET, local(), &[]).await.unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "the persisted page must still serve");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the persisted page must still serve"
+    );
     assert_eq!(server.sinkhole_page_bound_addr(), Some(addr));
     let changed_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), changed);
     assert!(
@@ -595,10 +587,7 @@ async fn shared_stop_and_stop_and_wait_also_join_the_page_task() {
     )
     .await
     .unwrap();
-    server
-        .stop_and_wait(Duration::from_secs(5))
-        .await
-        .unwrap();
+    server.stop_and_wait(Duration::from_secs(5)).await.unwrap();
     assert!(std::net::TcpListener::bind(addr).is_ok());
 }
 
@@ -608,11 +597,7 @@ async fn reload_rejects_every_block_page_transport_change() {
     let (plain, page) = two_free_ports();
     fs::write(
         &fixture.config,
-        config(
-            plain,
-            Some(page_spec(page, true, false)),
-            sinkhole_deny(),
-        ),
+        config(plain, Some(page_spec(page, true, false)), sinkhole_deny()),
     )
     .unwrap();
     let server = DnsServer::start_durable(durable_options(&fixture))
