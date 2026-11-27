@@ -1702,7 +1702,7 @@ async fn stale_clear_ack_is_not_resent_after_new_cycle_and_failed_apply(pool: Pg
     })
     .await;
     let lkg = server.management_state().unwrap();
-    let lkg_applied_at = lkg.applied_at.clone().expect("v1 applied_at");
+    let lkg_applied_at = lkg.applied_at.expect("v1 applied_at");
     assert_eq!(lkg.digest, digest_v1);
 
     // First cycle: the worker really clears the live cache and acks seq 1.
@@ -1855,7 +1855,7 @@ fn upgrade_sql(script: &str) -> String {
 fn upgrade_prior_bundle(published: DateTime<Utc>, d_old: &str) -> Vec<u8> {
     let raw = dns_config(0, UPGRADE_POLICY_REVISION, published, None);
     let config = Config::parse(&raw).unwrap();
-    let policy_value = serde_json::to_value(&config.policy_at(published)).unwrap();
+    let policy_value = serde_json::to_value(config.policy_at(published)).unwrap();
     let revision = policy_value["revision"].as_u64().unwrap();
     let household = config.household_id.clone();
     let generation = 12u64;

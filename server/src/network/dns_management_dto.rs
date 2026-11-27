@@ -1570,8 +1570,10 @@ mod tests {
         // A canonical fixed point survives another write-side pass unchanged.
         assert_eq!(canonicalize_block_page_html(&canonical).unwrap(), canonical);
 
-        let mut runtime = RuntimeSettingsDto::default();
-        runtime.block_page_html = Some(canonical.clone());
+        let mut runtime = RuntimeSettingsDto {
+            block_page_html: Some(canonical.clone()),
+            ..RuntimeSettingsDto::default()
+        };
         assert!(validate_runtime_settings(&runtime).is_ok());
         // Raw source is not a fixed point: strict validation rejects it, which
         // is why writes must canonicalize before validation and storage.
