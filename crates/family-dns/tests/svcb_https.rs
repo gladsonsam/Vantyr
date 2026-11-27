@@ -136,6 +136,15 @@ struct ResponseSpec {
 struct MockUpstream {
     addr: SocketAddr,
     queries: Arc<Mutex<Vec<(String, RecordType, bool)>>>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Drop for MockUpstream {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 impl MockUpstream {
@@ -181,18 +190,28 @@ fn build_response(
 /// Bind UDP and TCP on the same ephemeral loopback port. Every request is
 /// parsed by Hickory and every answer is built from typed `RData` values.
 async fn spawn_mock(specs: HashMap<String, ResponseSpec>) -> MockUpstream {
-    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let port = udp.local_addr().unwrap().port();
-    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
+    // The two transport namespaces cannot be reserved atomically. Retry only
+    // this fixture's ephemeral pair when TCP already occupies the UDP port.
+    let mut pair = None;
+    for _ in 0..32 {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(tcp) => {
+                pair = Some((udp, tcp, addr));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("mock TCP bind failed: {error}"),
+        }
+    }
+    let (udp, tcp, addr) = pair.expect("no free UDP/TCP ephemeral pair after 32 attempts");
     let queries = Arc::new(Mutex::new(Vec::new()));
     let specs = Arc::new(Mutex::new(specs));
 
     let udp_queries = Arc::clone(&queries);
     let udp_specs = Arc::clone(&specs);
-    tokio::spawn(async move {
+    let udp_task = tokio::spawn(async move {
         let mut buffer = vec![0u8; 4096];
         loop {
             let Ok((len, peer)) = udp.recv_from(&mut buffer).await else {
@@ -210,14 +229,17 @@ async fn spawn_mock(specs: HashMap<String, ResponseSpec>) -> MockUpstream {
 
     let tcp_queries = Arc::clone(&queries);
     let tcp_specs = Arc::clone(&specs);
-    tokio::spawn(async move {
+    let tcp_task = tokio::spawn(async move {
+        // Dropping this owner aborts every accepted connection as well.
+        let mut connections = tokio::task::JoinSet::new();
         loop {
+            while connections.try_join_next().is_some() {}
             let Ok((mut stream, _)) = tcp.accept().await else {
                 break;
             };
             let queries = Arc::clone(&tcp_queries);
             let specs = Arc::clone(&tcp_specs);
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 loop {
                     let mut prefix = [0u8; 2];
                     if stream.read_exact(&mut prefix).await.is_err() {
@@ -247,7 +269,11 @@ async fn spawn_mock(specs: HashMap<String, ResponseSpec>) -> MockUpstream {
         }
     });
 
-    MockUpstream { addr, queries }
+    MockUpstream {
+        addr,
+        queries,
+        tasks: [udp_task, tcp_task],
+    }
 }
 
 fn params(v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Vec<(SvcParamKey, SvcParamValue)> {
