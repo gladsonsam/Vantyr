@@ -1,7 +1,10 @@
 # Managed device-profile publication contract
 
-Status: source proposal under implementation; no runtime acceptance or frontend
-wiring authorization follows from this document.
+Status: bounded publication and worker-selection contract accepted locally in
+`8e217025` (source `68071531`). Frontend wiring may use the existing policy
+routes and transitions below. Saved publication is distinct from worker delivery
+or application; dynamic proxy policy delivery and the remaining workflows are
+not accepted by this contract.
 
 The existing household policy publish route accepts the optional member
 `device_profile_assignments`. A present object has exactly two required fields:
