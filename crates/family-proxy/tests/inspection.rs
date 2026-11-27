@@ -128,6 +128,16 @@ struct TlsOrigin {
 
 impl TlsOrigin {
     async fn start(ca: &CaSigner, dns_name: &str) -> Self {
+        Self::start_with_response(
+            ca,
+            dns_name,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .await
+    }
+
+    async fn start_with_response(ca: &CaSigner, dns_name: &str, response: &str) -> Self {
+        let response = response.to_owned();
         let mut request = LeafRequest::new(vec![dns_name.to_owned()], Vec::new());
         request.validity_secs = 3600;
         let leaf = ca.issue_server_leaf(request).unwrap();
@@ -161,6 +171,7 @@ impl TlsOrigin {
                 let acceptor = acceptor.clone();
                 let h = h.clone();
                 let s = s.clone();
+                let response = response.clone();
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
@@ -182,11 +193,7 @@ impl TlsOrigin {
                             .unwrap()
                             .push(String::from_utf8_lossy(&buf).to_string());
                     }
-                    let _ = tls
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
+                    let _ = tls.write_all(response.as_bytes()).await;
                 });
             }
         });
@@ -296,6 +303,12 @@ fn inner_request(host: &str, extra: &str) -> String {
     format!("GET / HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n\r\n")
 }
 
+/// Inner requests inside an inspected tunnel must carry the full CONNECT
+/// authority, including its explicit non-default port.
+fn inner_request_for(port: u16, extra: &str) -> String {
+    inner_request(&format!("origin.test:{port}"), extra)
+}
+
 async fn raw_connect(proxy: SocketAddr, port: u16) -> TcpStream {
     let mut stream = connect(proxy).await;
     let request = format!(
@@ -319,7 +332,7 @@ async fn inspected_connect_uses_unique_ca_and_reaches_verified_origin() {
         origin.addr.port(),
         &inspection_root,
         "origin.test",
-        &inner_request("origin.test", ""),
+        &inner_request_for(origin.addr.port(), ""),
     )
     .await
     .expect("client trusting only the inspection CA verifies the leaf");
@@ -347,7 +360,7 @@ async fn default_roots_reject_the_inspection_leaf() {
         origin.addr.port(),
         origin_ca.public_cert_der(),
         "origin.test",
-        &inner_request("origin.test", ""),
+        &inner_request_for(origin.addr.port(), ""),
     )
     .await;
     assert!(result.is_err(), "an unrelated root must reject the leaf");
@@ -448,7 +461,7 @@ async fn sni_and_inner_host_mismatch_cannot_escape_the_connect_authority() {
         origin.addr.port(),
         &inspection_root,
         "evil.test",
-        &inner_request("origin.test", ""),
+        &inner_request_for(origin.addr.port(), ""),
     )
     .await;
     assert!(bad_sni.is_err(), "SNI mismatch must fail the handshake");
@@ -487,8 +500,8 @@ async fn decrypted_credentials_are_stripped_before_the_origin() {
         origin.addr.port(),
         &inspection_root,
         "origin.test",
-        &inner_request(
-            "origin.test",
+        &inner_request_for(
+            origin.addr.port(),
             &format!("Proxy-Authorization: {GOOD_AUTH}\r\nX-Forwarded-For: 1.2.3.4"),
         ),
     )
@@ -530,7 +543,7 @@ async fn scoped_raw_exception_preserves_client_tls_then_expiry_returns_to_inspec
         origin.addr.port(),
         origin_ca.public_cert_der(),
         "origin.test",
-        &inner_request("origin.test", ""),
+        &inner_request_for(origin.addr.port(), ""),
     )
     .await
     .expect("the exception keeps the client TLS end to end");
@@ -551,7 +564,7 @@ async fn scoped_raw_exception_preserves_client_tls_then_expiry_returns_to_inspec
         origin.addr.port(),
         origin_ca.public_cert_der(),
         "origin.test",
-        &inner_request("origin.test", ""),
+        &inner_request_for(origin.addr.port(), ""),
     )
     .await;
     assert!(
@@ -603,4 +616,247 @@ async fn stalled_downstream_tls_handshake_times_out_and_releases_the_permit() {
     );
     drop(stalled);
     proxy.stop().await;
+}
+
+#[tokio::test]
+async fn inner_authority_port_must_match_the_connect_port() {
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let inspection_root = inspection_ca.public_cert_der().to_vec();
+    let config = config_with(origin.addr, 60, serde_json::json!([]));
+    let proxy = start_inspected(config, inspection_ca, &origin_ca).await;
+    let port = origin.addr.port();
+
+    // A different explicit port is refused before the pinned socket is used.
+    let wrong = inner_request(&format!("origin.test:{}", port.wrapping_add(1)), "");
+    let response = inspected_request(
+        proxy.bind_addr(),
+        port,
+        &inspection_root,
+        "origin.test",
+        &wrong,
+    )
+    .await
+    .expect("the request itself is served a rejection response");
+    assert_eq!(status_line(&response), 403, "{response}");
+
+    // Omitting a non-default port is not the CONNECT authority either.
+    let implicit = inner_request("origin.test", "");
+    let response = inspected_request(
+        proxy.bind_addr(),
+        port,
+        &inspection_root,
+        "origin.test",
+        &implicit,
+    )
+    .await
+    .expect("the request itself is served a rejection response");
+    assert_eq!(status_line(&response), 403, "{response}");
+
+    assert_eq!(
+        origin.http_hits(),
+        0,
+        "no hostile request reached the origin"
+    );
+    assert_eq!(
+        origin.accepts(),
+        2,
+        "one pinned upstream dial per CONNECT, and no second dial"
+    );
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn absolute_form_uri_and_host_must_agree() {
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let inspection_root = inspection_ca.public_cert_der().to_vec();
+    let config = config_with(origin.addr, 60, serde_json::json!([]));
+    let proxy = start_inspected(config, inspection_ca, &origin_ca).await;
+    let port = origin.addr.port();
+
+    // A matching absolute-form authority is accepted and the pinned Host is
+    // forwarded with its explicit port.
+    let matching =
+        format!("GET https://origin.test:{port}/ HTTP/1.1\r\nHost: origin.test:{port}\r\n\r\n");
+    let response = inspected_request(
+        proxy.bind_addr(),
+        port,
+        &inspection_root,
+        "origin.test",
+        &matching,
+    )
+    .await
+    .expect("matching authorities are accepted");
+    assert_eq!(status_line(&response), 200, "{response}");
+    assert!(
+        origin.requests()[0]
+            .to_ascii_lowercase()
+            .contains(&format!("host: origin.test:{port}")),
+        "the origin must see the pinned authority with its explicit port"
+    );
+
+    // The URI and Host field must name the same authority in both directions.
+    for disagreeing in [
+        format!("GET https://origin.test:{port}/ HTTP/1.1\r\nHost: evil.test:{port}\r\n\r\n"),
+        format!("GET https://evil.test:{port}/ HTTP/1.1\r\nHost: origin.test:{port}\r\n\r\n"),
+    ] {
+        let response = inspected_request(
+            proxy.bind_addr(),
+            port,
+            &inspection_root,
+            "origin.test",
+            &disagreeing,
+        )
+        .await
+        .expect("the request itself is served a rejection response");
+        assert_eq!(status_line(&response), 403, "{response}");
+    }
+
+    assert_eq!(
+        origin.http_hits(),
+        1,
+        "only the agreeing request went upstream"
+    );
+    assert_eq!(origin.accepts(), 3, "one pinned dial per CONNECT");
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn missing_duplicate_and_malformed_inner_host_are_rejected() {
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let inspection_root = inspection_ca.public_cert_der().to_vec();
+    let config = config_with(origin.addr, 60, serde_json::json!([]));
+    let proxy = start_inspected(config, inspection_ca, &origin_ca).await;
+    let port = origin.addr.port();
+
+    let cases = [
+        "GET / HTTP/1.1\r\n\r\n".to_owned(),
+        format!("GET / HTTP/1.1\r\nHost: origin.test:{port}\r\nHost: origin.test:{port}\r\n\r\n"),
+        "GET / HTTP/1.1\r\nHost: origin.test:\r\n\r\n".to_owned(),
+        "GET / HTTP/1.1\r\nHost: origin.test:notaport\r\n\r\n".to_owned(),
+    ];
+    for inner in &cases {
+        let response = inspected_request(
+            proxy.bind_addr(),
+            port,
+            &inspection_root,
+            "origin.test",
+            inner,
+        )
+        .await
+        .expect("CONNECT and verifying TLS must succeed before Host rejection");
+        assert!(
+            matches!(status_line(&response), 400 | 403),
+            "unexpected Host rejection: {response:?}"
+        );
+    }
+
+    assert_eq!(
+        origin.http_hits(),
+        0,
+        "no malformed request reached the origin"
+    );
+    assert_eq!(
+        origin.accepts(),
+        cases.len(),
+        "one pinned dial per CONNECT, and no second dial"
+    );
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn nested_connect_is_rejected_without_a_second_dial() {
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let inspection_root = inspection_ca.public_cert_der().to_vec();
+    let config = config_with(origin.addr, 60, serde_json::json!([]));
+    let proxy = start_inspected(config, inspection_ca, &origin_ca).await;
+    let port = origin.addr.port();
+
+    let nested = "CONNECT evil.test:8443 HTTP/1.1\r\nHost: evil.test:8443\r\n\r\n";
+    let response = inspected_request(
+        proxy.bind_addr(),
+        port,
+        &inspection_root,
+        "origin.test",
+        nested,
+    )
+    .await
+    .expect("the nested CONNECT is served a rejection response");
+    assert_eq!(status_line(&response), 405, "{response}");
+    assert_eq!(
+        origin.http_hits(),
+        0,
+        "the nested CONNECT was not forwarded"
+    );
+    assert_eq!(
+        origin.accepts(),
+        1,
+        "the nested CONNECT caused no second upstream dial"
+    );
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn inspected_scheme_and_connection_fields_fail_before_origin_http() {
+    let origin_ca = ca();
+    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
+    let inspection_ca = ca();
+    let root = inspection_ca.public_cert_der().to_vec();
+    let proxy = start_inspected(
+        config_with(origin.addr, 60, serde_json::json!([])),
+        inspection_ca,
+        &origin_ca,
+    )
+    .await;
+    let port = origin.addr.port();
+    let cases = [
+        (
+            format!("GET http://origin.test:{port}/ HTTP/1.1\r\nHost: origin.test:{port}\r\n\r\n"),
+            403,
+        ),
+        (
+            format!("GET ftp://origin.test:{port}/ HTTP/1.1\r\nHost: origin.test:{port}\r\n\r\n"),
+            403,
+        ),
+        (
+            inner_request_for(port, "Connection: X-Leak;\r\nX-Leak: private"),
+            400,
+        ),
+    ];
+    for (request, expected) in cases {
+        let response = inspected_request(proxy.bind_addr(), port, &root, "origin.test", &request)
+            .await
+            .expect("verified inspected connection");
+        assert_eq!(status_line(&response), expected, "{response:?}");
+    }
+    assert_eq!(origin.http_hits(), 0);
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn inspected_origin_response_hop_fields_are_removed_or_rejected() {
+    for (origin_response, expected) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Injected, close\r\nX-Injected: private\r\nProxy-Authenticate: Basic realm=origin\r\nX-Keep: visible\r\n\r\nok", 200),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Injected;\r\nX-Injected: private\r\n\r\nok", 502),
+    ] {
+        let origin_ca = ca();
+        let origin = TlsOrigin::start_with_response(&origin_ca, "origin.test", origin_response).await;
+        let inspection_ca = ca();
+        let root = inspection_ca.public_cert_der().to_vec();
+        let proxy = start_inspected(config_with(origin.addr, 60, serde_json::json!([])), inspection_ca, &origin_ca).await;
+        let response = inspected_request(proxy.bind_addr(), origin.addr.port(), &root, "origin.test", &inner_request_for(origin.addr.port(), "")).await.expect("verified inspected connection");
+        assert_eq!(status_line(&response), expected, "{response:?}");
+        let lower = response.to_ascii_lowercase();
+        assert!(!lower.contains("x-injected"), "{response:?}");
+        assert!(!lower.contains("proxy-authenticate"), "{response:?}");
+        if expected == 200 { assert!(lower.contains("x-keep: visible")); }
+        proxy.stop().await;
+    }
 }

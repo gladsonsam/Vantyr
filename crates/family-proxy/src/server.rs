@@ -20,11 +20,13 @@ use anyhow::Result;
 use chrono::Utc;
 use family_policy::{evaluate, Action, DeviceId, EvaluationContext, HouseholdId, Policy};
 use rama::dns::client::resolver::DnsAddressResolver;
+use rama::error::BoxErrorExt as _;
 use rama::extensions::{ExtensionsRef, Ingress};
 use rama::graceful::Shutdown;
 use rama::http::client::{HttpClientService, HttpConnectRequestAdapter, HttpConnector};
 use rama::http::header;
-use rama::http::layer::remove_header::RemoveRequestHeaderLayer;
+use rama::http::headers::{Connection, HeaderMapExt as _};
+use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::layer::upgrade::{
     EagerHttpProxyConnector, UpgradeLayer, UpgradeOutput, UpgradeService,
 };
@@ -167,6 +169,36 @@ where
             Ok(result) => result,
             Err(_) => Err(ForwardError::Deadline),
         }
+    }
+}
+
+/// Fail a response whose `Connection` field is present but cannot be decoded
+/// as a comma list of tokens. Rama's hop-by-hop response scrubber relies on
+/// typed decoding: on a malformed list the nominations would be silently
+/// dropped while the named headers still escaped downstream. Mapping this to
+/// an upstream error keeps the client boundary clean instead of leaking the
+/// very fields the scrubber was meant to remove.
+#[derive(Clone)]
+struct ValidatedUpstreamResponse<C> {
+    inner: C,
+}
+
+impl<C, B> Service<Request<B>> for ValidatedUpstreamResponse<C>
+where
+    C: Service<Request<B>, Output = Response, Error = ForwardError>,
+    B: Send + 'static,
+{
+    type Output = Response;
+    type Error = ForwardError;
+
+    async fn serve(&self, request: Request<B>) -> Result<Self::Output, Self::Error> {
+        let response = self.inner.serve(request).await?;
+        if response.headers().typed_try_get::<Connection>().is_err() {
+            return Err(ForwardError::Upstream(
+                rama::error::BoxError::from_static_str("malformed upstream Connection header"),
+            ));
+        }
+        Ok(response)
     }
 }
 
@@ -368,16 +400,34 @@ impl ProxyServer {
         let http_connector = HttpConnector::new(adapter, exec.clone());
         // Verified session evidence is worker-internal: strip it as explicitly
         // as the proxy credential so it never reaches an origin.
-        let forward: Forward = RemoveRequestHeaderLayer::exact(header::HeaderName::from_static(
-            SESSION_EVIDENCE_HEADER,
-        ))
-        .into_layer(RemoveRequestHeaderLayer::forwarding_metadata().into_layer(
-            RemoveRequestHeaderLayer::hop_by_hop().into_layer(ForwardClient::new(
-                http_connector,
-                Duration::from_secs(limits.request_timeout_secs),
-            )),
-        ))
-        .boxed();
+        //
+        // Hop-by-hop scrubbing runs on BOTH hops. The request layers run before
+        // the origin dial; the response layer runs after the origin reply and
+        // before it reaches the downstream client. Without the response layer
+        // an origin (or anything on that hop) could plant `Connection`-
+        // nominated fields, `Proxy-Authenticate` or other hop-by-hop state
+        // that would otherwise escape to the client. Locally generated
+        // responses (407/403/413/502/504) never pass through this stack, so
+        // their required `Proxy-Authenticate` challenge stays intact.
+        let forward: Forward = RemoveResponseHeaderLayer::hop_by_hop()
+            .into_layer(
+                RemoveRequestHeaderLayer::exact(header::HeaderName::from_static(
+                    SESSION_EVIDENCE_HEADER,
+                ))
+                .into_layer(
+                    RemoveRequestHeaderLayer::forwarding_metadata().into_layer(
+                        RemoveRequestHeaderLayer::hop_by_hop().into_layer(
+                            ValidatedUpstreamResponse {
+                                inner: ForwardClient::new(
+                                    http_connector,
+                                    Duration::from_secs(limits.request_timeout_secs),
+                                ),
+                            },
+                        ),
+                    ),
+                ),
+            )
+            .boxed();
 
         let now = Utc::now();
         let policy = Arc::new(config.policy(now));
@@ -477,15 +527,24 @@ impl ProxyService {
                 "HTTP/2 is not supported by Vantyr Proxy in this milestone",
             );
         }
+        // A present `Connection` must decode as a comma list of tokens. Rama's
+        // hop-by-hop scrubber uses typed decoding, so a malformed list would
+        // silently lose the nominations while the named headers still escape.
+        // Reject the request before any egress or auth rather than forward an
+        // unchecked nomination.
+        if request.headers().typed_try_get::<Connection>().is_err() {
+            return status(StatusCode::BAD_REQUEST, "malformed Connection header");
+        }
         if request.headers().contains_key(header::UPGRADE)
             || request
                 .headers()
                 .get_all(header::CONNECTION)
                 .iter()
                 .any(|value| {
-                    value
-                        .to_str()
-                        .is_ok_and(|v| v.split(',').any(|t| t.trim() == "upgrade"))
+                    value.to_str().is_ok_and(|v| {
+                        v.split(',')
+                            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                    })
                 })
         {
             return status(
@@ -495,6 +554,22 @@ impl ProxyService {
         }
 
         let is_connect = request.method() == rama::http::Method::CONNECT;
+        // The ordinary forwarding path terminates plaintext HTTP only: its
+        // connector wraps the validated egress TCP socket directly, with no
+        // upstream TLS mode. A non-CONNECT absolute URI with any other scheme
+        // (https, ftp, ...) must be rejected here rather than emitted as
+        // cleartext HTTP to an approved host/port. CONNECT is the sole TLS
+        // route and keeps its own authority-form target.
+        if !is_connect {
+            if let Some(scheme) = request.uri().scheme_str() {
+                if !scheme.eq_ignore_ascii_case("http") {
+                    return status(
+                        StatusCode::BAD_REQUEST,
+                        "only http targets are supported here; use CONNECT for TLS",
+                    );
+                }
+            }
+        }
         let command = if is_connect {
             COMMAND_PROXY_CONNECT
         } else {

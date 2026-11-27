@@ -4,6 +4,11 @@ A bounded HTTP/1 forward proxy and CONNECT gateway. Rama 0.4 owns the HTTP
 parser, the eager CONNECT upgrade, the TCP connector and the relay; there is no
 custom HTTP/DNS parser and no new proxy engine.
 
+The backend requirement and evidence register is maintained in
+[`docs/proxy-backend-roadmap.md`](../../docs/proxy-backend-roadmap.md). It
+separates the accepted bounded worker from missing protocol, cache, traffic
+management and operational capabilities.
+
 ## Default behaviour
 
 - Authenticates a static scoped credential before any egress, evaluates device

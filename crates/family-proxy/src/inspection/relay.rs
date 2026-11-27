@@ -4,9 +4,10 @@
 //! downstream client TLS. The already validated, already TLS-connected
 //! upstream socket is handed to `HttpMitmRelay` unchanged — there is no second
 //! dial, no second DNS lookup and no fallback to an opaque tunnel if any of
-//! this fails. The inner HTTP request is re-checked against the CONNECT
-//! authority and stripped of proxy credentials and forwarding metadata before
-//! it reaches the origin.
+//! this fails. The inner HTTP request is re-checked against the full CONNECT
+//! authority (host and port) with Rama's maintained authority/URI parser, and
+//! stripped of proxy credentials and forwarding metadata before it reaches the
+//! origin. A nested CONNECT is refused inside the decrypted stream.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,20 +15,29 @@ use std::time::Duration;
 use rama::error::{BoxError, BoxErrorExt as _};
 use rama::extensions::{Extension, ExtensionsRef};
 use rama::http::header::{self, HeaderName, HeaderValue};
-use rama::http::layer::remove_header::RemoveRequestHeaderLayer;
+use rama::http::headers::{Connection, HeaderMapExt as _};
+use rama::http::layer::remove_header::{
+    remove_hop_by_hop_response_headers, RemoveRequestHeaderLayer,
+};
 use rama::http::layer::upgrade::Upgraded;
 use rama::http::proxy::mitm::HttpMitmRelay;
-use rama::http::{Body, Request, Response, StatusCode, Version};
+use rama::http::{Body, Method, Request, Response, StatusCode, Version};
 use rama::io::BridgeIo;
 use rama::layer::ArcLayer;
+use rama::net::address::{HostWithOptPort, HostWithPort, OptPort};
 use rama::net::client::ConnectorTarget;
 use rama::rt::Executor;
 use rama::tls::rustls::server::TlsAcceptorService;
 use rama::tls::server::TlsServerConfig;
 use rama::{Layer, Service};
 
+use crate::config::canonical_host;
 use crate::session_evidence::SESSION_EVIDENCE_HEADER;
 use crate::timeout_body::deadline_body;
+
+/// Port applied when an inner authority omits its port. The inspected tunnel
+/// is always TLS, and the CONNECT side applies the same default.
+const DEFAULT_TUNNEL_PORT: u16 = 443;
 
 /// Extension carrying the per-CONNECT issued TLS config. Inserted into the
 /// public `UpgradeOutput.extensions` before the 200 is written, and applied by
@@ -81,10 +91,15 @@ where
             .get_ref::<ConnectorTarget>()
             .cloned()
             .ok_or_else(|| BoxError::from_static_str("inspection: missing CONNECT authority"))?;
-        let expected_host = target.0.host.to_str().to_ascii_lowercase();
+        // Keep the full CONNECT host *and* port. The decrypted request is
+        // checked against both, and the Host forwarded upstream is rebuilt
+        // from this same pinned authority (explicit port included).
+        let expected = target.0.canonicalize();
+        let pinned_authority = expected.to_string();
 
         let middleware = InspectLayer {
-            expected_host,
+            expected,
+            pinned_authority,
             body_deadline: self.limits.body_deadline,
             max_body_bytes: self.limits.max_body_bytes,
         };
@@ -142,7 +157,8 @@ where
 /// everything the outer proxy already strips for plain HTTP forwarding.
 #[derive(Clone)]
 struct InspectLayer {
-    expected_host: String,
+    expected: HostWithPort,
+    pinned_authority: String,
     body_deadline: Duration,
     max_body_bytes: usize,
 }
@@ -165,7 +181,8 @@ impl<S> Layer<S> for InspectLayer {
         );
         InspectService {
             inner,
-            expected_host: self.expected_host.clone(),
+            expected: self.expected.clone(),
+            pinned_authority: self.pinned_authority.clone(),
             body_deadline: self.body_deadline,
             max_body_bytes: self.max_body_bytes,
         }
@@ -175,7 +192,8 @@ impl<S> Layer<S> for InspectLayer {
 #[derive(Clone)]
 struct InspectService<S> {
     inner: S,
-    expected_host: String,
+    expected: HostWithPort,
+    pinned_authority: String,
     body_deadline: Duration,
     max_body_bytes: usize,
 }
@@ -193,6 +211,12 @@ where
             return Ok(status(
                 StatusCode::HTTP_VERSION_NOT_SUPPORTED,
                 "HTTP/2 is not supported by Vantyr inspection",
+            ));
+        }
+        if request.headers().typed_try_get::<Connection>().is_err() {
+            return Ok(status(
+                StatusCode::BAD_REQUEST,
+                "malformed Connection header",
             ));
         }
         if request.headers().contains_key(header::UPGRADE)
@@ -215,27 +239,23 @@ where
 
         // The inner authority cannot escape the CONNECT authority. This is
         // checked after the egress socket was already pinned to that authority,
-        // so a hostile Host can never reroute the upstream connection.
-        let host = request
-            .uri()
-            .host()
-            .map(|host| host.to_string())
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        if !host
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(self.expected_host.trim_end_matches('.'))
-        {
-            return Ok(status(
-                StatusCode::FORBIDDEN,
-                "inner request authority does not match the CONNECT authority",
-            ));
+        // so a hostile Host can never reroute the upstream connection. Both
+        // host and port are checked with Rama's authority parser, and a
+        // nested CONNECT is refused here before it can reach any dial.
+        if let Err(error) = validate_inner_authority(&request, &self.expected) {
+            let (code, message) = match error {
+                AuthorityError::NestedConnect => (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "nested CONNECT is not supported by Vantyr inspection",
+                ),
+                AuthorityError::MalformedHost
+                | AuthorityError::Disagreement
+                | AuthorityError::Mismatch => (
+                    StatusCode::FORBIDDEN,
+                    "inner request authority does not match the CONNECT authority",
+                ),
+            };
+            return Ok(status(code, message));
         }
 
         // Hop-by-hop and forwarding layers removed the metadata; remove the
@@ -249,7 +269,7 @@ where
             .remove(HeaderName::from_static(SESSION_EVIDENCE_HEADER));
         request.headers_mut().insert(
             header::HOST,
-            HeaderValue::from_str(&self.expected_host)
+            HeaderValue::from_str(&self.pinned_authority)
                 .map_err(|error| BoxError::from(format!("invalid pinned Host: {error}")))?,
         );
 
@@ -269,13 +289,245 @@ where
         let (parts, body) = request.into_parts();
         let body = deadline_body(body.limited(self.max_body_bytes), self.body_deadline);
         let request = Request::from_parts(parts, body);
-        let response = self.inner.serve(request).await.map_err(Into::into)?;
+        let mut response = self.inner.serve(request).await.map_err(Into::into)?;
+        if response.headers().typed_try_get::<Connection>().is_err() {
+            return Ok(status(
+                StatusCode::BAD_GATEWAY,
+                "malformed upstream Connection header",
+            ));
+        }
+        remove_hop_by_hop_response_headers(response.headers_mut());
         Ok(response.map(|body| deadline_body(body, self.body_deadline)))
     }
+}
+
+/// Why a decrypted request's authority was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorityError {
+    NestedConnect,
+    MalformedHost,
+    Disagreement,
+    Mismatch,
+}
+
+/// Normalized inner authority: canonical host plus the effective port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InnerAuthority {
+    host: String,
+    port: u16,
+}
+
+impl InnerAuthority {
+    fn from_parts(host: &str, port: OptPort) -> Result<Self, AuthorityError> {
+        // A bare trailing colon is valid RFC 3986 but not a usable Host value.
+        if matches!(port, OptPort::Empty) {
+            return Err(AuthorityError::MalformedHost);
+        }
+        Ok(Self {
+            host: canonical_host(host),
+            port: port.as_u16().unwrap_or(DEFAULT_TUNNEL_PORT),
+        })
+    }
+}
+
+/// Parse a Host header value with Rama's maintained address parser. Requiring
+/// exactly one field-value closes the duplicate / ambiguous Host case without
+/// selecting a winner.
+fn authority_from_host(request: &Request) -> Result<InnerAuthority, AuthorityError> {
+    let mut values = request.headers().get_all(header::HOST).iter();
+    let value = values.next().ok_or(AuthorityError::MalformedHost)?;
+    if values.next().is_some() {
+        return Err(AuthorityError::MalformedHost);
+    }
+    let value = value.to_str().map_err(|_| AuthorityError::MalformedHost)?;
+    let parsed = HostWithOptPort::try_from(value).map_err(|_| AuthorityError::MalformedHost)?;
+    InnerAuthority::from_parts(&parsed.host.to_str(), parsed.port)
+}
+
+/// An absolute-form request carries a second authority in its URI. Parse it
+/// with Rama's URI parser so it can be compared to the Host field.
+fn authority_from_uri(request: &Request) -> Result<Option<InnerAuthority>, AuthorityError> {
+    let Some(authority) = request.uri().authority() else {
+        return Ok(None);
+    };
+    // Credentials in an inner URI have no place on a pinned upstream socket.
+    if authority.userinfo().is_some() {
+        return Err(AuthorityError::MalformedHost);
+    }
+    Some(InnerAuthority::from_parts(
+        &authority.host().to_str(),
+        authority.port(),
+    ))
+    .transpose()
+}
+
+/// Validate the decrypted request against the CONNECT authority. No network
+/// work happens here: the upstream socket is already pinned before this runs.
+fn validate_inner_authority(
+    request: &Request,
+    expected: &HostWithPort,
+) -> Result<(), AuthorityError> {
+    if request.method() == Method::CONNECT {
+        return Err(AuthorityError::NestedConnect);
+    }
+    // An inspected stream is an HTTPS origin. An absolute URI must not
+    // relabel it as plaintext or another application protocol.
+    if request
+        .uri()
+        .scheme_str()
+        .is_some_and(|scheme| !scheme.eq_ignore_ascii_case("https"))
+    {
+        return Err(AuthorityError::Mismatch);
+    }
+    let host_authority = authority_from_host(request)?;
+    if let Some(uri_authority) = authority_from_uri(request)? {
+        if uri_authority != host_authority {
+            return Err(AuthorityError::Disagreement);
+        }
+    }
+    let expected_authority =
+        InnerAuthority::from_parts(&expected.host.to_str(), OptPort::Set(expected.port))
+            .map_err(|_| AuthorityError::Mismatch)?;
+    if host_authority != expected_authority {
+        return Err(AuthorityError::Mismatch);
+    }
+    Ok(())
 }
 
 fn status(code: StatusCode, message: &str) -> Response {
     let mut response = Response::new(Body::from(message.to_owned()));
     *response.status_mut() = code;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rama::net::uri::Uri;
+
+    fn request(uri: &str, host: Option<&str>) -> Request {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn host_and_port_match_the_connect_authority() {
+        let target = HostWithPort::try_from("origin.test:8443").unwrap();
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("origin.test:8443")), &target),
+            Ok(())
+        );
+        // A default port may be left implicit on the wire.
+        let default = HostWithPort::try_from("origin.test:443").unwrap();
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("origin.test")), &default),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn port_and_host_mismatches_are_refused() {
+        let target = HostWithPort::try_from("origin.test:8443").unwrap();
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("origin.test:8444")), &target),
+            Err(AuthorityError::Mismatch)
+        );
+        // Omitting a non-default port is not the CONNECT authority.
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("origin.test")), &target),
+            Err(AuthorityError::Mismatch)
+        );
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("evil.test:8443")), &target),
+            Err(AuthorityError::Mismatch)
+        );
+    }
+
+    #[test]
+    fn absolute_form_uri_must_agree_with_host() {
+        let target = HostWithPort::try_from("origin.test:8443").unwrap();
+        assert_eq!(
+            validate_inner_authority(
+                &request("https://origin.test:8443/", Some("origin.test:8443")),
+                &target
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_inner_authority(
+                &request("https://origin.test:8443/", Some("evil.test:8443")),
+                &target
+            ),
+            Err(AuthorityError::Disagreement)
+        );
+        assert_eq!(
+            validate_inner_authority(
+                &request("https://origin.test:8444/", Some("origin.test:8443")),
+                &target
+            ),
+            Err(AuthorityError::Disagreement)
+        );
+    }
+
+    #[test]
+    fn bracketed_ipv6_authority_is_supported() {
+        let target = HostWithPort::try_from("[::1]:8443").unwrap();
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("[::1]:8443")), &target),
+            Ok(())
+        );
+        assert_eq!(
+            validate_inner_authority(&request("https://[::1]:8443/", Some("[::1]:8443")), &target),
+            Ok(())
+        );
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("[::1]:8444")), &target),
+            Err(AuthorityError::Mismatch)
+        );
+    }
+
+    #[test]
+    fn missing_duplicate_and_malformed_host_are_refused() {
+        let target = HostWithPort::try_from("origin.test:8443").unwrap();
+        assert_eq!(
+            validate_inner_authority(&request("/", None), &target),
+            Err(AuthorityError::MalformedHost)
+        );
+        let duplicate = Request::builder()
+            .uri("/")
+            .header(header::HOST, "origin.test:8443")
+            .header(header::HOST, "origin.test:8443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            validate_inner_authority(&duplicate, &target),
+            Err(AuthorityError::MalformedHost)
+        );
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("origin.test:")), &target),
+            Err(AuthorityError::MalformedHost)
+        );
+        assert_eq!(
+            validate_inner_authority(&request("/", Some("origin.test:notaport")), &target),
+            Err(AuthorityError::MalformedHost)
+        );
+    }
+
+    #[test]
+    fn nested_connect_is_refused() {
+        let target = HostWithPort::try_from("origin.test:8443").unwrap();
+        let nested = Request::builder()
+            .method(Method::CONNECT)
+            .uri(Uri::parse_authority_form("origin.test:8443").unwrap())
+            .header(header::HOST, "origin.test:8443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            validate_inner_authority(&nested, &target),
+            Err(AuthorityError::NestedConnect)
+        );
+    }
 }

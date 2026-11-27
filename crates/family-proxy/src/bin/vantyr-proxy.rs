@@ -15,7 +15,7 @@ const USAGE: &str = "\
 Vantyr Proxy — bounded HTTP/CONNECT forward proxy for Vantyr Network
 
 Usage:
-  vantyr-proxy --config <FILE>      validate FILE, then serve until Ctrl-C
+  vantyr-proxy --config <FILE>      validate FILE, then serve until Ctrl-C or SIGTERM
   vantyr-proxy --check-config FILE  validate FILE without binding a listener
   vantyr-proxy --server-auth        opt in to server-backed credentials/evidence
   vantyr-proxy --help               show this help
@@ -40,6 +40,51 @@ fn env_required(name: &str) -> Result<String> {
     std::env::var(name).map_err(|_| anyhow!("{name} is required with --server-auth\n{USAGE}"))
 }
 
+/// Shutdown watcher. Handlers are installed before any socket is bound so a
+/// signal arriving immediately after the "listening" line cannot be lost to a
+/// lazy-install race. Ctrl-C works on every platform; on Unix SIGTERM is
+/// equivalent. Both feed the same orderly `ProxyServer::stop` path, so a
+/// supervisor `kill` closes live connections instead of abandoning them.
+struct ShutdownWatcher {
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl ShutdownWatcher {
+    fn install() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let term = signal(SignalKind::terminate())
+                .map_err(|error| anyhow!("cannot install SIGTERM handler: {error}"))?;
+            let interrupt = signal(SignalKind::interrupt())
+                .map_err(|error| anyhow!("cannot install SIGINT handler: {error}"))?;
+            Ok(Self { term, interrupt })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn wait(mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => (),
+                _ = self.term.recv() => (),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await?;
+        }
+        Ok(())
+    }
+}
+
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -60,6 +105,9 @@ async fn run() -> Result<()> {
             "--check-config" => check_only = true,
             "--server-auth" => server_auth = true,
             "--config" => {
+                if path.is_some() {
+                    bail!("configuration file supplied more than once\n{USAGE}");
+                }
                 let value = iter
                     .next()
                     .ok_or_else(|| anyhow!("--config needs a file path\n{USAGE}"))?;
@@ -89,12 +137,17 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
+    // Install before binding: a signal delivered as soon as the listener is
+    // announced must reach the orderly path, not kill the process outright.
+    let shutdown = ShutdownWatcher::install()?;
+
     if !server_auth {
         let server = ProxyServer::start(config).await?;
         eprintln!("Vantyr Proxy: listening on http {}", server.bind_addr());
-        tokio::signal::ctrl_c().await?;
+        let signal = shutdown.wait().await;
         eprintln!("Vantyr Proxy: shutting down");
         server.stop().await;
+        signal?;
         return Ok(());
     }
 
@@ -123,12 +176,18 @@ async fn run() -> Result<()> {
         gateway_id,
         authority.fresh_gate(),
     )?;
+
+    let resolver = rama::dns::client::HickoryDnsResolver::try_new_system()
+        .map_err(|error| anyhow!("resolver init failed: {error}"))?;
+
     // Periodic authoritative refresh. A failed sync leaves the previous cache
     // in place; the shared freshness gate denies requests once it goes stale.
-    // The refresh is itself async: no blocking thread and no unbounded queue.
+    // The handle is owned: on startup failure or shutdown the task is aborted
+    // and joined, never left detached behind the process. The refresh is
+    // itself async: no blocking thread and no unbounded queue.
     let refresher = authority.clone();
     let period = authority.ttl();
-    tokio::spawn(async move {
+    let refresh_task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(period).await;
             if let Err(error) = refresher.sync().await {
@@ -137,22 +196,32 @@ async fn run() -> Result<()> {
         }
     });
 
-    let resolver = rama::dns::client::HickoryDnsResolver::try_new_system()
-        .map_err(|error| anyhow!("resolver init failed: {error}"))?;
-    let server = ProxyServer::start_with_session_auth(
+    let start = ProxyServer::start_with_session_auth(
         config,
         resolver,
         authority.snapshot_source(),
         Arc::new(verifier),
     )
-    .await?;
+    .await;
+    let server = match start {
+        Ok(server) => server,
+        Err(error) => {
+            refresh_task.abort();
+            let _ = refresh_task.await;
+            return Err(error);
+        }
+    };
+
     eprintln!(
         "Vantyr Proxy: listening on http {} (server-backed auth)",
         server.bind_addr()
     );
-    tokio::signal::ctrl_c().await?;
+    let signal = shutdown.wait().await;
     eprintln!("Vantyr Proxy: shutting down");
+    refresh_task.abort();
+    let _ = refresh_task.await;
     server.stop().await;
+    signal?;
     Ok(())
 }
 
