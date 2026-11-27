@@ -20,6 +20,7 @@ use hickory_server::zone_handler::{
 
 use crate::config::{Config, PrivateReverseTarget, RouteTarget};
 use crate::upstream::CacheControl;
+use crate::upstream_scope::QueryScope;
 
 pub(crate) fn forwarding_target(target: &PrivateReverseTarget) -> Option<RouteTarget> {
     match target {
@@ -111,10 +112,22 @@ impl PrivateReversePlan {
         budget: &dyn Fn(usize) -> ResolverOpts,
         index: &mut usize,
     ) -> Result<()> {
+        let global_origins = self
+            .zones
+            .iter()
+            .filter_map(|(origin, target)| {
+                matches!(target, Destination::Global).then_some(origin.clone())
+            })
+            .collect::<Vec<_>>();
         let global = match self.global {
             Some(target) => {
-                let handler =
-                    crate::runtime::build_forwarder(&target, budget(*index), hosts.clone(), cache)?;
+                let handler = crate::runtime::build_forwarder(
+                    &target,
+                    budget(*index),
+                    hosts.clone(),
+                    cache,
+                    QueryScope::Private(global_origins.into()),
+                )?;
                 *index += 1;
                 Some(handler)
             }
@@ -133,6 +146,7 @@ impl PrivateReversePlan {
                         budget(*index),
                         hosts.clone(),
                         cache,
+                        QueryScope::Private(vec![origin.clone()].into()),
                     )?;
                     *index += 1;
                     Arc::new(IsolatedReverseForwarder {

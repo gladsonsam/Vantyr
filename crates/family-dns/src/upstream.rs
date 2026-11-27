@@ -27,7 +27,6 @@ use anyhow::{bail, Result};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::NetError;
 use hickory_resolver::{Hosts, Resolver};
-use hickory_server::net::runtime::TokioRuntimeProvider;
 use hickory_server::proto::rr::{LowerName, Name, Record, RecordType};
 use hickory_server::server::Request;
 use hickory_server::zone_handler::{
@@ -38,16 +37,17 @@ use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 
 use crate::config::EncryptedUpstreamSpec;
+use crate::upstream_scope::{QueryScope, ScopedProvider};
 
 /// Cloned resolver handles whose maintained response caches can be cleared as
 /// one coherent operation on the currently applied snapshot.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CacheControl {
-    resolvers: Vec<Resolver<TokioRuntimeProvider>>,
+    resolvers: Vec<Resolver<ScopedProvider>>,
 }
 
 impl CacheControl {
-    pub(crate) fn register(&mut self, resolver: &Resolver<TokioRuntimeProvider>) {
+    pub(crate) fn register(&mut self, resolver: &Resolver<ScopedProvider>) {
         self.resolvers.push(resolver.clone());
     }
 
@@ -126,9 +126,10 @@ fn build_resolver(
     options: ResolverOpts,
     tls: Option<ClientConfig>,
     hosts: Option<Arc<Hosts>>,
-) -> Result<Resolver<TokioRuntimeProvider>> {
+    scope: QueryScope,
+) -> Result<Resolver<ScopedProvider>> {
     let config = ResolverConfig::from_name_servers(servers);
-    let builder = Resolver::builder_with_config(config, TokioRuntimeProvider::default());
+    let builder = Resolver::builder_with_config(config, ScopedProvider::new(scope));
     let builder = match tls {
         Some(tls) => builder.with_tls_config(tls),
         None => builder,
@@ -147,7 +148,7 @@ fn build_resolver(
 /// `Resolver::lookup`, so the response cache and TTL bounds are applied by
 /// Hickory rather than by any local cache code.
 async fn forward_lookup(
-    resolver: &Resolver<TokioRuntimeProvider>,
+    resolver: &Resolver<ScopedProvider>,
     name: &LowerName,
     rtype: RecordType,
 ) -> LookupControlFlow<AuthLookup> {
@@ -333,7 +334,7 @@ impl ZoneHandler for FallbackZoneHandler {
 /// Config validation forbids mixing it with encrypted upstreams; there is no
 /// silent fallback from one to the other.
 pub(crate) struct PlaintextZoneHandler {
-    resolver: Resolver<TokioRuntimeProvider>,
+    resolver: Resolver<ScopedProvider>,
     origin: LowerName,
 }
 
@@ -341,10 +342,11 @@ impl PlaintextZoneHandler {
     /// Test seam: inject a maintained `Hosts` table without touching the host
     /// file. Production always uses `None` (system hosts mode from options).
     #[doc(hidden)]
-    pub fn with_hosts(
+    pub(crate) fn with_scope(
         upstreams: &[SocketAddr],
         options: ResolverOpts,
         hosts: Option<Arc<Hosts>>,
+        scope: QueryScope,
     ) -> Result<Self> {
         if upstreams.is_empty() {
             bail!("no plaintext upstreams configured");
@@ -358,12 +360,12 @@ impl PlaintextZoneHandler {
             servers.push(server);
         }
         Ok(Self {
-            resolver: build_resolver(servers, options, None, hosts)?,
+            resolver: build_resolver(servers, options, None, hosts, scope)?,
             origin: Name::root().into(),
         })
     }
 
-    pub(crate) fn resolver(&self) -> &Resolver<TokioRuntimeProvider> {
+    pub(crate) fn resolver(&self) -> &Resolver<ScopedProvider> {
         &self.resolver
     }
 }
@@ -433,7 +435,7 @@ impl ZoneHandler for PlaintextZoneHandler {
 
 /// A root-zone forwarder over verified DoT/DoH/DoQ name servers only.
 pub(crate) struct EncryptedZoneHandler {
-    resolver: Resolver<TokioRuntimeProvider>,
+    resolver: Resolver<ScopedProvider>,
     origin: LowerName,
 }
 
@@ -442,10 +444,11 @@ impl EncryptedZoneHandler {
     /// Production uses a system hosts file only when explicitly enabled in
     /// the shared resolver options; the default is disabled for both paths.
     #[doc(hidden)]
-    pub fn with_hosts(
+    pub(crate) fn with_scope(
         specs: &[EncryptedUpstreamSpec],
         options: ResolverOpts,
         hosts: Option<Arc<Hosts>>,
+        scope: QueryScope,
     ) -> Result<Self> {
         if specs.is_empty() {
             bail!("no encrypted upstreams configured");
@@ -469,12 +472,12 @@ impl EncryptedZoneHandler {
         }
         let tls = client_config(specs)?;
         Ok(Self {
-            resolver: build_resolver(servers, options, Some(tls), hosts)?,
+            resolver: build_resolver(servers, options, Some(tls), hosts, scope)?,
             origin: Name::root().into(),
         })
     }
 
-    pub(crate) fn resolver(&self) -> &Resolver<TokioRuntimeProvider> {
+    pub(crate) fn resolver(&self) -> &Resolver<ScopedProvider> {
         &self.resolver
     }
 }
@@ -633,7 +636,10 @@ mod deadline_tests {
         slow.timeout = Duration::from_millis(50);
         slow.attempts = 100;
         slow.use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
-        let primary = Arc::new(PlaintextZoneHandler::with_hosts(&[addr], slow, None).unwrap());
+        let primary = Arc::new(
+            PlaintextZoneHandler::with_scope(&[addr], slow, None, QueryScope::Unrestricted)
+                .unwrap(),
+        );
         let mut hosts = Hosts::default();
         hosts
             .read_hosts_conf("192.0.2.77 deadline.test\n".as_bytes())
@@ -641,7 +647,13 @@ mod deadline_tests {
         let mut fast = ResolverOpts::default();
         fast.use_hosts_file = hickory_resolver::config::ResolveHosts::Always;
         let backup = Arc::new(
-            PlaintextZoneHandler::with_hosts(&[addr], fast, Some(Arc::new(hosts))).unwrap(),
+            PlaintextZoneHandler::with_scope(
+                &[addr],
+                fast,
+                Some(Arc::new(hosts)),
+                QueryScope::Unrestricted,
+            )
+            .unwrap(),
         );
         let handler = FallbackZoneHandler::new(primary, backup, Duration::from_millis(500));
         let name: LowerName = Name::from_str("deadline.test.").unwrap().into();

@@ -1,6 +1,7 @@
 # Private reverse-DNS isolation contract
 
-Status: runtime-tested candidate; independent acceptance review pending. No deployment claim.
+Status: runtime-tested correction; independent review of the committed alias
+bypass correction remains required. No deployment claim.
 The source batch builds on `4f7ce48b`. It gates UP-10 in the completion queue.
 
 The omitted `private_reverse` field intentionally changes runtime behavior:
@@ -146,3 +147,51 @@ applied. Strict `cargo clippy --locked -p family-dns --all-targets -- -D warning
 passed on the resulting source. The complete tests were not rerun after those
 nonsemantic cleanups. Independent review remains required before acceptance;
 the loopback forwarding limitation above remains open.
+
+## Alias-following review blocker and correction
+
+Independent review found that Catalog selection alone is insufficient: the
+maintained caching resolver follows a public PTR CNAME internally on the
+selected public pool. A target under a guarded reverse origin therefore did
+not revisit Catalog and could leave through a root, route or fallback resolver.
+The earlier 426-test run did not cover that path and does not establish the
+complete egress contract.
+
+The correction uses the maintained public `ConnectionProvider` customization
+seam and wraps the returned `DnsHandle`. Every typed request is checked before
+calling the underlying handle, including queries created during alias following.
+Public pools refuse protected reverse names while the guard is active. Private
+pools permit only their selected origins. Refusal is a semantic DNS error,
+outside the transport-only fallback allowlist. An explicitly disabled guard
+restores unrestricted ordinary forwarding.
+
+The wrapper delegates connection creation, TLS verification, exchange handling,
+EDNS, response caching and alias resolution to the same pinned library. It adds
+no parser, transport, resolver or cache engine. Aliases across this namespace
+boundary fail closed; they are not rerouted into a private pool or Catalog.
+Direct configured private and operator-authoritative routing keeps its existing
+precedence. Inline records already returned by a public peer are not a new
+outbound query; this boundary is about outbound namespace isolation.
+
+The pinned public API/source review confirms the connection seam sees every
+internally followed query. A semantic REFUSED is terminal within one pool
+attempt and never matches the application's unreachable-only fallback. The
+library RetryDnsHandle may repeat the same local refusal within its existing
+retry bound; each repeat is denied before the underlying send. This intentionally
+avoids fabricating authoritative NXDOMAIN/SOA data for an alias target.
+
+The new counted regressions cover root, ancestor route, non-activation of
+fallback, an actually selected fallback, multi-hop aliases, cache-enabled
+repeats, disabled follow/answer control and direct selected-private control.
+Repeated failed lookups do not claim a demonstrated warm-cache hit. Cache hits,
+hosts and special-use synthesis above this seam do not create network sends;
+each resolver retains its own maintained cache and immutable scope. A private
+pool escape case also checks that a private chain cannot leave its origins.
+The affected command on 2026-11-27 passed 233 tests across all eight requested
+targets: library 122, cache 14, encrypted upstream 17, private reverse 18,
+CNAME regressions 10, explicit recovery 11, SafeSearch 27 and routing 14. Zero
+failures or ignored tests; all requested targets ran. Strict all-target clippy
+passed on the same unchanged Rust source. The other targets from the earlier
+426-test run were not rerun for this correction. Fresh independent review of
+the committed correction is still required to close the blocker; passing
+these tests does not establish complete DNS acceptance.

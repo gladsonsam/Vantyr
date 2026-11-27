@@ -51,6 +51,7 @@ pub mod server;
 pub(crate) mod sinkhole_page;
 pub mod subscription;
 pub mod upstream;
+mod upstream_scope;
 
 pub use bundle::{Bundle, BundleStore, BundleValidator};
 pub use compile::{compile, CompileError};

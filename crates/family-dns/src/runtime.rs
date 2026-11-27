@@ -6,6 +6,8 @@
 //! `Arc` under a brief write lock. Policy, config, catalog and denial mode are
 //! therefore always from the same version.
 
+use crate::upstream_scope::QueryScope;
+
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -185,6 +187,7 @@ pub(crate) fn build_forwarder(
     options: ResolverOpts,
     hosts: Option<Arc<Hosts>>,
     cache: &mut CacheControl,
+    scope: QueryScope,
 ) -> Result<Arc<dyn ZoneHandler>> {
     match target {
         RouteTarget::Plain { upstreams } => {
@@ -195,12 +198,16 @@ pub(crate) fn build_forwarder(
                     SocketAddr::new(normalize_ip(addr.ip()), addr.port())
                 })
                 .collect();
-            let handler = Arc::new(PlaintextZoneHandler::with_hosts(&addrs, options, hosts)?);
+            let handler = Arc::new(PlaintextZoneHandler::with_scope(
+                &addrs, options, hosts, scope,
+            )?);
             cache.register(handler.resolver());
             Ok(handler)
         }
         RouteTarget::Encrypted { upstreams } => {
-            let handler = Arc::new(EncryptedZoneHandler::with_hosts(upstreams, options, hosts)?);
+            let handler = Arc::new(EncryptedZoneHandler::with_scope(
+                upstreams, options, hosts, scope,
+            )?);
             cache.register(handler.resolver());
             Ok(handler)
         }
@@ -222,6 +229,7 @@ fn build_selected_forwarder(
     cache: &mut CacheControl,
     budget: &dyn Fn(usize) -> ResolverOpts,
     index: &mut usize,
+    scope: QueryScope,
 ) -> Result<Arc<dyn ZoneHandler>> {
     let mut primary_options = budget(*index);
     if fallback.is_some() {
@@ -229,12 +237,13 @@ fn build_selected_forwarder(
         // secondary replaces that retry so each stage has one 2s pool budget.
         primary_options.attempts = 0;
     }
-    let mut handler = build_forwarder(target, primary_options, hosts.clone(), cache)?;
+    let mut handler =
+        build_forwarder(target, primary_options, hosts.clone(), cache, scope.clone())?;
     *index += 1;
     if let Some(fallback) = fallback {
         let mut fallback_options = budget(*index);
         fallback_options.attempts = 0;
-        let backup = build_forwarder(fallback, fallback_options, hosts, cache)?;
+        let backup = build_forwarder(fallback, fallback_options, hosts, cache, scope)?;
         *index += 1;
         handler = Arc::new(FallbackZoneHandler::new(
             handler,
@@ -255,6 +264,15 @@ pub(crate) fn build_catalog(
 ) -> Result<(Catalog, CacheControl)> {
     let mut catalog = Catalog::new();
     let mut cache = CacheControl::default();
+    let public_scope = if config
+        .private_reverse
+        .as_ref()
+        .is_none_or(|settings| settings.enabled)
+    {
+        QueryScope::Public
+    } else {
+        QueryScope::Unrestricted
+    };
     // Authoritative local zones are registered first at their own origins, so
     // Catalog longest-suffix selection keeps every name in them off any
     // upstream. Config validation forbids a route at or below such a zone.
@@ -312,6 +330,7 @@ pub(crate) fn build_catalog(
             &mut cache,
             &budget,
             &mut index,
+            public_scope.clone(),
         )?;
         catalog.upsert(Name::root().into(), vec![handler.clone()]);
         root_handler = Some(handler);
@@ -332,6 +351,7 @@ pub(crate) fn build_catalog(
             &mut cache,
             &budget,
             &mut index,
+            public_scope.clone(),
         )?;
         catalog.upsert(Name::from_str(&route.suffix)?.into(), vec![handler]);
     }
