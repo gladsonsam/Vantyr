@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
+use family_dns::config::read_config_bounded;
 use family_dns::{
     read_bounded, sync_once, BundleStore, BundleValidator, Config, ControllerClient,
     ControllerOptions, ControllerPoller, DnsServer, DurableOptions, EventClient, EventOptions,
@@ -44,7 +45,7 @@ Usage:
 HTTPS origin, credential FILE path and read-policy identities. The bearer secret
 is never accepted as a command-line argument. Without --controller there is no
 network control-plane contact; enrollment alone never configures this worker.
-On Unix, SIGHUP re-reads --config (bounded to 64 KiB) and performs one atomic
+On Unix, SIGHUP re-reads --config (64 KiB legacy / 128 KiB carried policy) and performs one atomic
 config reload; changes to the bind address or port require a full restart. On
 Unix, SIGUSR1 re-reads the certificate/key files at the paths in the currently
 selected config and rotates ALL encrypted listener identities in one atomic
@@ -110,7 +111,7 @@ fn parse_args() -> Result<Args> {
 }
 
 fn reload_from_file(server: &DnsServer, path: &std::path::Path) -> Result<ReloadOutcome> {
-    let bytes = read_bounded(path)?;
+    let bytes = read_config_bounded(path)?;
     Ok(server.reload(&bytes, Utc::now())?)
 }
 
@@ -345,8 +346,9 @@ async fn run() -> Result<()> {
     {
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("cannot install SIGHUP handler")?;
-        let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-            .context("cannot install SIGUSR1 handler")?;
+        let mut usr1 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                .context("cannot install SIGUSR1 handler")?;
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,

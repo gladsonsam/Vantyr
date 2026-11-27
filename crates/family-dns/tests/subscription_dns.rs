@@ -770,9 +770,12 @@ async fn list_refreshes_never_consume_controller_policy_revisions() {
     assert!(after_lists.filter_generation > after_policy.filter_generation);
 
     // The next controller revision is still accepted and keeps the last list.
-    let mut next = server.local_config();
-    next.policy_revision = 6;
-    let policy = next.policy_at(policy_stamp().parse().unwrap());
+    // A controller publishes the shared policy itself. Local projection
+    // metadata cannot replace the exact policy carried after revision 5.
+    let mut policy = server
+        .local_config()
+        .policy_at(policy_stamp().parse().unwrap());
+    policy.revision = 6;
     assert!(matches!(
         server.apply_controller_policy(&policy, Utc::now()).unwrap(),
         family_dns::SyncCapability::AppliedLocally { revision: 6 }

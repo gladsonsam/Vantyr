@@ -20,6 +20,13 @@ use chrono_tz::Tz;
 
 use crate::model::*;
 
+/// Check a policy timezone using the same maintained IANA parser as schedule
+/// evaluation. Input validation must reject invalid zones: an inactive deny
+/// schedule is not a universal fail-closed outcome when another layer allows.
+pub fn is_valid_timezone(value: &str) -> bool {
+    value.parse::<Tz>().is_ok()
+}
+
 /// Everything the evaluator needs, assembled from durable records plus the
 /// current instant. No network calls and no clock reads inside `evaluate`.
 #[derive(Clone, Debug)]

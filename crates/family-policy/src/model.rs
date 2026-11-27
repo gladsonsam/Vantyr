@@ -5,11 +5,60 @@
 //! event may describe the same action: keep `source` and `correlation_id` so
 //! consumers can join without tripling visit counts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Deserialize a policy-bearing map without silently replacing an earlier
+/// entry. Keys are checked after their typed deserialization, so alternative
+/// UUID spellings that identify the same person/device are duplicates too.
+/// Serialization is unchanged; callers retain their existing serde defaults.
+pub fn deserialize_unique_btree_map<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<K, V>(std::marker::PhantomData<(K, V)>);
+
+    impl<'de, K, V> serde::de::Visitor<'de> for UniqueMap<K, V>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a policy map with unique typed keys")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut values = BTreeMap::new();
+            while let Some(key) = map.next_key::<K>()? {
+                match values.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(map.next_value::<V>()?);
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {
+                        return Err(<A::Error as serde::de::Error>::custom(
+                            "duplicate policy map key",
+                        ));
+                    }
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMap::<K, V>(std::marker::PhantomData))
+}
 
 pub type HouseholdId = Uuid;
 pub type PersonId = Uuid;
@@ -421,6 +470,7 @@ pub const MAX_MANAGED_PROFILE_NAME_BYTES: usize = 64;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceProfileAssignments {
+    #[serde(deserialize_with = "deserialize_unique_btree_map")]
     pub by_device: std::collections::BTreeMap<DeviceId, String>,
     /// Explicit existing deny-only profile for every unmapped/unknown device.
     pub fallback_profile: String,
@@ -436,8 +486,10 @@ pub struct Policy {
     pub baseline: Vec<Rule>,
     /// Keyed by profile name; selection uses the managed map when present,
     /// otherwise the local `Device::default_profile`.
+    #[serde(deserialize_with = "deserialize_unique_btree_map")]
     pub device_profiles: std::collections::BTreeMap<String, Vec<Rule>>,
     /// Keyed by verified person. Only consulted with a verified, active session.
+    #[serde(deserialize_with = "deserialize_unique_btree_map")]
     pub person_rules: std::collections::BTreeMap<PersonId, Vec<Rule>>,
     pub exceptions: Vec<Exception>,
     pub default_effect: Effect,
@@ -608,4 +660,45 @@ pub struct Event {
     pub evidence: EvidenceQuality,
     pub correlation_id: Option<String>,
     pub enforcing_component: String,
+}
+
+#[cfg(test)]
+mod map_deserialization_tests {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer};
+
+    #[test]
+    fn unique_map_rejects_duplicate_string_keys_before_replacement() {
+        let input =
+            MapDeserializer::<_, Error>::new([("profile", 1u8), ("profile", 2u8)].into_iter());
+        let result: Result<BTreeMap<String, u8>, Error> = deserialize_unique_btree_map(input);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate policy map key"));
+    }
+
+    #[test]
+    fn unique_map_rejects_uuid_spelling_aliases_after_typed_parsing() {
+        let id = Uuid::parse_str("abcdefab-cdef-4abc-8def-abcdefabcdef").unwrap();
+        for alias in [id.to_string().to_uppercase(), id.simple().to_string()] {
+            let input =
+                MapDeserializer::<_, Error>::new([(id.to_string(), 1u8), (alias, 2u8)].into_iter());
+            let result: Result<BTreeMap<Uuid, u8>, Error> = deserialize_unique_btree_map(input);
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate policy map key"));
+        }
+    }
+
+    #[test]
+    fn unique_map_preserves_distinct_typed_keys_and_values() {
+        let input = MapDeserializer::<_, Error>::new([("a", 1u8), ("b", 2u8)].into_iter());
+        let result: BTreeMap<String, u8> = deserialize_unique_btree_map(input).unwrap();
+        assert_eq!(
+            result,
+            BTreeMap::from([("a".to_owned(), 1), ("b".to_owned(), 2)])
+        );
+    }
 }

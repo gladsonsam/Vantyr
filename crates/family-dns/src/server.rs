@@ -34,7 +34,7 @@ use vantyr_network_runtime::{LkgError, WriteHooks};
 use crate::admission::Admission;
 use crate::bundle::{Bundle, BundleStore, BundleValidator};
 use crate::compile::compile;
-use crate::config::{read_bounded, Config};
+use crate::config::{read_config_bounded, Config};
 use crate::controller::{ControllerError, SyncCapability};
 use crate::dot::{CertResolverManager, PreparedTls};
 use crate::events::EventQueue;
@@ -344,7 +344,7 @@ impl DnsServer {
             Ok(store) => {
                 let household = store.household_id();
                 if let Some(path) = &options.config_path {
-                    let config = Config::parse(&read_bounded(path)?)?;
+                    let config = Config::parse(&read_config_bounded(path)?)?;
                     if config.household_id != household.to_string() {
                         bail!("state file belongs to another household; refusing to serve it");
                     }
@@ -356,7 +356,7 @@ impl DnsServer {
                     .config_path
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("no state file and no bootstrap config"))?;
-                let config = Config::parse(&read_bounded(path)?)?;
+                let config = Config::parse(&read_config_bounded(path)?)?;
                 // Validate/load both listeners' material for the config that
                 // is about to become the persisted bundle, before any state
                 // write or bind.

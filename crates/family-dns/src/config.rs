@@ -21,13 +21,21 @@ use family_policy::{
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
+use vantyr_network_runtime::check_policy_shape;
 use vantyr_network_subscriptions::config::{
     Limits as SubscriptionLimits, QueryPolicy, SourceMetadata, SubscriptionConfig,
     SubscriptionSource,
 };
 
-/// Hard cap on the configuration file itself (bytes).
+/// Hard cap on a canonical configuration body (bytes). This is also the raw
+/// file limit for a legacy config that carries no `published_policy`; neither
+/// limit changes for those configs.
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+/// Outer raw-file cap for a config that carries `published_policy: Some`. Raw
+/// bytes include whitespace and the enclosing JSON envelope, so this is a
+/// deliberate, bounded widening of the reader only: the canonical policy and
+/// the canonical local config are each still held to `MAX_CONFIG_BYTES`.
+pub const MAX_CONFIG_RAW_BYTES: usize = 128 * 1024;
 pub const MAX_UPSTREAMS: usize = 8;
 /// Hard bound on zone-by-zone private reverse overrides. The reviewed IANA
 /// snapshot contains exactly 97 origins, so a legitimate map can never exceed
@@ -1961,6 +1969,15 @@ pub struct Config {
     /// persisted in the durable bundle. It is never refreshed on restart.
     #[serde(default)]
     pub policy_published_at: Option<DateTime<Utc>>,
+    /// Optional complete shared policy carried as the sole source of household
+    /// policy content. When `Some`, the legacy projection fields below must be
+    /// empty and `policy_at` reproduces this value verbatim, including its
+    /// original publication time, rule ids, schedules, reasons, person rules,
+    /// exceptions and assignment map. `None` keeps the exact legacy projection
+    /// behaviour and serialized bytes. Omitted and `null` both become `None`
+    /// and the field is omitted again on serialisation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_policy: Option<Policy>,
     #[serde(default = "default_timezone")]
     pub timezone: String,
     #[serde(default = "default_stale_secs")]
@@ -2080,19 +2097,33 @@ impl Config {
     /// Read, size-bound, parse and validate a configuration file. Validation
     /// completes before the caller is allowed to bind any socket.
     pub fn load(path: &Path) -> Result<Self> {
-        Self::parse(&read_bounded(path)?)
+        Self::parse(&read_config_bounded(path)?)
     }
 
     /// Parse and validate an in-memory JSON document (used by the binary and
-    /// by tests through exactly the same path).
+    /// by tests through exactly the same path). The outer reader permits the
+    /// wider bound only when the document actually carries `published_policy`;
+    /// legacy documents keep their exact 64 KiB raw limit.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_CONFIG_BYTES {
+        if bytes.len() > MAX_CONFIG_RAW_BYTES {
             bail!(
-                "configuration is {} bytes; limit is {MAX_CONFIG_BYTES}",
+                "configuration is {} bytes; exceeds limit of {MAX_CONFIG_RAW_BYTES}",
                 bytes.len()
             );
         }
-        let config: Self = serde_json::from_slice(bytes)?;
+        let config: Self = match serde_json::from_slice(bytes) {
+            Ok(config) => config,
+            Err(error) if bytes.len() > MAX_CONFIG_BYTES => {
+                bail!("configuration exceeds the legacy limit or has invalid carried content: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if config.published_policy.is_none() && bytes.len() > MAX_CONFIG_BYTES {
+            bail!(
+                "configuration is {} bytes; exceeds limit of {MAX_CONFIG_BYTES}",
+                bytes.len()
+            );
+        }
         config.validate()?;
         Ok(config)
     }
@@ -2110,6 +2141,31 @@ impl Config {
             .is_some_and(|published| published > Utc::now() + chrono::Duration::seconds(60))
         {
             bail!("policy_published_at exceeds the permitted 60-second clock skew");
+        }
+        // A carried policy is the sole policy source. Its shape, metadata,
+        // references and canonical budget are checked once here, for both file
+        // parse and programmatic validation, without recursing into validate.
+        if let Some(policy) = &self.published_policy {
+            self.validate_carried_policy(policy)?;
+        }
+        // Canonical budgets are independent of the raw reader (which permits a
+        // wider envelope only for Some). The local body is measured with the
+        // carried policy removed, so full rule projections are never double
+        // counted against the 64 KiB local limit.
+        if self.published_policy.is_some() {
+            let mut local_canonical = serde_json::to_value(self)
+                .map_err(|error| anyhow::anyhow!("cannot canonicalise local config: {error}"))?;
+            if let Some(object) = local_canonical.as_object_mut() {
+                object.remove("published_policy");
+            }
+            let local_bytes = serde_json::to_vec(&local_canonical)
+                .map_err(|error| anyhow::anyhow!("cannot canonicalise local config: {error}"))?;
+            if local_bytes.len() > MAX_CONFIG_BYTES {
+                bail!("canonical local config exceeds {MAX_CONFIG_BYTES} bytes");
+            }
+            if serde_json::to_vec(self)?.len() > MAX_CONFIG_RAW_BYTES {
+                bail!("canonical carried config exceeds {MAX_CONFIG_RAW_BYTES} bytes");
+            }
         }
         if self.timezone.is_empty() || self.timezone.len() > MAX_TIMEZONE_LEN {
             bail!("timezone must be 1..={MAX_TIMEZONE_LEN} characters");
@@ -2354,33 +2410,48 @@ impl Config {
             }
         }
 
-        if self.baseline.len() > MAX_RULES_PER_PROFILE {
-            bail!("safety baseline exceeds {MAX_RULES_PER_PROFILE} rules");
-        }
+        // Legacy rule projections are the policy source only when no shared
+        // policy is carried. With Some, they must be empty and the carried
+        // policy was already structurally validated above.
         let mut seen_ids = BTreeSet::new();
-        for rule in &self.baseline {
-            validate_rule_spec(rule, true, &mut seen_ids, "baseline")?;
-        }
-
-        if self.profiles.is_empty() || self.profiles.len() > MAX_PROFILES {
-            bail!("profiles must contain 1..={MAX_PROFILES} entries");
-        }
-        for (profile, rules) in &self.profiles {
-            validate_profile_name(profile, "profiles")?;
-            if rules.len() > MAX_RULES_PER_PROFILE {
-                bail!("profile {profile} exceeds {MAX_RULES_PER_PROFILE} rules");
+        if self.published_policy.is_none() {
+            if self.baseline.len() > MAX_RULES_PER_PROFILE {
+                bail!("safety baseline exceeds {MAX_RULES_PER_PROFILE} rules");
             }
-            for rule in rules {
-                validate_rule_spec(rule, false, &mut seen_ids, profile)?;
+            for rule in &self.baseline {
+                validate_rule_spec(rule, true, &mut seen_ids, "baseline")?;
+            }
+
+            if self.profiles.is_empty() || self.profiles.len() > MAX_PROFILES {
+                bail!("profiles must contain 1..={MAX_PROFILES} entries");
+            }
+            for (profile, rules) in &self.profiles {
+                validate_profile_name(profile, "profiles")?;
+                if rules.len() > MAX_RULES_PER_PROFILE {
+                    bail!("profile {profile} exceeds {MAX_RULES_PER_PROFILE} rules");
+                }
+                for rule in rules {
+                    validate_rule_spec(rule, false, &mut seen_ids, profile)?;
+                }
             }
         }
         // Profile names stay syntactically bounded even under managed
         // assignments. Only the old membership requirement is bypassed there:
         // the assignment map, not the local template, selects the profile.
+        // With a carried policy, membership is checked against the profiles in
+        // that policy, never against the local projection templates.
         validate_profile_name(&self.default_device_profile, "default_device_profile")?;
-        if self.device_profile_assignments.is_none()
-            && !self.profiles.contains_key(&self.default_device_profile)
-        {
+        let profile_defined = |name: &str| -> bool {
+            match &self.published_policy {
+                Some(policy) => policy.device_profiles.contains_key(name),
+                None => self.profiles.contains_key(name),
+            }
+        };
+        let assignments_active = match &self.published_policy {
+            Some(policy) => policy.device_profile_assignments.is_some(),
+            None => self.device_profile_assignments.is_some(),
+        };
+        if !assignments_active && !profile_defined(&self.default_device_profile) {
             bail!(
                 "default_device_profile '{}' is not defined",
                 self.default_device_profile
@@ -2432,9 +2503,7 @@ impl Config {
                 }
             }
             validate_profile_name(&device.default_profile, "device profile")?;
-            if self.device_profile_assignments.is_none()
-                && !self.profiles.contains_key(&device.default_profile)
-            {
+            if !assignments_active && !profile_defined(&device.default_profile) {
                 bail!(
                     "device {} uses undefined profile '{}'",
                     device.id,
@@ -2454,40 +2523,45 @@ impl Config {
 
         // Person keys are UUIDs, carried for the shared evaluator only. DNS
         // has no verified person, so no key is inferred from a device or IP.
-        if self.person_rules.len() > MAX_PERSON_RULES {
-            bail!("at most {MAX_PERSON_RULES} person rule sets are allowed");
-        }
-        let mut seen_person_ids = BTreeSet::new();
-        for (person, rules) in &self.person_rules {
-            let id = PersonId::from_str(person)
-                .map_err(|_| anyhow::anyhow!("person rule key is not a UUID"))?;
-            if id.is_nil() {
-                bail!("person rule key must not be the nil UUID");
+        // These legacy fields are the projection source only for None; a
+        // carried policy's person rules and exceptions were validated with the
+        // same helpers in validate_carried_policy.
+        if self.published_policy.is_none() {
+            if self.person_rules.len() > MAX_PERSON_RULES {
+                bail!("at most {MAX_PERSON_RULES} person rule sets are allowed");
             }
-            if !seen_person_ids.insert(id) {
-                bail!("person rule UUIDs must be unique regardless of spelling");
+            let mut seen_person_ids = BTreeSet::new();
+            for (person, rules) in &self.person_rules {
+                let id = PersonId::from_str(person)
+                    .map_err(|_| anyhow::anyhow!("person rule key is not a UUID"))?;
+                if id.is_nil() {
+                    bail!("person rule key must not be the nil UUID");
+                }
+                if !seen_person_ids.insert(id) {
+                    bail!("person rule UUIDs must be unique regardless of spelling");
+                }
+                if rules.len() > MAX_RULES_PER_PERSON {
+                    bail!("person {person} exceeds {MAX_RULES_PER_PERSON} rules");
+                }
+                for rule in rules {
+                    validate_rule_spec(rule, false, &mut seen_ids, person)?;
+                }
             }
-            if rules.len() > MAX_RULES_PER_PERSON {
-                bail!("person {person} exceeds {MAX_RULES_PER_PERSON} rules");
-            }
-            for rule in rules {
-                validate_rule_spec(rule, false, &mut seen_ids, person)?;
-            }
-        }
 
-        if self.exceptions.len() > MAX_EXCEPTIONS {
-            bail!("at most {MAX_EXCEPTIONS} exceptions are allowed");
-        }
-        let mut seen_exception_ids = BTreeSet::new();
-        for (index, exception) in self.exceptions.iter().enumerate() {
-            validate_exception_spec(exception, index, &mut seen_ids, &mut seen_exception_ids)?;
-        }
+            if self.exceptions.len() > MAX_EXCEPTIONS {
+                bail!("at most {MAX_EXCEPTIONS} exceptions are allowed");
+            }
+            let mut seen_exception_ids = BTreeSet::new();
+            for (index, exception) in self.exceptions.iter().enumerate() {
+                validate_exception_spec(exception, index, &mut seen_ids, &mut seen_exception_ids)?;
+            }
 
-        // Managed references are always checked, including when some rule in
-        // the candidate would allow the name. There is no hardcoded profile
-        // name and no local adult-profile fallthrough.
-        if self.device_profile_assignments.is_some() {
-            validate_managed_assignments(self)?;
+            // Managed references are always checked, including when some rule
+            // in the candidate would allow the name. There is no hardcoded
+            // profile name and no local adult-profile fallthrough.
+            if self.device_profile_assignments.is_some() {
+                validate_managed_assignments(self)?;
+            }
         }
 
         if let DenyConfig::Sinkhole { ipv4, ipv6, ttl } = &self.deny {
@@ -2505,6 +2579,140 @@ impl Config {
             if !(1..=MAX_TTL_SECS).contains(ttl) {
                 bail!("sinkhole TTL must be 1..={MAX_TTL_SECS}");
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a complete shared policy carried verbatim in `published_policy`.
+    ///
+    /// The legacy projection fields must be empty so there is exactly one
+    /// policy source. The existing DNS shape and collection/field bounds are
+    /// re-checked here with the
+    /// thin `RuleSpec`/`ExceptionSpec` conversions; nothing is persisted from
+    /// those conversions. `check_policy_shape` supplies the shared revision,
+    /// retention and managed-assignment reference checks. No recursive
+    /// `Config::validate` call happens here.
+    fn validate_carried_policy(&self, policy: &Policy) -> Result<()> {
+        if !self.baseline.is_empty()
+            || !self.profiles.is_empty()
+            || !self.person_rules.is_empty()
+            || !self.exceptions.is_empty()
+            || self.device_profile_assignments.is_some()
+        {
+            bail!("published_policy conflicts with legacy policy projection fields");
+        }
+        let household = HouseholdId::from_str(&self.household_id)
+            .map_err(|_| anyhow::anyhow!("household_id is not a UUID"))?;
+        if household != policy.household_id {
+            bail!("published_policy household_id disagrees with config");
+        }
+        if self.policy_revision != policy.revision {
+            bail!("published_policy revision disagrees with config");
+        }
+        if self.timezone != policy.timezone
+            || self.stale_after_secs != policy.stale_after_secs
+            || self
+                .event_retention_secs
+                .is_some_and(|value| value != policy.event_retention_secs)
+        {
+            bail!("published_policy conflicts with legacy policy settings");
+        }
+        if policy.timezone.is_empty()
+            || policy.timezone.len() > MAX_TIMEZONE_LEN
+            || !family_policy::eval::is_valid_timezone(&policy.timezone)
+            || !(1..=MAX_STALE_SECS).contains(&policy.stale_after_secs)
+        {
+            bail!("published_policy time settings are invalid");
+        }
+        if let Some(published) = self.policy_published_at {
+            if published != policy.published_at {
+                bail!("published_policy publication time disagrees with config");
+            }
+        }
+        if policy.published_at > Utc::now() + chrono::Duration::seconds(60) {
+            bail!("published_policy publication time exceeds the permitted clock skew");
+        }
+        check_policy_shape(policy).map_err(|error| anyhow::anyhow!("published_policy: {error}"))?;
+        if policy.default_effect != Effect::Deny {
+            bail!("published_policy must keep deny-by-default");
+        }
+
+        let spec = |rule: &Rule| -> Result<RuleSpec> {
+            crate::compile::rule_spec(rule).map_err(|error| anyhow::anyhow!("{error}"))
+        };
+        let mut seen_ids = BTreeSet::new();
+        if policy.baseline.len() > MAX_RULES_PER_PROFILE {
+            bail!("published baseline exceeds {MAX_RULES_PER_PROFILE} rules");
+        }
+        for rule in &policy.baseline {
+            validate_rule_spec(&spec(rule)?, true, &mut seen_ids, "published baseline")?;
+        }
+        if policy.device_profiles.len() > MAX_PROFILES {
+            bail!("published profiles exceed {MAX_PROFILES} entries");
+        }
+        for (profile, rules) in &policy.device_profiles {
+            validate_profile_name(profile, "published profiles")?;
+            if rules.len() > MAX_RULES_PER_PROFILE {
+                bail!("published profile {profile} exceeds {MAX_RULES_PER_PROFILE} rules");
+            }
+            for rule in rules {
+                validate_rule_spec(&spec(rule)?, false, &mut seen_ids, profile)?;
+            }
+        }
+        if policy.person_rules.len() > MAX_PERSON_RULES {
+            bail!("published policy has more than {MAX_PERSON_RULES} person rule sets");
+        }
+        let mut seen_person_ids = BTreeSet::new();
+        for (person, rules) in &policy.person_rules {
+            if person.is_nil() || !seen_person_ids.insert(*person) {
+                bail!("published person rule key is nil or duplicated");
+            }
+            if rules.len() > MAX_RULES_PER_PERSON {
+                bail!("published person exceeds {MAX_RULES_PER_PERSON} rules");
+            }
+            for rule in rules {
+                validate_rule_spec(&spec(rule)?, false, &mut seen_ids, &person.to_string())?;
+            }
+        }
+        if policy.exceptions.len() > MAX_EXCEPTIONS {
+            bail!("published policy has more than {MAX_EXCEPTIONS} exceptions");
+        }
+        let mut seen_exception_ids = BTreeSet::new();
+        for (index, exception) in policy.exceptions.iter().enumerate() {
+            let converted = crate::compile::exception_spec(exception)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            validate_exception_spec(&converted, index, &mut seen_ids, &mut seen_exception_ids)?;
+        }
+        // Validate every carried schedule, even on currently unused profiles,
+        // people or exceptions. Invalid deny schedules can otherwise vanish
+        // while a lower-precedence rule still allows the request.
+        for rule in policy
+            .baseline
+            .iter()
+            .chain(policy.device_profiles.values().flatten())
+            .chain(policy.person_rules.values().flatten())
+            .chain(
+                policy
+                    .exceptions
+                    .iter()
+                    .flat_map(|exception| &exception.rules),
+            )
+        {
+            if rule
+                .schedule
+                .as_ref()
+                .is_some_and(|schedule| !family_policy::eval::is_valid_timezone(&schedule.timezone))
+            {
+                bail!("published policy schedule timezone is not an IANA timezone");
+            }
+        }
+        let canonical = serde_json::to_vec(policy)
+            .map_err(|error| anyhow::anyhow!("cannot canonicalise published_policy: {error}"))?;
+        if canonical.len() > MAX_CONFIG_BYTES {
+            bail!(
+                "canonical published_policy exceeds {MAX_CONFIG_BYTES} bytes ({} bytes)",
+                canonical.len()
+            );
         }
         Ok(())
     }
@@ -2912,8 +3120,14 @@ impl Config {
 
     /// Build the policy with an explicit publication time. Durable bundles call
     /// this with the persisted original timestamp so a restart cannot make an
-    /// old policy look freshly published.
+    /// old policy look freshly published. A carried shared policy is the sole
+    /// policy source: it is returned verbatim, including its own original
+    /// publication time, so no caller-supplied time can refresh it or rewrite
+    /// any carried field.
     pub fn policy_at(&self, published_at: DateTime<Utc>) -> Policy {
+        if let Some(policy) = &self.published_policy {
+            return policy.clone();
+        }
         let baseline = self
             .baseline
             .iter()
@@ -3084,19 +3298,23 @@ impl Config {
     }
 }
 
-/// Read a configuration file with the same fixed 64 KiB bound used by
-/// [`Config::parse`]. Callers that reload a file use this directly so an
-/// oversized file is rejected before it is ever parsed or applied.
+/// Read only a DNS configuration envelope. Every caller must then use
+/// `Config::parse` to select the typed None/Some raw limit and content budgets.
+pub fn read_config_bounded(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_with_limit(path, MAX_CONFIG_RAW_BYTES)
+}
+
+/// Existing non-config bounded readers retain their 64 KiB allocation cap.
 pub fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_with_limit(path, MAX_CONFIG_BYTES)
+}
+
+fn read_bounded_with_limit(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = File::open(path)?;
-    // Bound the allocation itself: read at most one byte over the limit,
-    // then reject without ever holding the whole oversized file.
     let mut bytes = Vec::new();
-    let read = file
-        .take(MAX_CONFIG_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if read > MAX_CONFIG_BYTES {
-        bail!("configuration exceeds {MAX_CONFIG_BYTES} bytes");
+    let read = file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if read > limit {
+        bail!("configuration exceeds {limit} bytes");
     }
     Ok(bytes)
 }

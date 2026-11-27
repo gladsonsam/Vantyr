@@ -40,7 +40,7 @@ fn unsupported(detail: impl Into<String>) -> CompileError {
     CompileError::Unsupported(detail.into())
 }
 
-fn rule_spec(rule: &Rule) -> Result<RuleSpec, CompileError> {
+pub(crate) fn rule_spec(rule: &Rule) -> Result<RuleSpec, CompileError> {
     let matcher = match &rule.matcher {
         RuleMatcher::DomainSuffix(value) => MatchSpec::Suffix {
             value: value.clone(),
@@ -85,7 +85,7 @@ fn rule_spec(rule: &Rule) -> Result<RuleSpec, CompileError> {
 /// Carry one shared exception losslessly. The approver is persisted, never
 /// invented from this worker's device inventory; the shared evaluator still
 /// requires a verified person before a person-scoped exception can match.
-fn exception_spec(exception: &Exception) -> Result<ExceptionSpec, CompileError> {
+pub(crate) fn exception_spec(exception: &Exception) -> Result<ExceptionSpec, CompileError> {
     let scope = match &exception.scope {
         ExceptionScope::Device(device_id) => ExceptionScopeSpec::Device {
             device_id: device_id.to_string(),
@@ -164,34 +164,36 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         }
     }
 
-    let baseline = policy
-        .baseline
-        .iter()
-        .map(rule_spec)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut profiles = std::collections::BTreeMap::new();
-    for (name, rules) in &policy.device_profiles {
-        let compiled = rules.iter().map(rule_spec).collect::<Result<Vec<_>, _>>()?;
-        profiles.insert(name.clone(), compiled);
+    // Review every carried rule through the existing thin spec conversions so
+    // an unsupported shape (notably a category matcher) is refused with an
+    // Unsupported error. The converted specs are only used for this review:
+    // the whole typed Policy is carried below, never re-modelled projections.
+    for rule in &policy.baseline {
+        rule_spec(rule)?;
     }
-    let person_rules = policy
-        .person_rules
-        .iter()
-        .map(|(person, rules)| {
-            let compiled = rules.iter().map(rule_spec).collect::<Result<Vec<_>, _>>()?;
-            Ok((person.to_string(), compiled))
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>, CompileError>>()?;
-    let exceptions = policy
-        .exceptions
-        .iter()
-        .map(exception_spec)
-        .collect::<Result<Vec<_>, _>>()?;
+    for rules in policy.device_profiles.values() {
+        for rule in rules {
+            rule_spec(rule)?;
+        }
+    }
+    for rules in policy.person_rules.values() {
+        for rule in rules {
+            rule_spec(rule)?;
+        }
+    }
+    for exception in &policy.exceptions {
+        exception_spec(exception)?;
+    }
 
     let candidate = Config {
         household_id: policy.household_id.to_string(),
         policy_revision: policy.revision,
         policy_published_at: Some(policy.published_at),
+        // The reviewed shared policy is the sole policy source. It is carried
+        // verbatim so ids, schedules, reasons, person rules, exceptions and the
+        // assignment map keep the exact bytes the controller published, as
+        // does its original publication time (and therefore its digest).
+        published_policy: Some(policy.clone()),
         timezone: policy.timezone.clone(),
         stale_after_secs: policy.stale_after_secs,
         event_retention_secs: Some(policy.event_retention_secs),
@@ -223,9 +225,11 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         safe_search: base.safe_search.clone(),
         default_device_profile: base.default_device_profile.clone(),
         devices: base.devices.clone(),
-        device_profile_assignments: policy.device_profile_assignments.clone(),
-        person_rules,
-        exceptions,
+        // Legacy projections stay empty so the carried policy is unambiguous
+        // and serialisation never duplicates the full rule set.
+        device_profile_assignments: None,
+        person_rules: std::collections::BTreeMap::new(),
+        exceptions: Vec::new(),
         // Current local filtering settings travel with every other local
         // field. A controller pull must never revert a local filter change.
         filter: base.filter.clone(),
@@ -237,8 +241,8 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         // Admission is an operator-local, restart-fixed listener setting. A
         // controller pull must preserve it exactly so buckets are never reset.
         admission: base.admission.clone(),
-        baseline,
-        profiles,
+        baseline: Vec::new(),
+        profiles: std::collections::BTreeMap::new(),
     };
     candidate
         .validate()
@@ -482,9 +486,18 @@ mod tests {
         });
         let compiled = compile(&base, &policy).unwrap();
         assert_eq!(compiled.policy_at(policy.published_at), policy);
-        assert!(compiled.person_rules.contains_key(&person.to_string()));
-        assert_eq!(compiled.exceptions.len(), 1);
-        assert_eq!(compiled.exceptions[0].approver, approver.to_string());
+        let carried = compiled.published_policy.as_ref().unwrap();
+        assert!(carried.person_rules.contains_key(&person));
+        assert_eq!(carried.exceptions.len(), 1);
+        assert_eq!(carried.exceptions[0].approver, approver);
+        // The legacy projections stay empty: the carried policy is the only
+        // source of unverifiable grants.
+        assert!(compiled.person_rules.is_empty());
+        assert!(compiled.exceptions.is_empty());
+        assert_eq!(
+            compiled.policy_at(policy.published_at + chrono::Duration::days(1)),
+            policy
+        );
     }
 
     #[test]

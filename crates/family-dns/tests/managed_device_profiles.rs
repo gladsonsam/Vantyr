@@ -154,7 +154,14 @@ fn mapped_profile_deletion_fallback_and_unmapped_unknown_are_restrictive() {
     let compiled = compile(&base, &policy_with(Some(managed.clone()))).unwrap();
     // The compiled config carries the exact shared assignment value, and
     // `policy_at` reproduces it in the shared policy.
-    assert_eq!(compiled.device_profile_assignments, Some(managed.clone()));
+    assert_eq!(
+        compiled
+            .published_policy
+            .as_ref()
+            .unwrap()
+            .device_profile_assignments,
+        Some(managed.clone())
+    );
     assert_eq!(
         compiled
             .policy_at(compiled.policy_published_at.unwrap())
@@ -456,7 +463,11 @@ fn new_bundle_requires_assignment_on_both_policy_and_config() {
     let policy = policy_with(Some(assignments(BTreeMap::new(), "restricted")));
     let mut config = compile(&base(), &policy).unwrap();
     assert!(family_dns::Bundle::new(config.clone(), policy.clone()).is_ok());
-    config.device_profile_assignments = None;
+    config
+        .published_policy
+        .as_mut()
+        .unwrap()
+        .device_profile_assignments = None;
     assert!(family_dns::Bundle::new(config, policy).is_err());
 }
 
