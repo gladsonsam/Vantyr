@@ -93,6 +93,8 @@ mod enroll_tests;
 #[cfg(test)]
 mod frontend_contract_tests;
 #[cfg(test)]
+mod frontend_proxy_history_contract_tests;
+#[cfg(test)]
 mod gateway_retention_tests;
 #[cfg(test)]
 mod gateway_tests;
