@@ -622,6 +622,13 @@ mod tests {
         assert!(error.contains("priv.example."), "{error}");
         assert!(!error.contains("sec.example."), "{error}");
 
+        let mut encrypted_only = config.clone();
+        encrypted_only.upstream_routes.remove(0);
+        let error = reject_upstream_self_loop(&encrypted_only, bound)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sec.example."), "{error}");
+
         let safe: SocketAddr = "127.0.0.1:15354".parse().unwrap();
         assert!(reject_upstream_self_loop(&config, safe).is_ok());
     }

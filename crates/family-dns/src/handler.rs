@@ -268,8 +268,8 @@ impl FilteringHandler {
     }
 
     /// Build a complete SafeSearch answer from the official CNAME target. The
-    /// A/AAAA glue is resolved through the SAME configured upstream with the
-    /// maintained Hickory resolver; a bare, un-followed CNAME is never treated
+    /// A/AAAA glue is resolved through the Catalog-selected ZoneHandler (an
+    /// upstream route or local zone); a bare, un-followed CNAME is never treated
     /// as a working SafeSearch answer. Failure to obtain usable bounded glue
     /// fails closed, and the resulting records still pass the alias, bogus-IP
     /// and IPv6 shaping checks below.

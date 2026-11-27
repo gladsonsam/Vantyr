@@ -3003,6 +3003,47 @@ mod tests {
     }
 
     #[test]
+    fn route_and_private_pool_count_boundaries_are_enforced() {
+        for count in [MAX_UPSTREAM_ROUTES, MAX_UPSTREAM_ROUTES + 1] {
+            let routes: Vec<_> = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "suffix": format!("r{i}.example."),
+                        "target": {"mode": "default"}
+                    })
+                })
+                .collect();
+            assert_eq!(
+                Config::parse(with_routes(None, serde_json::json!(routes)).as_bytes()).is_ok(),
+                count == MAX_UPSTREAM_ROUTES
+            );
+        }
+        for count in [MAX_UPSTREAMS, MAX_UPSTREAMS + 1] {
+            let plain: Vec<_> = (0..count)
+                .map(|i| format!("127.0.0.1:{}", 5401 + i))
+                .collect();
+            let encrypted: Vec<_> = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "scheme": "dot", "bootstrap": "127.0.0.1", "port": 5401 + i,
+                        "server_name": "dns.example.test"
+                    })
+                })
+                .collect();
+            for target in [
+                serde_json::json!({"mode": "plain", "upstreams": plain}),
+                serde_json::json!({"mode": "encrypted", "upstreams": encrypted}),
+            ] {
+                let routes = serde_json::json!([{"suffix": "priv.example.", "target": target}]);
+                assert_eq!(
+                    Config::parse(with_routes(None, routes).as_bytes()).is_ok(),
+                    count == MAX_UPSTREAMS
+                );
+            }
+        }
+    }
+
+    #[test]
     fn omitted_upstream_routes_keep_old_bundle_bytes_stable() {
         let config = Config::parse(VALID.as_bytes()).unwrap();
         assert!(config.upstream_routes.is_empty());

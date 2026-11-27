@@ -235,7 +235,8 @@ Each `target` is a closed tagged group: `{"mode":"default"}` is the **explicit**
 return-to-root marker (and requires a configured root pool),
 `{"mode":"plain","upstreams":[...]}` uses literal `IP:port` servers, and
 `{"mode":"encrypted","upstreams":[...]}` uses the same verified DoT/DoH/DoQ
-specs as the root pool. A specific group may not mix transports and is never
+specs as the root pool. A group cannot mix plaintext with encrypted upstreams;
+an encrypted group may contain DoT, DoH and DoQ. A route's explicit group is never
 added to the root pool, so a private resolver cannot receive ordinary default
 traffic. There is no route id, ordinal or registry: `Catalog::find` does the
 one maintained longest-label-suffix selection. Unmatched names fall through to
