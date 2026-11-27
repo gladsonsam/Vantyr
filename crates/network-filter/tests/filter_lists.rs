@@ -975,53 +975,48 @@ fn saturated_host_notes_cannot_hide_later_abp_rejection() {
 }
 
 #[test]
-fn malformed_host_and_later_regex_error_reject_without_silent_accept() {
-    let mut hosts = note_saturated_hosts_bytes(70);
-    hosts.extend_from_slice(b"bad..name\n");
-    let abp = b"||ok.test^\n/[/ \n";
-
-    for (label, limits) in [
-        ("default", Limits::default()),
-        (
-            "one",
-            Limits {
-                max_diagnostics: 1,
+fn saturated_notes_cannot_hide_isolated_host_or_regex_errors() {
+    // Each candidate has exactly one fatal producer. A later error must not
+    // mask a missing fatal flag in the producer this case intends to exercise.
+    for producer in ["hosts", "regex"] {
+        let mut hosts = note_saturated_hosts_bytes(70);
+        let abp: &[u8] = if producer == "hosts" {
+            hosts.extend_from_slice(b"bad..name\n");
+            b"||ok.test^\n"
+        } else {
+            b"||ok.test^\n/[/ \n"
+        };
+        let expected_source = if producer == "hosts" {
+            "a-hosts"
+        } else {
+            "z-abp"
+        };
+        for capacity in [64, 1, 0] {
+            let limits = Limits {
+                max_diagnostics: capacity,
                 ..Limits::default()
-            },
-        ),
-        (
-            "zero",
-            Limits {
-                max_diagnostics: 0,
-                ..Limits::default()
-            },
-        ),
-    ] {
-        match compile_with_limits(
-            1,
-            &[hosts_source("a-hosts", &hosts), abp_source("z-abp", abp)],
-            None,
-            &[],
-            &limits,
-        ) {
-            Err(CompileError::Rejected(diags)) => {
-                assert!(
-                    diags.len() <= limits.max_diagnostics,
-                    "{label}: diagnostics must stay bounded: {diags:?}"
-                );
-                if limits.max_diagnostics > 0 {
-                    assert!(
-                        diags.iter().any(|d| d.kind == DiagnosticKind::Malformed),
-                        "{label}: a deterministic fatal error must be retained: {diags:?}"
-                    );
-                } else {
-                    assert!(
-                        diags.is_empty(),
-                        "{label}: nothing can be retained: {diags:?}"
-                    );
+            };
+            match compile_with_limits(
+                1,
+                &[hosts_source("a-hosts", &hosts), abp_source("z-abp", abp)],
+                None,
+                &[],
+                &limits,
+            ) {
+                Err(CompileError::Rejected(diags)) => {
+                    assert!(diags.len() <= capacity);
+                    if capacity > 0 {
+                        assert!(
+                            diags.iter().any(|d| d.kind == DiagnosticKind::Malformed
+                                && d.source_id == expected_source),
+                            "{producer} at capacity {capacity}: missing producer diagnostic: {diags:?}"
+                        );
+                    } else {
+                        assert!(diags.is_empty());
+                    }
                 }
+                _ => panic!("{producer} at capacity {capacity}: expected rejection"),
             }
-            _ => panic!("{label}: candidate must be rejected (got Ok or a different error)"),
         }
     }
 }
