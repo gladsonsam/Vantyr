@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use vantyr_network_runtime::{LkgError, WriteHooks};
 
+use crate::admission::Admission;
 use crate::bundle::{Bundle, BundleStore, BundleValidator};
 use crate::compile::compile;
 use crate::config::{read_bounded, Config};
@@ -44,8 +45,8 @@ use crate::filter::{
 use crate::handler::FilteringHandler;
 use crate::observe::{DecisionObservation, ObservationLog};
 use crate::runtime::{
-    build_snapshot, build_snapshot_with_hosts, reject_upstream_self_loop, same_transport,
-    BundleState, RuntimeSnapshot, SnapshotHandle,
+    build_snapshot, build_snapshot_with_hosts, reject_upstream_self_loop, same_admission,
+    same_transport, BundleState, RuntimeSnapshot, SnapshotHandle,
 };
 use crate::sinkhole_page::SinkholePageListener;
 use crate::subscription::{AppliedStatus, SourceStatus, SubscriptionRuntime};
@@ -75,6 +76,9 @@ pub struct DurableOptions {
 pub enum ReloadError {
     InvalidConfig(String),
     TransportChange(String),
+    /// Admission settings are fixed for the listener lifetime; the bucket
+    /// state cannot be reset by a reload without creating a bypass.
+    AdmissionChange(String),
     NotNewer {
         found: u64,
         highwater: u64,
@@ -99,6 +103,9 @@ impl fmt::Display for ReloadError {
             Self::InvalidConfig(detail) => write!(f, "invalid reload config: {detail}"),
             Self::TransportChange(detail) => {
                 write!(f, "listener transport cannot change: {detail}")
+            }
+            Self::AdmissionChange(detail) => {
+                write!(f, "admission settings are fixed until restart: {detail}")
             }
             Self::NotNewer { found, highwater } => write!(
                 f,
@@ -458,7 +465,10 @@ impl DnsServer {
         // and could let a bad certificate fail after state was persisted.
         let tls_manager = tls.manager.clone();
         let current: SnapshotHandle = Arc::new(RwLock::new(snapshot));
-        let handler = FilteringHandler::with_events(current.clone(), events);
+        // One gate for the whole listener lifetime, owned by this handler and
+        // therefore shared by UDP, TCP and every registered encrypted socket.
+        let admission = Arc::new(Admission::new(&config.admission));
+        let handler = FilteringHandler::with_events(current.clone(), events, admission);
         let mut server = Server::new(handler);
         let mut attempts = 0;
         let (udp, tcp, bound) = loop {
@@ -792,6 +802,11 @@ impl DnsServer {
         if !same_transport(config, &active.config) {
             return Err(TransportChange(
                 "bind address, port or loopback opt-in differs from the listener".into(),
+            ));
+        }
+        if !same_admission(config, &active.config) {
+            return Err(AdmissionChange(
+                "admission settings differ from the running listener".into(),
             ));
         }
         if config.household_id != active.config.household_id {

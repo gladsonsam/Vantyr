@@ -486,6 +486,37 @@ and disk untouched and reports the error. An enabled source with no cache on
 first boot fails closed — there is no empty-list fallback. On restart the
 bundle is authoritative even if the cache or config changed while down.
 
+## Operator-local source admission (opt-in)
+
+Both gates are off by default and neither is exposed through the management
+DTO. `admission.enabled` applies one maintained `ratelimit` 2.0.0 token bucket
+per derived source subnet (QPS/burst, hard key cap, fail-closed when full). The
+subnet key comes only from the accepted socket IP, using its own prefix
+settings; it never feeds the exact-IP/CIDR device mapping, infers an identity,
+or reads a forwarding header. A bucket is recycled only after idle time at
+least the larger of the configured idle and one full quota refill plus a
+second, so an idle cell cannot hand out a burst the maintained limiter had not
+yet earned. Settings and buckets live with the listener: a reload or controller
+pull that changes them is rejected until restart, and older bundles omit the
+fully default block byte-for-byte.
+
+The independent `admission.any_guard` refuses ANY queries only in the
+catalog/upstream fallback, after policy and synthetic rewrites/suppressions.
+Operator exact rewrites, list rewrites/suppressions, sinkhole denials and
+SafeSearch ANY answers keep their existing behaviour. An operator CIDR
+`whitelist` bypasses admission only; household policy still evaluates every
+query that is not refused. Pre-policy refusals emit one truthful observation
+with no device, revision or filter evidence; the ANY guard records the real
+evaluated policy revision plus an explicit reason token.
+
+Dependency limitation, stated plainly: the pinned `ratelimit` 2.0.0 crate has
+no `SECURITY.md`, no published security contact and no support window or future
+maintenance guarantee. Its primary-source maintenance evidence (recent fixes,
+CI and an October 2026 maintenance signal) is not a support commitment. The
+worker keeps the dependency edge exact and its use narrow; a future
+unsupported or unresponsive upstream is an adoption risk to revisit, not a
+claim of guaranteed maintenance.
+
 ## Scope and limits (honest)
 
 - Local-disk state is unauthenticated local durability. No gateway credential,

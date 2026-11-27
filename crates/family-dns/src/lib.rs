@@ -25,6 +25,7 @@
 //!   `hickory_server::store::{in_memory::InMemoryZoneHandler, forwarder::ForwardZoneHandler}`
 //!   `hickory_server::proto::rr::{Name, Record, RecordSet, RrKey, RData, RecordType}`
 
+mod admission;
 pub mod bundle;
 pub mod bundle_convert;
 pub mod compile;
@@ -42,22 +43,22 @@ pub mod observe;
 pub mod policy;
 pub mod runtime;
 pub(crate) mod safe_search;
-pub(crate) mod sinkhole_page;
 pub(crate) mod safe_search_catalog;
 pub mod server;
+pub(crate) mod sinkhole_page;
 pub mod subscription;
 pub mod upstream;
 
 pub use bundle::{Bundle, BundleStore, BundleValidator};
 pub use compile::{compile, CompileError};
 pub use config::{
-    read_bounded, BindConfig, CacheConfig, Config, DenyConfig, DeviceConfig, DohListenerConfig,
-    DotListenerConfig, EncryptedUpstreamSpec, FilterConfig, FilterSourceSpec, ListFormatSpec,
-    MatchSpec, RecordSpec, RuleSpec, SafeSearchConfig, ScheduleSpec, ServiceCatalogSpec,
-    ServiceDomainSpec, ServiceSpec, SinkholePageListenerConfig, SourceOrigin, SubscriptionSettings,
-    SubscriptionSourceSpec,
-    MAX_BOGUS_NXDOMAIN_IPS, MAX_CACHE_ENTRIES, MAX_CA_PEM_BYTES, MAX_CONFIG_BYTES,
-    MAX_DOH_HOSTNAME_LEN, MAX_DOH_PATH_LEN, MAX_TLS_PATH_LEN,
+    read_bounded, AdmissionConfig, BindConfig, CacheConfig, Config, DenyConfig, DeviceConfig,
+    DohListenerConfig, DotListenerConfig, EncryptedUpstreamSpec, FilterConfig, FilterSourceSpec,
+    ListFormatSpec, MatchSpec, RecordSpec, RuleSpec, SafeSearchConfig, ScheduleSpec,
+    ServiceCatalogSpec, ServiceDomainSpec, ServiceSpec, SinkholePageListenerConfig, SourceOrigin,
+    SubscriptionSettings, SubscriptionSourceSpec, MAX_ADMISSION_BURST, MAX_ADMISSION_IDLE_SECS,
+    MAX_ADMISSION_KEYS, MAX_ADMISSION_QPS, MAX_BOGUS_NXDOMAIN_IPS, MAX_CACHE_ENTRIES,
+    MAX_CA_PEM_BYTES, MAX_CONFIG_BYTES, MAX_DOH_HOSTNAME_LEN, MAX_DOH_PATH_LEN, MAX_TLS_PATH_LEN,
 };
 pub use controller::{
     policy_digest, sync_once, ControllerClient, ControllerError, ControllerOptions,

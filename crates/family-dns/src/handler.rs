@@ -50,6 +50,7 @@ use vantyr_network_filter::{
     DnsRewrite, DnsRewriteRecords, DnsRewriteValue, FilterOutcome, SuppressionRcode,
 };
 
+use crate::admission::{Admission, AdmissionDenial};
 use crate::config::{DenyConfig, RecordSpec};
 use crate::events::{protocol_label, query_type_label, EventQueue, FinalDecision, FlagsDto};
 use crate::policy::DecisionView;
@@ -105,11 +106,55 @@ pub struct FilteringHandler {
     /// Optional opt-in event channel. `None` keeps the resolver exactly as it
     /// was before event reporting existed; `Some` never blocks a query.
     events: Option<Arc<EventQueue>>,
+    /// One admission gate for the listener lifetime, shared by every transport
+    /// registered on this handler. Reloads cannot reset its bounded buckets.
+    admission: Arc<Admission>,
 }
 
 impl FilteringHandler {
-    pub(crate) fn with_events(current: SnapshotHandle, events: Option<Arc<EventQueue>>) -> Self {
-        Self { current, events }
+    pub(crate) fn with_events(
+        current: SnapshotHandle,
+        events: Option<Arc<EventQueue>>,
+        admission: Arc<Admission>,
+    ) -> Self {
+        Self {
+            current,
+            events,
+            admission,
+        }
+    }
+
+    /// Common, evidence-free fields of one observation. Every terminal path
+    /// starts here and fills in only the decision it actually made, so no path
+    /// can fabricate a device, a revision or a filter conclusion.
+    fn base_decision(
+        request: &Request,
+        qname: &Name,
+        qtype: RecordType,
+        protocol: hickory_server::net::xfer::Protocol,
+    ) -> FinalDecision {
+        FinalDecision {
+            event_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            device_id: None,
+            name: qname.to_string().to_ascii_lowercase(),
+            query_type: query_type_label(qtype).unwrap_or("").to_owned(),
+            protocol: protocol_label(protocol).to_owned(),
+            allow: false,
+            reason_code: String::new(),
+            policy_revision: None,
+            applied_rule: None,
+            filter_blocked: false,
+            filter_source_id: None,
+            filter_source_kind: None,
+            denied_alias_target: None,
+            flags: FlagsDto {
+                rd: request.metadata.recursion_desired,
+                cd: request.metadata.checking_disabled,
+                ra: request.metadata.recursion_available,
+                ad: request.metadata.authentic_data,
+            },
+        }
     }
 
     /// Select operator-configured records for one exact owner and query type.
@@ -647,6 +692,20 @@ impl RequestHandler for FilteringHandler {
         let source = request.src().ip();
         let qname = info.query.original().name().clone();
         let qtype = info.query.query_type();
+
+        // Operator-local admission runs before policy. No revision, device or
+        // filter conclusion is evaluated here, so the single observation for
+        // this refusal carries none of that evidence.
+        if let Some(denial) = self.admission.check(source) {
+            let mut refused = Self::base_decision(request, &qname, qtype, info.protocol);
+            refused.reason_code = denial.event_code().to_owned();
+            let _guard = EventGuard {
+                queue: self.events.clone(),
+                decision: Some(refused),
+            };
+            return send_error(request, &mut response_handle, ResponseCode::Refused).await;
+        }
+
         let decision = snapshot.evaluator.evaluate_with_filter(
             source,
             &qname,
@@ -668,30 +727,18 @@ impl RequestHandler for FilteringHandler {
         // return and is finalised on drop, including the alias/shaping paths
         // below. Its data is what the worker actually decided, not an inferred
         // person or a claimed enforcement receipt.
+        let mut base = Self::base_decision(request, &qname, qtype, info.protocol);
+        base.device_id = snapshot.config.device_for(source).0;
+        base.allow = decision.allow;
+        base.reason_code = decision.reason_code.clone();
+        base.policy_revision = Some(decision.policy_revision);
+        base.applied_rule = decision.applied_rule.clone();
+        base.filter_blocked = decision.filter_blocked;
+        base.filter_source_id = decision.filter_source_id.clone();
+        base.filter_source_kind = decision.filter_source_kind.clone();
         let mut guard = EventGuard {
             queue: self.events.clone(),
-            decision: Some(FinalDecision {
-                event_id: Uuid::new_v4(),
-                observed_at: Utc::now(),
-                device_id: snapshot.config.device_for(source).0,
-                name: qname.to_string().to_ascii_lowercase(),
-                query_type: query_type_label(qtype).unwrap_or("").to_owned(),
-                protocol: protocol_label(info.protocol).to_owned(),
-                allow: decision.allow,
-                reason_code: decision.reason_code.clone(),
-                policy_revision: Some(decision.policy_revision),
-                applied_rule: decision.applied_rule.clone(),
-                filter_blocked: decision.filter_blocked,
-                filter_source_id: decision.filter_source_id.clone(),
-                filter_source_kind: decision.filter_source_kind.clone(),
-                denied_alias_target: None,
-                flags: FlagsDto {
-                    rd: request.metadata.recursion_desired,
-                    cd: request.metadata.checking_disabled,
-                    ra: request.metadata.recursion_available,
-                    ad: request.metadata.authentic_data,
-                },
-            }),
+            decision: Some(base),
         };
         if !decision.allow {
             return Self::send_denied(&snapshot, request, &mut response_handle, &qname, qtype)
@@ -812,6 +859,17 @@ impl RequestHandler for FilteringHandler {
                 }
             }
         } else {
+            // The explicit ANY guard is an admission refusal, not a policy
+            // denial. It runs only after policy and synthetic rewrites/suppressions, so list rewrites, suppressions, sinkhole denials and
+            // SafeSearch ANY answers keep their existing behaviour. The policy
+            // evidence already on the guard was really evaluated and stays.
+            if self.admission.any_guard(source, qtype) {
+                if let Some(final_decision) = guard.decision.as_mut() {
+                    final_decision.allow = false;
+                    final_decision.reason_code = AdmissionDenial::AnyGuard.event_code().to_owned();
+                }
+                return send_error(request, &mut response_handle, ResponseCode::Refused).await;
+            }
             let capture = CaptureHandler::default();
             let catalog_info = snapshot
                 .catalog

@@ -1620,3 +1620,48 @@ async fn txt_and_any_rewrites_cannot_bypass_hosts_or_abp_blocks() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+async fn any_guard_preserves_list_answers_and_suppressions() {
+    let st = fixture("admission-any-rewrites");
+    st.write_lists(GOOD_HOSTS, "||listed.filter.example^$dnsrewrite=192.0.2.70\n||suppressed.filter.example^$dnsrewrite=NXDOMAIN\n");
+    fs::write(
+        &st.config,
+        st.config_with_options(
+            2,
+            None,
+            st.sources(),
+            r#", "admission": {"any_guard": true}"#,
+        ),
+    )
+    .unwrap();
+    let server = DnsServer::start_durable(st.options(Utc::now()))
+        .await
+        .unwrap();
+    for tcp in [false, true] {
+        let rewritten = query_type(
+            &server,
+            tcp,
+            "listed.filter.example.",
+            RecordType::ANY,
+            mapped(),
+        )
+        .await;
+        assert_allowed(&rewritten);
+        assert_eq!(
+            addresses(&rewritten),
+            vec!["192.0.2.70".parse::<IpAddr>().unwrap()]
+        );
+        let suppressed = query_type(
+            &server,
+            tcp,
+            "suppressed.filter.example.",
+            RecordType::ANY,
+            mapped(),
+        )
+        .await;
+        assert_eq!(suppressed.metadata.response_code, ResponseCode::NXDomain);
+        assert!(suppressed.answers.is_empty());
+    }
+    server.stop().await;
+}

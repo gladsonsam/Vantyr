@@ -89,6 +89,14 @@ pub const MAX_CACHE_ENTRIES: u64 = 65_536;
 /// Hard bound on operator-supplied bogus-NXDOMAIN answer IPs.
 pub const MAX_BOGUS_NXDOMAIN_IPS: usize = 64;
 
+// Operator-local source admission. All collections and numbers are bounded;
+// the defaults are fully omitted again on serialisation so an older bundle
+// round-trips byte-for-byte.
+pub const MAX_ADMISSION_QPS: u32 = 10_000;
+pub const MAX_ADMISSION_BURST: u32 = 10_000;
+pub const MAX_ADMISSION_KEYS: usize = 4096;
+pub const MAX_ADMISSION_IDLE_SECS: u64 = 86_400;
+
 /// Canonicalise only IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4. Native IPv6
 /// loopback (`::1`) and deprecated IPv4-compatible addresses (`::a.b.c.d`)
 /// stay IPv6 and are never silently reinterpreted as an IPv4 address.
@@ -793,7 +801,7 @@ pub struct DeviceConfig {
 /// `192.0.2.0/24`. Native IPv6 and deprecated compatible addresses are never
 /// reinterpreted as IPv4; a mapped network whose prefix is shorter than 96
 /// spans outside the mapped block and is rejected as a family mismatch.
-fn parsed_range(raw: &str) -> Result<IpNet> {
+pub(crate) fn parsed_range(raw: &str) -> Result<IpNet> {
     let (addr, prefix) = raw.split_once('/').ok_or_else(|| {
         anyhow::anyhow!("source range '{raw}' must be an IP CIDR with a prefix length")
     })?;
@@ -1324,6 +1332,122 @@ pub struct SafeSearchConfig {
     pub youtube: YouTubeSafeSearch,
 }
 
+/// Operator-local source admission, fixed for the listener lifetime.
+///
+/// Both gates default off. QPS/burst is a maintained token bucket per derived
+/// subnet; `any_guard` is an independent, explicit ANY-amplification refusal
+/// that runs only after policy and synthetic rewrites/suppressions. A
+/// whitelist CIDR bypasses admission only, never household policy. No identity
+/// is inferred: the subnet key comes from the accepted socket IP alone and is
+/// separate from the exact-IP/CIDR device mapping.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionConfig {
+    /// Per-subnet QPS/burst admission. Default off: no query behaviour changes.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_admission_qps")]
+    pub queries_per_second: u32,
+    #[serde(default = "default_admission_burst")]
+    pub burst: u32,
+    /// Prefix used only to group source IPs into admission buckets. It never
+    /// feeds the policy/device source-IP mapping.
+    #[serde(default = "default_admission_prefix_v4")]
+    pub prefix_v4: u8,
+    #[serde(default = "default_admission_prefix_v6")]
+    pub prefix_v6: u8,
+    /// Hard cap on retained subnet buckets. At the cap, new subnets fail closed.
+    #[serde(default = "default_admission_max_keys")]
+    pub max_keys: usize,
+    /// Idle cell lifetime, automatically raised to at least one full quota
+    /// refill plus a second before a bucket may be reclaimed.
+    #[serde(default = "default_admission_idle_secs")]
+    pub idle_secs: u64,
+    /// Operator CIDRs exempt from admission (never from policy evaluation).
+    #[serde(default)]
+    pub whitelist: Vec<String>,
+    /// Independent opt-in refusal of ANY queries that would reach the
+    /// catalog/upstream after every local answer source has been tried.
+    #[serde(default)]
+    pub any_guard: bool,
+}
+
+fn default_admission_qps() -> u32 {
+    50
+}
+fn default_admission_burst() -> u32 {
+    100
+}
+fn default_admission_prefix_v4() -> u8 {
+    24
+}
+fn default_admission_prefix_v6() -> u8 {
+    64
+}
+fn default_admission_max_keys() -> usize {
+    1024
+}
+fn default_admission_idle_secs() -> u64 {
+    300
+}
+
+impl Default for AdmissionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queries_per_second: default_admission_qps(),
+            burst: default_admission_burst(),
+            prefix_v4: default_admission_prefix_v4(),
+            prefix_v6: default_admission_prefix_v6(),
+            max_keys: default_admission_max_keys(),
+            idle_secs: default_admission_idle_secs(),
+            whitelist: Vec::new(),
+            any_guard: false,
+        }
+    }
+}
+
+/// Serde hook: a fully default block is omitted so old bundle bytes stay exact.
+fn is_default_admission(value: &AdmissionConfig) -> bool {
+    value == &AdmissionConfig::default()
+}
+
+impl AdmissionConfig {
+    /// Re-check every bound. `whitelist` reuses the device-range parser so
+    /// family folding, prefix checks and host-bit truncation cannot diverge.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_ADMISSION_QPS).contains(&self.queries_per_second) {
+            bail!("admission queries_per_second must be 1..={MAX_ADMISSION_QPS}");
+        }
+        if !(1..=MAX_ADMISSION_BURST).contains(&self.burst) {
+            bail!("admission burst must be 1..={MAX_ADMISSION_BURST}");
+        }
+        if !(1..=32).contains(&self.prefix_v4) {
+            bail!("admission prefix_v4 must be 1..=32");
+        }
+        if !(1..=128).contains(&self.prefix_v6) {
+            bail!("admission prefix_v6 must be 1..=128");
+        }
+        if !(1..=MAX_ADMISSION_KEYS).contains(&self.max_keys) {
+            bail!("admission max_keys must be 1..={MAX_ADMISSION_KEYS}");
+        }
+        if !(1..=MAX_ADMISSION_IDLE_SECS).contains(&self.idle_secs) {
+            bail!("admission idle_secs must be 1..={MAX_ADMISSION_IDLE_SECS}");
+        }
+        if self.whitelist.len() > MAX_SOURCE_RANGES {
+            bail!("admission whitelist exceeds {MAX_SOURCE_RANGES} ranges");
+        }
+        let mut seen = BTreeSet::new();
+        for raw in &self.whitelist {
+            let range = parsed_range(raw)?;
+            if !seen.insert(range.to_string()) {
+                bail!("admission whitelist range {range} is duplicated");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Complete, validated worker configuration. Deserialized values are kept
 /// private to the module's methods after validation so callers cannot bypass
 /// validation by mutating a field.
@@ -1411,6 +1535,10 @@ pub struct Config {
     /// bundles; defaults preserve the previous fixed-cache behaviour.
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Operator-local source admission. A fully default block is omitted so
+    /// older bundles round-trip byte-for-byte; changing it requires a restart.
+    #[serde(default, skip_serializing_if = "is_default_admission")]
+    pub admission: AdmissionConfig,
 }
 
 impl Config {
@@ -1456,6 +1584,7 @@ impl Config {
         }
         self.filter.validate("filter")?;
         self.cache.validate()?;
+        self.admission.validate()?;
 
         // Parse fallibly before any accessor that assumes validation.
         parsed_ip(&self.bind.address, "bind address")?;
@@ -2397,6 +2526,66 @@ mod tests {
             !String::from_utf8_lossy(&encoded).contains("sinkhole_page_listener"),
             "an omitted optional listener must not change old bundle bytes"
         );
+    }
+
+    #[test]
+    fn omitted_admission_keeps_old_bundle_bytes_exact() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert_eq!(config.admission, AdmissionConfig::default());
+        let encoded = serde_json::to_vec(&config).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&encoded).contains("admission"),
+            "a fully default admission block must not change old bundle bytes"
+        );
+        // A fresh parse of the old JSON produces the same bytes again.
+        let reparsed = Config::parse(VALID.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_vec(&reparsed).unwrap(), encoded);
+
+        let mut enabled = config.clone();
+        enabled.admission.enabled = true;
+        assert!(
+            String::from_utf8_lossy(&serde_json::to_vec(&enabled).unwrap()).contains("admission")
+        );
+    }
+
+    #[test]
+    fn admission_bounds_and_whitelist_are_strict() {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["admission"] = serde_json::json!({
+            "enabled": true,
+            "queries_per_second": 1,
+            "burst": 2,
+            "whitelist": ["127.0.0.9/32", "::ffff:127.0.0.8/120"]
+        });
+        assert!(Config::parse(serde_json::to_string(&value).unwrap().as_bytes()).is_ok());
+
+        for bad in [
+            serde_json::json!({"queries_per_second": 0}),
+            serde_json::json!({"burst": 0}),
+            serde_json::json!({"queries_per_second": (MAX_ADMISSION_QPS + 1)}),
+            serde_json::json!({"burst": (MAX_ADMISSION_BURST + 1)}),
+            serde_json::json!({"prefix_v4": 0}),
+            serde_json::json!({"prefix_v4": 33}),
+            serde_json::json!({"prefix_v6": 0}),
+            serde_json::json!({"prefix_v6": 129}),
+            serde_json::json!({"max_keys": 0}),
+            serde_json::json!({"max_keys": (MAX_ADMISSION_KEYS + 1)}),
+            serde_json::json!({"idle_secs": 0}),
+            serde_json::json!({"idle_secs": (MAX_ADMISSION_IDLE_SECS + 1)}),
+            serde_json::json!({"whitelist": ["not-an-ip/24"]}),
+            serde_json::json!({"whitelist": ["127.0.0.1/24", "127.0.0.0/24"]}),
+            serde_json::json!({"unknown": true}),
+        ] {
+            let mut candidate = value.clone();
+            let object = candidate["admission"].as_object_mut().unwrap();
+            for (key, entry) in bad.as_object().unwrap() {
+                object.insert(key.clone(), entry.clone());
+            }
+            assert!(
+                Config::parse(serde_json::to_string(&candidate).unwrap().as_bytes()).is_err(),
+                "invalid admission accepted: {bad}"
+            );
+        }
     }
 
     #[test]

@@ -405,6 +405,14 @@ pub(crate) fn same_transport(a: &Config, b: &Config) -> bool {
         )
 }
 
+/// Admission settings are fixed with the listener: the bounded bucket state
+/// lives in the handler, not in a reloadable snapshot. Changing them through a
+/// reload would either reset buckets (a bypass) or require a second limiter
+/// generation, so a candidate that differs is rejected until restart.
+pub(crate) fn same_admission(a: &Config, b: &Config) -> bool {
+    a.admission == b.admission
+}
+
 /// The DoT listener block is transport identity. Certificate rotation is not
 /// supported, so any change to it (including enable/disable or cert/key paths)
 /// is a transport change and must be rejected by reload/controller pull.

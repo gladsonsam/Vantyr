@@ -1631,6 +1631,7 @@ dependencies = [
  "ipnet",
  "libc",
  "pem",
+ "ratelimit",
  "rcgen",
  "reqwest",
  "rustls",
@@ -5347,6 +5348,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "ratelimit"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e78b08065c51c82ff8c4a0d88e3dce3edfce39c375e946c3464210fff3433fb8"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

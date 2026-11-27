@@ -55,6 +55,9 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # Maintained range type for operator-configured CIDR source ranges. Already
 # pinned in the shared workspace lock by the DNS stack; no new version.
 ipnet            = "=2.12.2"
+# Maintained token-bucket rate limiter for operator-local per-subnet admission.
+# Its sole dependency, thiserror 2, is already in the shared lockfile.
+ratelimit        = "=2.0.0"
 # Maintained HTTP/1 server and adapter for the small fixed block page. All
 # three are already pinned in the workspace lock by the Hickory/axum stacks;
 # no new version, checksum or protocol stack is introduced. The builder supplies

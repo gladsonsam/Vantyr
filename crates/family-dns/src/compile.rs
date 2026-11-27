@@ -167,6 +167,9 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         // Same for bounded cache/shaping settings: controller policy never
         // silently rewrites operator-local cache controls.
         cache: base.cache.clone(),
+        // Admission is an operator-local, restart-fixed listener setting. A
+        // controller pull must preserve it exactly so buckets are never reset.
+        admission: base.admission.clone(),
         baseline,
         profiles,
     };
@@ -422,5 +425,21 @@ mod tests {
 
         base.default_device_profile = "missing".into();
         assert!(base.validate().is_err());
+    }
+
+    #[test]
+    fn controller_pull_preserves_operator_admission() {
+        let mut base = base();
+        base.admission = crate::config::AdmissionConfig {
+            enabled: true,
+            queries_per_second: 7,
+            burst: 9,
+            whitelist: vec!["127.0.0.9/32".into()],
+            any_guard: true,
+            ..crate::config::AdmissionConfig::default()
+        };
+        base.validate().unwrap();
+        let compiled = compile(&base, &sample_policy()).unwrap();
+        assert_eq!(compiled.admission, base.admission);
     }
 }
