@@ -199,6 +199,34 @@ pub enum DenySettingsDto {
     },
 }
 
+/// YouTube Restricted Mode selection on the one current wire contract. The
+/// enum is closed: no other string, number or free-form mode is accepted.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SafeSearchYouTubeDto {
+    #[default]
+    Off,
+    Moderate,
+    Strict,
+}
+
+/// Managed global provider switches. `enabled` is required; the providers and
+/// YouTube mode default off. No provider IP or domain is accepted here: unknown
+/// fields are rejected, and targets come only from the worker's maintained
+/// catalog. This field is structurally part of the single current DTO; it does
+/// not advertise SafeSearch management (`supported.safe_search` stays false).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafeSearchSettingsDto {
+    pub enabled: bool,
+    #[serde(default)]
+    pub google: bool,
+    #[serde(default)]
+    pub bing: bool,
+    #[serde(default)]
+    pub youtube: SafeSearchYouTubeDto,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsDto {
@@ -206,6 +234,10 @@ pub struct RuntimeSettingsDto {
     pub cache: CacheSettingsDto,
     #[serde(default)]
     pub deny: DenySettingsDto,
+    /// Genuinely optional. Omission reserializes to the same canonical bytes as
+    /// the previously pinned fixture, keeping its digest and migration bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_search: Option<SafeSearchSettingsDto>,
 }
 
 /// The ONLY desired config shape. Canonical bytes are `serde_json::to_vec` of

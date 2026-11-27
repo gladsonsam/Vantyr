@@ -555,8 +555,10 @@ impl DnsServer {
         let mut config = Config::parse(candidate).map_err(|e| InvalidConfig(e.to_string()))?;
         let active = self.active_snapshot();
         // A local reload supplies operator files, but applied management
-        // settings are authoritative and must survive it unchanged.
-        self.carry_applied_settings(&mut config, &active)?;
+        // settings are authoritative and must survive it unchanged. The
+        // freshly parsed local SafeSearch becomes the new captured baseline
+        // BEFORE the managed effective value is carried forward.
+        let management = self.carry_applied_settings(&mut config, &active)?;
         self.check_candidate(&config, &active)?;
         let remote = |id: &str| match &self.subscriptions {
             Some(runtime) => runtime.last_good(id),
@@ -582,10 +584,10 @@ impl DnsServer {
             config.clone(),
             config.policy_at(published_at),
             material.clone(),
-            active.management.clone(),
+            management,
         );
         let bundle = self.next_bundle(&bundle, &active, filter_generation)?;
-        let bundle = self.preserve_management(bundle, &active, filter_generation)?;
+        let bundle = self.preserve_management(bundle, filter_generation)?;
         self.publish_bundle(bundle, now, filter, material, identity)
     }
 
@@ -617,33 +619,50 @@ impl DnsServer {
     }
 
     /// Re-apply server-manageable runtime settings to a local reload candidate.
-    /// Only the supported cache/deny fields are touched; policy revision and
-    /// publication time come from the local candidate and are never freshened.
+    /// Only the supported cache/deny/global-SafeSearch fields are touched;
+    /// policy revision and publication time come from the local candidate and
+    /// are never freshened. Returns the management state to persist with this
+    /// candidate: when a managed SafeSearch is active, the incoming operator
+    /// value is captured as the new baseline before it is overwritten.
     fn carry_applied_settings(
         &self,
         config: &mut Config,
         active: &RuntimeSnapshot,
-    ) -> Result<(), ReloadError> {
-        // The applied settings live in the single current config itself, so a
-        // local reload copies exactly those validated cache/deny fields.
-        if active.management.is_some() {
+    ) -> Result<Option<crate::management::ManagementState>, ReloadError> {
+        let mut management = active.management.clone();
+        let managed_safe_search = management
+            .as_ref()
+            .is_some_and(|state| state.config.runtime.safe_search.is_some());
+        if let Some(state) = management.as_mut() {
+            if managed_safe_search {
+                // The reloaded file is fresh raw operator intent, not the
+                // compiled/effective value held in active.config. Capture it
+                // first so a later reset restores this latest local setting.
+                state.captured_local_safe_search = Some(config.safe_search.clone());
+            }
+        }
+        if management.is_some() {
             config.cache = active.config.cache.clone();
             config.deny = active.config.deny.clone();
+            if managed_safe_search {
+                config.safe_search = active.config.safe_search.clone();
+            }
         }
-        Ok(())
+        Ok(management)
     }
 
-    /// Preserve the current applied management state through a local reload or
+    /// Preserve the bundle's applied management state through a local reload or
     /// controller pull; material/identity may change but management does not.
+    /// A controller compile must NOT refresh the captured baseline: its config
+    /// carries the managed effective value, not fresh raw operator intent.
     fn preserve_management(
         &self,
         bundle: Bundle,
-        active: &RuntimeSnapshot,
         filter_generation: u64,
     ) -> Result<Bundle, ReloadError> {
-        match &active.management {
+        match bundle.management.clone() {
             Some(management) => bundle
-                .with_management(bundle.generation(), filter_generation, management.clone())
+                .with_management(bundle.generation(), filter_generation, management)
                 .map_err(|error| ReloadError::BuildFailed(error.to_string())),
             None => Ok(bundle),
         }
@@ -811,7 +830,7 @@ impl DnsServer {
                 )
                 .map_err(|error| ControllerError::Unsupported(error.to_string()))?;
         let bundle = self
-            .preserve_management(bundle, &active, active.state.filter_generation)
+            .preserve_management(bundle, active.state.filter_generation)
             .map_err(|error| ControllerError::Unsupported(error.to_string()))?;
         let outcome = self
             .publish_bundle(

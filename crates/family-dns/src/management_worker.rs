@@ -184,7 +184,31 @@ impl ManagementWorker {
             // re-prepares material; no stale byte snapshot can win.
             let basis = server.status().bundle_generation;
             let local = server.local_config();
-            admit_version(server.management_state().as_ref(), version, digest_value)?;
+            let applied = server.management_state();
+            admit_version(applied.as_ref(), version, digest_value)?;
+            // An applied managed value without its captured local baseline is
+            // invalid state: never invent a default or restore the managed
+            // value itself as if it were the operator's local intent.
+            if let Some(state) = &applied {
+                if state.config.runtime.safe_search.is_some()
+                    != state.captured_local_safe_search.is_some()
+                {
+                    return Err(ManagementError::Integrity(
+                        "applied SafeSearch state is missing its captured local baseline".into(),
+                    ));
+                }
+            }
+            let previous_baseline = applied
+                .as_ref()
+                .and_then(|state| state.captured_local_safe_search.clone());
+            let captured_local_safe_search = match &desired.runtime.safe_search {
+                Some(_) => Some(
+                    previous_baseline
+                        .clone()
+                        .unwrap_or_else(|| local.safe_search.clone()),
+                ),
+                None => None,
+            };
             let combined = merge_config(&local, desired)?;
             combined
                 .validate("managed")
@@ -237,7 +261,7 @@ impl ManagementWorker {
             // policy revision/publication time and all local operator fields
             // are carried verbatim from the current config.
             let mut candidate = local.clone();
-            apply_runtime_settings(&mut candidate, &desired.runtime)?;
+            apply_runtime_settings(&mut candidate, &desired.runtime, previous_baseline.as_ref())?;
             let state = ManagementState {
                 config_version: version,
                 digest: digest_value.to_owned(),
@@ -247,6 +271,7 @@ impl ManagementWorker {
                 receipt_expiry: Default::default(),
                 applied_at: Some(Utc::now()),
                 last_error: None,
+                captured_local_safe_search,
             };
             match server.commit_management_with_config(
                 Some(candidate),
@@ -632,6 +657,7 @@ pub(crate) fn to_source_spec(
 pub(crate) fn apply_runtime_settings(
     config: &mut Config,
     settings: &RuntimeSettingsDto,
+    captured_baseline: Option<&crate::config::SafeSearchConfig>,
 ) -> Result<(), ManagementError> {
     config.cache.enabled = settings.cache.enabled;
     config.cache.max_entries = settings.cache.max_entries;
@@ -652,6 +678,18 @@ pub(crate) fn apply_runtime_settings(
             ttl: *ttl_secs,
         },
     };
+    // Only the GLOBAL config.safe_search is mapped. Device overrides stay
+    // authoritative and untouched. `Some` replaces the whole provider policy;
+    // `None` restores the captured operator-local baseline when one exists,
+    // otherwise the incoming local value is kept as-is.
+    match &settings.safe_search {
+        Some(managed) => config.safe_search = managed.to_local(),
+        None => {
+            if let Some(baseline) = captured_baseline {
+                config.safe_search = baseline.clone();
+            }
+        }
+    }
     config
         .validate()
         .map_err(|error| ManagementError::Integrity(error.to_string()))

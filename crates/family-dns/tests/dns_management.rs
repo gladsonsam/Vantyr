@@ -15,12 +15,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{serve::Listener, Json, Router};
 use chrono::{DateTime, Utc};
+use family_dns::config::YouTubeSafeSearch;
 use family_dns::{
     config_digest, CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions,
     ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig, ManagementOptions,
-    ManagementWorker, RuntimeSettingsDto, ServiceCatalogDto, ServiceDomainDto, ServiceDto,
-    SourceMetadataDto, SubscriptionRuntime, SubscriptionSettings, SubscriptionSourceDto,
-    WorkerReadResponse, WorkerStatusBody,
+    ManagementWorker, RuntimeSettingsDto, SafeSearchSettingsDto, SafeSearchYouTubeDto,
+    ServiceCatalogDto, ServiceDomainDto, ServiceDto, SourceMetadataDto, SubscriptionRuntime,
+    SubscriptionSettings, SubscriptionSourceDto, WorkerReadResponse, WorkerStatusBody,
 };
 use hickory_server::proto::op::ResponseCode;
 use hickory_server::proto::rr::RecordType;
@@ -1997,6 +1998,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
             negative_max_ttl_secs: None,
         },
         deny: DenySettingsDto::Refused,
+        safe_search: None,
     };
     let desired = ManagementConfig {
         sources: Vec::new(),
@@ -2080,4 +2082,394 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
         policy_before.policy_published_at
     );
     restarted.stop().await;
+}
+
+// ─── Managed global SafeSearch foundation ───────────────────────────────────
+
+fn config_value(port: u16, revision: u64) -> Value {
+    serde_json::from_slice(&dns_config(port, revision)).unwrap()
+}
+
+fn write_worker_files(st: &Fixture, mgmt_base: &str, ca_pem: &str) {
+    fs::write(
+        &st.options,
+        serde_json::to_vec(&json!({
+            "origin": mgmt_base,
+            "ca_pem_path": st.dir.join("ca.pem"),
+            "credential_file": st.credential,
+            "household_id": HOUSEHOLD,
+            "gateway_id": GATEWAY,
+            "poll_interval_secs": 3600,
+            "request_timeout_secs": 5,
+            "max_response_bytes": 32768
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &st.credential,
+        format!("Bearer {GATEWAY}.{}\n", "a".repeat(43)),
+    )
+    .unwrap();
+    fs::write(st.dir.join("ca.pem"), ca_pem.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [&st.options, &st.credential, &st.dir.join("ca.pem")] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+fn durable_options(st: &Fixture) -> DurableOptions {
+    DurableOptions {
+        state_path: st.state.clone(),
+        worker_id: WORKER.to_owned(),
+        config_path: Some(st.config.clone()),
+        now: STAMP.parse().unwrap(),
+        hooks: None,
+    }
+}
+
+fn local_worker(st: &Fixture) -> ManagementWorker {
+    let options = ManagementOptions::load(&st.options).unwrap();
+    let client = Arc::new(ManagementClient::new(&options).unwrap());
+    ManagementWorker::new(options, client, None)
+}
+
+/// Real loopback control plane, real durable worker and a real local operator
+/// file. No subscription runtime is needed: these tests exercise the runtime
+/// settings overlay and its local/baseline bookkeeping, not list delivery.
+async fn standalone(
+    st: &Fixture,
+    mgmt_base: &str,
+    ca_pem: &str,
+    local: Value,
+) -> (Arc<DnsServer>, ManagementWorker) {
+    fs::write(&st.config, serde_json::to_vec(&local).unwrap()).unwrap();
+    write_worker_files(st, mgmt_base, ca_pem);
+    let server = Arc::new(DnsServer::start_durable(durable_options(st)).await.unwrap());
+    let worker = local_worker(st);
+    (server, worker)
+}
+
+fn safe(
+    enabled: bool,
+    google: bool,
+    bing: bool,
+    youtube: SafeSearchYouTubeDto,
+) -> SafeSearchSettingsDto {
+    SafeSearchSettingsDto {
+        enabled,
+        google,
+        bing,
+        youtube,
+    }
+}
+
+fn managed_safe_search(safe_search: Option<SafeSearchSettingsDto>) -> ManagementConfig {
+    ManagementConfig {
+        sources: Vec::new(),
+        catalog: None,
+        selected_services: Vec::new(),
+        runtime: RuntimeSettingsDto {
+            cache: CacheSettingsDto::default(),
+            deny: DenySettingsDto::default(),
+            safe_search,
+        },
+    }
+}
+
+#[tokio::test]
+async fn managed_safe_search_off_reset_restores_local_on() {
+    let st = fixture("safesearch-on-off-reset");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["safe_search"] = json!({"enabled": true, "google": true});
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    assert!(server.local_config().safe_search.enabled);
+
+    // A disabled master may retain requested providers: no invented restriction.
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(false, true, true, SafeSearchYouTubeDto::Off))),
+    );
+    worker.sync_once(&server).await;
+    assert!(!server.local_config().safe_search.enabled);
+    assert!(server.local_config().safe_search.google);
+    assert!(server.local_config().safe_search.bing);
+    let applied = server.management_state().unwrap();
+    let baseline = applied.captured_local_safe_search.clone().unwrap();
+    assert!(baseline.enabled && baseline.google && !baseline.bing);
+
+    // Reset is an ordinary newer desired config whose runtime omits the
+    // optional field; it advances the generation once and clears bookkeeping.
+    let generation = server.status().bundle_generation;
+    set_desired(&control, 2, &managed_safe_search(None));
+    worker.sync_once(&server).await;
+    assert_eq!(server.local_config().safe_search, baseline);
+    let after = server.management_state().unwrap();
+    assert!(after.config.runtime.safe_search.is_none());
+    assert!(after.captured_local_safe_search.is_none());
+    assert_eq!(after.config_version, 2);
+    assert_eq!(server.status().bundle_generation, generation + 1);
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn managed_safe_search_on_reset_restores_local_off() {
+    let st = fixture("safesearch-off-on-reset");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["safe_search"] = json!({"enabled": false, "google": true});
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    assert!(!server.local_config().safe_search.enabled);
+
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(true, false, true, SafeSearchYouTubeDto::Strict))),
+    );
+    worker.sync_once(&server).await;
+    assert!(server.local_config().safe_search.enabled);
+    assert!(server.local_config().safe_search.bing);
+    assert_eq!(
+        server.local_config().safe_search.youtube,
+        YouTubeSafeSearch::Strict
+    );
+    let baseline = server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .clone()
+        .unwrap();
+    assert!(!baseline.enabled);
+
+    set_desired(&control, 2, &managed_safe_search(None));
+    worker.sync_once(&server).await;
+    assert_eq!(server.local_config().safe_search, baseline);
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .is_none());
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn local_reload_while_managed_refreshes_baseline_before_reset() {
+    let st = fixture("safesearch-reload-baseline");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["safe_search"] = json!({"enabled": true, "google": true});
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(false, true, true, SafeSearchYouTubeDto::Off))),
+    );
+    worker.sync_once(&server).await;
+    assert!(!server.local_config().safe_search.enabled);
+    assert_eq!(
+        server
+            .management_state()
+            .unwrap()
+            .captured_local_safe_search
+            .as_ref()
+            .unwrap()
+            .youtube,
+        YouTubeSafeSearch::Off
+    );
+
+    // A genuine local file reload carries fresh raw operator intent. It must
+    // become the new baseline BEFORE the managed effective value is carried on.
+    let mut reloaded = config_value(0, 3);
+    reloaded["safe_search"] = json!({"enabled": true, "youtube": "moderate"});
+    fs::write(&st.config, serde_json::to_vec(&reloaded).unwrap()).unwrap();
+    server
+        .reload(&fs::read(&st.config).unwrap(), Utc::now())
+        .unwrap();
+    assert!(!server.local_config().safe_search.enabled);
+    let baseline = server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .clone()
+        .unwrap();
+    assert!(baseline.enabled);
+    assert_eq!(baseline.youtube, YouTubeSafeSearch::Moderate);
+
+    set_desired(&control, 2, &managed_safe_search(None));
+    worker.sync_once(&server).await;
+    let restored = server.local_config().safe_search;
+    assert!(restored.enabled);
+    assert_eq!(restored.youtube, YouTubeSafeSearch::Moderate);
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .is_none());
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn durable_restart_then_reset_restores_persisted_local_baseline() {
+    let st = fixture("safesearch-restart-reset");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["safe_search"] = json!({"enabled": false, "bing": true});
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(
+            true,
+            true,
+            false,
+            SafeSearchYouTubeDto::Moderate,
+        ))),
+    );
+    worker.sync_once(&server).await;
+    let baseline = server
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .clone()
+        .unwrap();
+    assert!(!baseline.enabled);
+    let persisted: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert!(persisted["policy"]["management"]["captured_local_safe_search"].is_object());
+
+    server.stop_shared().await;
+    let restarted = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        restarted
+            .management_state()
+            .unwrap()
+            .captured_local_safe_search,
+        Some(baseline.clone())
+    );
+    assert!(restarted.local_config().safe_search.enabled);
+
+    let worker = local_worker(&st);
+    set_desired(&control, 2, &managed_safe_search(None));
+    worker.sync_once(&restarted).await;
+    assert_eq!(restarted.local_config().safe_search, baseline);
+    assert!(restarted
+        .management_state()
+        .unwrap()
+        .captured_local_safe_search
+        .is_none());
+    restarted.stop_shared().await;
+}
+
+#[tokio::test]
+async fn device_safe_search_override_stays_authoritative_through_managed_global() {
+    let st = fixture("safesearch-device-override");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["safe_search"] = json!({"enabled": true, "google": true});
+    local["devices"][0]["safe_search"] = json!({"enabled": true, "bing": true});
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(false, true, true, SafeSearchYouTubeDto::Off))),
+    );
+    worker.sync_once(&server).await;
+    assert!(!server.local_config().safe_search.enabled);
+    let device = server
+        .local_config()
+        .effective_safe_search(mapped())
+        .clone();
+    assert!(device.enabled && device.bing && !device.google);
+
+    set_desired(&control, 2, &managed_safe_search(None));
+    worker.sync_once(&server).await;
+    assert!(server.local_config().safe_search.enabled);
+    assert_eq!(
+        server.local_config().effective_safe_search(mapped()),
+        &device
+    );
+    server.stop_shared().await;
+}
+
+#[test]
+fn omitted_safe_search_keeps_pinned_fixture_bytes_and_digest() {
+    const READ: &str = include_str!("../../../tests/network-contracts/dns-management/read.json");
+    let expected: Value = serde_json::from_str(READ).unwrap();
+    let response: WorkerReadResponse = serde_json::from_value(expected.clone()).unwrap();
+    let config = response.config.unwrap();
+    assert!(config.runtime.safe_search.is_none());
+    assert_eq!(
+        config_digest(&config),
+        "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
+    );
+    assert_eq!(serde_json::to_value(&config).unwrap(), expected["config"]);
+}
+
+#[test]
+fn safe_search_dto_rejects_unknown_mode_fields_and_missing_required_enabled() {
+    const READ: &str = include_str!("../../../tests/network-contracts/dns-management/read.json");
+    let base: Value = serde_json::from_str::<Value>(READ).unwrap()["config"].clone();
+
+    for bad in [
+        json!({"enabled": true, "youtube": "bogus"}),
+        json!({"enabled": true, "ipv4": "192.0.2.1"}),
+        json!({"enabled": true, "domain": "example.invalid"}),
+        json!({"youtube": "strict"}),
+    ] {
+        let mut value = base.clone();
+        value["runtime"]["safe_search"] = bad;
+        assert!(
+            serde_json::from_value::<ManagementConfig>(value).is_err(),
+            "invalid safe_search accepted"
+        );
+    }
+    let mut good = base.clone();
+    good["runtime"]["safe_search"] = json!({"enabled": true, "youtube": "moderate"});
+    let parsed: ManagementConfig = serde_json::from_value(good).unwrap();
+    assert_eq!(
+        parsed.runtime.safe_search.unwrap().youtube,
+        SafeSearchYouTubeDto::Moderate
+    );
+
+    let mut old = base.clone();
+    old.as_object_mut().unwrap().remove("runtime");
+    assert!(serde_json::from_value::<ManagementConfig>(old).is_err());
+}
+
+#[tokio::test]
+async fn equal_version_with_changed_safe_search_digest_is_rejected() {
+    let st = fixture("safesearch-equal-version");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value(0, 2)).await;
+
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(true, true, false, SafeSearchYouTubeDto::Off))),
+    );
+    worker.sync_once(&server).await;
+    let state = server.management_state().unwrap();
+    let generation = server.status().bundle_generation;
+
+    set_desired(
+        &control,
+        1,
+        &managed_safe_search(Some(safe(true, false, true, SafeSearchYouTubeDto::Strict))),
+    );
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap(), state);
+    assert_eq!(server.status().bundle_generation, generation);
+    assert!(server.local_config().safe_search.google);
+    server.stop_shared().await;
 }

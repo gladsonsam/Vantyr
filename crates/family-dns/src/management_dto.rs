@@ -131,6 +131,51 @@ pub enum DenySettingsDto {
     },
 }
 
+/// YouTube Restricted Mode selection carried by the one current wire contract.
+/// This is a closed three-state enum: no numeric or free-form mode is accepted.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SafeSearchYouTubeDto {
+    #[default]
+    Off,
+    Moderate,
+    Strict,
+}
+
+/// Provider switches for the managed global SafeSearch policy. `enabled` is
+/// required; the provider switches and the YouTube mode default off. The shape
+/// carries no provider address or domain: unknown fields (including any
+/// attempted IP/domain override) are rejected, and targets are selected only
+/// from the maintained local catalog.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafeSearchSettingsDto {
+    pub enabled: bool,
+    #[serde(default)]
+    pub google: bool,
+    #[serde(default)]
+    pub bing: bool,
+    #[serde(default)]
+    pub youtube: SafeSearchYouTubeDto,
+}
+
+impl SafeSearchSettingsDto {
+    /// Map onto the existing operator `SafeSearchConfig`. Device overrides are
+    /// never touched and no identity or provider address is inferred.
+    pub fn to_local(&self) -> crate::config::SafeSearchConfig {
+        crate::config::SafeSearchConfig {
+            enabled: self.enabled,
+            google: self.google,
+            bing: self.bing,
+            youtube: match self.youtube {
+                SafeSearchYouTubeDto::Off => crate::config::YouTubeSafeSearch::Off,
+                SafeSearchYouTubeDto::Moderate => crate::config::YouTubeSafeSearch::Moderate,
+                SafeSearchYouTubeDto::Strict => crate::config::YouTubeSafeSearch::Strict,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsDto {
@@ -138,6 +183,11 @@ pub struct RuntimeSettingsDto {
     pub cache: CacheSettingsDto,
     #[serde(default)]
     pub deny: DenySettingsDto,
+    /// Genuinely optional: an omitted field reserializes to the same bytes as
+    /// before this field existed, so the server-owned canonical digest and all
+    /// prior migration bytes/checksums stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_search: Option<SafeSearchSettingsDto>,
 }
 
 /// The ONLY desired config shape. `runtime` is required: an older body that

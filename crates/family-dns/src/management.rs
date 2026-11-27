@@ -48,6 +48,14 @@ pub struct ManagementState {
     pub applied_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Local-state bookkeeping, NOT a desired/wire provider field. The actual
+    /// operator-local global SafeSearch captured before the first managed
+    /// overlay. It lets a later managed->unmanaged transition restore the real
+    /// local value rather than the last applied (managed) value. Absent when
+    /// no managed SafeSearch is active; persisted with this same bundle so a
+    /// restart followed by reset still reveals the operator's local intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_local_safe_search: Option<crate::config::SafeSearchConfig>,
 }
 
 /// Server `MAX_SOURCES` also bounds refresh_ack in WorkerStatusBody.
@@ -112,6 +120,16 @@ pub fn validate_state(state: &ManagementState) -> Result<(), ManagementError> {
         ));
     }
     validate_runtime(&state.config.runtime)?;
+    // Invariant: a managed global SafeSearch value must have exactly one
+    // captured local baseline, and an unmanaged value must have none. Old
+    // current states (neither field) stay valid; a state carrying a managed
+    // value without its baseline is rejected rather than repaired or given an
+    // invented default. This is checked on load and on every management commit.
+    if state.config.runtime.safe_search.is_some() != state.captured_local_safe_search.is_some() {
+        return Err(ManagementError::Integrity(
+            "managed SafeSearch state has no single captured local baseline".into(),
+        ));
+    }
     if state.filter_identity.len() > 64 || state.filter_identity.chars().any(|c| c.is_control()) {
         return Err(ManagementError::Integrity(
             "applied filter identity is malformed".into(),

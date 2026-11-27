@@ -167,6 +167,7 @@ fn runtime_from_local(config: &Config) -> RuntimeSettingsDto {
             negative_max_ttl_secs: cache.negative_max_ttl_secs,
         },
         deny,
+        safe_search: None,
     }
 }
 
@@ -235,6 +236,7 @@ fn convert_management(
         receipt_expiry: prior.receipt_expiry.clone(),
         applied_at: prior.applied_at,
         last_error: prior.last_error.clone(),
+        captured_local_safe_search: None,
     };
     validate_state(&state)
         .map_err(|_| ConvertError::new("converted management state is malformed"))?;
@@ -570,6 +572,7 @@ mod tests {
                 negative_max_ttl_secs: None,
             },
             deny: DenySettingsDto::Refused,
+            safe_search: None,
         };
         let state = prior_state(&config, 2, Some(runtime.clone()));
         let expected_digest = state.digest.clone();

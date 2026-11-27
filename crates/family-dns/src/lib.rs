@@ -73,9 +73,10 @@ pub use filter::{
 pub use management::{ManagementClient, ManagementError, ManagementOptions, ManagementState};
 pub use management_dto::{
     AppliedStatusDto, CacheSettingsDto, ClearAckDto, DenySettingsDto, DownloadState, ListFormatDto,
-    ManagementConfig, PendingCacheClearView, RefreshAckDto, RuntimeSettingsDto, ServiceCatalogDto,
-    ServiceDomainDto, ServiceDto, SourceMetadataDto, SourceStatusDto, SubscriptionSourceDto,
-    WorkerReadResponse, WorkerStatusBody,
+    ManagementConfig, PendingCacheClearView, RefreshAckDto, RuntimeSettingsDto,
+    SafeSearchSettingsDto, SafeSearchYouTubeDto, ServiceCatalogDto, ServiceDomainDto, ServiceDto,
+    SourceMetadataDto, SourceStatusDto, SubscriptionSourceDto, WorkerReadResponse,
+    WorkerStatusBody,
 };
 pub use management_worker::{config_digest, ManagementWorker};
 pub use observe::{DecisionObservation, ObservationLog, MAX_OBSERVATIONS};
