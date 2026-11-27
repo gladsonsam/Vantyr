@@ -165,3 +165,12 @@ This used a Bun cookie-jar fetch shim and exact extracted TypeScript modules,
 not a browser: CORS, browser cookie policy, rendering, timers and interactions
 remain untested. Real worker apply/ack evidence is the separate backend E2E
 scope above, not a claim from this no-worker HTTP diagnostic.
+
+Frontend SafeSearch candidates `2d40f823` + `b4845052` + `37118686` are
+source-reviewed: a global-default card uses only the narrow operations, and
+cache/deny edits carry the live whole saved runtime before replacing their own
+fields. That preserves global and device policies without an expanding carry
+list. Whole reset explicitly names both global and device management. The latest
+preservation candidate passed independent typecheck (including forced rebuild),
+lint, formatting and 16 outside-repository module checks. Owner integration is
+pending; no per-device control or new real-HTTP/browser acceptance is claimed.
