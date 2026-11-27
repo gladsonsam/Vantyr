@@ -62,6 +62,10 @@ mod mutation_api;
 mod mutation_db;
 mod mutation_dto;
 mod mutation_service;
+mod network_alert_dto;
+mod network_alert_match;
+#[cfg(test)]
+mod network_alert_match_tests;
 mod policy_api;
 mod policy_db;
 mod policy_dto;

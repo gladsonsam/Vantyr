@@ -53,6 +53,13 @@ carry. Those interfaces remain required acceptance work.
 
 ## Network alert integration
 
+A bounded network rule contract and pure matcher now pass 14 focused tests.
+They cover closed household/device scope, literal keyword limits, domain label
+boundaries, canonical URL/path segments, blocked-category provenance and
+unavailable-path behavior. No route, ingest hook, persistent matching state or
+notification delivery is implemented by this foundation; retained warnings make
+that unwired state explicit.
+
 Parent-configured keyword, URL and blocked-category alerts are required through
 the existing alert history and notification flow. Existing agent alert support
 does not establish DNS/proxy integration. Network rules need household/device
