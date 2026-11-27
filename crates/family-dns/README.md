@@ -496,9 +496,28 @@ settings; it never feeds the exact-IP/CIDR device mapping, infers an identity,
 or reads a forwarding header. A bucket is recycled only after idle time at
 least the larger of the configured idle and one full quota refill plus a
 second, so an idle cell cannot hand out a burst the maintained limiter had not
-yet earned. Settings and buckets live with the listener: a reload or controller
-pull that changes them is rejected until restart, and older bundles omit the
-fully default block byte-for-byte.
+yet earned. Settings and buckets live with the listener: controller compilation
+preserves the settings, and local reload rejects changes until restart. Older
+bundles omit the fully default block byte-for-byte.
+
+For an explicit opt-in, add this block to the operator configuration (the
+numeric values shown are the defaults):
+
+```json
+{
+  "admission": {
+    "enabled": true,
+    "queries_per_second": 50,
+    "burst": 100,
+    "prefix_v4": 24,
+    "prefix_v6": 64,
+    "max_keys": 1024,
+    "idle_secs": 300,
+    "whitelist": [],
+    "any_guard": true
+  }
+}
+```
 
 The independent `admission.any_guard` refuses ANY queries only in the
 catalog/upstream fallback, after policy and synthetic rewrites/suppressions.
