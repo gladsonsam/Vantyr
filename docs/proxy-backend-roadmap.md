@@ -51,6 +51,19 @@ tests. No server delivery writer, live approval resolver, generation shutdown,
 trust installation or public protected-policy publication follows from Config
 carry. Those interfaces remain required acceptance work.
 
+## Network alert integration
+
+Parent-configured keyword, URL and blocked-category alerts are required through
+the existing alert history and notification flow. Existing agent alert support
+does not establish DNS/proxy integration. Network rules need household/device
+scope without inventing agent or current-person identity. Matching is limited
+to observable, retained privacy-safe fields; opaque HTTPS and DNS cannot expose
+page paths or content. Category alerts must distinguish known category evidence
+and blocked decisions. Replay deduplication, bounded matching, cooldown, durable
+delivery/retry, permission isolation and an owned notification sink test are
+acceptance requirements. Exact API and implementation ownership are pending the
+source audit; no real external notification is sent during this work.
+
 ## Feature register
 
 | ID | Priority | Requirement | Baseline state and implementation | Required acceptance evidence |
