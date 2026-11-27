@@ -53,6 +53,7 @@ pub struct ObservationSnapshot {
 
 #[derive(Default)]
 struct State {
+    closed: bool,
     events: VecDeque<HttpObservation>,
     dropped: u64,
     expired: u64,
@@ -66,19 +67,28 @@ pub struct ProxyObservations {
     retention_secs: i64,
 }
 
-/// Owned by the listener. Dropping it cancels the task and discards retained
-/// records, including when callers abandon a server without graceful stop.
+/// Transferred from startup to process cleanup. Expiry continues until
+/// producers drain, then cleanup seals/discards the store and joins the task.
 pub(crate) struct ObservationPruner {
     task: Option<JoinHandle<()>>,
+    transferred: bool,
     observations: ProxyObservations,
 }
 
 impl ObservationPruner {
+    pub(crate) fn into_task(mut self) -> JoinHandle<()> {
+        let task = self.task.take().expect("pruner task is owned");
+        self.transferred = true;
+        task
+    }
+
+    #[cfg(test)]
     pub(crate) async fn stop(&mut self) {
-        if let Some(task) = self.task.take() {
+        if let Some(task) = self.task.as_mut() {
             task.abort();
             let _ = task.await;
         }
+        self.task = None;
         self.observations.discard();
     }
 }
@@ -88,7 +98,9 @@ impl Drop for ObservationPruner {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.observations.discard();
+        if !self.transferred {
+            self.observations.discard();
+        }
     }
 }
 
@@ -113,16 +125,32 @@ impl ProxyObservations {
         });
         ObservationPruner {
             task: Some(task),
+            transferred: false,
             observations: self.clone(),
         }
     }
 
+    pub(crate) fn close_generation(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        discard_state(&mut state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_record_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("proxy observation lock")
+            .events
+            .len()
+    }
+
     fn discard(&self) {
-        // Drop must not panic while another panic unwinds. A poisoned store
-        // cannot be used to retrieve observations through the public API.
         if let Ok(mut state) = self.state.lock() {
-            state.dropped = state.dropped.saturating_add(state.events.len() as u64);
-            state.events.clear();
+            discard_state(&mut state);
         }
     }
     /// Uses the shared policy privacy bound. Local policy currently supplies
@@ -151,7 +179,7 @@ impl ProxyObservations {
             && event.at <= now;
         let mut state = self.state.lock().expect("proxy observation lock");
         purge(&mut state, now, self.retention_secs);
-        if !safe {
+        if state.closed || !safe {
             state.dropped = state.dropped.saturating_add(1);
             return;
         }
@@ -172,6 +200,11 @@ impl ProxyObservations {
             history_complete: false,
         }
     }
+}
+
+fn discard_state(state: &mut State) {
+    state.dropped = state.dropped.saturating_add(state.events.len() as u64);
+    state.events.clear();
 }
 
 fn purge(state: &mut State, now: DateTime<Utc>, retention_secs: i64) {

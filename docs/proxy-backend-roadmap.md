@@ -35,6 +35,26 @@ Authenticated runtime service transactions, full-policy delivery, generation
 shutdown/join, health/coverage and device trust remain separate requirements.
 There is no runtime endpoint or automatic scope grant in this foundation.
 
+## Generation stop and cleanup
+
+The root lifecycle slice now reserves before startup/bind, retains cleanup on
+the existing runtime across cancellation/failure, closes admission and active
+connection I/O, keeps observation expiry until final seal/discard, and releases
+an address only after positive retained-join/drainage proof. Pending/failed
+cleanup cannot acknowledge Disabled or permit replacement binding. Internal
+Rama connection-task outcomes and process-owned authority clients remain
+outside that proof.
+
+Fresh root validation passed 250 policy/proxy tests across 11 targets in one
+run, including all 30 lifecycle cases and four unchanged observation tests,
+plus strict all-target proxy Clippy. The original broader run failed on excess
+loopback origin counts. A socket-only trace showed unmatched external accepts;
+the correction isolates only the 17 integration fixtures on distinct loopback
+addresses with exact pins, preserving counters, assertions and parallelism.
+Earlier failures and separate diagnostics remain preserved. This closes the
+bounded library lifecycle slice, not runtime-control, reporting, health,
+installed trust or full product acceptance.
+
 ## Complete typed policy configuration carry
 
 The worker Config now carries an optional complete typed Policy and preserves

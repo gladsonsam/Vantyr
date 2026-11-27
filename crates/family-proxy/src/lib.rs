@@ -22,6 +22,7 @@ pub mod bound;
 pub mod config;
 pub mod credentials;
 pub mod egress;
+mod generation;
 pub mod inspection;
 pub mod observations;
 pub mod server;
@@ -54,3 +55,6 @@ pub use session_evidence::{
 
 #[cfg(test)]
 mod managed_inspection_tests;
+
+#[cfg(test)]
+mod generation_tests;

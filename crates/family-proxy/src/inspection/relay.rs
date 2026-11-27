@@ -34,6 +34,7 @@ use rama::{Layer, Service};
 use super::{InnerPolicyError, InspectPolicy};
 use crate::auth::{proxy_authentication_required, AuthError};
 use crate::config::canonical_host;
+use crate::generation::AdmissionGate;
 use crate::session_evidence::SESSION_EVIDENCE_HEADER;
 use crate::timeout_body::deadline_body;
 
@@ -66,12 +67,17 @@ pub(crate) struct RelayLimits {
 #[derive(Clone)]
 pub(crate) struct InspectRelay {
     exec: Executor,
+    admission: AdmissionGate,
     limits: RelayLimits,
 }
 
 impl InspectRelay {
-    pub(crate) fn new(exec: Executor, limits: RelayLimits) -> Self {
-        Self { exec, limits }
+    pub(crate) fn new(exec: Executor, admission: AdmissionGate, limits: RelayLimits) -> Self {
+        Self {
+            exec,
+            admission,
+            limits,
+        }
     }
 }
 
@@ -122,11 +128,15 @@ where
             upstream: Arc::new(Mutex::new(Some(upstream))),
         };
         let acceptor = TlsAcceptorService::new(prepared.config, inner, false);
-        match tokio::time::timeout(self.limits.session_timeout, acceptor.serve(ingress)).await {
-            Ok(result) => result,
-            Err(_) => Err(BoxError::from_static_str(
-                "inspection decrypted session timed out",
-            )),
+        tokio::select! {
+            biased;
+            _ = self.admission.closed() => Ok(()),
+            result = tokio::time::timeout(self.limits.session_timeout, acceptor.serve(ingress)) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(BoxError::from_static_str("inspection decrypted session timed out")),
+                }
+            }
         }
     }
 }
@@ -218,6 +228,12 @@ where
     type Error = BoxError;
 
     async fn serve(&self, mut request: Request) -> Result<Response, BoxError> {
+        if self.policy.stopping() {
+            return Ok(status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy generation is stopping",
+            ));
+        }
         if request.version() == Version::HTTP_2 {
             return Ok(status(
                 StatusCode::HTTP_VERSION_NOT_SUPPORTED,
@@ -340,6 +356,14 @@ where
         let (parts, body) = request.into_parts();
         let body = deadline_body(body.limited(self.max_body_bytes), self.body_deadline);
         let request = Request::from_parts(parts, body);
+        // This mutex-linearized point admits this inner forward, not a promise
+        // that already transmitted bytes cannot arrive after stop closes.
+        if !self.policy.forwarding_admitted() {
+            return Ok(status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy generation is stopping",
+            ));
+        }
         let mut response = match self.inner.serve(request).await {
             Ok(response) => response,
             Err(error) => {

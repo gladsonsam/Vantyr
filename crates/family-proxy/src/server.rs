@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -36,8 +38,12 @@ use rama::http::matcher::MethodMatcher;
 use rama::http::server::HttpServer;
 use rama::http::BodyLimitLayer;
 use rama::http::{Body, HeaderValue, Request, Response, StatusCode, Version};
+use rama::io::GracefulIo;
 use rama::net::address::{HostWithOptPort, OptPort};
-use rama::net::client::{ConnectorService, EstablishedClientConnection};
+use rama::net::client::{
+    ConnectRequest, ConnectionError, ConnectionErrorKind, ConnectorService,
+    EstablishedClientConnection,
+};
 use rama::net::proxy::{FirstByteTimeoutStart, IoForwardService};
 use rama::net::ConnectorTargetInputExt as _;
 use rama::rt::Executor;
@@ -48,18 +54,20 @@ use rama::tls::client::TlsClientConfig;
 use rama::tls::rustls::client::TlsConnector;
 use rama::{Layer, Service};
 use tokio::sync::{oneshot, Semaphore};
-use tokio::task::JoinHandle;
+#[cfg(test)]
+use uuid::Uuid;
 
 use crate::auth::{proxy_authentication_required, AuthError, AuthState, AuthoritySnapshotSource};
 use crate::bound::{BoundedIngress, IngressTimeoutOff};
 use crate::config::Config;
 use crate::credentials::{COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
 use crate::egress::{EgressConnector, EgressPolicy};
+use crate::generation::{AdmissionGate, Generation, StopOutcome, TaskLabel};
 use crate::inspection::{
     HandshakeTimeoutConnector, InspectPolicy, InspectRelay, InspectionMode, InspectionModeMarker,
     InspectionRuntime, PrepareInspection, RelayLimits,
 };
-use crate::observations::{HttpObservation, HttpVisibility, ObservationPruner, ProxyObservations};
+use crate::observations::{HttpObservation, HttpVisibility, ProxyObservations};
 use crate::session_evidence::{EvidenceFailure, SessionEvidenceVerifier, SESSION_EVIDENCE_HEADER};
 use crate::timeout_body::deadline_body;
 
@@ -100,6 +108,7 @@ struct ProxyService {
     max_body_bytes: usize,
     body_deadline: Duration,
     observations: ProxyObservations,
+    admission: AdmissionGate,
 }
 
 /// A transport-level concurrency gate. A full proxy drops the connection
@@ -110,6 +119,7 @@ struct LimitedService<S> {
     inner: S,
     permits: Arc<Semaphore>,
     ingress_write_timeout: Duration,
+    admission: AdmissionGate,
 }
 
 impl<S> Service<rama::tcp::TcpStream> for LimitedService<S>
@@ -120,6 +130,9 @@ where
     type Error = rama::error::BoxError;
 
     async fn serve(&self, stream: rama::tcp::TcpStream) -> Result<Self::Output, Self::Error> {
+        if !self.admission.admit() {
+            return Ok(());
+        }
         let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
             tracing::warn!("connection limit reached; dropping accepted connection");
             return Ok(());
@@ -128,7 +141,58 @@ where
         bounded
             .extensions()
             .insert(IngressTimeoutOff(bypass.clone()));
-        self.inner.serve(bounded).await
+        tokio::select! {
+            biased;
+            _ = self.admission.closed() => Ok(()),
+            result = self.inner.serve(bounded) => result,
+        }
+    }
+}
+
+// Maintained GracefulIo closes upstream HTTP driver I/O as well as the outer
+// connection future. Rama owns those driver tasks; their individual JoinHandles
+// are not exposed, so StopProof claims guarded quiescence, not their outcomes.
+type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+#[derive(Clone)]
+struct GenerationConnector<C> {
+    inner: C,
+    admission: AdmissionGate,
+}
+
+impl<C, S> Service<ConnectRequest> for GenerationConnector<C>
+where
+    C: Service<
+            ConnectRequest,
+            Output = EstablishedClientConnection<S, ConnectRequest>,
+            Error = ConnectionError,
+        > + Clone,
+    S: rama::io::Io + Unpin + ExtensionsRef + Send + 'static,
+{
+    type Output = EstablishedClientConnection<GracefulIo<CancelFuture, S>, ConnectRequest>;
+    type Error = ConnectionError;
+
+    async fn serve(&self, input: ConnectRequest) -> Result<Self::Output, Self::Error> {
+        let stopped = || {
+            ConnectionError::local(
+                rama::error::BoxError::from_static_str("proxy generation is stopping"),
+                ConnectionErrorKind::Rejected,
+            )
+        };
+        if !self.admission.admit() {
+            return Err(stopped());
+        }
+        let established = tokio::select! {
+            biased;
+            _ = self.admission.closed() => return Err(stopped()),
+            result = self.inner.serve(input) => result?,
+        };
+        let admission = self.admission.clone();
+        let cancel: CancelFuture = Box::pin(async move { admission.closed().await });
+        Ok(EstablishedClientConnection {
+            input: established.input,
+            conn: GracefulIo::new(cancel, established.conn),
+        })
     }
 }
 
@@ -249,16 +313,48 @@ where
     }
 }
 
-/// A running proxy listener. `stop()` triggers graceful shutdown so active
-/// connections and tunnels are closed rather than orphaned when the accept
-/// loop ends.
+/// A running proxy listener backed by persistent generation ownership.
+/// `stop()` requests bounded cleanup; its unit return value is not proof of
+/// successful cleanup. Unresolved cleanup keeps the address reservation.
 pub struct ProxyServer {
     bind_addr: SocketAddr,
-    trigger: Option<oneshot::Sender<()>>,
-    shutdown: Option<Shutdown>,
-    task: JoinHandle<()>,
+    generation: Arc<Generation>,
     observations: ProxyObservations,
-    observation_pruner: ObservationPruner,
+}
+
+#[derive(Default)]
+struct StartOptions {
+    #[cfg(test)]
+    pause: Option<StartupPause>,
+    #[cfg(test)]
+    sidecar: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Deterministic in-crate barrier after retained driver creation, before bind.
+#[cfg(test)]
+pub(crate) struct StartupPause {
+    pub(crate) entered: oneshot::Sender<Arc<Generation>>,
+    pub(crate) proceed: oneshot::Receiver<()>,
+}
+
+// The process registry, not this caller future, owns startup and every retained
+// resource. Cancellation requests stop but never releases the reservation.
+struct StartupWait {
+    generation: Arc<Generation>,
+    armed: bool,
+}
+impl Drop for StartupWait {
+    fn drop(&mut self) {
+        if self.armed {
+            self.generation.begin_stop();
+        }
+    }
+}
+
+impl Drop for ProxyServer {
+    fn drop(&mut self) {
+        self.generation.begin_stop();
+    }
 }
 
 impl ProxyServer {
@@ -284,6 +380,13 @@ impl ProxyServer {
     /// bootstrap-only authentication and a default verifier that attributes no
     /// person. The server-side authority is supplied by the caller; this worker
     /// never contacts a controller here.
+    ///
+    /// The supplied authority/verifier are process-owned dependencies. The
+    /// caller must retain their owner across generations. In particular the
+    /// pooled evidence HttpBridge uses a process executor, outside this
+    /// generation's drainage proof. Arbitrary injected resolvers/verifiers
+    /// can spawn their own work; this API makes no detached-work guarantee for
+    /// them. Stopping only cancels this generation's authentication awaits.
     pub async fn start_with_session_auth<R>(
         config: Config,
         resolver: R,
@@ -372,19 +475,173 @@ impl ProxyServer {
     where
         R: DnsAddressResolver + Clone + Send + Sync + 'static,
     {
-        config.validate()?;
-        let limits = config.limits();
-        let (trigger, signal) = oneshot::channel::<()>();
-        let shutdown = Shutdown::new(async move {
-            let _ = signal.await;
-        });
-        let exec = Executor::graceful(shutdown.guard());
-
-        let egress = EgressConnector::new(
-            EgressPolicy::from_config(&config),
+        Self::start_owned(
+            config,
             resolver,
-            Duration::from_millis(limits.connect_timeout_ms),
-        );
+            inspection,
+            upstream_tls,
+            auth_override,
+            StartOptions::default(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_startup_pause<R>(
+        config: Config,
+        resolver: R,
+        pause: StartupPause,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
+        let inspection = InspectionRuntime::from_config(&config)?;
+        Self::start_owned(
+            config,
+            resolver,
+            inspection,
+            None,
+            None,
+            StartOptions {
+                pause: Some(pause),
+                ..StartOptions::default()
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_owned_sidecar<R>(
+        config: Config,
+        resolver: R,
+        sidecar: tokio::task::JoinHandle<()>,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
+        let inspection = InspectionRuntime::from_config(&config)?;
+        Self::start_owned(
+            config,
+            resolver,
+            inspection,
+            None,
+            None,
+            StartOptions {
+                sidecar: Some(sidecar),
+                ..StartOptions::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_owned<R>(
+        config: Config,
+        resolver: R,
+        inspection: InspectionRuntime,
+        upstream_tls: Option<TlsClientConfig>,
+        auth_override: Option<AuthState>,
+        options: StartOptions,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
+        config.validate()?;
+        let generation = Generation::reserve(config.bind_addr())
+            .map_err(|_| anyhow::anyhow!("proxy generation reservation unavailable"))?;
+        tracing::debug!(generation_id = %generation.id(), "proxy generation reserved");
+        let mut wait = StartupWait {
+            generation: generation.clone(),
+            armed: true,
+        };
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (go_tx, go_rx) = oneshot::channel();
+        let owner = generation.clone();
+        let startup = tokio::spawn(async move {
+            // No startup resource can exist before its owning join is retained.
+            if go_rx.await.is_err() {
+                owner.begin_stop();
+                owner.finish_startup();
+                return;
+            }
+            let result = Self::build_generation(
+                config,
+                resolver,
+                inspection,
+                upstream_tls,
+                auth_override,
+                owner.clone(),
+                options,
+            )
+            .await;
+            if result.is_err() {
+                owner.begin_stop();
+            }
+            owner.finish_startup();
+            // A vanished caller drops the server facade and requests stop;
+            // it does not discard the registry-owned resource handles.
+            let _ = ready_tx.send(result);
+        });
+        generation
+            .attach(TaskLabel::Startup, startup, false)
+            .map_err(|_| anyhow::anyhow!("proxy startup ownership unavailable"))?;
+        let _ = go_tx.send(());
+        let result = ready_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("proxy startup task failed"))?;
+        wait.armed = false;
+        result
+    }
+
+    async fn build_generation<R>(
+        config: Config,
+        resolver: R,
+        inspection: InspectionRuntime,
+        upstream_tls: Option<TlsClientConfig>,
+        auth_override: Option<AuthState>,
+        generation: Arc<Generation>,
+        _options: StartOptions,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
+        let limits = config.limits();
+        let admission = generation.gate();
+        let signal = admission.clone();
+        // PRIVATE no-overwrite constructor. Never accept external Shutdown or
+        // weak guards. The executor is created before the driver may drain it.
+        let shutdown = Shutdown::new(async move { signal.closed().await });
+        let exec = Executor::graceful(shutdown.guard());
+        let driver = tokio::spawn(async move {
+            shutdown.shutdown().await;
+        });
+        generation
+            .attach(TaskLabel::ShutdownDriver, driver, false)
+            .map_err(|_| anyhow::anyhow!("proxy shutdown ownership unavailable"))?;
+
+        #[cfg(test)]
+        if let Some(sidecar) = _options.sidecar {
+            generation
+                .attach(TaskLabel::Sidecar, sidecar, false)
+                .map_err(|_| anyhow::anyhow!("proxy sidecar ownership unavailable"))?;
+        }
+        #[cfg(test)]
+        if let Some(pause) = _options.pause {
+            let _ = pause.entered.send(generation.clone());
+            tokio::select! {
+                biased;
+                _ = admission.closed() => return Err(anyhow::anyhow!("proxy startup cancelled")),
+                _ = pause.proceed => {}
+            }
+        }
+
+        let egress = GenerationConnector {
+            inner: EgressConnector::new(
+                EgressPolicy::from_config(&config),
+                resolver,
+                Duration::from_millis(limits.connect_timeout_ms),
+            ),
+            admission: admission.clone(),
+        };
 
         // CONNECT: establish egress BEFORE the 200, then relay an opaque raw
         // tunnel with idle + first-byte budgets. No TLS is terminated here.
@@ -416,6 +673,7 @@ impl ProxyServer {
                     .max(inspection.handshake_timeout.as_secs());
                 let inspect_relay = InspectRelay::new(
                     exec.clone(),
+                    admission.clone(),
                     RelayLimits {
                         header_timeout: Duration::from_secs(limits.request_timeout_secs),
                         body_deadline: Duration::from_secs(limits.request_timeout_secs),
@@ -496,6 +754,16 @@ impl ProxyServer {
             })
             .collect();
         let observations = ProxyObservations::new(policy.event_retention_secs);
+        generation
+            .own_observations(observations.clone())
+            .map_err(|_| anyhow::anyhow!("proxy observation ownership unavailable"))?;
+        generation
+            .attach(
+                TaskLabel::Pruner,
+                observations.start_pruner().into_task(),
+                true,
+            )
+            .map_err(|_| anyhow::anyhow!("proxy pruner ownership unavailable"))?;
         let service = ProxyService {
             auth: Arc::new(auth_override.unwrap_or_else(|| AuthState::new(&config))),
             policy,
@@ -508,6 +776,7 @@ impl ProxyServer {
             max_body_bytes: limits.max_body_bytes,
             body_deadline: Duration::from_secs(limits.request_timeout_secs),
             observations: observations.clone(),
+            admission: admission.clone(),
         };
 
         let mut http_server = HttpServer::new_http1(exec.clone());
@@ -528,23 +797,29 @@ impl ProxyServer {
             // A little longer than the upstream deadline so an honest 504 or
             // 502 can still be written before the client socket is failed.
             ingress_write_timeout: Duration::from_secs(limits.request_timeout_secs + 1),
+            admission: admission.clone(),
         };
 
-        let tcp = RamaTcpListener::bind_address(config.bind_addr(), exec.clone())
-            .await
-            .map_err(|error| anyhow::anyhow!("bind failed: {error}"))?;
+        let tcp = tokio::select! {
+            biased;
+            _ = admission.closed() => return Err(anyhow::anyhow!("proxy startup cancelled")),
+            result = RamaTcpListener::bind_address(config.bind_addr(), exec.clone()) =>
+                result.map_err(|error| anyhow::anyhow!("bind failed: {error}"))?,
+        };
         let bind_addr = tcp.local_addr()?;
+        generation
+            .record_bound(bind_addr)
+            .map_err(|_| anyhow::anyhow!("proxy bound address reservation unavailable"))?;
         // `TcpListener::serve` observes the graceful executor's guard and
         // stops accepting when shutdown is triggered.
         let task = tokio::spawn(tcp.serve(limited));
-        let observation_pruner = observations.start_pruner();
+        generation
+            .attach(TaskLabel::Listener, task, false)
+            .map_err(|_| anyhow::anyhow!("proxy listener ownership unavailable"))?;
         Ok(Self {
             bind_addr,
-            trigger: Some(trigger),
-            shutdown: Some(shutdown),
-            task,
+            generation,
             observations,
-            observation_pruner,
         })
     }
 
@@ -559,22 +834,66 @@ impl ProxyServer {
         self.observations.clone()
     }
 
-    /// Trigger shutdown and wait (bounded) for connection tasks and tunnels
-    /// to end, so no accepted connection is left running behind the listener.
+    /// Compatibility facade: unresolved cleanup stays in the process registry.
+    /// Returning from this consuming method is not a successful Disabled proof.
     pub async fn stop(mut self) {
-        if let Some(trigger) = self.trigger.take() {
-            let _ = trigger.send(());
+        match self.stop_checked(Duration::from_secs(2)).await {
+            StopOutcome::Stopped(proof) => tracing::debug!(
+                generation_id = %proof.generation_id(),
+                startup = ?proof.startup_join(),
+                listener = ?proof.listener_join(),
+                pruner = ?proof.pruner_join(),
+                sidecar = ?proof.sidecar_join(),
+                "proxy generation tracked work stopped"
+            ),
+            StopOutcome::Pending {
+                generation_id,
+                pending,
+            } => tracing::warn!(
+                %generation_id, pending_generation = %pending.generation_id(),
+                unresolved = pending.unresolved(),
+                "proxy generation cleanup pending; reservation retained"
+            ),
+            StopOutcome::Failed {
+                generation_id,
+                failure,
+                pending,
+            } => tracing::warn!(
+                %generation_id, ?failure, pending_generation = %pending.generation_id(),
+                unresolved = pending.unresolved(),
+                "proxy generation cleanup failed; reservation retained"
+            ),
         }
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.shutdown_with_limit(Duration::from_secs(2)).await;
-        }
-        self.task.abort();
-        self.observation_pruner.stop().await;
+    }
+
+    pub(crate) fn begin_stop(&mut self) {
+        self.generation.begin_stop();
+    }
+
+    pub(crate) async fn stop_checked(&mut self, budget: Duration) -> StopOutcome {
+        self.begin_stop();
+        self.generation.wait_stopped(budget).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation_id(&self) -> Uuid {
+        self.generation.id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> &Arc<Generation> {
+        &self.generation
     }
 }
 
 impl ProxyService {
     async fn handle(&self, request: Request) -> Response {
+        if self.admission.is_closed() {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy generation is stopping",
+            );
+        }
         // Only HTTP/1 is served. h2/WebSocket are rejected explicitly rather
         // than silently falling through to an unchecked protocol branch.
         if request.version() == Version::HTTP_2 {
@@ -656,6 +975,12 @@ impl ProxyService {
             }
             Err(_) => return proxy_authentication_required(),
         };
+        if self.admission.is_closed() {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy generation is stopping",
+            );
+        }
         let Some((host, path)) = target(&request) else {
             return status(StatusCode::BAD_REQUEST, "missing request authority");
         };
@@ -766,6 +1091,14 @@ impl ProxyService {
             return response;
         }
 
+        // Linearized forwarding admission. Closing the gate prevents NEW
+        // admissions; previously admitted/transmitted traffic may arrive later.
+        if !self.admission.admit() {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy generation is stopping",
+            );
+        }
         if request.method().eq(&rama::http::Method::CONNECT) {
             // Choose the path only after credential, policy, body and target
             // validation above. Both paths use the same egress connector, so
@@ -812,6 +1145,7 @@ impl ProxyService {
                     device,
                     self.observations.clone(),
                     self.heartbeat_ttl_secs,
+                    self.admission.clone(),
                 ));
             }
             return match mode {

@@ -90,7 +90,13 @@ pub struct HttpOrigin {
 
 impl HttpOrigin {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(Ipv4Addr::LOCALHOST).await
+    }
+
+    /// Opt-in exact loopback binding; ordinary shared fixtures keep localhost.
+    pub async fn start_on(ip: Ipv4Addr) -> Self {
+        assert!(ip.is_loopback(), "fixture address must be loopback");
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -153,7 +159,13 @@ pub struct EchoOrigin {
 
 impl EchoOrigin {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(Ipv4Addr::LOCALHOST).await
+    }
+
+    /// Opt-in exact loopback binding; ordinary shared fixtures keep localhost.
+    pub async fn start_on(ip: Ipv4Addr) -> Self {
+        assert!(ip.is_loopback(), "fixture address must be loopback");
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let h = hits.clone();
@@ -200,7 +212,13 @@ pub struct StallOrigin {
 
 impl StallOrigin {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(Ipv4Addr::LOCALHOST).await
+    }
+
+    /// Opt-in exact loopback binding; ordinary shared fixtures keep localhost.
+    pub async fn start_on(ip: Ipv4Addr) -> Self {
+        assert!(ip.is_loopback(), "fixture address must be loopback");
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let h = hits.clone();
@@ -240,7 +258,13 @@ pub struct LargeOrigin {
 
 impl LargeOrigin {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(Ipv4Addr::LOCALHOST).await
+    }
+
+    /// Opt-in exact loopback binding; ordinary shared fixtures keep localhost.
+    pub async fn start_on(ip: Ipv4Addr) -> Self {
+        assert!(ip.is_loopback(), "fixture address must be loopback");
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             loop {
@@ -278,7 +302,13 @@ pub struct StallBodyOrigin {
 
 impl StallBodyOrigin {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(Ipv4Addr::LOCALHOST).await
+    }
+
+    /// Opt-in exact loopback binding; ordinary shared fixtures keep localhost.
+    pub async fn start_on(ip: Ipv4Addr) -> Self {
+        assert!(ip.is_loopback(), "fixture address must be loopback");
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let h = hits.clone();
@@ -324,10 +354,32 @@ pub fn test_config_with_limits(
     max_connections: usize,
     tunnel_idle_secs: u64,
 ) -> Config {
+    test_config_with_limits_on(
+        Ipv4Addr::LOCALHOST,
+        origin,
+        echo,
+        max_connections,
+        tunnel_idle_secs,
+    )
+}
+
+/// Opt-in listener address for the isolated integration fixtures.
+pub fn test_config_on(ip: Ipv4Addr, origin: SocketAddr, echo: SocketAddr) -> Config {
+    test_config_with_limits_on(ip, origin, echo, 128, 60)
+}
+
+pub fn test_config_with_limits_on(
+    ip: Ipv4Addr,
+    origin: SocketAddr,
+    echo: SocketAddr,
+    max_connections: usize,
+    tunnel_idle_secs: u64,
+) -> Config {
+    assert!(ip.is_loopback(), "fixture address must be loopback");
     let value = serde_json::json!({
         "household_id": "11111111-2222-3333-4444-555555555555",
         "policy_revision": 1,
-        "bind": { "address": "127.0.0.1", "port": 0 },
+        "bind": { "address": ip.to_string(), "port": 0 },
         "limits": {
             "max_connections": max_connections,
             "max_header_bytes": 16384,
@@ -350,10 +402,10 @@ pub fn test_config_with_limits(
             "device_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         }],
         "destinations": [
-            { "host": "origin.test",  "port": origin.port(), "pin": format!("127.0.0.1:{}", origin.port()) },
-            { "host": "echo.test",    "port": echo.port(),   "pin": format!("127.0.0.1:{}", echo.port()) },
-            { "host": "rebind.test",  "port": echo.port(),   "pin": format!("127.0.0.1:{}", echo.port()) },
-            { "host": "blocked.test", "port": origin.port(), "pin": format!("127.0.0.1:{}", origin.port()) }
+            { "host": "origin.test",  "port": origin.port(), "pin": origin.to_string() },
+            { "host": "echo.test",    "port": echo.port(),   "pin": echo.to_string() },
+            { "host": "rebind.test",  "port": echo.port(),   "pin": echo.to_string() },
+            { "host": "blocked.test", "port": origin.port(), "pin": origin.to_string() }
         ]
     });
     Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap()

@@ -13,11 +13,29 @@ use rama::net::user::Basic;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+// Linux fixture isolation from accidental localhost-only port probes. This is
+// not authentication against another local process. Never fall back to localhost.
+fn isolated_loopback_ip() -> std::net::Ipv4Addr {
+    static USED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<std::net::Ipv4Addr>>,
+    > = std::sync::OnceLock::new();
+    let mut used = USED.get_or_init(Default::default).lock().unwrap();
+    for _ in 0..64 {
+        let id = uuid::Uuid::new_v4();
+        let bytes = id.as_bytes();
+        let ip = std::net::Ipv4Addr::new(127, 1 + bytes[0] % 254, bytes[1], 1 + bytes[2] % 254);
+        if used.insert(ip) {
+            return ip;
+        }
+    }
+    panic!("could not allocate a distinct integration loopback address");
+}
+
 fn add_approved(config: &mut Config, host: &str, addr: std::net::SocketAddr) {
     config.destinations.push(DestinationConfig {
         host: host.into(),
         port: addr.port(),
-        pin: Some(format!("127.0.0.1:{}", addr.port())),
+        pin: Some(addr.to_string()),
     });
     config
         .profiles
@@ -48,9 +66,10 @@ fn connect_req(host: &str, port: u16, auth: Option<&str>) -> String {
 
 #[tokio::test]
 async fn authenticated_http_forward_reaches_origin_and_strips_credentials() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     let mut client = connect(proxy.bind_addr()).await;
     send(
@@ -87,9 +106,10 @@ async fn authenticated_http_forward_reaches_origin_and_strips_credentials() {
 
 #[tokio::test]
 async fn policy_denied_domain_and_unapproved_literals_never_contact_origin() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     for target in ["blocked.test", "not-approved.test", "169.254.169.254"] {
         let mut client = connect(proxy.bind_addr()).await;
@@ -115,9 +135,10 @@ async fn policy_denied_domain_and_unapproved_literals_never_contact_origin() {
 
 #[tokio::test]
 async fn missing_and_wrong_credentials_are_rejected_before_egress() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     for auth in [None, Some(WRONG_AUTH)] {
         let mut client = connect(proxy.bind_addr()).await;
@@ -157,9 +178,10 @@ async fn missing_and_wrong_credentials_are_rejected_before_egress() {
 
 #[tokio::test]
 async fn connect_tunnel_echoes_bytes_through_the_pinned_socket() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     let mut client = connect(proxy.bind_addr()).await;
     send(
@@ -188,9 +210,10 @@ async fn connect_tunnel_echoes_bytes_through_the_pinned_socket() {
 
 #[tokio::test]
 async fn connect_to_private_metadata_and_mapped_literals_never_returns_200() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     for target in [
         "169.254.169.254",
@@ -227,11 +250,12 @@ async fn connect_to_private_metadata_and_mapped_literals_never_returns_200() {
 
 #[tokio::test]
 async fn pinned_destination_ignores_a_hostile_rebinding_resolver() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let proxy = ProxyServer::start_with(
-        test_config(origin.addr, echo.addr),
+        test_config_on(ip, origin.addr, echo.addr),
         RebindingResolver {
             calls: calls.clone(),
         },
@@ -262,9 +286,17 @@ async fn pinned_destination_ignores_a_hostile_rebinding_resolver() {
 
 #[tokio::test]
 async fn connection_limit_drops_excess_clients() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config_with_limits(origin.addr, echo.addr, 1, 60)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_with_limits_on(
+        ip,
+        origin.addr,
+        echo.addr,
+        1,
+        60,
+    ))
+    .await;
 
     // The first accepted connection holds the only permit while idle.
     let holder = connect(proxy.bind_addr()).await;
@@ -300,9 +332,10 @@ async fn connection_limit_drops_excess_clients() {
 
 #[tokio::test]
 async fn idle_tunnel_is_bounded() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config_with_limits(origin.addr, echo.addr, 8, 1)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_with_limits_on(ip, origin.addr, echo.addr, 8, 1)).await;
 
     let mut client = connect(proxy.bind_addr()).await;
     send(
@@ -324,9 +357,10 @@ async fn idle_tunnel_is_bounded() {
 
 #[tokio::test]
 async fn websocket_upgrade_is_rejected_honestly() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     let mut client = connect(proxy.bind_addr()).await;
     let request = format!(
@@ -345,15 +379,16 @@ async fn websocket_upgrade_is_rejected_honestly() {
 
 #[tokio::test]
 async fn stalled_upstream_http_request_expires_and_releases_connection_permit() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let stall = StallOrigin::start().await;
-    let mut config = test_config_with_limits(origin.addr, echo.addr, 1, 60);
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let stall = StallOrigin::start_on(ip).await;
+    let mut config = test_config_with_limits_on(ip, origin.addr, echo.addr, 1, 60);
     config.limits.request_timeout_secs = 1;
     config.destinations.push(DestinationConfig {
         host: "stall.test".into(),
         port: stall.addr.port(),
-        pin: Some(format!("127.0.0.1:{}", stall.addr.port())),
+        pin: Some(stall.addr.to_string()),
     });
     config
         .profiles
@@ -412,9 +447,10 @@ async fn stalled_upstream_http_request_expires_and_releases_connection_permit() 
 
 #[tokio::test]
 async fn header_count_size_and_body_limits_reject_before_origin_contact() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let mut config = test_config_with_limits(origin.addr, echo.addr, 8, 60);
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let mut config = test_config_with_limits_on(ip, origin.addr, echo.addr, 8, 60);
     config.limits.max_body_bytes = 1024;
     config.validate().unwrap();
     let proxy = start_proxy(config).await;
@@ -475,9 +511,10 @@ async fn header_count_size_and_body_limits_reject_before_origin_contact() {
 
 #[tokio::test]
 async fn stopping_the_proxy_closes_active_tunnels() {
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let proxy = start_proxy(test_config(origin.addr, echo.addr)).await;
+    let ip = isolated_loopback_ip();
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let proxy = start_proxy(test_config_on(ip, origin.addr, echo.addr)).await;
 
     let mut client = connect(proxy.bind_addr()).await;
     send(
@@ -501,10 +538,11 @@ async fn stopping_the_proxy_closes_active_tunnels() {
 
 #[tokio::test]
 async fn stalled_response_body_closes_and_releases_permit() {
-    let healthy = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let stall = StallBodyOrigin::start().await;
-    let mut config = test_config_with_limits(healthy.addr, echo.addr, 1, 60);
+    let ip = isolated_loopback_ip();
+    let healthy = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let stall = StallBodyOrigin::start_on(ip).await;
+    let mut config = test_config_with_limits_on(ip, healthy.addr, echo.addr, 1, 60);
     config.limits.request_timeout_secs = 1;
     add_approved(&mut config, "stallbody.test", stall.addr);
     config.validate().unwrap();
@@ -562,9 +600,10 @@ async fn stalled_response_body_closes_and_releases_permit() {
 
 #[tokio::test]
 async fn silent_and_partial_header_clients_release_the_permit() {
-    let healthy = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let mut config = test_config_with_limits(healthy.addr, echo.addr, 1, 60);
+    let ip = isolated_loopback_ip();
+    let healthy = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let mut config = test_config_with_limits_on(ip, healthy.addr, echo.addr, 1, 60);
     config.limits.request_timeout_secs = 1;
     config.validate().unwrap();
     let proxy = start_proxy(config).await;
@@ -603,9 +642,10 @@ async fn silent_and_partial_header_clients_release_the_permit() {
 
 #[tokio::test]
 async fn slow_request_body_is_bounded_and_releases_permit() {
-    let healthy = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let mut config = test_config_with_limits(healthy.addr, echo.addr, 1, 60);
+    let ip = isolated_loopback_ip();
+    let healthy = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let mut config = test_config_with_limits_on(ip, healthy.addr, echo.addr, 1, 60);
     config.limits.request_timeout_secs = 1;
     config.validate().unwrap();
     let proxy = start_proxy(config).await;
@@ -649,9 +689,10 @@ async fn slow_request_body_is_bounded_and_releases_permit() {
 
 #[tokio::test]
 async fn stalled_reader_is_bounded_and_releases_permit() {
-    let large = LargeOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let mut config = test_config_with_limits(large.addr, echo.addr, 1, 60);
+    let ip = isolated_loopback_ip();
+    let large = LargeOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
+    let mut config = test_config_with_limits_on(ip, large.addr, echo.addr, 1, 60);
     config.limits.request_timeout_secs = 1;
     config.validate().unwrap();
     let proxy = start_proxy(config).await;
@@ -689,16 +730,17 @@ fn basic_auth(id: &str, token: &str) -> String {
 
 #[tokio::test]
 async fn per_client_profile_override_survives_on_http_and_connect() {
+    let ip = isolated_loopback_ip();
     // Two bootstrap clients share ONE device. The device default allows
     // origin/echo and denies blocked; the narrow client override reverses that.
     const DEFAULT_ID: &str = "22222222-3333-4444-5555-666666666666";
     const NARROW_ID: &str = "33333333-4444-5555-6666-777777777777";
-    let origin = HttpOrigin::start().await;
-    let echo = EchoOrigin::start().await;
+    let origin = HttpOrigin::start_on(ip).await;
+    let echo = EchoOrigin::start_on(ip).await;
     let value = serde_json::json!({
         "household_id": "11111111-2222-3333-4444-555555555555",
         "policy_revision": 1,
-        "bind": { "address": "127.0.0.1", "port": 0 },
+        "bind": { "address": ip.to_string(), "port": 0 },
         "limits": { "max_connections": 128, "max_header_bytes": 16384,
             "max_body_bytes": 65536, "connect_timeout_ms": 1000,
             "request_timeout_secs": 2, "tunnel_idle_secs": 60 },
@@ -726,9 +768,9 @@ async fn per_client_profile_override_survives_on_http_and_connect() {
               "device_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "profile": "narrow" }
         ],
         "destinations": [
-            { "host": "origin.test",  "port": origin.addr.port(), "pin": format!("127.0.0.1:{}", origin.addr.port()) },
-            { "host": "echo.test",    "port": echo.addr.port(),   "pin": format!("127.0.0.1:{}", echo.addr.port()) },
-            { "host": "blocked.test", "port": origin.addr.port(), "pin": format!("127.0.0.1:{}", origin.addr.port()) }
+            { "host": "origin.test",  "port": origin.addr.port(), "pin": origin.addr.to_string() },
+            { "host": "echo.test",    "port": echo.addr.port(),   "pin": echo.addr.to_string() },
+            { "host": "blocked.test", "port": origin.addr.port(), "pin": origin.addr.to_string() }
         ]
     });
     let config = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();

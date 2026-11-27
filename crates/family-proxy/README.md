@@ -122,6 +122,30 @@ wires a `CredentialStore` plus a typed `SessionEvidenceVerifier`:
   for the accepted wire contract and the live-CONNECT revocation limitation.
   Zero new dependencies were introduced by the foundation.
 
+## Generation cleanup ownership
+
+Each library start reserves its requested address before binding. A bounded
+process registry retains startup, listener, pruner and shutdown-driver ownership
+through constructor failure, caller cancellation and facade Drop. Closing the
+generation gate stops new admission and cancels active ordinary, opaque and
+inspected connection work through maintained Rama adapters. Work admitted before
+the close may already have reached its origin.
+
+The compatibility `stop().await` waits for up to two seconds. Pending cleanup
+continues on the existing Tokio runtime; returning from this method alone is not
+a successful Disabled acknowledgement. Replacement binding is allowed only
+after positive cleanup proof; failed or uncertain entries remain reserved.
+Observation expiry continues while producers drain, then cleanup seals and
+clears the store and joins the pruner. Drop after an ordinary explicit pruner
+stop also clears records; transferring its actual task handle preserves cleanup
+ownership.
+
+The private proof covers guarded drainage and actual retained task joins. Rama
+owns internal connection tasks without exposing their individual join results,
+so this does not prove each such task succeeded. Process-owned authority clients
+and arbitrary injected resolvers/verifiers are outside the generation proof.
+Runtime-control endpoints, reporting and device trust are separate integrations.
+
 ## Opt-in server-backed authority (explicit `--server-auth`)
 
 `server_authority::RemoteCredentialStore` pulls a hash-only credential set from

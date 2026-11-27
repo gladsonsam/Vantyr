@@ -16,6 +16,7 @@ use crate::auth::{
     AuthError, AuthState, AuthenticatedClient, InspectedAuthorization, InspectedIdentity,
 };
 use crate::config::map_rule_path;
+use crate::generation::AdmissionGate;
 use crate::observations::{HttpObservation, HttpVisibility, ProxyObservations};
 
 #[derive(Clone)]
@@ -28,6 +29,7 @@ pub(crate) struct InspectPolicy {
     credential_id: Uuid,
     observations: ProxyObservations,
     heartbeat_ttl_secs: u64,
+    admission: AdmissionGate,
 }
 
 impl fmt::Debug for InspectPolicy {
@@ -52,6 +54,7 @@ impl InspectPolicy {
         mut device: Device,
         observations: ProxyObservations,
         heartbeat_ttl_secs: u64,
+        admission: AdmissionGate,
     ) -> Self {
         let (authorization, identity) = client.capture_inspected();
         if let Some(profile) = authorization.profile() {
@@ -66,6 +69,7 @@ impl InspectPolicy {
             credential_id: client.id,
             observations,
             heartbeat_ttl_secs,
+            admission,
         }
     }
 
@@ -129,6 +133,14 @@ impl InspectPolicy {
             policy_revision: self.policy.revision,
         };
         Ok((decision, event))
+    }
+
+    pub(crate) fn forwarding_admitted(&self) -> bool {
+        self.admission.admit()
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.admission.is_closed()
     }
 
     pub(crate) fn record(&self, mut event: HttpObservation, status: Option<u16>) {
