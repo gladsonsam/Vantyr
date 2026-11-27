@@ -21,6 +21,18 @@ the separate managed inspection and controller-provisioning contracts.
 
 | Managed device-profile assignment and lossless policy carry | Bounded local acceptance | [Write/worker contract](network-managed-device-profile-contract.md): shared engine selection, household-wide map with local worker subsets, omission/null downgrade refusal, inventory/CAS/deletion coupling, strict Config carry and whole-policy equality. Integrated as `8e217025`; three-crate 512 tests, full proxy 165 tests, strict lint, disposable PostgreSQL HTTP evidence (18 + 2 affected cases), and actual old-proxy Config checks (3 CLI checks) passed. Assembled five-crate all-target lint also passed. Explicit managed disable/legacy rollback, dynamic proxy delivery and full authenticated person/exception/HTTP publication remain required |
 
+## Complete policy snapshot carry
+
+Integrated locally as `3cb1dc65` after fresh independent source review. DNS
+preserves complete typed policies and original publication times, rejects
+ambiguous map keys and invalid schedule zones, and enforces separate bounded
+policy/config envelopes across startup, reload and durable restart. Legacy
+unmanaged configuration serialization and size limits remain intact.
+Evidence covers 517 unique tests across two runs with overlap, strict all-target
+lint, one actual current CLI positive and three actual old-reader checks; this
+is not a single full rerun or a live-delivery/complete-product claim. See the
+[continuation checkpoint](network-continuation.md) for exact evidence and limits.
+
 ## Additional inventory contracts
 
 These rows make newly identified requirements visible without revising existing
