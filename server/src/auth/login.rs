@@ -313,7 +313,19 @@ pub async fn logout(
 
     if let Some(t) = extract_session(&headers) {
         let token_hash = secrets::sha256_hex_bytes(t.as_bytes());
-        let _ = db::sessions::dashboard_session_delete(&state.db, &token_hash).await;
+        if db::sessions::dashboard_session_delete(&state.db, &token_hash)
+            .await
+            .is_err()
+        {
+            warn!("Dashboard session revocation failed.");
+            audit_auth_event(&state, "logout", "error", serde_json::json!({}), ip_ref).await;
+            // Retain the cookie so the caller can retry server-side revocation.
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "Session revocation failed. Try again." })),
+            )
+                .into_response();
+        }
         info!("Dashboard session revoked.");
         audit_auth_event(&state, "logout", "ok", serde_json::json!({}), ip_ref).await;
     }

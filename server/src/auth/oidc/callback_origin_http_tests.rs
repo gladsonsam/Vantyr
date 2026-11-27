@@ -707,3 +707,37 @@ async fn actual_local_password_login_with_oidc_link_stays_local(pool: PgPool) {
     .await
     .expect("local login scenario exceeded 60s; owned guards aborted");
 }
+
+#[sqlx::test]
+async fn logout_reports_delete_failure_then_revokes_exact_origin(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let fixture = Fixture::new(&pool).await;
+        let login = fixture.start_login().await;
+        let response = fixture.callback(&login, TokenCase::Valid).await;
+        let cookies = cookies(response.headers());
+        let cookie = cookies.get("session").expect("validated callback session");
+        let stored = stored_session(&pool, cookie).await;
+        sqlx::query("CREATE FUNCTION test_refuse_logout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'owned logout failure fixture'; END $$")
+            .execute(&pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER test_refuse_logout BEFORE DELETE ON dashboard_sessions FOR EACH ROW EXECUTE FUNCTION test_refuse_logout()")
+            .execute(&pool).await.unwrap();
+        let response = send(fixture.client.post(format!("{}/api/logout", fixture.base))
+            .header(header::COOKIE, format!("session={cookie}"))).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(stored_session(&pool, cookie).await.id, stored.id);
+        let successes: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='logout' AND status='ok'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(successes, 0);
+        sqlx::query("DROP TRIGGER test_refuse_logout ON dashboard_sessions")
+            .execute(&pool).await.unwrap();
+        let response = send(fixture.client.post(format!("{}/api/logout", fixture.base))
+            .header(header::COOKIE, format!("session={cookie}"))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dashboard_sessions WHERE id=$1")
+            .bind(stored.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
+        fixture.shutdown().await;
+    }).await.expect("bounded logout fixture");
+}
