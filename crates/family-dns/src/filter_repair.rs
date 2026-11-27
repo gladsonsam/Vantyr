@@ -193,11 +193,7 @@ fn serialize_checked(envelope: &TypedSnapshot<Bundle>) -> Result<Vec<u8>, Repair
         .map_err(|_| RepairError::new("repaired bundle is not a strict current shape"))?;
     validate_current(&roundtrip)
         .map_err(|_| RepairError::new("repaired bundle failed strict round-trip validation"))?;
-    let effective = match &roundtrip.policy.management {
-        Some(management) => merge_config(&roundtrip.policy.config, &management.config)
-            .map_err(|_| RepairError::new("repaired bundle has an unreadable effective filter"))?,
-        None => roundtrip.policy.config.filter.clone(),
-    };
+    let effective = effective_filter(&roundtrip.policy)?;
     compile_from_material(roundtrip.policy.filter.as_ref(), &effective)
         .map_err(|_| RepairError::new("repaired bundle fails the startup compile check"))?;
     Ok(bytes)

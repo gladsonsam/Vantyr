@@ -155,6 +155,38 @@ async fn check_is_read_only_and_no_op_writes_nothing() {
 async fn apply_changes_only_derivation_and_counters_and_keeps_a_private_backup() {
     let st = Fixture::new("apply-preserve");
     let current = st.current_state().await;
+    // Exercise nonempty managed state, not just preservation of a null field.
+    let mut managed: Value = serde_json::from_slice(&current).unwrap();
+    let desired: family_dns::ManagementConfig = serde_json::from_value(json!({
+        "sources": [], "catalog": null, "selected_services": [],
+        "runtime": {
+            "cache": {"enabled": true, "max_entries": 128},
+            "deny": {"mode": "refused"},
+            "safe_search": {"enabled": true, "google": true, "bing": false, "youtube": "strict"}
+        }
+    }))
+    .unwrap();
+    let material: family_dns::FilterMaterial =
+        serde_json::from_value(managed["policy"]["filter"].clone()).unwrap();
+    managed["policy"]["config"]["cache"]["max_entries"] = json!(128);
+    managed["policy"]["config"]["deny"] = json!({"mode": "refused"});
+    managed["policy"]["config"]["safe_search"] =
+        serde_json::to_value(&desired.runtime.safe_search).unwrap();
+    managed["policy"]["management"] = json!({
+        "config_version": 9,
+        "digest": family_dns::config_digest(&desired),
+        "config": desired,
+        "filter_identity": family_dns::filter::material_identity(Some(&material)),
+        "receipts": [
+            {"source_id": "prior-a", "refresh_seq": 2, "config_version": 8},
+            {"source_id": "prior-b", "refresh_seq": 3, "config_version": 9}
+        ],
+        "receipt_expiry": {"prior-a:2:8": STAMP, "prior-b:3:9": STAMP},
+        "applied_at": STAMP,
+        "last_error": null,
+        "captured_local_safe_search": {"enabled": false, "google": false, "bing": true, "youtube": "moderate"}
+    });
+    let current = serde_json::to_vec(&managed).unwrap();
     let stale = stale(&current);
     st.write_state(&stale);
 
@@ -321,4 +353,64 @@ async fn custody_and_existing_backup_refusals_leave_the_state_untouched() {
         assert_eq!(fs::read(&target).unwrap(), stale);
         assert!(!link.with_extension("bak").exists());
     }
+}
+
+#[tokio::test]
+async fn historical_saturated_material_repairs_from_persisted_bytes_and_restarts() {
+    let st = Fixture::new("historical");
+    let hosts: String = (1..=64)
+        .map(|index| format!("0.0.0.0 h{index:02}.history.example\n"))
+        .collect();
+    let abp =
+        "||a.history.example^$dnsrewrite=192.0.2.7\n||nx.history.example^$dnsrewrite=NXDOMAIN\n";
+    let abp_path = st.dir.join("rules.txt");
+    fs::write(&st.hosts, hosts).unwrap();
+    fs::write(&abp_path, abp).unwrap();
+    let extra = format!(
+        r#", "filter": {{ "sources": [{{"id":"abp-hist","format":"abp","path":"{}"}},{{"id":"hosts-hist","format":"hosts","path":"{}"}}] }}"#,
+        abp_path.display(),
+        st.hosts.display()
+    );
+    fs::write(&st.config, test_config(0, &extra)).unwrap();
+    let server = DnsServer::start_durable(st.options()).await.unwrap();
+    server.stop().await;
+    let mut historical: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    historical["policy"]["filter"]["derivation"]["lists"][0]["accepted_rules"] = json!(1);
+    historical["policy"]["filter"]["derivation"]["total_rules"] = json!(65);
+    let derivation = &historical["policy"]["filter"]["derivation"];
+    assert_eq!(derivation["diagnostic_notes"], json!(64));
+    assert_eq!(derivation["total_bytes"], json!(1876));
+    // These counts and exact source bytes were produced by old compiler
+    // 98b3229b in the independent e264eccd test checkpoint.
+    let original = serde_json::to_vec(&historical).unwrap();
+    st.write_state(&original);
+    fs::remove_file(&st.hosts).unwrap();
+    fs::remove_file(&abp_path).unwrap();
+    let summary = apply_file(&st.state).unwrap();
+    assert!(summary.changed);
+    assert_eq!(fs::read(st.backup()).unwrap(), original);
+    let repaired: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert_eq!(
+        repaired["policy"]["filter"]["derivation"]["total_rules"],
+        json!(66)
+    );
+    let server = DnsServer::start_durable(st.options()).await.unwrap();
+    let denied = support::udp_query(
+        mapped(),
+        server.bind_addr(),
+        "nx.history.example.",
+        RecordType::A,
+    )
+    .await;
+    assert_eq!(denied.response_code, ResponseCode::NXDomain);
+    let allowed = support::udp_query(
+        mapped(),
+        server.bind_addr(),
+        "a.history.example.",
+        RecordType::A,
+    )
+    .await;
+    assert_eq!(allowed.response_code, ResponseCode::NoError);
+    assert_eq!(allowed.answers.len(), 1);
+    server.stop().await;
 }
