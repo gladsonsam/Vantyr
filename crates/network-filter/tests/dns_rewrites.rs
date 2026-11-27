@@ -1014,9 +1014,17 @@ fn txt_control_and_oversized_values_are_malformed() {
         _ => panic!("a control character in TXT must be rejected"),
     }
 
+    // The bound includes the NOERROR;TXT; prefix: 188 payload bytes fit,
+    // 189 do not. It is an option-value bound, not a whole-source-line bound.
+    let maximum = 200 - "NOERROR;TXT;".len();
+    let at_limit = format!(
+        "||big.example^$dnsrewrite=NOERROR;TXT;{}\n",
+        "x".repeat(maximum)
+    );
+    assert!(compile(1, &[abp_source("abp", at_limit.as_bytes())], None, &[]).is_ok());
     let oversized = format!(
         "||big.example^$dnsrewrite=NOERROR;TXT;{}\n",
-        "x".repeat(201)
+        "x".repeat(maximum + 1)
     );
     match compile(1, &[abp_source("abp", oversized.as_bytes())], None, &[]) {
         Err(CompileError::Rejected(diagnostics)) => assert!(
@@ -1049,4 +1057,28 @@ fn txt_keeps_comma_modifier_and_owner_conflict_rejections() {
             _ => panic!("case {index} must be rejected (got Ok)"),
         }
     }
+}
+
+#[test]
+fn txt_content_is_not_reclassified_as_a_request_pattern() {
+    for text in [
+        "v=spf1 ip4:192.0.2.0/24 -all",
+        "https://verify.example/path",
+        "literal##marker #@# $$ dollars",
+    ] {
+        let source = format!("||literal.example^$dnsrewrite=NOERROR;TXT;{text}\n");
+        let snapshot = compile(1, &[abp_source("abp", source.as_bytes())], None, &[]).unwrap();
+        assert_eq!(
+            records_for(&snapshot, "literal.example.", RecordType::TXT),
+            Some(vec![DnsRewriteValue::Txt(text.to_owned())])
+        );
+    }
+    // The carve-out is TXT-only: ordinary URL/path filters stay unsupported.
+    assert!(compile(
+        1,
+        &[abp_source("abp", b"||literal.example/path^\n")],
+        None,
+        &[]
+    )
+    .is_err());
 }

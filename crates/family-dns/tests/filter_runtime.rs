@@ -1576,13 +1576,17 @@ async fn txt_list_rewrite_answers_udp_tcp_owner_suffix_and_denials() {
 async fn txt_and_any_rewrites_cannot_bypass_hosts_or_abp_blocks() {
     let st = fixture("txt-block-precedence");
     let hosts = format!("{GOOD_HOSTS}\nhost-denied.filter.example\n");
-    let rules = "||abp-denied.filter.example^\n||abp-denied.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n||host-denied.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n";
+    let rules = "||abp-denied.filter.example^\n||abp-denied.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n||host-denied.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n||service.filter.example^$dnsrewrite=NOERROR;TXT;must-not-appear\n";
     st.write_lists(&hosts, rules);
     fs::write(&st.config, st.config(2, None)).unwrap();
     let server = DnsServer::start_durable(st.options(Utc::now()))
         .await
         .unwrap();
-    for host in ["abp-denied.filter.example.", "host-denied.filter.example."] {
+    for host in [
+        "abp-denied.filter.example.",
+        "host-denied.filter.example.",
+        "service.filter.example.",
+    ] {
         for qtype in [RecordType::TXT, RecordType::ANY] {
             for tcp in [false, true] {
                 let answer = if tcp {

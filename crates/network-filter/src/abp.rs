@@ -265,6 +265,16 @@ fn validate(line: &str) -> Result<Accepted, (DiagnosticKind, String)> {
     if let Some(plan) = hostname_regex::classify(rule)? {
         return Ok(Accepted::Regex(plan));
     }
+    // TXT content may contain URL paths, SPF CIDRs or cosmetic markers as
+    // literal bytes. Route only its recognized header before request-pattern
+    // guards; the same rewrite validator still checks owner and modifiers.
+    if let Some((pattern, options)) = rule.split_once('$') {
+        if let Some((key, value)) = options.split_once('=') {
+            if key.eq_ignore_ascii_case("dnsrewrite") && dns_rewrite::has_txt_header(value) {
+                return validate_rewrite(rule, pattern, options, line);
+            }
+        }
+    }
     if rule.contains("##") || rule.contains("#@#") || rule.contains("$$") || rule.starts_with('#') {
         return Err((
             DiagnosticKind::Unsupported,

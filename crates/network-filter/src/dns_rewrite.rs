@@ -211,6 +211,12 @@ impl DnsRewritePlan {
     }
 }
 
+/// Recognize the typed TXT header without interpreting its literal content.
+pub(crate) fn has_txt_header(raw: &str) -> bool {
+    raw.get(.."NOERROR;TXT;".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("NOERROR;TXT;"))
+}
+
 /// Parse the value of `$dnsrewrite=...` into the first typed slice.
 ///
 /// The documented grammar splits on `;` with a limit of three: zero
@@ -246,7 +252,7 @@ pub(crate) fn parse_value(raw: &str) -> Result<DnsRewriteValue, (DiagnosticKind,
     };
     // Only a full NOERROR;TXT value owns the remaining delimiters as content.
     // Every other form keeps the original extra-delimiter rejection.
-    let txt_form = rcode.eq_ignore_ascii_case("NOERROR") && rrtype.eq_ignore_ascii_case("TXT");
+    let txt_form = has_txt_header(raw);
     if !txt_form && value.contains(';') {
         return Err((
             DiagnosticKind::Unsupported,
