@@ -47,6 +47,11 @@ argument, never echoed, and is held in a zeroizing `SecretString`. Decryption is
 fail-closed: a wrong passphrase, truncation or tampering returns the same generic
 error and no new file is created.
 
+New vault encryption enforces the same 12-byte minimum and 4 KiB maximum for
+direct library calls, initialization and rotation, before publishing files.
+All CLI CA names, including public metadata inspection, use the same simple
+name validation. Public metadata inspection does not accept a path as a name.
+
 ## Issue model
 
 * `CaSigner::generate` is only reachable from an explicit operator `init` (or

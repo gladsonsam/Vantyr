@@ -9,8 +9,8 @@ use std::process::ExitCode;
 
 use time::OffsetDateTime;
 use vantyr_network_pki::{
-    check, export_public, init_ca, inspect_metadata, read_secret_file, rotate_ca, CaMetadata,
-    PkiError, Result, RetirementRecord, VaultOptions, DEFAULT_CA_NAME,
+    check, export_public, init_ca, inspect_metadata, paths_for, read_secret_file, rotate_ca,
+    CaMetadata, PkiError, Result, RetirementRecord, VaultOptions, DEFAULT_CA_NAME,
 };
 
 fn main() -> ExitCode {
@@ -58,7 +58,7 @@ fn run() -> Result<()> {
         "inspect-metadata" => {
             let dir = require_dir(&flags)?;
             let name = flag(&flags, "name").unwrap_or(DEFAULT_CA_NAME);
-            let path = dir.join(format!("{name}.public.json"));
+            let path = paths_for(&dir, name)?.metadata;
             let metadata = inspect_metadata(&path)?;
             print_metadata(&metadata)
         }

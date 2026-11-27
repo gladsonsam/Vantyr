@@ -19,8 +19,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use crate::envelope::{
-    decrypt_payload, encrypt_payload, VaultPayload, DEFAULT_SCRYPT_LOG_N, MAX_SCRYPT_LOG_N,
-    MIN_SCRYPT_LOG_N, PAYLOAD_SCHEMA,
+    decrypt_payload, encrypt_payload, validate_secret_bytes, VaultPayload, DEFAULT_SCRYPT_LOG_N,
+    MAX_SCRYPT_LOG_N, MIN_SCRYPT_LOG_N, PAYLOAD_SCHEMA,
 };
 use crate::error::{PkiError, Result};
 use crate::fsutil::{
@@ -32,8 +32,7 @@ use crate::signer::{CaSigner, DEFAULT_CA_VALID_DAYS, MAX_CA_VALID_DAYS};
 
 /// Default CA name. The purpose identifier is separate and fixed.
 pub const DEFAULT_CA_NAME: &str = "inspection-ca";
-/// Minimum operator passphrase length in bytes.
-pub const MIN_SECRET_BYTES: usize = 12;
+pub use crate::envelope::MIN_SECRET_BYTES;
 /// Schema of the machine-readable retirement record.
 pub const RETIREMENT_SCHEMA: u32 = 1;
 /// Fixed text: this tool never changes device trust stores.
@@ -117,15 +116,7 @@ pub fn read_secret_file(path: &Path) -> Result<SecretString> {
         Some(stripped) => stripped.strip_suffix(b"\r").unwrap_or(stripped),
         None => &bytes,
     };
-    if without_newline.is_empty() {
-        return Err(PkiError::EmptySecret);
-    }
-    if without_newline.len() < MIN_SECRET_BYTES {
-        return Err(PkiError::WeakSecret {
-            bytes: without_newline.len(),
-            minimum: MIN_SECRET_BYTES,
-        });
-    }
+    validate_secret_bytes(without_newline)?;
     let text = String::from_utf8(without_newline.to_vec())
         .map_err(|_| PkiError::SecretRead("operator secret is not UTF-8".into()))?;
     Ok(SecretString::from(text))
@@ -140,6 +131,7 @@ pub fn init_ca(
     now: OffsetDateTime,
 ) -> Result<CaMetadata> {
     options.validate()?;
+    validate_secret_bytes(secret.expose_secret().as_bytes())?;
     let paths = paths_for(dir, name)?;
     fs::create_dir_all(dir).map_err(|e| PkiError::Io {
         op: "create directory",
@@ -265,6 +257,7 @@ pub fn rotate_ca(
     now: OffsetDateTime,
 ) -> Result<(CaMetadata, RetirementRecord)> {
     options.validate()?;
+    validate_secret_bytes(new_secret.expose_secret().as_bytes())?;
     if old_name == new_name {
         return Err(PkiError::InvalidName(
             "rotation requires a distinct new CA name".into(),

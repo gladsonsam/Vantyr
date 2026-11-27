@@ -6,15 +6,17 @@
 //! The work factor is an explicit bounded parameter and is stored by age in
 //! the standard recipient stanza, so decryption never needs a side-channel.
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PkiError, Result};
-use crate::fsutil::MAX_PAYLOAD_BYTES;
+use crate::fsutil::{MAX_PAYLOAD_BYTES, MAX_SECRET_BYTES};
 use crate::metadata::PURPOSE_ID;
 
 /// Version of the JSON payload *inside* the age envelope.
 pub const PAYLOAD_SCHEMA: u32 = 1;
+/// Minimum operator passphrase length in bytes.
+pub const MIN_SECRET_BYTES: usize = 12;
 /// Lower bound used by this crate for the scrypt work factor.
 pub const MIN_SCRYPT_LOG_N: u8 = 14;
 /// Default operator work factor; age's own default targets roughly one second.
@@ -22,6 +24,26 @@ pub const DEFAULT_SCRYPT_LOG_N: u8 = 18;
 /// Upper bound accepted during decryption. Bounds CPU and memory that a
 /// malicious vault file can make us spend.
 pub const MAX_SCRYPT_LOG_N: u8 = 20;
+
+pub(crate) fn validate_secret_bytes(secret: &[u8]) -> Result<()> {
+    if secret.is_empty() {
+        return Err(PkiError::EmptySecret);
+    }
+    if secret.len() < MIN_SECRET_BYTES {
+        return Err(PkiError::WeakSecret {
+            bytes: secret.len(),
+            minimum: MIN_SECRET_BYTES,
+        });
+    }
+    if secret.len() as u64 > MAX_SECRET_BYTES {
+        return Err(PkiError::TooLarge {
+            what: "operator secret",
+            bytes: secret.len() as u64,
+            limit: MAX_SECRET_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Plaintext inside the age envelope. `Debug` is implemented by hand so the
 /// private key can never appear in a log or panic message.
@@ -87,6 +109,7 @@ pub fn encrypt_payload(
     secret: &SecretString,
     log_n: u8,
 ) -> Result<Vec<u8>> {
+    validate_secret_bytes(secret.expose_secret().as_bytes())?;
     if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n) {
         return Err(PkiError::InvalidValidity);
     }

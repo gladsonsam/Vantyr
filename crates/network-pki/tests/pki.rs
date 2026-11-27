@@ -18,11 +18,11 @@ use secrecy::{ExposeSecret, SecretString};
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use vantyr_network_pki::envelope::{decrypt_payload, MIN_SCRYPT_LOG_N};
+use vantyr_network_pki::envelope::{decrypt_payload, encrypt_payload, MIN_SCRYPT_LOG_N};
 use vantyr_network_pki::{
     check, export_public, init_ca, inspect_metadata, inspect_retirement, paths_for,
     read_secret_file, rotate_ca, unlock, CaMetadata, LeafRequest, PkiError, RetirementRecord,
-    VaultOptions, DEFAULT_CA_NAME, MAX_VAULT_BYTES, PURPOSE_ID,
+    VaultOptions, DEFAULT_CA_NAME, MAX_SECRET_BYTES, MAX_VAULT_BYTES, PURPOSE_ID,
 };
 
 const SECRET_A: &str = "correct horse battery staple 1234";
@@ -42,6 +42,60 @@ fn options() -> VaultOptions {
 
 fn secret(value: &str) -> SecretString {
     SecretString::from(value.to_owned())
+}
+
+#[test]
+fn library_creation_rejects_invalid_secrets_before_writing() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("uncreated");
+    for value in [
+        String::new(),
+        "x".repeat(11),
+        "x".repeat(MAX_SECRET_BYTES as usize + 1),
+    ] {
+        let error = init_ca(
+            &destination,
+            DEFAULT_CA_NAME,
+            &secret(&value),
+            &options(),
+            now(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            PkiError::EmptySecret | PkiError::WeakSecret { .. } | PkiError::TooLarge { .. }
+        ));
+        assert!(!destination.exists(), "invalid input created a directory");
+    }
+
+    // The minimum is UTF-8 bytes, matching the existing secret-file policy.
+    let boundary = secret("éééééé");
+    init_ca(dir.path(), "old-root", &boundary, &options(), now()).unwrap();
+    let paths = paths_for(dir.path(), "old-root").unwrap();
+    let before = fs::read(&paths.vault).unwrap();
+    let payload = decrypt_payload(&before, &boundary).unwrap();
+    for value in [
+        String::new(),
+        "x".repeat(11),
+        "x".repeat(MAX_SECRET_BYTES as usize + 1),
+    ] {
+        let invalid = secret(&value);
+        assert!(encrypt_payload(&payload, &invalid, MIN_SCRYPT_LOG_N).is_err());
+        assert!(rotate_ca(
+            dir.path(),
+            "old-root",
+            "new-root",
+            &boundary,
+            &invalid,
+            &options(),
+            now()
+        )
+        .is_err());
+        assert_eq!(fs::read(&paths.vault).unwrap(), before);
+        assert!(!paths_for(dir.path(), "new-root").unwrap().vault.exists());
+        assert!(!dir.path().join("old-root.retired.json").exists());
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
 #[cfg(unix)]
@@ -733,4 +787,16 @@ fn cli_never_prints_the_secret_or_a_private_key() {
         inspected.key_fingerprint_sha256,
         printed.key_fingerprint_sha256
     );
+
+    // A matching parent metadata file exists: inspect must reject the name
+    // before trying to read it outside the selected directory.
+    let escaped = std::process::Command::new(bin)
+        .args(["inspect-metadata", "--dir"])
+        .arg(dir.path().join("child"))
+        .args(["--name", "../inspection-ca"])
+        .output()
+        .unwrap();
+    assert!(!escaped.status.success());
+    assert!(escaped.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&escaped.stderr).contains("unsupported characters"));
 }
