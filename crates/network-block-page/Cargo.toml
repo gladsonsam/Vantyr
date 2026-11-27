@@ -1,0 +1,12 @@
+[package]
+name = "vantyr-network-block-page"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded shared canonicalization policy for operator-supplied block-page HTML snippets"
+license = "MIT"
+publish = false
+
+[dependencies]
+# One maintained HTML sanitizer, pinned. This crate deliberately has no DNS,
+# async runtime, HTTP server, database or template-framework dependency.
+ammonia = "=4.2.5"
