@@ -1,16 +1,21 @@
 # Proxy authority and worker integration
 
-Current security limitation: enrollment's stored `oidc_session` label does not
-prove OIDC login provenance. The earlier local and OIDC session creators dropped
-that distinction while enrollment stamped the label unconditionally. Root's
-foundation now records exact immutable login origin, with actual callback,
-local-password, upgrade and revocation evidence in `428ac4a6` and its parents.
-Enrollment/proxy consumer enforcement is still a separate unaccepted candidate;
-the foundation alone does not close the bypass. Existing origin/binding/
-generation checks cannot substitute for checking the exact live dashboard
-origin. No account-link or label-based backfill may upgrade existing sessions.
-The earlier scoped test results below remain valid only for the checks they
-actually exercised.
+Exact authentication origin is now enforced on the server in `db921673`.
+Enrollment grant issue/consume requires the exact live dashboard OIDC cookie;
+local, unknown and historical null origins cannot be promoted by a label or
+account link. Grants and verified sessions pin that existing dashboard session
+ID and cannot outlive it. Proxy issuance resolves current person authority;
+evidence requires the matching originating cookie. Sync and introspection
+recheck that pinned origin, and later login cannot revive old credentials.
+Administrative dashboard access remains distinct from person sign-in proof.
+
+The bounded integration passed 63 disposable PostgreSQL cases (29 enrollment,
+11 origin, 23 proxy compatibility), strict all-target server Clippy and fresh
+source reviews. Earlier actual callback, local-password and upgrade evidence
+remains separate. These checks establish server authority decisions, not
+immediate offline worker revocation, client renewal, installed trust or complete
+traffic coverage. Worker reporting composition remains unaccepted after its
+separate provider-stopped test run; see the continuation checkpoint.
 
 Reviewed proxy authority and worker delivery are accepted locally in `1acec429`.
 The assembled backend passed 28 proxy tests (including the populated DNS-event
