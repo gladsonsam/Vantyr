@@ -47,6 +47,7 @@ use crate::runtime::{
     build_snapshot, build_snapshot_with_hosts, reject_upstream_self_loop, same_transport,
     BundleState, RuntimeSnapshot, SnapshotHandle,
 };
+use crate::sinkhole_page::SinkholePageListener;
 use crate::subscription::{AppliedStatus, SourceStatus, SubscriptionRuntime};
 
 const TCP_TIMEOUT_SECS: u64 = 5;
@@ -164,6 +165,9 @@ pub struct DnsServer {
     /// caller-supplied address. Used only by `stop_and_wait` to verify that
     /// the exact owned port has been released before a same-port restart.
     doq_bound: Option<SocketAddr>,
+    /// Owned page worker. Its accept task holds every connection task; stopping
+    /// or dropping this handle cancels and joins them all.
+    sinkhole_page: Option<SinkholePageListener>,
     task: Mutex<Option<JoinHandle<()>>>,
     observations: ObservationLog,
     current: SnapshotHandle,
@@ -473,12 +477,33 @@ impl DnsServer {
                 Err(error) => return Err(error.into()),
             }
         };
-        server.register_socket(udp);
-        server.register_listener(tcp, Duration::from_secs(TCP_TIMEOUT_SECS), TCP_MAX_BYTES);
+        let mut bound_addrs = vec![bound];
+        // Optional fixed block-page HTTP listener. Bind it ONCE here, before
+        // Hickory spawns any listener task, and before the page accept task is
+        // published. Its ACTUAL address goes through the same duplicate and
+        // upstream-loop guards as every other TCP listener. A failure returns
+        // before any listener task exists, so no socket or task survives a
+        // rejected startup. No deny mode or sinkhole address is touched: page
+        // availability and DNS answers stay independent.
+        let mut page_socket = None;
+        let mut page_bound = None;
+        if let Some(spec) = config
+            .sinkhole_page_listener
+            .as_ref()
+            .filter(|listener| listener.enabled)
+        {
+            let (listener, bound) = SinkholePageListener::bind(spec.bind.configured_addr()).await?;
+            reject_upstream_self_loop(&config, bound)?;
+            reject_duplicate_bind(&bound_addrs, bound)?;
+            bound_addrs.push(bound);
+            page_socket = Some(listener);
+            page_bound = Some(bound);
+        }
         // Every listener shares this Server (and therefore its shutdown token)
         // and the same FilteringHandler: decrypted queries get the identical
         // immutable policy and source-IP device mapping.
-        let mut bound_addrs = vec![bound];
+        server.register_socket(udp);
+        server.register_listener(tcp, Duration::from_secs(TCP_TIMEOUT_SECS), TCP_MAX_BYTES);
         // Optional DoT listener: ALPN "dot", TLS on its own port.
         if let (Some(spec), Some(cfg)) = (config.dot_listener.as_ref(), tls.dot) {
             let dot = TcpListener::bind(spec.bind.configured_addr()).await?;
@@ -530,6 +555,11 @@ impl DnsServer {
             // `stop_and_wait` is allowed to verify.
             doq_bound_addr = Some(doq_bound);
         }
+        // Only now, after every bind succeeded, publish the already-bound page
+        // socket as a task. No earlier `?` can leave a page task behind: the
+        // socket simply drops with this function on a rejected startup.
+        let sinkhole_page = page_socket
+            .map(|listener| SinkholePageListener::start(listener, page_bound.expect("page bind")));
         let shutdown = server.shutdown_token().clone();
         let task = tokio::spawn(async move {
             if let Err(error) = server.block_until_done().await {
@@ -540,6 +570,7 @@ impl DnsServer {
             shutdown,
             bind_addr: bound,
             doq_bound: doq_bound_addr,
+            sinkhole_page,
             task: Mutex::new(Some(task)),
             observations,
             current,
@@ -1161,6 +1192,15 @@ impl DnsServer {
         self.bind_addr
     }
 
+    /// ACTUAL address of the fixed block-page TCP socket. Test seam only: it
+    /// mirrors `bind_addr` for port-zero binds and is never used to answer a
+    /// query or infer a client identity. `None` means no page was enabled.
+    pub fn sinkhole_page_bound_addr(&self) -> Option<SocketAddr> {
+        self.sinkhole_page
+            .as_ref()
+            .map(SinkholePageListener::bound_addr)
+    }
+
     /// Policy revision of the snapshot currently answering queries.
     pub fn revision(&self) -> u64 {
         self.current
@@ -1198,6 +1238,14 @@ impl DnsServer {
         let task = self.task.lock().unwrap().take();
         if let Some(task) = task {
             let _ = task.await;
+        }
+        // The page worker is joined by the same shutdown path used by `stop`,
+        // `stop_shared` and `stop_and_wait`. Its accept loop aborts and drains
+        // every in-flight connection before this returns, so the exact TCP
+        // bind is held for the server lifetime and released afterwards. The
+        // DoQ release proof below is unchanged.
+        if let Some(page) = &self.sinkhole_page {
+            page.stop().await;
         }
     }
 

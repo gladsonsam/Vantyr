@@ -142,6 +142,10 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         dot_listener: base.dot_listener.clone(),
         doh_listener: base.doh_listener.clone(),
         doq_listener: base.doq_listener.clone(),
+        // The fixed block page is operator-local transport config. A controller
+        // pull may not add, drop, move or re-permission it, and may not couple
+        // it to the controller's deny mode.
+        sinkhole_page_listener: base.sinkhole_page_listener.clone(),
         deny: base.deny.clone(),
         upstreams: base.upstreams.clone(),
         encrypted_upstreams: base.encrypted_upstreams.clone(),
@@ -318,6 +322,22 @@ mod tests {
         });
         let compiled = compile(&base, &sample_policy()).unwrap();
         assert_eq!(compiled.dot_listener, base.dot_listener);
+    }
+
+    #[test]
+    fn compiled_config_preserves_operator_block_page_listener() {
+        let mut base = base();
+        base.sinkhole_page_listener = Some(crate::config::SinkholePageListenerConfig {
+            enabled: true,
+            bind: crate::config::BindConfig {
+                address: "127.0.0.1".to_owned(),
+                port: 15_355,
+                allow_non_loopback: false,
+            },
+            allow_privileged_port: false,
+        });
+        let compiled = compile(&base, &sample_policy()).unwrap();
+        assert_eq!(compiled.sinkhole_page_listener, base.sinkhole_page_listener);
     }
 
     #[test]

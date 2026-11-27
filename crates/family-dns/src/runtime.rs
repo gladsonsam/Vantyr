@@ -26,7 +26,7 @@ use vantyr_network_filter::FilterSnapshot;
 
 use crate::config::{
     forwards_to_self, CacheConfig, Config, DenyConfig, DohListenerConfig, DoqListenerConfig,
-    DotListenerConfig, RecordSpec,
+    DotListenerConfig, RecordSpec, SinkholePageListenerConfig,
 };
 use crate::filter::FilterMaterial;
 use crate::management::ManagementState;
@@ -280,6 +280,10 @@ pub(crate) fn same_transport(a: &Config, b: &Config) -> bool {
         && same_dot_listener(a.dot_listener.as_ref(), b.dot_listener.as_ref())
         && same_doh_listener(a.doh_listener.as_ref(), b.doh_listener.as_ref())
         && same_doq_listener(a.doq_listener.as_ref(), b.doq_listener.as_ref())
+        && same_sinkhole_page_listener(
+            a.sinkhole_page_listener.as_ref(),
+            b.sinkhole_page_listener.as_ref(),
+        )
 }
 
 /// The DoT listener block is transport identity. Certificate rotation is not
@@ -327,6 +331,24 @@ fn same_doq_listener(a: Option<&DoqListenerConfig>, b: Option<&DoqListenerConfig
                 && a.bind == b.bind
                 && a.cert_path == b.cert_path
                 && a.key_path == b.key_path
+        }
+        _ => false,
+    }
+}
+
+/// Same transport identity for the fixed block-page listener. Every field is
+/// binding identity: a reload may not move, enable, disable or re-permission a
+/// live page socket. Nothing here consults deny mode or sinkhole addresses.
+fn same_sinkhole_page_listener(
+    a: Option<&SinkholePageListenerConfig>,
+    b: Option<&SinkholePageListenerConfig>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.enabled == b.enabled
+                && a.bind == b.bind
+                && a.allow_privileged_port == b.allow_privileged_port
         }
         _ => false,
     }

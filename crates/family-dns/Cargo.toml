@@ -50,6 +50,13 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # Maintained range type for operator-configured CIDR source ranges. Already
 # pinned in the shared workspace lock by the DNS stack; no new version.
 ipnet            = "=2.12.2"
+# Maintained HTTP/1 server and adapter for the small fixed block page. All
+# three are already pinned in the workspace lock by the Hickory/axum stacks;
+# no new version, checksum or protocol stack is introduced. The builder supplies
+# bounded headers, header-read timeout and one-request connections directly.
+hyper            = { version = "=1.13.0", features = ["http1", "server", "client"] }
+hyper-util       = { version = "=0.1.21", features = ["tokio"] }
+http-body-util   = "=0.1.5"
 rustls           = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 pem              = "=4.0.0"
 # Maintained X.509 validity parser for the operator-configured server cert.

@@ -1,0 +1,246 @@
+//! Bounded, worker-owned fixed block-page HTTP listener.
+//!
+//! This is deliberately a thin, independent transport. It takes no snapshot,
+//! consults no policy, Host, path, query, Referer, Cookie or Authorization, and
+//! performs no device or reason lookup. Every accepted request produces the
+//! same neutral built-in page; no request data is logged, reflected, stored or
+//! attributed. There is no request-tracing middleware and no custom HTTP
+//! parser: the maintained hyper `http1` server builder and `hyper-util`
+//! `TokioIo` adapter do all wire work.
+//!
+//! Deployment limit: a browser only sees this page when an operator has
+//! separately configured sinkhole answers that point to an address this
+//! listener actually serves, and the browser then makes a plain HTTP request
+//! to port 80. Enabling the listener publishes no address, rewrites no DNS
+//! answer and never switches deny mode. A high-port bind reached directly is
+//! just a page fetch, not browser interception. There is no TLS, no HSTS and
+//! no certificate bypass; an HTTPS request to the original hostname still
+//! fails exactly as it did before this listener existed.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{HeaderValue, CONTENT_LENGTH, TRANSFER_ENCODING};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+/// Total request-head bytes (request line plus headers), bounded by the
+/// maintained hyper builder before any service is called.
+pub(crate) const MAX_HEADER_BYTES: usize = 8 * 1024;
+/// Header field count, bounded by the same builder.
+pub(crate) const MAX_HEADERS: usize = 32;
+/// URI bytes accepted by the fixed service. Longer targets get a fixed error.
+pub(crate) const MAX_URI_BYTES: usize = 2 * 1024;
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 32;
+
+/// One trusted, constant document. No substitution, no hostname, no reason,
+/// no device identity and no request-derived byte ever enters it.
+const PAGE_BODY: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Access blocked</title>\
+<style>body{margin:0;background:#f4f4f1;color:#202020;font:16px/1.5 system-ui,sans-serif}\
+main{max-width:34rem;margin:14vh auto;padding:2rem;background:#fff;border:1px solid #d8d8d4;border-radius:8px}\
+h1{font-size:1.25rem;margin:0 0 .75rem}p{margin:0}</style></head>\
+<body><main><h1>Access blocked</h1><p>This request was blocked by the network policy.</p></main></body></html>";
+
+/// The worker handle is owned by `DnsServer`. Its task accepts at most
+/// `MAX_CONNECTIONS` concurrent connections, each serving exactly one request
+/// with a hard deadline. Dropping or stopping it cancels and joins every task.
+pub(crate) struct SinkholePageListener {
+    cancel: CancellationToken,
+    bound: SocketAddr,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+// The task slot is taken at most once, off the request path, and the std
+// mutex is never held across an `.await`.
+impl SinkholePageListener {
+    /// Bind the TCP socket exactly once, before any task is published. The
+    /// caller must check the returned ACTUAL address against the duplicate and
+    /// upstream-loop guards before calling `start`.
+    pub(crate) async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr)> {
+        let listener = TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        Ok((listener, bound))
+    }
+
+    /// Publish the accept task for an already-bound listener. No bind happens
+    /// here, so a rejected startup cannot leave a half-started page socket.
+    pub(crate) fn start(listener: TcpListener, bound: SocketAddr) -> Self {
+        let cancel = CancellationToken::new();
+        let token = cancel.child_token();
+        let task = tokio::spawn(accept_loop(listener, token));
+        Self {
+            cancel,
+            bound,
+            task: Mutex::new(Some(task)),
+        }
+    }
+
+    /// The address the OS actually assigned at the successful bind (it may be
+    /// an ephemeral port from a port-zero test config).
+    pub(crate) fn bound_addr(&self) -> SocketAddr {
+        self.bound
+    }
+
+    /// Cancel the accept loop, which aborts and drains every in-flight
+    /// connection, then join the task. Idempotent for shared-callers.
+    pub(crate) async fn stop(&self) {
+        self.cancel.cancel();
+        let task = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SinkholePageListener {
+    fn drop(&mut self) {
+        // A server dropped without an explicit stop must not leave a page
+        // socket serving in the background.
+        self.cancel.cancel();
+    }
+}
+
+/// Accept backpressure: a permit is taken BEFORE accepting, so no more than
+/// `MAX_CONNECTIONS` sockets are ever admitted, and each task owns one permit
+/// for its whole bounded lifetime.
+async fn accept_loop(listener: TcpListener, cancel: CancellationToken) {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        let permit = tokio::select! {
+            _ = cancel.cancelled() => break,
+            acquired = semaphore.clone().acquire_owned() => match acquired {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        let stream = tokio::select! {
+            _ = cancel.cancelled() => {
+                drop(permit);
+                break;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _peer)) => stream,
+                // A transient accept error must not consume a connection slot
+                // or end the listener. No peer data is inspected or logged.
+                Err(_) => {
+                    drop(permit);
+                    continue;
+                }
+            },
+        };
+        connections.spawn(serve_one(stream, permit));
+        // Reap completed tasks so the JoinSet stays bounded by the semaphore.
+        while connections.try_join_next().is_some() {}
+    }
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+}
+
+async fn serve_one(stream: TcpStream, _permit: OwnedSemaphorePermit) {
+    let io = TokioIo::new(stream);
+    let service = service_fn(page_service);
+    let mut builder = http1::Builder::new();
+    builder
+        .max_headers(MAX_HEADERS)
+        .max_buf_size(MAX_HEADER_BYTES)
+        // hyper's header timeout needs an explicit maintained timer adapter;
+        // without one it panics before the service is ever called.
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        // One request per connection: no pipelining, no idle keep-alive.
+        .keep_alive(false);
+    let connection = builder.serve_connection(io, service);
+    // Total connection deadline. Dropping the future on timeout closes the
+    // socket without reading or draining any remaining request bytes.
+    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, connection).await;
+}
+
+/// Fixed response used for every outcome. `with_body` is false for HEAD: the
+/// entity is omitted but the same Content-Length is advertised, as HTTP
+/// requires. No header here is derived from the request.
+fn fixed_response(status: StatusCode, with_body: bool) -> Response<Full<Bytes>> {
+    let body = if with_body {
+        Bytes::from_static(PAGE_BODY.as_bytes())
+    } else {
+        Bytes::new()
+    };
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        hyper::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from(PAGE_BODY.len() as u64),
+    );
+    headers.insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        hyper::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        hyper::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        hyper::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+             form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    response
+}
+
+/// One fixed error category for every rejected request. Nothing from the
+/// request is included: no Host, path, query, header value or peer address.
+fn fixed_error() -> Response<Full<Bytes>> {
+    fixed_response(StatusCode::BAD_REQUEST, true)
+}
+
+async fn page_service(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    // Body-framed requests are refused before the body is polled or drained.
+    // A declared length of zero carries no body, so it is not body-framing and
+    // is allowed through to the fixed method decision.
+    let headers = request.headers();
+    if headers.contains_key(TRANSFER_ENCODING)
+        || headers
+            .get(CONTENT_LENGTH)
+            .is_some_and(|value| value.as_bytes() != b"0")
+    {
+        return Ok(fixed_error());
+    }
+    // Length only. The value is never returned, echoed or logged.
+    if request.uri().to_string().len() > MAX_URI_BYTES {
+        return Ok(fixed_error());
+    }
+    let method = request.method().clone();
+    let status = if method == Method::GET || method == Method::HEAD {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::METHOD_NOT_ALLOWED
+    };
+    Ok(fixed_response(status, method != Method::HEAD))
+}

@@ -349,6 +349,34 @@ pub struct DoqListenerConfig {
     pub key_path: String,
 }
 
+/// Explicit operator opt-in for a small, fixed HTTP block page. This listener
+/// is deliberately independent of query policy: it does not read a snapshot,
+/// inspect a Host/path/query, look up a device or reason, and it never changes
+/// how a denied query is answered. A browser only reaches it when the operator
+/// has separately configured sinkhole answers that point at an address this
+/// listener actually serves, and the browser then makes a plain HTTP request
+/// to port 80. Enabling the listener alone publishes no address and rewires no
+/// traffic.
+///
+/// The bind uses the same explicit `BindConfig` shape as every other listener.
+/// A privileged bind is refused unless `allow_privileged_port` is true, and
+/// even then only exactly port 80 (the HTTP default port) is permitted. Port
+/// zero remains available for bounded loopback tests. The whole block is
+/// transport identity: a reload that changes any field is rejected, so a
+/// running page cannot be silently moved or retargeted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SinkholePageListenerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_bind")]
+    pub bind: BindConfig,
+    /// Defaults to false. Opting in permits exactly one privileged port (80);
+    /// no other port below 1024 is ever accepted.
+    #[serde(default)]
+    pub allow_privileged_port: bool,
+}
+
 impl Default for BindConfig {
     fn default() -> Self {
         default_bind()
@@ -1197,6 +1225,11 @@ pub struct Config {
     /// means no QUIC listener is created; nothing enables it implicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doq_listener: Option<DoqListenerConfig>,
+    /// Optional, explicit fixed block-page HTTP listener. Omitted or
+    /// `enabled = false` means no page socket is bound. It is operator-local
+    /// transport config, never derived from deny mode or sinkhole addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinkhole_page_listener: Option<SinkholePageListenerConfig>,
     #[serde(default)]
     pub deny: DenyConfig,
     #[serde(default)]
@@ -1308,6 +1341,7 @@ impl Config {
         self.validate_dot_listener()?;
         self.validate_doh_listener()?;
         self.validate_doq_listener()?;
+        self.validate_sinkhole_page_listener()?;
 
         if self.upstreams.len() + self.encrypted_upstreams.len() > MAX_UPSTREAMS {
             bail!("at most {MAX_UPSTREAMS} upstreams are allowed");
@@ -1868,6 +1902,111 @@ impl Config {
         Ok(())
     }
 
+    /// Validate the optional fixed block-page listener without reading a file
+    /// or opening a socket. It is entirely separate from deny mode: no sinkhole
+    /// address is published or rewritten here, and enabling it never forces a
+    /// switch to sinkhole answering. A privileged port is accepted only when
+    /// explicitly opted in AND exactly port 80; port zero is the bounded test
+    /// seam. The ACTUAL bound address is checked for cross-listener collisions
+    /// and upstream self-loops after every socket is bound in `server::serve`.
+    fn validate_sinkhole_page_listener(&self) -> Result<()> {
+        let Some(page) = &self.sinkhole_page_listener else {
+            return Ok(());
+        };
+        // A present but disabled block is inert: no socket is bound, so no
+        // address or port rule needs to be enforced on it.
+        if !page.enabled {
+            return Ok(());
+        }
+        let ip = parsed_ip(&page.bind.address, "block page listener address")?;
+        let canonical = normalize_ip(ip);
+        if canonical.is_unspecified() {
+            bail!("an unspecified block page listener address is never allowed");
+        }
+        if canonical.is_multicast() {
+            bail!("a multicast block page listener address is never allowed");
+        }
+        if matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast()) {
+            bail!("a broadcast block page listener address is never allowed");
+        }
+        if page.bind.port != 0
+            && page.bind.port < 1024
+            && (!page.allow_privileged_port || page.bind.port != 80)
+        {
+            bail!(
+                "block page privileged port requires sinkhole_page_listener.allow_privileged_port = true and exactly port 80"
+            );
+        }
+        if !canonical.is_loopback() {
+            if !page.bind.allow_non_loopback {
+                bail!(
+                    "non-loopback block page listener requires sinkhole_page_listener.bind.allow_non_loopback = true"
+                );
+            }
+            if is_public_address(canonical) {
+                bail!("a public block page listener address is never allowed");
+            }
+        }
+        let page_addr = SocketAddr::new(canonical, page.bind.port);
+        let plain_addr = SocketAddr::new(normalize_ip(self.bind.address()), self.bind.port);
+        if page.bind.port != 0 && page_addr == plain_addr {
+            bail!("block page listener must use a different port from the plaintext listener");
+        }
+        // Known configured ports are checked here; an OS-assigned port zero is
+        // checked against the ACTUAL bound sockets after binding.
+        if page.bind.port != 0 {
+            if let Some(dot) = self
+                .dot_listener
+                .as_ref()
+                .filter(|v| v.enabled && v.bind.port == page.bind.port)
+            {
+                let dot_ip = normalize_ip(parsed_ip(&dot.bind.address, "DoT listener address")?);
+                if dot_ip == canonical {
+                    bail!("block page listener must use a different port from the DoT listener");
+                }
+            }
+            if let Some(doh) = self
+                .doh_listener
+                .as_ref()
+                .filter(|v| v.enabled && v.bind.port == page.bind.port)
+            {
+                let doh_ip = normalize_ip(parsed_ip(&doh.bind.address, "DoH listener address")?);
+                if doh_ip == canonical {
+                    bail!("block page listener must use a different port from the DoH listener");
+                }
+            }
+            if let Some(doq) = self
+                .doq_listener
+                .as_ref()
+                .filter(|v| v.enabled && v.bind.port == page.bind.port)
+            {
+                let doq_ip = normalize_ip(parsed_ip(&doq.bind.address, "DoQ listener address")?);
+                if doq_ip == canonical {
+                    bail!("block page listener must use a different port from the DoQ listener");
+                }
+            }
+            for raw in &self.upstreams {
+                let addr = SocketAddr::from_str(raw)
+                    .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
+                if forwards_to_self(&addr, &page_addr) {
+                    bail!("upstream {addr} points back at the block page listener");
+                }
+            }
+            for spec in &self.encrypted_upstreams {
+                let bootstrap = IpAddr::from_str(spec.bootstrap())
+                    .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
+                let candidate = SocketAddr::new(normalize_ip(bootstrap), spec.port());
+                if forwards_to_self(&candidate, &page_addr) {
+                    bail!(
+                        "{} encrypted upstream points back at the block page listener",
+                        spec.scheme()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Build the accepted policy value consumed by the policy evaluator.
     /// There are no sessions, assignments, exceptions or person rules here:
     /// DNS never sees a verified identity, so no untrusted field can select a
@@ -2112,6 +2251,17 @@ mod tests {
             "source_ips": ["127.0.0.2"]
         }]
     }"#;
+
+    #[test]
+    fn omitted_block_page_keeps_the_existing_serialized_bundle_shape() {
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert!(config.sinkhole_page_listener.is_none());
+        let encoded = serde_json::to_vec(&config).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&encoded).contains("sinkhole_page_listener"),
+            "an omitted optional listener must not change old bundle bytes"
+        );
+    }
 
     #[test]
     fn valid_config_parses_and_builds_a_fail_closed_policy() {
