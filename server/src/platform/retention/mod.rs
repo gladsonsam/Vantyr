@@ -88,6 +88,11 @@ pub async fn prune_auxiliary_retention(
         }
         Err(e) => tracing::warn!(error = %e, "Vantyr Network DNS event prune failed"),
     }
+    match crate::network::prune_proxy_events(pool).await {
+        Ok(rows) if rows > 0 => tracing::info!(rows, "pruned old network proxy observations"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "network proxy observation prune failed"),
+    }
     // BYOD enrollment history is also age+count bounded. Self-service writes
     // prune their own household, but idle households need this sweep. Each
     // sweep is independent: a failure is logged with its real cause and does

@@ -358,9 +358,18 @@ pub fn worker_routes() -> axum::Router<Arc<AppState>> {
         .layer(axum::extract::DefaultBodyLimit::max(
             super::dns_events_dto::MAX_REQUEST_BYTES,
         ));
+    let proxy_events = axum::Router::new()
+        .route(
+            "/worker/network/proxy/events",
+            post(super::proxy_events_api::worker_ingest),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            super::proxy_events_dto::MAX_REQUEST_BYTES,
+        ));
     axum::Router::new()
         .merge(legacy)
         .merge(dns_management)
         .merge(dns_events)
+        .merge(proxy_events)
         .layer(GovernorLayer::new(config))
 }

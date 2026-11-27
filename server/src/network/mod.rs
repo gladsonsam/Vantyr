@@ -70,6 +70,10 @@ mod proxy_api;
 mod proxy_auth;
 mod proxy_db;
 mod proxy_dto;
+mod proxy_events_api;
+mod proxy_events_db;
+mod proxy_events_dto;
+mod proxy_events_service;
 mod proxy_service;
 mod read_api;
 mod read_db;
@@ -99,6 +103,8 @@ mod policy_tests;
 #[cfg(test)]
 mod proxy_e2e_tests;
 #[cfg(test)]
+mod proxy_events_tests;
+#[cfg(test)]
 mod proxy_tests;
 #[cfg(test)]
 mod read_tests;
@@ -113,6 +119,7 @@ pub use enroll_retention::{prune_enrollment_attempts, prune_enrollment_records};
 pub use gateway_api::worker_routes;
 pub use gateway_retention::prune_gateway_reports;
 pub use proxy_api::worker_routes as proxy_worker_routes;
+pub use proxy_events_service::prune_proxy_events;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -230,6 +237,7 @@ fn dns_management_routes() -> Router<Arc<AppState>> {
             get(dns_management_api::status_get),
         )
         .merge(dns_events_routes())
+        .merge(proxy_events_routes())
         .layer(axum::extract::DefaultBodyLimit::max(
             dns_management_dto::MAX_REQUEST_BYTES,
         ))
@@ -238,6 +246,18 @@ fn dns_management_routes() -> Router<Arc<AppState>> {
 /// Bounded DNS query-log reads. GET only, so CSRF is not required; the session
 /// cookie and an explicit household grant are. No worker Bearer is accepted.
 /// The worker ingest route is registered separately on the cookie-free router.
+fn proxy_events_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/network/households/{hid}/proxy/events",
+            get(proxy_events_api::events_search),
+        )
+        .route(
+            "/network/households/{hid}/proxy/stats",
+            get(proxy_events_api::events_stats),
+        )
+}
+
 fn dns_events_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(

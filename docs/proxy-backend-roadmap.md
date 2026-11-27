@@ -223,11 +223,15 @@ shared policy bounds, exposes drops/expiry, and always reports incomplete
 history. An owned sweep expires idle records on a periodic interval of at most
 60 seconds; access filters exact retention, and shutdown/drop discards records.
 Physical erasure is scheduled work, not an exact instantaneous deadline. The
-central durable ingestion/history slice is under implementation:
+central durable ingestion/history slice now has scoped server implementation:
 explicit proxy-only worker command, immutable reported identity provenance,
 conflict-aware event and batch dedupe, saved household retention with count
-caps, household-granted reads and bounded cursors. These routes are not accepted
-frontend contracts until real PostgreSQL/HTTP negative tests pass. Worker upload,
+caps, household-granted reads and bounded cursors. Its 13 pure tests, seven
+PostgreSQL/HTTP tests and one corrected affected PostgreSQL/HTTP test passed in
+separate authorized gates; this was not one green 21-test invocation. All-target
+server check and strict lint passed. Two runner cleanup checks were uncertain;
+separate later exact-container checks confirmed removal without rewriting those
+reports. Root integration review still governs frontend readiness. Worker upload,
 queue/restart reconciliation and full runtime status/control are still required.
 
 The controller candidate implements a normally verified TLS PUT transport and
@@ -248,6 +252,6 @@ not final completion. Full parent workflow and coverage are unaccepted.
 Validation must use the single shared lease/lock, existing target directories,
 `CARGO_INCREMENTAL=0`, `--locked`, and sufficient free disk. Server commands
 also require `SQLX_OFFLINE=true`; database tests require a separately approved
-disposable database gate. The new durable event and controller candidates have
-not run under Rust/database validation; their parser formatting and source
-reviews do not replace execution evidence.
+disposable database gate. The separate controller candidate has not run under authorized Rust/database
+validation; its parser formatting and source reviews do not replace execution
+evidence.
