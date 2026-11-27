@@ -245,7 +245,7 @@ fn validate_recovered_certificate(
     let (remainder, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| mismatch())?;
     if !remainder.is_empty()
         || cert.public_key().raw != spki
-        || cert.subject() != cert.issuer()
+        || cert.subject().as_raw() != cert.issuer().as_raw()
         || cert.validity().not_before.timestamp() != not_before.unix_timestamp()
         || cert.validity().not_after.timestamp() != not_after.unix_timestamp()
         || not_before >= not_after
@@ -258,16 +258,32 @@ fn validate_recovered_certificate(
     }
     // The signer reconstructs this fixed DN when issuing leaves, so accepting
     // a different CA subject would create an unusable chain despite a key match.
-    let subject = cert.subject();
-    let mut common_names = subject.iter_common_name();
-    let mut organizations = subject.iter_organization();
-    if subject.iter_attributes().count() != 2
-        || common_names.next().and_then(|value| value.as_str().ok())
-            != Some("Vantyr Network Inspection CA")
-        || common_names.next().is_some()
-        || organizations.next().and_then(|value| value.as_str().ok()) != Some("Vantyr Network")
-        || organizations.next().is_some()
-    {
+    let mut rdns = cert.subject().iter_rdn();
+    for (oid, text) in [
+        (
+            x509_parser::oid_registry::OID_X509_ORGANIZATION_NAME,
+            "Vantyr Network",
+        ),
+        (
+            x509_parser::oid_registry::OID_X509_COMMON_NAME,
+            "Vantyr Network Inspection CA",
+        ),
+    ] {
+        let rdn = rdns.next().ok_or_else(mismatch)?;
+        let mut attributes = rdn.iter();
+        let attribute = attributes.next().ok_or_else(mismatch)?;
+        // rcgen's fixed issuer is two ordered singleton RDNs using UTF8String.
+        // Same display values in another order, grouping or encoding are not
+        // the same encoded name for certificate-chain verification.
+        if attributes.next().is_some()
+            || attribute.attr_type() != &oid
+            || attribute.attr_value().tag() != x509_parser::asn1_rs::Tag::Utf8String
+            || attribute.as_str().ok() != Some(text)
+        {
+            return Err(mismatch());
+        }
+    }
+    if rdns.next().is_some() {
         return Err(mismatch());
     }
     let constraints = cert.basic_constraints().map_err(|_| mismatch())?;
@@ -400,7 +416,10 @@ mod tests {
                     .decode(&value.ca_cert_der_b64)
                     .unwrap();
                 bytes.push(0);
-                value.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                value.ca_cert_pem =
+                    format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----\n");
+                value.ca_cert_der_b64 = encoded;
             },
         ];
         for mutate in mutations {
@@ -489,6 +508,36 @@ mod tests {
         payload.ca_cert_pem = cert.pem();
         payload.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(cert.der());
         assert!(CaSigner::from_payload(&payload).is_ok());
+    }
+
+    #[test]
+    fn recovered_ca_rejects_same_key_subject_order_and_encoding_changes() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let signer = CaSigner::generate(now, now + Duration::days(30)).unwrap();
+        let key = KeyPair::from_pem(signer.key_pem.expose_secret()).unwrap();
+        for reverse in [false, true] {
+            let mut params = signer.ca_params.clone();
+            let mut dn = DistinguishedName::new();
+            if reverse {
+                dn.push(DnType::CommonName, "Vantyr Network Inspection CA");
+                dn.push(DnType::OrganizationName, "Vantyr Network");
+            } else {
+                dn.push(
+                    DnType::OrganizationName,
+                    rcgen::DnValue::PrintableString("Vantyr Network".try_into().unwrap()),
+                );
+                dn.push(DnType::CommonName, "Vantyr Network Inspection CA");
+            }
+            params.distinguished_name = dn;
+            let cert = params.self_signed(&key).unwrap();
+            let mut payload = recovery_payload(&signer);
+            payload.ca_cert_pem = cert.pem();
+            payload.ca_cert_der_b64 = base64::engine::general_purpose::STANDARD.encode(cert.der());
+            assert!(matches!(
+                CaSigner::from_payload(&payload),
+                Err(PkiError::MetadataMismatch)
+            ));
+        }
     }
 
     #[test]
