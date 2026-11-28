@@ -211,13 +211,16 @@ impl<C: Clock + Send + Sync> Admission<C> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::FakeClock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Clone)]
-    struct FakeClock(Arc<AtomicU64>);
+    pub(crate) struct FakeClock(pub(crate) Arc<AtomicU64>);
 
     impl Clock for FakeClock {
         fn elapsed(&self) -> Duration {

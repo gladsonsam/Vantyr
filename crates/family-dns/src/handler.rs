@@ -97,6 +97,9 @@ impl ResponseHandler for CaptureHandler {
     }
 }
 
+#[cfg(test)]
+type TestAdmissionCheck = Arc<dyn Fn(IpAddr) -> Option<AdmissionDenial> + Send + Sync>;
+
 /// Policy-filtering request handler. Each request clones one immutable
 /// snapshot under a brief read lock, then uses only that snapshot for policy,
 /// catalog and denial. No lock is held across an upstream lookup or `.await`.
@@ -109,6 +112,10 @@ pub struct FilteringHandler {
     /// One admission gate for the listener lifetime, shared by every transport
     /// registered on this handler. Reloads cannot reset its bounded buckets.
     admission: Arc<Admission>,
+    // Unit tests may inject the SAME maintained Admission with its FakeClock.
+    // This field and dispatch branch do not exist in production builds.
+    #[cfg(test)]
+    test_admission_check: Option<TestAdmissionCheck>,
 }
 
 impl FilteringHandler {
@@ -121,7 +128,17 @@ impl FilteringHandler {
             current,
             events,
             admission,
+            #[cfg(test)]
+            test_admission_check: None,
         }
+    }
+
+    fn check_admission(&self, source: IpAddr) -> Option<AdmissionDenial> {
+        #[cfg(test)]
+        if let Some(check) = &self.test_admission_check {
+            return check(source);
+        }
+        self.admission.check(source)
     }
 
     /// Common, evidence-free fields of one observation. Every terminal path
@@ -673,6 +690,11 @@ impl RequestHandler for FilteringHandler {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         };
+        // Negotiate before admission, policy or synthetic answers can bypass
+        // the catalog's version check. Parser failures never reach this handler.
+        if request.edns.as_ref().is_some_and(|edns| edns.version() > 0) {
+            return send_error(request, &mut response_handle, ResponseCode::BADVERS).await;
+        }
         // Malformed / non-query messages go through the catalog's own error
         // paths, so its wire behaviour stays authoritative.
         let Ok(info) = request.request_info() else {
@@ -697,7 +719,7 @@ impl RequestHandler for FilteringHandler {
         // Operator-local admission runs before policy. No revision, device or
         // filter conclusion is evaluated here, so the single observation for
         // this refusal carries none of that evidence.
-        if let Some(denial) = self.admission.check(source) {
+        if let Some(denial) = self.check_admission(source) {
             let mut refused = Self::base_decision(request, &qname, qtype, info.protocol);
             refused.reason_code = denial.event_code().to_owned();
             let _guard = EventGuard {
@@ -955,16 +977,24 @@ fn error_response(request: &Request, code: ResponseCode) -> ResponseInfo {
     })
 }
 
-/// Build response-only EDNS metadata through the maintained message API.
-/// Unsupported client options are ignored rather than echoed as supported.
-/// DO copying is a response contract, independent of upstream DNSSEC settings.
+/// Build fresh response-only EDNS metadata through the maintained message API.
+/// The response is not an echo of the request OPT: it advertises version 0,
+/// leaves the reserved Z bits at zero and carries no client options. Only the
+/// DO bit is copied (RFC 3225 response contract); that makes no DNSSEC
+/// validation or AD assurance claim. The maintained encoder owns the extended
+/// RCODE, counts and truncation.
 fn response_edns(request: &Request) -> Option<Edns> {
     request.edns.as_ref().map(|request_edns| {
+        // `Edns::new()` starts with empty options, zero reserved flags and a
+        // default payload; we fill in only the three response fields below.
         let mut edns = Edns::new();
-        // Preserve existing EDNS header semantics; only response options are
-        // narrowed here. The maintained encoder owns the extended RCODE.
-        edns.set_version(request_edns.version());
-        *edns.flags_mut() = *request_edns.flags();
+        // Advertise the version we support, never the unsupported request one.
+        edns.set_version(0);
+        // Copy ONLY DO; do not copy the full EdnsFlags (which would also carry
+        // reserved Z bits) and do not copy the request's extended RCODE.
+        edns.set_dnssec_ok(request_edns.flags().dnssec_ok);
+        // Retain the existing clamp: values below 512 are treated as 512
+        // (RFC 6891 section 6.2.3).
         edns.set_max_payload(request_edns.max_payload());
         edns
     })
@@ -994,6 +1024,119 @@ mod tests {
     use hickory_server::proto::rr::rdata::svcb::{Alpn, EchConfigList, Unknown};
     use hickory_server::proto::rr::rdata::HTTPS;
     use std::str::FromStr;
+
+    async fn clocked_handler_response(
+        handler: &FilteringHandler,
+        protocol: hickory_server::net::xfer::Protocol,
+        version: u8,
+        do_bit: bool,
+    ) -> Message {
+        use hickory_server::net::runtime::TokioTime;
+        use hickory_server::proto::op::Query;
+        use hickory_server::proto::rr::rdata::opt::EdnsOption;
+        let mut message = Message::new(0x4a21, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.metadata.checking_disabled = true;
+        message.add_query(Query::query(Name::from_str("clock.test.").unwrap(), RecordType::A));
+        let mut edns = Edns::new();
+        edns.set_version(version);
+        edns.set_dnssec_ok(do_bit);
+        edns.flags_mut().z = 0x7fff;
+        edns.set_max_payload(1232);
+        edns.options_mut().insert(EdnsOption::Unknown(65_200, vec![1, 2]));
+        message.set_edns(edns);
+        let request = Request::from_bytes(
+            message.to_vec().unwrap(), "127.0.0.2:53000".parse().unwrap(), protocol,
+        ).unwrap();
+        let capture = CaptureHandler::default();
+        handler.handle_request::<_, TokioTime>(&request, capture.clone()).await;
+        let encoded = capture.encoded.lock().unwrap().take().expect("handler produced no response");
+        let response = Message::from_vec(&encoded).unwrap();
+        assert_eq!(response.id, message.id);
+        assert_eq!(response.queries, message.queries);
+        assert_eq!(response.message_type, MessageType::Response);
+        assert!(response.recursion_desired && response.checking_disabled);
+        let edns = response.edns.as_ref().expect("handler response lost OPT");
+        assert_eq!(edns.version(), 0);
+        assert_eq!(edns.flags().z, 0);
+        assert_eq!(edns.flags().dnssec_ok, do_bit);
+        assert!(edns.options().as_ref().is_empty());
+        assert_eq!(edns.max_payload(), 1232);
+        response
+    }
+
+    #[tokio::test]
+    async fn frozen_clock_badvers_preserves_admission_token_refusal_and_refill() {
+        use crate::admission::FakeClock;
+        use crate::config::Config;
+        use crate::observe::ObservationLog;
+        use crate::runtime::{build_snapshot, BundleState};
+        use hickory_server::net::xfer::Protocol;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::RwLock;
+        use std::time::Duration;
+
+        // Only local rewrite data: building this snapshot or dispatching the
+        // real handler cannot contact an upstream. No listener is created.
+        let config = Config::parse(br#"{
+            "household_id":"11111111-2222-3333-4444-555555555555",
+            "policy_revision":1,
+            "profiles":{"adult":[{"effect":"allow","match":{"type":"suffix","value":"test"}}],"restricted":[]},
+            "default_device_profile":"restricted",
+            "devices":[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","label":"Clock fixture","default_profile":"adult","source_ips":["127.0.0.2"]}],
+            "rewrites":[{"type":"a","name":"clock.test.","ttl":30,"addr":"192.0.2.40"}],
+            "admission":{"enabled":true,"queries_per_second":1,"burst":1,"prefix_v4":32}
+        }"#).unwrap();
+        for protocol in [Protocol::Udp, Protocol::Tcp] {
+            for do_bit in [false, true] {
+                let observations = ObservationLog::default();
+                let snapshot = build_snapshot(
+                    config.clone(), config.policy_at(Utc::now()), observations.clone(),
+                    crate::filter::empty_filter(), None,
+                    BundleState { generation: 1, policy_highwater: 1, filter_generation: 0, filter_identity: String::new() },
+                    None,
+                ).unwrap();
+                let clock = FakeClock(Arc::new(AtomicU64::new(0)));
+                let admission = Arc::new(Admission::with_clock(&config.admission, clock.clone()));
+                let mut handler = FilteringHandler::with_events(
+                    Arc::new(RwLock::new(snapshot)), None,
+                    Arc::new(Admission::new(&config.admission)),
+                );
+                handler.test_admission_check = Some(Arc::new(move |source| admission.check(source)));
+
+                let unsupported = clocked_handler_response(&handler, protocol, 1, do_bit).await;
+                assert_eq!(u16::from(unsupported.response_code), 16);
+                assert!(unsupported.answers.is_empty());
+                assert_eq!(unsupported.edns.as_ref().unwrap().rcode_high(), 1);
+                assert!(observations.snapshot().is_empty(), "BADVERS evaluated policy");
+                let allowed = clocked_handler_response(&handler, protocol, 0, do_bit).await;
+                assert_eq!(allowed.response_code, ResponseCode::NoError);
+                assert!(!allowed.answers.is_empty(), "BADVERS consumed the initial token");
+
+                let observed_before = observations.snapshot();
+                let unsupported = clocked_handler_response(&handler, protocol, 255, !do_bit).await;
+                assert_eq!(u16::from(unsupported.response_code), 16);
+                assert_eq!(observations.snapshot(), observed_before);
+                for refused_do in [false, true] {
+                    let refused = clocked_handler_response(&handler, protocol, 0, refused_do).await;
+                    assert_eq!(refused.response_code, ResponseCode::Refused);
+                    assert!(refused.answers.is_empty());
+                    assert_eq!(refused.edns.as_ref().unwrap().rcode_high(), 0);
+                }
+                // A frozen clock rules out scheduling-dependent refills. Show
+                // both sides of the SAME maintained one-second refill boundary.
+                clock.0.store(Duration::from_millis(999).as_nanos() as u64, Ordering::SeqCst);
+                let before_refill = clocked_handler_response(&handler, protocol, 0, do_bit).await;
+                assert_eq!(before_refill.response_code, ResponseCode::Refused);
+                clock.0.store(Duration::from_secs(1).as_nanos() as u64, Ordering::SeqCst);
+                let refilled = clocked_handler_response(&handler, protocol, 0, do_bit).await;
+                assert_eq!(refilled.response_code, ResponseCode::NoError);
+                assert!(!refilled.answers.is_empty());
+                let spent = clocked_handler_response(&handler, protocol, 0, !do_bit).await;
+                assert_eq!(spent.response_code, ResponseCode::Refused);
+            }
+        }
+    }
 
     fn hint_record(owner: &Name, v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Record {
         let mut params = Vec::new();
