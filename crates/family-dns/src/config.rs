@@ -1656,7 +1656,10 @@ pub struct CacheConfig {
     /// Bogus-IP checks run first; unrelated record data is preserved.
     #[serde(default)]
     pub disable_ipv6: bool,
-    /// An answer containing one of these IPs becomes NXDOMAIN.
+    /// An answer containing an address in one of these ranges becomes
+    /// NXDOMAIN. Each entry is a bare IPv4/IPv6 literal or an IPv4/IPv6 CIDR.
+    /// Raw strings are preserved verbatim on serialisation; host bits are
+    /// truncated only in the compiled matching view.
     #[serde(default)]
     pub bogus_nxdomain_ips: Vec<String>,
 }
@@ -1677,6 +1680,25 @@ impl Default for CacheConfig {
     }
 }
 
+/// Parse ONE operator bogus-answer rule into a compiled matching range.
+///
+/// A bare IPv4/IPv6 literal becomes the singleton `/32` or `/128` range. A CIDR
+/// is parsed by the pinned `ipnet` parser, which requires end-of-input (so zone
+/// ids, hostnames and trailing syntax are refused) and rejects prefixes beyond
+/// 32/128. Host bits are truncated for canonical matching only; the raw operator
+/// string is never rewritten in `Config`. Families stay distinct: unlike the
+/// device-source `parsed_range`, this does NOT fold IPv4-mapped IPv6 into IPv4,
+/// so a mapped IPv6 CIDR remains an IPv6 range.
+fn parsed_bogus_range(raw: &str) -> Result<IpNet> {
+    if let Ok(ip) = IpAddr::from_str(raw) {
+        return Ok(IpNet::from(ip));
+    }
+    let range = IpNet::from_str(raw).map_err(|_| {
+        anyhow::anyhow!("cache.bogus_nxdomain_ips contains an invalid IP literal or CIDR '{raw}'")
+    })?;
+    Ok(range.trunc())
+}
+
 impl CacheConfig {
     /// Effective resolver cache capacity; zero means no cache at all.
     pub fn cache_size(&self) -> u64 {
@@ -1687,12 +1709,37 @@ impl CacheConfig {
         }
     }
 
-    /// Parsed, validated bogus-NXDOMAIN answer addresses.
+    /// Exact-literal compatibility accessor. It deliberately keeps the old
+    /// signature and returns only entries that are themselves IP literals; a
+    /// CIDR entry is not expanded here. This is NOT the enforcement selector:
+    /// the handler uses the compiled ranges from `bogus_ranges()`, never this
+    /// accessor.
     pub fn bogus_ips(&self) -> Vec<IpAddr> {
         self.bogus_nxdomain_ips
             .iter()
             .filter_map(|raw| raw.parse::<IpAddr>().ok())
             .collect()
+    }
+
+    /// Fallible typed collector: the one compiled matching view for
+    /// `bogus_nxdomain_ips`. `validate()` calls this same collector, so a
+    /// candidate cannot pass validation and then fail (or silently drop a rule)
+    /// when the snapshot is built. No entry is skipped on error; the whole
+    /// candidate fails. Overlapping/duplicate entries stay bounded OR rules.
+    pub(crate) fn bogus_ranges(&self) -> Result<Vec<IpNet>> {
+        if self.bogus_nxdomain_ips.len() > MAX_BOGUS_NXDOMAIN_IPS {
+            bail!("cache.bogus_nxdomain_ips exceeds {MAX_BOGUS_NXDOMAIN_IPS} entries");
+        }
+        let mut ranges = Vec::with_capacity(self.bogus_nxdomain_ips.len());
+        for raw in &self.bogus_nxdomain_ips {
+            if raw.len() > MAX_NAME_LEN {
+                bail!(
+                    "cache.bogus_nxdomain_ips contains an invalid IP literal or CIDR '{raw}'"
+                );
+            }
+            ranges.push(parsed_bogus_range(raw)?);
+        }
+        Ok(ranges)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1722,14 +1769,9 @@ impl CacheConfig {
                 }
             }
         }
-        if self.bogus_nxdomain_ips.len() > MAX_BOGUS_NXDOMAIN_IPS {
-            bail!("cache.bogus_nxdomain_ips exceeds {MAX_BOGUS_NXDOMAIN_IPS} entries");
-        }
-        for raw in &self.bogus_nxdomain_ips {
-            if raw.len() > MAX_NAME_LEN || raw.parse::<IpAddr>().is_err() {
-                bail!("cache.bogus_nxdomain_ips contains an invalid IP literal '{raw}'");
-            }
-        }
+        // Bounds and parsing share the one fallible typed-range collector, so a
+        // CIDR accepted here is compiled identically at snapshot construction.
+        self.bogus_ranges()?;
         Ok(())
     }
 }
@@ -4776,5 +4818,160 @@ mod tests {
             error,
             "upstream route conflicts with locally served reverse zones; use private_reverse targets or explicitly disable the guard; persisted bundles require stopped-writer recovery"
         );
+    }
+
+    #[test]
+    fn bogus_ranges_cover_exact_legacy_cidr_boundaries_and_truncation() {
+        let cache = CacheConfig {
+            bogus_nxdomain_ips: vec![
+                "192.0.2.30".to_owned(),
+                "2001:db8::30".to_owned(),
+                "0.0.0.0/0".to_owned(),
+                "::/0".to_owned(),
+                "192.0.2.77/24".to_owned(),
+                "192.0.2.4/30".to_owned(),
+                "2001:db8:9::77/48".to_owned(),
+                // Duplicate CIDRs and old exact literals remain bounded OR rules.
+                "192.0.2.77/24".to_owned(),
+                "192.0.2.30".to_owned(),
+            ],
+            ..CacheConfig::default()
+        };
+        cache.validate().unwrap();
+        let ranges = cache.bogus_ranges().unwrap();
+        assert_eq!(ranges.len(), 9);
+
+        // A bare literal is a singleton in its own family only.
+        assert_eq!(ranges[0].prefix_len(), 32);
+        assert_eq!(ranges[0].network(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30)));
+        assert!(ranges[0].contains(&"192.0.2.30".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[0].contains(&"192.0.2.31".parse::<IpAddr>().unwrap()));
+        assert_eq!(ranges[1].prefix_len(), 128);
+        assert!(ranges[1].contains(&"2001:db8::30".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[1].contains(&"2001:db8::31".parse::<IpAddr>().unwrap()));
+
+        // /0 covers its own family, never the other one.
+        assert!(ranges[2].contains(&"198.51.100.9".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[2].contains(&"2001:db8::9".parse::<IpAddr>().unwrap()));
+        assert!(ranges[3].contains(&"2001:db8::9".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[3].contains(&"198.51.100.9".parse::<IpAddr>().unwrap()));
+
+        // Host bits are truncated for matching; inside/network/end/outside hold.
+        assert_eq!(ranges[4].network(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)));
+        assert_eq!(ranges[4].prefix_len(), 24);
+        assert!(ranges[4].contains(&"192.0.2.0".parse::<IpAddr>().unwrap()));
+        assert!(ranges[4].contains(&"192.0.2.255".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[4].contains(&"192.0.3.0".parse::<IpAddr>().unwrap()));
+        assert!(ranges[5].contains(&"192.0.2.7".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[5].contains(&"192.0.2.8".parse::<IpAddr>().unwrap()));
+        assert_eq!(
+            ranges[6].network(),
+            IpAddr::V6(Ipv6Addr::from_str("2001:db8:9::").unwrap())
+        );
+        assert!(ranges[6].contains(&"2001:db8:9:ffff::1".parse::<IpAddr>().unwrap()));
+        assert!(!ranges[6].contains(&"2001:db8:a::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(ranges[7], ranges[4]);
+        assert_eq!(ranges[8], ranges[0]);
+    }
+
+    #[test]
+    fn bogus_ranges_keep_families_distinct_without_device_source_folding() {
+        let cache = CacheConfig {
+            bogus_nxdomain_ips: vec![
+                "198.51.100.0/24".to_owned(),
+                "::ffff:198.51.100.0/120".to_owned(),
+                "::198.51.100.9".to_owned(),
+            ],
+            ..CacheConfig::default()
+        };
+        cache.validate().unwrap();
+        let ranges = cache.bogus_ranges().unwrap();
+        let v4 = ranges[0];
+        let mapped = ranges[1];
+        let compatible = ranges[2];
+
+        // The device-source parser folds mapped CIDRs to IPv4; the bogus-answer
+        // parser deliberately does not. This is a different selection contract.
+        assert!(matches!(parsed_range("::ffff:198.51.100.0/120").unwrap(), IpNet::V4(_)));
+        assert!(matches!(mapped, IpNet::V6(_)));
+        assert!(matches!(compatible, IpNet::V6(_)));
+
+        let mapped_addr = IpAddr::V6(Ipv6Addr::from_str("::ffff:198.51.100.9").unwrap());
+        assert!(!v4.contains(&mapped_addr), "IPv4 CIDR matched mapped AAAA data");
+        assert!(mapped.contains(&mapped_addr), "mapped IPv6 CIDR is an IPv6 range");
+
+        let native_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        assert!(v4.contains(&native_v4));
+        assert!(!mapped.contains(&native_v4), "IPv6 CIDR matched native IPv4");
+
+        let compatible_addr = IpAddr::V6(Ipv6Addr::from_str("::198.51.100.9").unwrap());
+        assert!(!v4.contains(&compatible_addr));
+        assert!(compatible.contains(&compatible_addr));
+    }
+
+    #[test]
+    fn bogus_config_rejects_bad_candidates_and_preserves_raw_strings() {
+        for bad in [
+            "192.0.2.0/33",
+            "2001:db8::/129",
+            "example.com",
+            "192.0.2.1-192.0.2.9",
+            "fe80::1%eth0",
+            "192.0.2.0/24junk",
+            "not-an-ip",
+        ] {
+            let mut config = Config::parse(VALID.as_bytes()).unwrap();
+            config.cache.bogus_nxdomain_ips = vec![bad.to_owned()];
+            assert!(config.validate().is_err(), "invalid bogus rule accepted: {bad}");
+        }
+        let mut overlong = Config::parse(VALID.as_bytes()).unwrap();
+        overlong.cache.bogus_nxdomain_ips = vec!["1".repeat(MAX_NAME_LEN + 1)];
+        assert!(overlong.validate().is_err());
+        let mut too_many = Config::parse(VALID.as_bytes()).unwrap();
+        too_many.cache.bogus_nxdomain_ips = vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS + 1];
+        assert!(too_many.validate().is_err());
+
+        // Defaults keep the old serialized shape and round-trip byte for byte.
+        let default_config = Config::parse(VALID.as_bytes()).unwrap();
+        assert!(default_config.cache.bogus_ips().is_empty());
+        let default_bytes = serde_json::to_vec(&default_config).unwrap();
+        assert!(String::from_utf8_lossy(&default_bytes).contains("\"bogus_nxdomain_ips\":[]"));
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&default_bytes).unwrap()).unwrap(),
+            default_bytes
+        );
+
+        let at_limit = CacheConfig {
+            bogus_nxdomain_ips: vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS],
+            ..CacheConfig::default()
+        };
+        assert_eq!(at_limit.bogus_ranges().unwrap().len(), MAX_BOGUS_NXDOMAIN_IPS);
+
+        // A CIDR is carried verbatim through parse, serialization and reparse;
+        // the compatibility accessor stays literal-only, not the selector.
+        let raws = vec![
+            "192.0.2.77/24".to_owned(),
+            "2001:db8::1".to_owned(),
+            "198.51.100.9".to_owned(),
+        ];
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["cache"] = serde_json::json!({"bogus_nxdomain_ips": raws.clone()});
+        let config = Config::parse(serde_json::to_string(&value).unwrap().as_bytes()).unwrap();
+        assert_eq!(config.cache.bogus_nxdomain_ips, raws);
+        assert_eq!(
+            config.cache.bogus_ips(),
+            vec![
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+                "198.51.100.9".parse::<IpAddr>().unwrap()
+            ]
+        );
+        let bytes = serde_json::to_vec(&config).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        for raw in &raws {
+            assert!(text.contains(raw), "raw operator string was rewritten: {text}");
+        }
+        let reparsed = Config::parse(&bytes).unwrap();
+        assert_eq!(reparsed.cache.bogus_nxdomain_ips, raws);
+        assert_eq!(serde_json::to_vec(&reparsed).unwrap(), bytes);
     }
 }

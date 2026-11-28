@@ -26,6 +26,7 @@ use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData, CNAME as Cn
 use hickory_server::proto::rr::{Name, RData, Record, RecordSet, RecordType, RrKey};
 use hickory_server::store::in_memory::InMemoryZoneHandler;
 use hickory_server::zone_handler::{AxfrPolicy, Catalog, ZoneHandler, ZoneType};
+use ipnet::IpNet;
 use vantyr_network_filter::FilterSnapshot;
 
 use crate::config::{
@@ -394,6 +395,10 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) policy: Policy,
     pub(crate) deny: DenyConfig,
     pub(crate) catalog: Arc<Catalog>,
+    /// Immutable compiled bogus-answer ranges, built once from the one config
+    /// via the fallible collector. The handler matches against these only; it
+    /// never parses an operator string or re-derives a range per query.
+    pub(crate) bogus_ranges: Vec<IpNet>,
     /// Clear handle for the resolver caches created with this snapshot. A
     /// replacement snapshot builds new resolvers and therefore starts empty.
     pub(crate) cache: CacheControl,
@@ -455,6 +460,10 @@ pub(crate) fn build_snapshot_with_hosts(
 ) -> Result<Arc<RuntimeSnapshot>> {
     let revision = policy.revision;
     let published_at = policy.published_at;
+    // Compile the operator ranges once, before publication. This constructor
+    // already returns Result, so an invalid rule fails the whole snapshot
+    // instead of being silently dropped or parsed on a query.
+    let bogus_ranges = config.cache.bogus_ranges()?;
     let (catalog, cache) = build_catalog(&config, hosts)?;
     let evaluator = Arc::new(PolicyEvaluator::with_policy(
         config.clone(),
@@ -484,6 +493,7 @@ pub(crate) fn build_snapshot_with_hosts(
         config,
         policy,
         catalog: Arc::new(catalog),
+        bogus_ranges,
         cache,
         evaluator,
         filter,
@@ -715,6 +725,52 @@ mod tests {
         assert_eq!(first.revision, second.revision);
         assert_eq!(first.published_at, now);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn snapshot_compiles_bogus_ranges_once_and_rejects_invalid_rules() {
+        let config = Config::parse(
+            br#"{
+                "household_id": "11111111-2222-3333-4444-555555555555",
+                "policy_revision": 1,
+                "profiles": {"restricted": []},
+                "default_device_profile": "restricted",
+                "cache": {"bogus_nxdomain_ips": ["192.0.2.77/24", "2001:db8::1"]}
+            }"#,
+        )
+        .unwrap();
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let build = |candidate: Config| {
+            build_snapshot(
+                candidate.clone(),
+                candidate.policy_at(now),
+                ObservationLog::default(),
+                empty_filter(),
+                None,
+                BundleState {
+                    generation: 1,
+                    policy_highwater: 1,
+                    filter_generation: 0,
+                    filter_identity: String::new(),
+                },
+                None,
+            )
+        };
+
+        let snapshot = build(config.clone()).unwrap();
+        assert_eq!(snapshot.bogus_ranges.len(), 2);
+        assert!(snapshot.bogus_ranges[0].contains(&"192.0.2.3".parse::<std::net::IpAddr>().unwrap()));
+        assert!(snapshot.bogus_ranges[1].contains(&"2001:db8::1".parse::<std::net::IpAddr>().unwrap()));
+
+        // Even a programmatic candidate that bypasses Config::validate fails at
+        // this one fallible constructor, before any snapshot can be published.
+        let mut invalid = config;
+        invalid.cache.bogus_nxdomain_ips.push("192.0.2.0/33".to_owned());
+        let error = match build(invalid) {
+            Ok(_) => panic!("invalid bogus rule was published in a snapshot"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("bogus_nxdomain_ips"), "{error}");
     }
 
     #[test]

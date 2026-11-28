@@ -44,6 +44,7 @@ use hickory_server::proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::proto::serialize::binary::BinEncoder;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::{MessageResponse, MessageResponseBuilder};
+use ipnet::IpNet;
 use tracing::{debug, warn};
 use uuid::Uuid;
 use vantyr_network_filter::{
@@ -452,32 +453,35 @@ impl FilteringHandler {
         None
     }
 
-    /// A response containing an operator-listed IP in any section becomes
-    /// NXDOMAIN, including an address carried in an SVCB/HTTPS `Ipv4Hint` or
-    /// `Ipv6Hint`. NXDOMAIN is emitted through `error_msg`, which emits no
-    /// answer, authority or additional records, so nothing can leak.
-    fn bogus_nxdomain_target(message: &Message, bogus: &[IpAddr]) -> Option<String> {
+    /// A response containing an address in one of the operator's compiled
+    /// ranges becomes NXDOMAIN, including an address carried in an SVCB/HTTPS
+    /// `Ipv4Hint` or `Ipv6Hint`. NXDOMAIN is emitted through `error_msg`, which
+    /// emits no answer, authority or additional records, so nothing can leak.
+    /// `bogus` is the immutable range list from the snapshot; no parsing,
+    /// prefix arithmetic or second selector is done here. `IpNet::contains`
+    /// keeps address families distinct (a mapped IPv6 address is IPv6 here).
+    fn bogus_nxdomain_target(message: &Message, bogus: &[IpNet]) -> Option<String> {
         for section in [&message.answers, &message.authorities, &message.additionals] {
             for record in section {
                 let candidate = match &record.data {
                     RData::A(data) => {
                         let ip = IpAddr::V4(data.0);
-                        bogus.contains(&ip).then_some(ip)
+                        bogus.iter().any(|net| net.contains(&ip)).then_some(ip)
                     }
                     RData::AAAA(data) => {
                         let ip = IpAddr::V6(data.0);
-                        bogus.contains(&ip).then_some(ip)
+                        bogus.iter().any(|net| net.contains(&ip)).then_some(ip)
                     }
                     data => Self::svcb(data).and_then(|svcb| {
                         svcb.svc_params.iter().find_map(|(_, value)| match value {
                             SvcParamValue::Ipv4Hint(IpHint(ips)) => ips
                                 .iter()
                                 .map(|ip| IpAddr::V4(ip.0))
-                                .find(|ip| bogus.contains(ip)),
+                                .find(|ip| bogus.iter().any(|net| net.contains(ip))),
                             SvcParamValue::Ipv6Hint(IpHint(ips)) => ips
                                 .iter()
                                 .map(|ip| IpAddr::V6(ip.0))
-                                .find(|ip| bogus.contains(ip)),
+                                .find(|ip| bogus.iter().any(|net| net.contains(ip))),
                             _ => None,
                         })
                     }),
@@ -940,7 +944,7 @@ impl RequestHandler for FilteringHandler {
         // never bypass denial. Bogus-NXDOMAIN is checked before IPv6 stripping
         // so a configured IPv6 address cannot be hidden by the other setting.
         let cache_settings = &snapshot.config.cache;
-        if let Some(evidence) = Self::bogus_nxdomain_target(&message, &cache_settings.bogus_ips()) {
+        if let Some(evidence) = Self::bogus_nxdomain_target(&message, &snapshot.bogus_ranges) {
             debug!(%qname, %evidence, "bogus answer IP -> NXDOMAIN");
             if let Some(final_decision) = guard.decision.as_mut() {
                 final_decision.allow = false;
@@ -1165,7 +1169,10 @@ mod tests {
         let bogus6 = Ipv6Addr::from_str("2001:db8::66").unwrap();
         let clean4 = Ipv4Addr::new(192, 0, 2, 10);
         let clean6 = Ipv6Addr::from_str("2001:db8::10").unwrap();
-        let bogus = [IpAddr::V4(bogus4), IpAddr::V6(bogus6)];
+        let bogus = [
+            IpNet::from_str("192.0.2.66/32").unwrap(),
+            IpNet::from_str("2001:db8::66/128").unwrap(),
+        ];
         let owner = Name::from_str("hint.test.").unwrap();
 
         let mut answer = Message::new(0x1234, MessageType::Query, OpCode::Query);
@@ -1193,6 +1200,131 @@ mod tests {
         clean.authorities.push(hint_record(&owner, &[], &[clean6]));
         clean.additionals.push(hint_record(&owner, &[clean4], &[]));
         assert!(FilteringHandler::bogus_nxdomain_target(&clean, &bogus).is_none());
+    }
+
+    #[test]
+    fn bogus_ranges_match_typed_a_aaaa_and_both_hint_families_in_all_sections() {
+        let ranges = [
+            IpNet::from_str("198.51.100.0/24").unwrap(),
+            IpNet::from_str("2001:db8:1::/48").unwrap(),
+        ];
+        let owner = Name::from_str("typed.test.").unwrap();
+        let in4 = Ipv4Addr::new(198, 51, 100, 9);
+        let in6 = Ipv6Addr::from_str("2001:db8:1::9").unwrap();
+        let out4 = Ipv4Addr::new(203, 0, 113, 9);
+        let out6 = Ipv6Addr::from_str("2001:db8:2::9").unwrap();
+
+        // Each record kind and section must match independently: a matching
+        // earlier record must not mask a later authority/additional/hint check.
+        let matching = [
+            RData::A(AData(in4)),
+            RData::AAAA(AaaaData(in6)),
+            svcb_data(1, ".", full_params(in4, out6)),
+            svcb_data(1, ".", full_params(out4, in6)),
+            https_data(1, ".", full_params(in4, out6)),
+            https_data(1, ".", full_params(out4, in6)),
+        ];
+        for data in matching {
+            for section in 0..3 {
+                let mut message = Message::new(0x1234, MessageType::Query, OpCode::Query);
+                let record = Record::from_rdata(owner.clone(), 60, data.clone());
+                match section {
+                    0 => message.answers.push(record),
+                    1 => message.authorities.push(record),
+                    _ => message.additionals.push(record),
+                }
+                assert!(FilteringHandler::bogus_nxdomain_target(&message, &ranges).is_some(),
+                    "record {data:?} in section {section} was not matched");
+            }
+        }
+
+        // Every address is outside the ranges; the no-address SVCB carries only
+        // unrelated mandatory/ALPN parameters, so none of it can match.
+        let mut clean = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        clean
+            .answers
+            .push(Record::from_rdata(owner.clone(), 60, RData::A(AData(out4))));
+        clean.authorities.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::AAAA(AaaaData(out6)),
+        ));
+        clean.answers.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            svcb_data(1, ".", full_params(out4, out6)),
+        ));
+        clean.additionals.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            https_data(
+                1,
+                ".",
+                vec![
+                    (
+                        SvcParamKey::Mandatory,
+                        SvcParamValue::Mandatory(Mandatory(vec![SvcParamKey::Alpn])),
+                    ),
+                    (
+                        SvcParamKey::Alpn,
+                        SvcParamValue::Alpn(Alpn(vec!["h2".to_owned()])),
+                    ),
+                ],
+            ),
+        ));
+        assert!(FilteringHandler::bogus_nxdomain_target(&clean, &ranges).is_none());
+
+        // /0 covers each family, but only once an actual address is present.
+        let any = [
+            IpNet::from_str("0.0.0.0/0").unwrap(),
+            IpNet::from_str("::/0").unwrap(),
+        ];
+        assert!(FilteringHandler::bogus_nxdomain_target(&clean, &any).is_some());
+    }
+
+    #[test]
+    fn bogus_ranges_keep_families_distinct_for_mapped_and_compatible_addresses() {
+        let v4 = IpNet::from_str("198.51.100.0/24").unwrap();
+        let mapped_range = IpNet::from_str("::ffff:198.51.100.0/120").unwrap();
+        let owner = Name::from_str("family.test.").unwrap();
+
+        let mapped = Ipv6Addr::from_str("::ffff:198.51.100.9").unwrap();
+        let mut mapped_msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        mapped_msg.answers.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::AAAA(AaaaData(mapped)),
+        ));
+        assert!(
+            FilteringHandler::bogus_nxdomain_target(&mapped_msg, &[v4]).is_none(),
+            "IPv4 CIDR must not match mapped AAAA data"
+        );
+        assert!(FilteringHandler::bogus_nxdomain_target(&mapped_msg, &[mapped_range]).is_some());
+
+        let native4 = Ipv4Addr::new(198, 51, 100, 9);
+        let mut v4_msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        v4_msg.answers.push(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::A(AData(native4)),
+        ));
+        assert!(FilteringHandler::bogus_nxdomain_target(&v4_msg, &[v4]).is_some());
+        assert!(
+            FilteringHandler::bogus_nxdomain_target(&v4_msg, &[IpNet::from_str("::ffff:198.51.100.0/120").unwrap()]).is_none(),
+            "IPv6 CIDR must not match native IPv4 data"
+        );
+
+        let compatible = Ipv6Addr::from_str("::198.51.100.9").unwrap();
+        let mut compatible_msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        compatible_msg.answers.push(Record::from_rdata(
+            owner,
+            60,
+            RData::AAAA(AaaaData(compatible)),
+        ));
+        assert!(
+            FilteringHandler::bogus_nxdomain_target(&compatible_msg, &[v4]).is_none(),
+            "IPv4 CIDR must not match compatible IPv6 data"
+        );
     }
 
     #[test]
