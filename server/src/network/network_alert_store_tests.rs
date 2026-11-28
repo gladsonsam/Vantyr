@@ -1003,7 +1003,8 @@ async fn lifecycle_coordinates_include_global_approver_and_cancel_without_late_l
             "event_id",
             "payload_sha256",
             "observed_at",
-            "dedupe_until"
+            "dedupe_until",
+            "digest_kind"
         ]
     );
 }

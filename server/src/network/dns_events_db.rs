@@ -192,6 +192,7 @@ pub async fn prune_household_events(
     cutoff: DateTime<Utc>,
     max_per_household: i64,
 ) -> sqlx::Result<u64> {
+    super::network_alert_retention::shorten_dns(conn,household_id,Utc::now(),(Utc::now()-cutoff).num_days()).await?;
     let res = sqlx::query(
         r"
         DELETE FROM network_dns_events
@@ -249,27 +250,7 @@ pub async fn prune_all_events(
     cutoff: DateTime<Utc>,
     max_per_household: i64,
 ) -> sqlx::Result<u64> {
-    let res = sqlx::query(
-        r"
-        DELETE FROM network_dns_events e
-        WHERE e.observed_at < $1
-           OR e.id IN (
-                SELECT ranked.id FROM (
-                    SELECT id, row_number() OVER (
-                        PARTITION BY household_id
-                        ORDER BY observed_at DESC, id DESC
-                    ) AS rn
-                    FROM network_dns_events
-                ) ranked
-                WHERE ranked.rn > $2
-           )
-        ",
-    )
-    .bind(cutoff)
-    .bind(max_per_household)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected())
+    super::network_alert_retention::sweep(pool,"dns_events",cutoff,max_per_household,1000).await
 }
 
 pub async fn prune_all_batches(
@@ -277,28 +258,7 @@ pub async fn prune_all_batches(
     cutoff: DateTime<Utc>,
     max_per_household: i64,
 ) -> sqlx::Result<u64> {
-    let res = sqlx::query(
-        r"
-        DELETE FROM network_dns_event_batches b
-        WHERE b.received_at < $1
-           OR (b.household_id, b.gateway_id, b.batch_id) IN (
-                SELECT ranked.household_id, ranked.gateway_id, ranked.batch_id FROM (
-                    SELECT household_id, gateway_id, batch_id,
-                           row_number() OVER (
-                               PARTITION BY household_id
-                               ORDER BY received_at DESC, gateway_id DESC, batch_id DESC
-                           ) AS rn
-                    FROM network_dns_event_batches
-                ) ranked
-                WHERE ranked.rn > $2
-           )
-        ",
-    )
-    .bind(cutoff)
-    .bind(max_per_household)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected())
+    super::network_alert_retention::sweep(pool,"dns_batches",cutoff,5000,max_per_household).await
 }
 
 // ─── Bounded reads ───────────────────────────────────────────────────────────

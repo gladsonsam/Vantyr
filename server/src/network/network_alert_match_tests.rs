@@ -625,3 +625,94 @@ fn observable_http_sources_support_paths_and_owned_url_category_evidence() {
         ));
     }
 }
+
+// Source-specific compatibility: actual DTO validation precedes projection;
+// retained construction must preserve every byte the source chose to persist.
+fn source_dns(raw:&str) -> Result<RetainedObservation,&'static str> {
+    let now=chrono::Utc::now();
+    let batch=serde_json::from_value(json!({"audience":"owned","command":"owned","kind":"dns","household_id":id(1),"gateway_id":id(3),"batch_id":id(4),"events":[{"event_id":id(2),"observed_at":now,"name":raw,"query_type":"A","protocol":"udp","allow":false,"reason_code":"household_default_deny","cache_state":"unknown"}]})).unwrap();
+    let (events,_)=super::dns_events_dto::validate_batch(&batch,now).map_err(|_|"DNS DTO rejected")?;
+    let observation=super::network_alert_observation::dns(&events[0].name).ok_or("DNS projection rejected")?;
+    let RetainedObservation::Dns {host}=&observation else {panic!("DNS projection kind")};assert_eq!(host,&events[0].name);Ok(observation)
+}
+fn source_proxy(origin:&str,path:&str,visibility:&str) -> Result<RetainedObservation,&'static str> {
+    let now=chrono::Utc::now();
+    let batch=serde_json::from_value(json!({"audience":"owned","command":"owned","kind":"proxy","household_id":id(1),"gateway_id":id(3),"batch_id":id(4),"worker_instance_id":id(6),"dropped_events":0,"events":[{"event_id":id(2),"observed_at":now,"device_id":id(5),"identity_assurance":"worker_device","visibility":visibility,"method":"GET","origin":origin,"path":path,"allowed":false,"reason_code":"household_default_deny","policy_revision":1}]})).unwrap();
+    let (events,_)=super::proxy_events_dto::validate_batch(&batch,now).map_err(|_|"proxy DTO rejected")?;
+    let e=&events[0];let observation=super::network_alert_observation::proxy(&e.origin,&e.path,&e.visibility).ok_or("proxy projection rejected")?;
+    let RetainedObservation::Http {origin,path,..}=&observation else {panic!("proxy projection kind")};assert_eq!(origin,&e.origin);if let RetainedPath::Available(path)=path {assert_eq!(path,&e.path);}Ok(observation)
+}
+fn retained_event(observation:RetainedObservation,decision:ObservedDecision,category:CategoryEvidence) -> Result<MatchObservation,&'static str> {
+    let key=match &observation {RetainedObservation::Dns {..}=>NetworkSourceKey::Dns {household_id:id(1),event_id:id(2)},RetainedObservation::Http {..}=>NetworkSourceKey::Proxy {household_id:id(1),gateway_id:id(3),event_id:id(2)}};
+    MatchObservation::from_retained(key,None,observation,decision,category)
+}
+#[test]
+fn dns_dto_projection_and_retained_host_preserve_source_canonical_bytes() {
+    for (raw,expected) in [("_service.Example.test.","_service.example.test"),("192.0.2.1","192.0.2.1"),(" EXAMPLE.TEST. ","example.test")] {
+        let projection=source_dns(raw).unwrap();let original=serde_json::to_value(&projection).unwrap();
+        let event=retained_event(projection,ObservedDecision::Blocked,known(CategoryBasis::Domain)).unwrap();assert_eq!(serde_json::to_value(event.retained()).unwrap(),original);assert_eq!(original["host"],expected);
+    }
+    for host in ["EXAMPLE.TEST","example.test.","cookie.example.test","bücher.example"] {assert!(retained_event(RetainedObservation::Dns {host:host.into()},ObservedDecision::Blocked,CategoryEvidence::Unknown).is_err());}
+    assert!(source_dns("cookie.example.test").is_err());
+}
+#[test]
+fn proxy_dto_projection_and_retained_host_preserve_all_source_host_forms() {
+    for (raw,expected,host) in [
+        ("https://192.0.2.1","https://192.0.2.1","192.0.2.1"),
+        ("https://[::1]","https://[::1]","[::1]"),
+        ("https://[::ffff:192.0.2.1]","https://[::ffff:c000:201]","[::ffff:c000:201]"),
+        ("https://_service.example.test","https://_service.example.test","_service.example.test"),
+        ("https://bücher.example","https://xn--bcher-kva.example","xn--bcher-kva.example"),
+        ("HTTPS://EXAMPLE.TEST:443/","https://example.test","example.test"),
+        ("https://example.test:8443","https://example.test:8443","example.test"),
+        ("https://cookie.example.test","https://cookie.example.test","cookie.example.test"),
+        ("https://[0:0:0:0:0:0:0:1]","https://[::1]","[::1]")
+    ] {
+        let projection=source_proxy(raw,"/feed","inspected_https").unwrap();let original=serde_json::to_value(&projection).unwrap();assert_eq!(original["origin"],expected);assert_eq!(original["host"],host);assert_eq!(original["path"]["value"],"/feed");
+        let event=retained_event(projection,ObservedDecision::Blocked,CategoryEvidence::Unknown).unwrap();assert_eq!(serde_json::to_value(event.retained()).unwrap(),original);
+    }
+}
+#[test]
+fn retained_proxy_aliases_and_mismatched_typed_hosts_reject_without_normalizing() {
+    for (origin,host) in [("https://EXAMPLE.TEST","example.test"),("https://bücher.example","bücher.example"),("https://example.test:443","example.test"),("https://example.test/","example.test"),("https://[0:0:0:0:0:0:0:1]","[::1]"),("https://::1","::1"),("https://[::1]","::1"),("https://example.test","other.test"),("https://example.test.","example.test.")] {
+        let projection=RetainedObservation::Http {visibility:HttpVisibility::InspectedHttps,origin:origin.into(),host:host.into(),path:RetainedPath::Available("/feed".into())};assert!(retained_event(projection,ObservedDecision::Blocked,CategoryEvidence::Unknown).is_err(),"{origin} {host}");
+    }
+}
+#[test]
+fn source_proxy_origin_path_and_visibility_rejections_remain_closed() {
+    for origin in ["https://user@example.test","https://user:pass@example.test","https://example.test?q=x","https://example.test#x","https://example.test/page","ftp://example.test","https://example.test:0","https://example.test.","https://::1"] {assert!(source_proxy(origin,"/feed","inspected_https").is_err(),"{origin}");}
+    for path in ["/a?q=x","/a#x","/oauth/token","/a/../b","/a%2Fb"] {assert!(source_proxy("https://example.test",path,"inspected_https").is_err(),"{path}");}
+    assert!(source_proxy("http://example.test","/feed","inspected_https").is_err());assert!(source_proxy("https://example.test","/feed","plain_http").is_err());assert!(source_proxy("https://example.test","/feed","opaque_tunnel").is_err());
+}
+#[test]
+fn strict_rules_remain_distinct_from_observed_host_compatibility() {
+    for host in ["_service.example.test","[::1]","::1","cookie.example.test"] {
+        for condition in [json!({"kind":"domain","host":host,"mode":"suffix"}),json!({"kind":"path","host":host,"path":"/feed","mode":"exact"})] {assert!(parse_rule(&serde_json::to_vec(&body(condition)).unwrap()).is_err());}
+    }
+    for origin in ["https://_service.example.test","https://[::1]","https://cookie.example.test"] {assert!(parse_rule(&serde_json::to_vec(&body(json!({"kind":"url","origin":origin,"path":"/feed","mode":"exact"}))).unwrap()).is_err());}
+    let event=retained_event(source_proxy("https://[::1]","/feed","inspected_https").unwrap(),ObservedDecision::Blocked,CategoryEvidence::Unknown).unwrap();assert!(matches!(outcome(rule(keyword("host","[::1]",false)),&event),MatchOutcome::Matched {field:MatchedField::Host}));assert_eq!(outcome(rule(keyword("host","[::2]",false)),&event),MatchOutcome::NotMatched);
+}
+#[test]
+fn source_host_matching_keeps_label_segment_scheme_and_port_boundaries() {
+    let event=retained_event(source_dns("_service.example.test.").unwrap(),ObservedDecision::Blocked,CategoryEvidence::Unknown).unwrap();assert!(matches!(outcome(rule(json!({"kind":"domain","host":"example.test","mode":"suffix"})),&event),MatchOutcome::Matched {..}));assert_eq!(outcome(rule(json!({"kind":"domain","host":"example.test","mode":"exact"})),&event),MatchOutcome::NotMatched);
+    let partial=retained_event(source_dns("partialexample.test").unwrap(),ObservedDecision::Blocked,CategoryEvidence::Unknown).unwrap();assert_eq!(outcome(rule(json!({"kind":"domain","host":"example.test","mode":"suffix"})),&partial),MatchOutcome::NotMatched);
+    for path in ["/feed","/feed/child","/feedback"] {
+        let event=retained_event(source_proxy("https://example.test:8443",path,"inspected_https").unwrap(),ObservedDecision::Blocked,CategoryEvidence::Unknown).unwrap();
+        for origin in ["https://example.test:8443","https://example.test","http://example.test:8443","https://foreign.test:8443"] {
+            let result=outcome(rule(json!({"kind":"url","origin":origin,"path":"/feed","mode":"segment_prefix"})),&event);assert_eq!(matches!(result,MatchOutcome::Matched {..}),origin=="https://example.test:8443" && path!="/feedback");
+        }
+        assert_eq!(matches!(outcome(rule(json!({"kind":"path","host":"example.test","path":"/feed","mode":"segment_prefix"})),&event),MatchOutcome::Matched {..}),path!="/feedback");
+        assert_eq!(outcome(rule(json!({"kind":"path","host":"foreign.test","path":"/feed","mode":"segment_prefix"})),&event),MatchOutcome::NotMatched);
+    }
+}
+#[test]
+fn source_path_unavailable_and_category_authority_survive_host_compatibility() {
+    let projection=source_proxy("https://cookie.example.test","/%61","inspected_https").unwrap();assert!(matches!(&projection,RetainedObservation::Http {path:RetainedPath::Unavailable,..}));
+    let event=retained_event(projection.clone(),ObservedDecision::Blocked,CategoryEvidence::Unknown).unwrap();assert!(matches!(outcome(rule(keyword("host","example",false)),&event),MatchOutcome::Matched {field:MatchedField::Host}));assert!(matches!(outcome(rule(keyword("observable_path","a",false)),&event),MatchOutcome::NotEvaluable {reason:UnevaluableReason::ObservablePathUnavailable}));
+    assert!(retained_event(projection,ObservedDecision::Blocked,known(CategoryBasis::SafeUrlPrefix)).is_err());
+    assert!(retained_event(source_dns("_service.example.test").unwrap(),ObservedDecision::Blocked,known(CategoryBasis::SafeUrlPrefix)).is_err());
+    for decision in [ObservedDecision::Blocked,ObservedDecision::Allowed] {
+        let event=retained_event(source_proxy("https://cookie.example.test","/feed","inspected_https").unwrap(),decision,known(CategoryBasis::SafeUrlPrefix)).unwrap();let result=outcome(rule(json!({"kind":"blocked_category","category_key":"adult"})),&event);assert_eq!(matches!(result,MatchOutcome::Matched {..}),decision==ObservedDecision::Blocked);if decision==ObservedDecision::Allowed {assert_eq!(result,MatchOutcome::NotEvaluable {reason:UnevaluableReason::BlockedDecisionRequired});}
+    }
+    assert_eq!(outcome(rule(json!({"kind":"blocked_category","category_key":"adult"})),&event),MatchOutcome::NotEvaluable {reason:UnevaluableReason::KnownCategoryRequired});
+}

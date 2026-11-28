@@ -314,6 +314,12 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     s
 }
 
+/// Stable accepted typed-event bytes BEFORE field normalization, not wire JSON.
+pub(super) fn event_digest(event: &DnsEventDto) -> ApiResult<String> {
+    let bytes=serde_json::to_vec(event).map_err(|_|bad("invalid event encoding"))?;
+    Ok(hex_lower(Sha256::digest(bytes)))
+}
+
 // ─── Read query parameters ───────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

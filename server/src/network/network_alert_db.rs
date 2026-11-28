@@ -1,4 +1,4 @@
-//! Static SQL for the UNNUMBERED draft schema. Every operation is scoped by
+//! Static SQL for the migrated network-alert foundation and intake schema. Every operation is scoped by
 //! household and runs on the caller's transaction/connection. No lock ordering
 //! is established here. Required caller prefix: optional global advisory lock,
 //! sorted households, users, sorted dashboard origins, downstream rows.
@@ -41,7 +41,7 @@ pub async fn household_user_coordinates(
     conn: &mut PgConnection,
     hid: Uuid,
 ) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar("SELECT recipient_user_id FROM network_alert_bindings WHERE household_id=$1 UNION SELECT approved_by FROM network_alert_bindings WHERE household_id=$1 AND approved_by IS NOT NULL ORDER BY 1")
+    sqlx::query_scalar("SELECT recipient_user_id FROM network_alert_bindings WHERE household_id=$1 UNION SELECT approved_by FROM network_alert_bindings WHERE household_id=$1 AND approved_by IS NOT NULL ORDER BY 1 LIMIT 1025")
         .bind(hid).fetch_all(conn).await
 }
 
@@ -153,14 +153,21 @@ pub async fn cancel_rule_jobs(conn: &mut PgConnection, hid: Uuid, rule: Uuid) ->
         .bind(hid).bind(rule).execute(conn).await?.rows_affected())
 }
 
+#[derive(Debug)]
+pub enum AdmissionDigest { Known(String), LegacyDnsUnknown }
 pub async fn admission_digest(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    key: &SourceIdentity,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT payload_sha256 FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
-        .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).fetch_optional(conn).await
+    conn: &mut PgConnection, hid: Uuid, key: &SourceIdentity,
+) -> sqlx::Result<Option<AdmissionDigest>> {
+    let row:Option<(Option<String>,String)>=sqlx::query_as("SELECT payload_sha256,digest_kind FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
+        .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).fetch_optional(conn).await?;
+    match row {
+        None=>Ok(None),
+        Some((None,kind)) if kind=="legacy_dns_unknown"=>Ok(Some(AdmissionDigest::LegacyDnsUnknown)),
+        Some((Some(hash),_))=>Ok(Some(AdmissionDigest::Known(hash))),
+        _=>Err(sqlx::Error::Protocol("invalid admission digest state".into())),
+    }
 }
+
 pub async fn gateway_owned(
     conn: &mut PgConnection,
     hid: Uuid,
@@ -432,4 +439,11 @@ pub async fn erase_gateway_payload(
             .await?
             .rows_affected(),
     )
+}
+
+/// Soft gateway revocation cancels unsent jobs only; source/history are retained
+/// under existing privacy policy and no first-terminal metadata is replaced.
+pub(super) async fn cancel_gateway_jobs(conn:&mut PgConnection,hid:Uuid,gid:Uuid) -> sqlx::Result<u64> {
+    Ok(sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_history h WHERE o.household_id=$1 AND h.household_id=o.household_id AND h.id=o.history_id AND h.gateway_id=$2 AND o.state IN ('pending','retry','sending')")
+        .bind(hid).bind(gid).execute(conn).await?.rows_affected())
 }

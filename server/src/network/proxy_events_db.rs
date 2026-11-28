@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgConnection, Postgres, QueryBuilder};
+use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -125,12 +125,34 @@ pub async fn prune(
     now: DateTime<Utc>,
     secs: i64,
 ) -> sqlx::Result<u64> {
-    let cutoff = now - chrono::Duration::seconds(secs);
-    let a = sqlx::query("DELETE FROM network_proxy_events WHERE household_id=$1 AND (expires_at <= $2 OR observed_at <= $3 OR id IN (SELECT id FROM network_proxy_events WHERE household_id=$1 ORDER BY id DESC OFFSET 5000))")
-        .bind(hid).bind(now).bind(cutoff).execute(&mut *conn).await?.rows_affected();
-    let b = sqlx::query("DELETE FROM network_proxy_event_batches WHERE household_id=$1 AND (expires_at <= $2 OR received_at <= $3 OR (gateway_id,batch_id) IN (SELECT gateway_id,batch_id FROM network_proxy_event_batches WHERE household_id=$1 ORDER BY received_at DESC,gateway_id DESC,batch_id DESC OFFSET 1000))")
-        .bind(hid).bind(now).bind(cutoff).execute(conn).await?.rows_affected();
-    Ok(a + b)
+    let (a,b)=prune_bounded(conn,hid,now,secs,5016,1016).await?;Ok(a+b)
+}
+/// Foreground only: source/receipt limits do not limit the immediate full
+/// privacy shortening. Idle work must use prune_background instead.
+pub(super) async fn prune_bounded(conn:&mut PgConnection,hid:Uuid,now:DateTime<Utc>,secs:i64,event_limit:i64,batch_limit:i64) -> sqlx::Result<(u64,u64)> {
+    super::network_alert_retention::shorten_proxy(conn,hid,now,secs).await?;
+    delete_bounded(conn,hid,now,secs,event_limit,batch_limit).await
+}
+
+// Source mutations share one event budget; deletion takes priority so expired
+// rows cannot be starved by rows requiring only a deadline reduction.
+pub(super) async fn prune_background(conn:&mut PgConnection,hid:Uuid,now:DateTime<Utc>,secs:i64,event_limit:i64,batch_limit:i64) -> sqlx::Result<(u64,u64,u64)> {
+    if !conn.is_in_transaction() || !(0..=5000).contains(&event_limit) || !(0..=1000).contains(&batch_limit) || secs<1 {
+        return Err(sqlx::Error::Protocol("bounded background privacy requires transaction and valid budgets".into()));
+    }
+    let (a,b)=delete_bounded(conn,hid,now,secs,event_limit,batch_limit).await?;
+    let updated=sqlx::query("UPDATE network_proxy_events SET expires_at=LEAST(expires_at,observed_at+make_interval(secs=>$2::bigint::double precision)) WHERE household_id=$1 AND id IN (SELECT id FROM network_proxy_events WHERE household_id=$1 AND expires_at>observed_at+make_interval(secs=>$2::bigint::double precision) ORDER BY id LIMIT $3)")
+        .bind(hid).bind(secs).bind(event_limit-a as i64).execute(conn).await?.rows_affected();
+    Ok((a,b,updated))
+}
+
+async fn delete_bounded(conn:&mut PgConnection,hid:Uuid,now:DateTime<Utc>,secs:i64,event_limit:i64,batch_limit:i64) -> sqlx::Result<(u64,u64)> {
+    let cutoff=now-chrono::Duration::seconds(secs);
+    let a=sqlx::query("DELETE FROM network_proxy_events WHERE household_id=$1 AND id IN (SELECT id FROM network_proxy_events WHERE household_id=$1 AND (expires_at<=$2 OR observed_at<=$3 OR id IN (SELECT id FROM network_proxy_events WHERE household_id=$1 ORDER BY id DESC OFFSET 5000)) ORDER BY id LIMIT $4)")
+        .bind(hid).bind(now).bind(cutoff).bind(event_limit).execute(&mut *conn).await?.rows_affected();
+    let b=sqlx::query("DELETE FROM network_proxy_event_batches WHERE household_id=$1 AND (gateway_id,batch_id) IN (SELECT gateway_id,batch_id FROM network_proxy_event_batches WHERE household_id=$1 AND (expires_at<=$2 OR received_at<=$3 OR (gateway_id,batch_id) IN (SELECT gateway_id,batch_id FROM network_proxy_event_batches WHERE household_id=$1 ORDER BY received_at DESC,gateway_id DESC,batch_id DESC OFFSET 1000)) ORDER BY received_at,gateway_id,batch_id LIMIT $4)")
+        .bind(hid).bind(now).bind(cutoff).bind(batch_limit).execute(conn).await?.rows_affected();
+    Ok((a,b))
 }
 
 pub struct Filter {

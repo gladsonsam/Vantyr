@@ -7,7 +7,7 @@
 //! used by the gateway slice.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::policy_dto::{DesiredPolicy, PolicyVersionMeta};
@@ -75,6 +75,7 @@ pub async fn insert_policy(
     published_at: DateTime<Utc>,
     published_by: Uuid,
 ) -> sqlx::Result<()> {
+    if !conn.is_in_transaction() {return Err(sqlx::Error::Protocol("policy insert requires caller transaction".into()));}
     sqlx::query(
         r"
         INSERT INTO network_policies
@@ -92,8 +93,16 @@ pub async fn insert_policy(
     .bind(rolled_back_from_revision)
     .bind(published_at)
     .bind(published_by)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    // Same household-locked revision transaction, including rollback/disable.
+    // Malformed legacy policy JSON cannot extend a privacy lifetime.
+    let secs=serde_json::from_slice::<serde_json::Value>(body).ok()
+        .and_then(|v|v.get("event_retention_secs").and_then(serde_json::Value::as_u64))
+        .unwrap_or(1).clamp(1,vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS) as i64;
+    super::network_alert_retention::shorten_proxy(conn,household_id,Utc::now(),secs).await?;
+    sqlx::query("DELETE FROM network_proxy_events WHERE household_id=$1 AND expires_at<=CURRENT_TIMESTAMP")
+        .bind(household_id).execute(conn).await?;
     Ok(())
 }
 

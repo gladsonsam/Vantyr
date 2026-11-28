@@ -62,9 +62,11 @@ pub async fn ingest(
     let (events, digest) = validate_batch(&body, now)?;
 
     let mut tx = pool.begin().await?;
-    if !gateway_db::lock_household_and_gateway(&mut tx, body.household_id, body.gateway_id).await? {
+    let Some(alert_ctx)=super::network_alert_intake::lock_prefix(&mut tx,body.household_id,body.gateway_id,bearer,"dns",gateway_auth::COMMAND_REPORT_DNS_EVENTS).await? else {
         return Err(worker_auth_error());
-    }
+    };
+    // Recheck authority against a fresh post-wait server clock.
+    let now=Utc::now();
     let worker = gateway_service::authorize_worker_on_conn(
         &mut tx,
         bearer,
@@ -120,12 +122,15 @@ pub async fn ingest(
     }
 
     let mut inserted = 0usize;
-    for event in &events {
-        if dns_events_db::insert_event(&mut tx, worker.household_id, worker.gateway_id, event)
-            .await?
-        {
-            inserted += 1;
+    let mut novel=Vec::new();
+    for (event,raw) in events.iter().zip(&body.events) {
+        let key=super::network_alert_dto::NetworkSourceKey::Dns {household_id:worker.household_id,event_id:event.event_id};
+        let digest=super::dns_events_dto::event_digest(raw)?;
+        let Some(token)=super::network_alert_intake::reserve(&mut tx,key,&digest,event.observed_at,now).await? else {continue;};
+        if !dns_events_db::insert_event(&mut tx,worker.household_id,worker.gateway_id,event).await? {
+            return Err(ApiError::conflict("source insert disagrees with novel identity"));
         }
+        inserted+=1;novel.push(token);
     }
     dns_events_db::insert_receipt(
         &mut tx,
@@ -154,6 +159,9 @@ pub async fn ingest(
         cfg.max_batches_per_household,
     )
     .await?;
+    for token in novel {
+        super::network_alert_intake::evaluate_dns(&mut tx,&alert_ctx,token,worker.gateway_id,cfg.max_age_days,now).await?;
+    }
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;
     tx.commit().await?;
 
@@ -467,6 +475,10 @@ pub async fn search(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
+    // Privacy shortening/count eviction and alert payload retirement share H.
+    super::db::lock_household(&mut tx,hid).await?;
+    let privacy=super::dns_events_retention::DnsEventRetention::from_env().clamped();
+    dns_events_db::prune_household_events(&mut tx,hid,privacy.cutoff(now),privacy.max_per_household).await?;
     let total = dns_events_db::count_events(&mut tx, &filter).await?;
     let (raw_rows, has_more) = match cursor {
         Some((at, id)) => {
@@ -615,6 +627,10 @@ pub async fn stats(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
+    // Privacy shortening/count eviction and alert payload retirement share H.
+    super::db::lock_household(&mut tx,hid).await?;
+    let privacy=super::dns_events_retention::DnsEventRetention::from_env().clamped();
+    dns_events_db::prune_household_events(&mut tx,hid,privacy.cutoff(now),privacy.max_per_household).await?;
     let total = dns_events_db::count_events(&mut tx, &filter).await?;
     let allow_rows = dns_events_db::allow_counts(&mut tx, &filter).await?;
     let mut allowed = 0i64;

@@ -1,4 +1,4 @@
-//! Transaction-bound network-alert store. SOURCE ONLY: no route, ingest hook,
+//! Transaction-bound network-alert store. SOURCE ONLY: no public rule route,
 //! provider adapter or dispatcher is registered. External delivery is disabled.
 //!
 //! Required caller prefix: global advisory lock (when the operation uses it),
@@ -179,7 +179,8 @@ async fn approved_binding(
         {
             let approver = row.approved_by.ok_or(StoreError::Forbidden)?;
             ctx.user(approver)?;
-            if db::live_user_role(conn, approver).await?.as_deref() != Some("admin") {
+            if db::live_user_role(conn, approver).await?.as_deref() != Some("admin")
+                || !db::can_read(conn,ctx.household_id,approver).await? {
                 return Err(StoreError::Forbidden);
             }
         }
@@ -481,14 +482,27 @@ pub async fn admit_observation(
 ) -> StoreResult<AdmissionOutcome> {
     ctx.validate(&mut **tx).await?;
     let mut sp = tx.begin().await?;
-    let result = admit_inner(&mut sp, ctx, input, now).await;
+    let result = admit_inner(&mut sp, ctx, input, now, false).await;
     finish(sp, result).await
+}
+/// Only actual source intake supplies this one-use transaction-bound token.
+pub(super) async fn admit_reserved_observation(
+    tx: &mut Transaction<'_, Postgres>, ctx: &PrelockedHousehold,
+    token: &mut super::network_alert_intake::NovelSource, input: &RetainedAdmission,
+    now: DateTime<Utc>,
+) -> StoreResult<AdmissionOutcome> {
+    ctx.validate(&mut **tx).await?;
+    token.consume(&mut **tx,input).await?;
+    let mut sp=tx.begin().await?;
+    let result=admit_inner(&mut sp,ctx,input,now,true).await;
+    finish(sp,result).await
 }
 async fn admit_inner(
     conn: &mut PgConnection,
     ctx: &PrelockedHousehold,
     input: &RetainedAdmission,
     now: DateTime<Utc>,
+    reserved: bool,
 ) -> StoreResult<AdmissionOutcome> {
     if input.source_key.household_id() != ctx.household_id
         || input.gateway_id.is_nil()
@@ -518,12 +532,14 @@ async fn admit_inner(
     )
     .map_err(StoreError::Invalid)?;
     let key = identity(&input.source_key);
+    if !reserved {
     if let Some(prior) = db::admission_digest(conn, ctx.household_id, &key).await? {
-        return if prior == input.payload_sha256 {
-            Ok(AdmissionOutcome::Replay)
-        } else {
-            Err(StoreError::Conflict("source event digest changed"))
+        return match prior {
+            db::AdmissionDigest::LegacyDnsUnknown=>Ok(AdmissionOutcome::Replay),
+            db::AdmissionDigest::Known(hash) if hash==input.payload_sha256=>Ok(AdmissionOutcome::Replay),
+            db::AdmissionDigest::Known(_)=>Err(StoreError::Conflict("source event digest changed")),
         };
+    }
     }
     if !db::gateway_owned(conn, ctx.household_id, input.gateway_id, key.source).await? {
         return Err(StoreError::Invalid("gateway is outside source household"));
@@ -549,12 +565,13 @@ async fn admit_inner(
     let outcomes =
         evaluate_rules(ctx.household_id, &validated, &event).map_err(StoreError::Invalid)?;
     let mut counts = db::counts(conn, ctx.household_id).await?;
-    if counts.admissions >= MAX_ADMISSIONS {
+    if !reserved && counts.admissions >= MAX_ADMISSIONS {
         return Err(StoreError::Capacity("admission tombstone cap"));
     }
     if counts.evaluations + rows.len() as i64 > MAX_EVALUATIONS {
         return Err(StoreError::Capacity("evaluation cap"));
     }
+    if !reserved {
     db::insert_admission(
         conn,
         ctx.household_id,
@@ -564,6 +581,7 @@ async fn admit_inner(
         input.observed_at + Duration::days(30) + Duration::seconds(60),
     )
     .await?;
+    }
     let mut alerts = 0;
     let mut jobs = 0;
     for ((row, rule), outcome) in rows.iter().zip(&validated).zip(outcomes) {

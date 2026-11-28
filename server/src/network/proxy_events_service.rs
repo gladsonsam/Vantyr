@@ -5,7 +5,7 @@
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::proxy_events_db::{self as events_db, Filter};
@@ -19,31 +19,7 @@ use crate::error::{ApiError, ApiResult};
 /// The latest saved household setting may shorten, but never extend, a row's
 /// original expiry. This uses no worker-controlled retention value.
 pub async fn prune_proxy_events(pool: &PgPool) -> anyhow::Result<u64> {
-    let mut events = QueryBuilder::<Postgres>::new(
-        r"
-        DELETE FROM network_proxy_events WHERE id IN (
-          SELECT e.id FROM network_proxy_events e
-          LEFT JOIN LATERAL (SELECT body FROM network_policies p
-            WHERE p.household_id=e.household_id ORDER BY revision DESC LIMIT 1) p ON true
-          WHERE e.expires_at <= NOW() OR e.observed_at <= NOW() -
-            make_interval(secs => (",
-    );
-    events_db::push_retention(&mut events);
-    events.push(")::double precision) ORDER BY e.expires_at,e.id LIMIT 5000)");
-    let events = events.build().execute(pool).await?.rows_affected();
-    let mut batches = QueryBuilder::<Postgres>::new(
-        r"
-        DELETE FROM network_proxy_event_batches WHERE (household_id,gateway_id,batch_id) IN (
-          SELECT b.household_id,b.gateway_id,b.batch_id FROM network_proxy_event_batches b
-          LEFT JOIN LATERAL (SELECT body FROM network_policies p
-            WHERE p.household_id=b.household_id ORDER BY revision DESC LIMIT 1) p ON true
-          WHERE b.expires_at <= NOW() OR b.received_at <= NOW() -
-            make_interval(secs => (",
-    );
-    events_db::push_retention(&mut batches);
-    batches.push(")::double precision) ORDER BY b.expires_at,b.batch_id LIMIT 1000)");
-    let batches = batches.build().execute(pool).await?.rows_affected();
-    Ok(events + batches)
+    super::network_alert_retention::sweep(pool,"proxy",Utc::now(),5000,1000).await.map_err(Into::into)
 }
 
 fn unauthorized() -> ApiError {
@@ -78,9 +54,10 @@ pub async fn ingest(
     }
     let (events, digest) = dto::validate_batch(&body, now)?;
     let mut tx = pool.begin().await?;
-    if !gateway_db::lock_household_and_gateway(&mut tx, body.household_id, body.gateway_id).await? {
+    let Some(alert_ctx)=super::network_alert_intake::lock_prefix(&mut tx,body.household_id,body.gateway_id,bearer,"proxy",gateway_auth::COMMAND_REPORT_PROXY_EVENTS).await? else {
         return Err(unauthorized());
-    }
+    };
+    let now=Utc::now();
     let worker = gateway_service::authorize_worker_on_conn(
         &mut tx,
         bearer,
@@ -113,6 +90,7 @@ pub async fn ingest(
         0
     } else {
         let mut inserted = 0;
+        let mut novel=Vec::new();
         for (event, raw) in events.iter().zip(&body.events) {
             if event.observed_at <= now - chrono::Duration::seconds(secs) {
                 return Err(ApiError::bad_request("event exceeds household retention"));
@@ -123,21 +101,8 @@ pub async fn ingest(
             let event_digest = dto::event_digest(raw)?;
             let binding = format!("{}:{event_digest}", body.worker_instance_id);
             let event_digest = crate::auth::secrets::sha256_hex_bytes(binding.as_bytes());
-            if let Some(prior) = events_db::event_digest(
-                &mut tx,
-                worker.household_id,
-                worker.gateway_id,
-                event.event_id,
-            )
-            .await?
-            {
-                if prior != event_digest {
-                    return Err(ApiError::conflict(
-                        "event_id already has a different payload",
-                    ));
-                }
-                continue;
-            }
+            let key=super::network_alert_dto::NetworkSourceKey::Proxy {household_id:worker.household_id,gateway_id:worker.gateway_id,event_id:event.event_id};
+            let Some(token)=super::network_alert_intake::reserve(&mut tx,key,&event_digest,event.observed_at,now).await? else {continue;};
             if !dns_events_db::device_in_household(&mut tx, worker.household_id, event.device_id)
                 .await?
             {
@@ -162,6 +127,7 @@ pub async fn ingest(
             )
             .await?;
             inserted += 1;
+            novel.push(token);
         }
         events_db::insert_receipt(
             &mut tx,
@@ -176,6 +142,7 @@ pub async fn ingest(
         )
         .await?;
         events_db::prune(&mut tx, worker.household_id, now, secs).await?;
+        for token in novel {super::network_alert_intake::evaluate_proxy(&mut tx,&alert_ctx,token,now).await?;}
         inserted
     };
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;

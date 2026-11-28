@@ -259,7 +259,8 @@ pub struct ProxyEventDto {
 /// A fully validated event, ready for insertion. Every value is a server-owned
 /// copy of an accepted worker assertion; `reported_person_id` remains reported,
 /// never verified.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ValidEvent {
     pub event_id: Uuid,
     pub observed_at: DateTime<Utc>,

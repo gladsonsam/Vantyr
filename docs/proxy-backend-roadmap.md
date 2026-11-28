@@ -99,19 +99,25 @@ or enforcement. Dynamic runtime application and device trust remain open.
 
 ## Network alert integration
 
-The paired storage/account foundation has bounded assembled acceptance: 256
-selected root cases passed in one run after fresh source review and compilation.
-It preserves both binding user coordinates, cancellation and immutable history.
-No alert management route, source adapter or external delivery is enabled yet;
-actual parent configuration through ingest, matching and scoped notification
-delivery remains required. See the continuation checkpoint for evidence.
+The paired storage/account foundation and source intake/retention now have bounded
+assembled acceptance. Existing DNS/proxy ingestion performs transaction-bound
+source admission, persisted-row projection, replay protection, matching and
+privacy cleanup. Canonical observed-host validation follows each source's retained
+contract; strict rule validation remains separate. Catalog evidence is server-owned.
+Migration 0095 pairs these hooks with forward guards and catalog generation tracking.
 
-A bounded network rule contract and pure matcher now pass 14 focused tests.
-They cover closed household/device scope, literal keyword limits, domain label
-boundaries, canonical URL/path segments, blocked-category provenance and
-unavailable-path behavior. No route, ingest hook, persistent matching state or
-notification delivery is implemented by this foundation; retained warnings make
-that unwired state explicit.
+Fresh assembled review and compilation passed. The 319-case run reached every
+name with 316 passes and three failures; those unchanged cases passed in a separate
+three-case run. This does not constitute a fresh 319-case pass. The actual-module
+frontend fixture separately passed four Bun phases through the new privacy hook.
+See the continuation checkpoint for exact receipts and failure history. Server
+warnings remain, and no strict-server-lint claim follows.
+
+Foreground privacy shortening remains immediate. Background work has bounded
+history/source selection, separate cascade caps and cursor progress past measured
+over-cap households. No alert management route, destination registry or external
+dispatcher is enabled. The complete parent configuration-to-owned-sink flow remains
+required; the frontend fixture does not prove populated-history erasure.
 
 Parent-configured keyword, URL and blocked-category alerts are required through
 the existing alert history and notification flow. Existing agent alert support

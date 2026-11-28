@@ -30,7 +30,7 @@ impl MatchObservation {
         }
         match (&source_key, &observation) {
             (NetworkSourceKey::Dns { .. }, RetainedObservation::Dns { host }) => {
-                validate_host(host)?;
+                validate_observed_dns_host(host)?;
                 if matches!(&category, CategoryEvidence::Known { provenance }
                     if provenance.basis() != CategoryBasis::Domain)
                 {
@@ -46,10 +46,7 @@ impl MatchObservation {
                     path,
                 },
             ) => {
-                validate_host(host)?;
-                if validate_origin(origin)? != *host {
-                    return Err("origin and host disagree");
-                }
+                validate_observed_proxy_origin(origin,host)?;
                 let expected_scheme = match visibility {
                     HttpVisibility::PlainHttp => "http",
                     HttpVisibility::InspectedHttps => "https",
@@ -253,4 +250,22 @@ fn path_matches(actual: &str, expected: &str, mode: PathMode) -> bool {
             && actual
                 .strip_prefix(expected)
                 .is_some_and(|rest| expected.ends_with('/') || rest.starts_with('/')))
+}
+
+// PROPOSED ONLY. Rules keep validate_host/validate_origin and their strict gates.
+pub(super) fn validate_observed_dns_host(host:&str) -> Result<(), &'static str> {
+    if host.len()>MAX_HOST_BYTES || super::dns_events_dto::normalize_domain(host).map_err(|_|"invalid observed DNS host")?!=host {
+        return Err("observed DNS host must be exact retained canonical bytes");
+    }
+    Ok(())
+}
+pub(super) fn validate_observed_proxy_origin(origin:&str,host:&str) -> Result<(), &'static str> {
+    if host.len()>MAX_HOST_BYTES || origin.len()>MAX_ORIGIN_BYTES || super::proxy_events_dto::normalize_origin(origin).map_err(|_|"invalid observed origin")?!=origin {
+        return Err("observed origin must be exact retained canonical bytes");
+    }
+    let parsed=url::Url::parse(origin).map_err(|_|"invalid observed origin")?;
+    if parsed.host_str()!=Some(host) {return Err("origin and host disagree");}
+    // No DNS privacy filter here: proxy observation uses the exact persisted
+    // proxy-origin contract, including source-valid Domain and typed IP hosts.
+    Ok(())
 }
