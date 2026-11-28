@@ -1,4 +1,4 @@
-//! Account lifecycle source candidate. Requires assembled migrations 0089/0090/0091/0093.
+//! Account lifecycle source candidate. Requires assembled migrations 0089/0090/0091/0093/0094.
 //! No schema-absence bypass: missing ledger/runtime attribution tables fail closed.
 //! Reserved global advisory lock -> all households -> user -> all sessions ->
 //! final closure comparison -> frozen transaction token -> downstream phases.
@@ -146,6 +146,9 @@ x AS (SELECT household_id,session_id AS id FROM network_proxy_session_evidence W
  OR (household_id,origin_session_id) IN (SELECT * FROM v)
  OR ($2 AND ((household_id,binding_id) IN (SELECT * FROM b) OR (household_id,device_enrollment_id) IN (SELECT * FROM e)))),
 p AS (SELECT household_id,id FROM network_proxy_sessions WHERE (household_id,credential_id) IN (SELECT * FROM c)),
+r AS (SELECT household_id,id FROM network_alert_bindings WHERE recipient_user_id=$1),
+d AS (SELECT household_id,id FROM network_alert_bindings WHERE approved_by=$1),
+o AS (SELECT household_id,id FROM network_alert_outbox WHERE (household_id,binding_id) IN (SELECT * FROM r UNION SELECT * FROM d)),
 coordinates AS (
  SELECT 'S'::text AS kind, NULL::uuid AS household, id::text AS id FROM s
  UNION ALL SELECT 'B', household_id, id::text FROM b
@@ -157,6 +160,9 @@ coordinates AS (
  UNION ALL SELECT 'X', household_id, id::text FROM x
  UNION ALL SELECT 'P', household_id, id::text FROM p
  UNION ALL SELECT 'N',household_id,grant_name FROM network_grants WHERE user_id=$1
+ UNION ALL SELECT 'R',household_id,id::text FROM r
+ UNION ALL SELECT 'D',household_id,id::text FROM d
+ UNION ALL SELECT 'O',household_id,id::text FROM o
  UNION ALL SELECT DISTINCT 'H',id,'network_households:' || (id::text) FROM network_households WHERE created_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_household_agents:' || (agent_id::text) FROM network_household_agents WHERE enrolled_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_grants:' || (user_id::text || ':' || grant_name) FROM network_grants WHERE granted_by=$1
@@ -191,7 +197,7 @@ coordinates AS (
 }
 
 // Fixed table phase order. H attribution only adds a lock requirement; it
-// never adds a coordinate to A/C/X/P/G/V/E/B/N mutation predicates.
+// never adds a coordinate to authority or R/D/O alert cancellation predicates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LockTable {
     Approvals,
@@ -213,6 +219,8 @@ enum LockTable {
     ControllerConnections,
     ControllerPlans,
     RuntimeAttribution,
+    AlertBindings,
+    AlertOutbox,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LockKey {
@@ -234,6 +242,8 @@ fn downstream_plan(closure: &Closure, user: Uuid) -> ApiResult<BTreeMap<LockKey,
             "E" => LockTable::Enrollments,
             "B" => LockTable::Bindings,
             "N" => LockTable::NetworkGrants,
+            "R" | "D" => LockTable::AlertBindings,
+            "O" => LockTable::AlertOutbox,
             "S" | "H" => continue,
             _ => return Err(scope_conflict()),
         };
@@ -346,6 +356,10 @@ async fn prelock_downstream(
                     .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
                 LockTable::RuntimeAttribution => sqlx::query_scalar::<_, Uuid>("SELECT gateway_id FROM network_proxy_runtime_desired WHERE household_id=$1 AND gateway_id=$2 AND (NOT $3 OR updated_by=$4) FOR UPDATE")
                     .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
+                LockTable::AlertBindings => sqlx::query_scalar::<_, Uuid>("SELECT id FROM network_alert_bindings WHERE household_id=$1 AND id=$2 AND NOT $3 AND (recipient_user_id=$4 OR approved_by=$4) FOR UPDATE")
+                    .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
+                LockTable::AlertOutbox => sqlx::query_scalar::<_, Uuid>("SELECT o.id FROM network_alert_outbox o WHERE o.household_id=$1 AND o.id=$2 AND NOT $3 AND EXISTS(SELECT 1 FROM network_alert_bindings b WHERE b.household_id=o.household_id AND b.id=o.binding_id AND (b.recipient_user_id=$4 OR b.approved_by=$4)) FOR UPDATE OF o")
+                    .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
                 LockTable::NetworkGrants => unreachable!("handled above"),
             }
         };
@@ -389,6 +403,7 @@ pub(crate) struct ChangeSummary {
     pub evidence_revoked: u64,
     pub proxy_sessions_ended: u64,
     pub sessions_revoked: u64,
+    pub alert_jobs_cancelled: u64,
 }
 
 async fn prelock_sessions(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<i64>> {
@@ -548,6 +563,18 @@ async fn mutate(
         user_id: locked.user,
         ..Default::default()
     };
+    // Alert edges are authority coordinates, not historical attribution. Both
+    // user columns and ALL job states were captured even for disabled bindings.
+    // Cancel only frozen active job IDs before any account/binding cascade;
+    // terminal state/error/attempt metadata and immutable history are untouched.
+    // Recipient platform-role changes do not revoke independent network grants.
+    let deleting = next_role.is_none();
+    let demoting_approver = next_role.is_some_and(|role| role != "admin");
+    for (hid, id) in locked.closure.ids("O")? {
+        summary.alert_jobs_cancelled += sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' WHERE o.household_id=$1 AND o.id=$2 AND o.state IN ('pending','retry','sending') AND EXISTS(SELECT 1 FROM network_alert_bindings b WHERE b.household_id=o.household_id AND b.id=o.binding_id AND (($4 AND b.recipient_user_id=$3) OR (($4 OR $5) AND b.approved_by=$3)))")
+            .bind(hid).bind(id).bind(locked.user).bind(deleting).bind(demoting_approver)
+            .execute(&mut *conn).await?.rows_affected();
+    }
     // Phase A: immutable closure coordinates; no root/household lock here.
     for (hid, id) in locked.closure.ids("A")? {
         summary.approvals_revoked += sqlx::query("UPDATE network_policy_approvals SET revoked_at=GREATEST(approved_at,clock_timestamp()),revoked_by=$3 WHERE household_id=$1 AND id=$2 AND revoked_at IS NULL")

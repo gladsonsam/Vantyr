@@ -93,6 +93,12 @@ pub async fn revoke_grant(
         ));
     }
     let removed = db::delete_grant_on_conn(&mut tx, household_id, user_id, grant).await?;
+    if removed && matches!(grant, NetworkGrant::Admin | NetworkGrant::Events) {
+        // Household is already locked. This invalidates recipient/approver jobs
+        // without acquiring late user, origin or lifecycle-global locks. It
+        // cannot replace terminal metadata or touch another household/history.
+        super::network_alert_db::cancel_user_jobs(&mut tx, household_id, user_id).await?;
+    }
     if removed && matches!(grant, NetworkGrant::Admin | NetworkGrant::Enroll) {
         super::policy_approvals_db::revoke_for_actor_on_conn(
             &mut tx,

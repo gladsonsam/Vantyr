@@ -82,6 +82,13 @@ or enforcement. Dynamic runtime application and device trust remain open.
 
 ## Network alert integration
 
+The paired storage/account foundation has bounded assembled acceptance: 256
+selected root cases passed in one run after fresh source review and compilation.
+It preserves both binding user coordinates, cancellation and immutable history.
+No alert management route, source adapter or external delivery is enabled yet;
+actual parent configuration through ingest, matching and scoped notification
+delivery remains required. See the continuation checkpoint for evidence.
+
 A bounded network rule contract and pure matcher now pass 14 focused tests.
 They cover closed household/device scope, literal keyword limits, domain label
 boundaries, canonical URL/path segments, blocked-category provenance and

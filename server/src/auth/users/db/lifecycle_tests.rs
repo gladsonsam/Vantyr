@@ -1,5 +1,5 @@
 //! Ordinary sequential regression SOURCE, unrun. Requires coherent assembly of
-//! 0089/0090/0091/0093, not a feature-off fixture or production authority proof.
+//! 0089/0090/0091/0093/0094, not a feature-off fixture or production authority proof.
 use super::*;
 
 async fn account(pool: &PgPool, role: &str) -> Uuid {
@@ -792,4 +792,130 @@ async fn sql_household_bound_refuses_attribution_scope_without_deleting_user(poo
             .await
             .unwrap();
     assert_eq!(count, 130);
+}
+
+// Slice1 additions below are SOURCE ONLY. Alert user edges are authority
+// coordinates; they must never enter the historical-attribution H matcher.
+#[test]
+fn alert_recipient_approver_coordinates_merge_locks_without_attribution() {
+    let hid = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let binding = Uuid::new_v4();
+    let job = Uuid::new_v4();
+    let rows = [("R", binding), ("D", binding), ("O", job)]
+        .into_iter()
+        .map(|(kind, id)| Coordinate {
+            kind: kind.into(),
+            household: Some(hid),
+            id: id.to_string(),
+        })
+        .collect();
+    let plan = downstream_plan(&Closure { rows }, user).unwrap();
+    let keys: Vec<_> = plan.keys().collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].table, LockTable::AlertBindings);
+    assert_eq!(keys[0].key, binding.to_string());
+    assert_eq!(keys[1].table, LockTable::AlertOutbox);
+    assert_eq!(keys[1].key, job.to_string());
+    assert!(plan.values().all(|attribution| !*attribution));
+    let invented = Closure {
+        rows: [Coordinate {
+            kind: "H".into(),
+            household: Some(hid),
+            id: format!("network_alert_bindings:{binding}"),
+        }]
+        .into_iter()
+        .collect(),
+    };
+    assert!(
+        downstream_plan(&invented, user).is_err(),
+        "alert bindings have no actor-attribution shortcut"
+    );
+}
+
+async fn alert_coordinate_fixture(pool: &PgPool) -> (Uuid, Uuid, Uuid, Uuid, Uuid) {
+    let admin = account(pool, "admin").await;
+    let user = account(pool, "admin").await;
+    let hid:Uuid=sqlx::query_scalar("INSERT INTO network_households(name,created_by) VALUES('owned closure alert',$1) RETURNING id")
+        .bind(admin).fetch_one(pool).await.unwrap();
+    let binding = Uuid::new_v4();
+    let job = Uuid::new_v4();
+    // Structural closure fixture, not public destination-approval authority.
+    sqlx::query("INSERT INTO network_alert_bindings(household_id,id,recipient_user_id,kind,provider_id,approved_by,enabled) VALUES($1,$2,$3,'global_provider','email',$3,false)")
+        .bind(hid).bind(binding).bind(user).execute(pool).await.unwrap();
+    sqlx::query("WITH admitted AS (INSERT INTO network_alert_admissions(household_id,source,source_gateway,event_id,payload_sha256,observed_at,dedupe_until) VALUES($1,'dns','00000000-0000-0000-0000-000000000000',$3,repeat('a',64),NOW(),NOW()+INTERVAL '2592060 seconds') RETURNING event_id), history AS (INSERT INTO network_alert_history(household_id,id,rule_id,rule_revision,source,source_gateway,event_id,gateway_id,observed_at,received_at,matched_at,expires_at,payload) SELECT $1,$4,$5,1,'dns','00000000-0000-0000-0000-000000000000',event_id,$6,NOW(),NOW(),NOW(),NOW()+INTERVAL '1 hour','{}'::jsonb FROM admitted RETURNING id) INSERT INTO network_alert_outbox(household_id,id,history_id,binding_id,state,attempts,available_at,expires_at,last_error_code) SELECT $1,$7,id,$2,'terminal',8,NOW(),NOW()+INTERVAL '1 hour','attempt_limit' FROM history")
+        .bind(hid).bind(binding).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(job)
+        .execute(pool).await.unwrap();
+    (admin, user, hid, binding, job)
+}
+
+#[sqlx::test]
+async fn alert_disabled_both_edges_and_terminal_job_are_in_frozen_prelock_plan(pool: PgPool) {
+    let (_admin, user, hid, binding, job) = alert_coordinate_fixture(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    enter(&mut tx).await.unwrap();
+    let locked = locked_fixture(&mut tx, user).await;
+    assert_eq!(
+        locked.closure.households(),
+        [hid].into_iter().collect::<BTreeSet<_>>()
+    );
+    for (kind, id) in [("R", binding), ("D", binding), ("O", job)] {
+        assert!(locked.closure.rows.contains(&Coordinate {
+            kind: kind.into(),
+            household: Some(hid),
+            id: id.to_string()
+        }));
+    }
+    let trace = prelock_downstream(&mut tx, &locked).await.unwrap();
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|key| key.table == LockTable::AlertBindings)
+            .count(),
+        1
+    );
+    let binding_at = trace
+        .iter()
+        .position(|key| key.table == LockTable::AlertBindings)
+        .unwrap();
+    let job_at = trace
+        .iter()
+        .position(|key| key.table == LockTable::AlertOutbox)
+        .unwrap();
+    assert!(binding_at < job_at);
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM network_alert_outbox WHERE household_id=$1 AND id=$2",
+    )
+    .bind(hid)
+    .bind(job)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(state, "terminal");
+}
+
+#[sqlx::test]
+async fn alert_captured_coordinate_removal_fails_closed_before_mutation(pool: PgPool) {
+    let (admin, user, hid, binding, job) = alert_coordinate_fixture(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    enter(&mut tx).await.unwrap();
+    let locked = locked_fixture(&mut tx, user).await;
+    // Sequential fixture mutation removes D while R/O remain; an OR prelock
+    // alone must not mask the changed final closure. No new user lock or wait.
+    sqlx::query("UPDATE network_alert_bindings SET kind='user_push',provider_id='web_push',approved_by=NULL WHERE household_id=$1 AND id=$2")
+        .bind(hid).bind(binding).execute(&mut *tx).await.unwrap();
+    assert!(matches!(
+        mutate(&mut tx, &locked, admin, Some("viewer")).await,
+        Err(ApiError::Conflict(_))
+    ));
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM network_alert_outbox WHERE household_id=$1 AND id=$2",
+    )
+    .bind(hid)
+    .bind(job)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(state, "terminal");
+    tx.rollback().await.unwrap();
 }
