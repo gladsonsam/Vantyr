@@ -437,4 +437,7 @@ mod policy_delivery_account_invalidation_tests;
 mod policy_public_http_tests;
 
 #[cfg(test)]
+mod policy_runtime_pin_tests;
+
+#[cfg(test)]
 mod policy_approval_http_tests;

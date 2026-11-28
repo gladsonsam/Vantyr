@@ -35,6 +35,23 @@ Authenticated runtime service transactions, full-policy delivery, generation
 shutdown/join, health/coverage and device trust remain separate requirements.
 There is no runtime endpoint or automatic scope grant in this foundation.
 
+## Runtime policy delivery precursor
+
+The strict delivery and policy-reference precursor has bounded assembled source,
+compiler and regression acceptance. The composed 268-name run passed 267 cases
+with one SQLx setup timeout before its body; that unchanged case passed in a
+separate run. Pure delivery21 and existing control16 passed separately. See the
+continuation for original results and audit limits; no fresh full268 or strict
+server-lint result is claimed.
+
+Typed delivery preserves original policy time, scope, digest and bounded wire
+budgets. Private same-transaction proofs reuse live authority validation and the
+minimum of server cap, policy staleness and approval expiry. Inventory and origin
+planning include expired runtime pins. This does not implement operational
+SET/RENEW/unpin, Admin remediation, prepared worker activation, TLS/control or
+coverage. Future assignment admission must enforce its resulting reference union
+and retain an authorized reduction path.
+
 ## Generation stop and cleanup
 
 The root lifecycle slice now reserves before startup/bind, retains cleanup on

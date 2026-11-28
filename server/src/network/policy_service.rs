@@ -7,10 +7,12 @@
 //! exists here. Worker retrieval uses the same household -> gateway -> cred
 //! lock order as heartbeats and never returns a token-bearing payload.
 
+use std::collections::BTreeSet;
+
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 use vantyr_network_policy::Policy;
 
@@ -62,6 +64,40 @@ enum PolicyInventorySubject {
     Person(Uuid),
 }
 
+/// Refusal bound for stored current/desired references, not a gateway limit.
+/// Runtime assignment must remain unavailable until its explicit reduction
+/// path and this bound have passed the paired authority/storage gates.
+pub(super) const MAX_REFERENCED_POLICY_REVISIONS: usize = 256;
+
+/// Called only in a household-locked transaction. Expired runtime intent still
+/// pins its immutable policy until an administrator explicitly unpins it.
+/// Keep only revision coordinates; each caller loads one bounded body at a time.
+async fn referenced_policy_revisions_on_conn(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+) -> ApiResult<Vec<i64>> {
+    if !conn.is_in_transaction() {
+        return Err(ApiError::conflict("policy references require a transaction"));
+    }
+    let revisions = sqlx::query_scalar::<_, i64>(
+        "SELECT p.revision FROM network_policies p WHERE p.household_id = $1 \
+         AND (p.revision = (SELECT MAX(revision) FROM network_policies WHERE household_id = $1) \
+              OR EXISTS (SELECT 1 FROM network_gateway_desired_policy d \
+                         WHERE d.household_id = $1 AND d.revision = p.revision) \
+              OR EXISTS (SELECT 1 FROM network_proxy_runtime_desired r \
+                         WHERE r.household_id = $1 AND r.policy_revision = p.revision)) \
+         ORDER BY p.revision LIMIT $2",
+    )
+    .bind(household_id)
+    .bind((MAX_REFERENCED_POLICY_REVISIONS + 1) as i64)
+    .fetch_all(&mut *conn)
+    .await?;
+    if revisions.len() > MAX_REFERENCED_POLICY_REVISIONS {
+        return Err(ApiError::conflict("policy reference set exceeds its bound"));
+    }
+    Ok(revisions)
+}
+
 pub(super) async fn require_device_unreferenced_in_policies_on_conn(
     tx: &mut sqlx::PgConnection,
     household_id: Uuid,
@@ -93,26 +129,10 @@ async fn require_inventory_unreferenced_in_policies_on_conn(
     household_id: Uuid,
     subject: PolicyInventorySubject,
 ) -> ApiResult<()> {
-    let mut rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, DateTime<Utc>, String)>(
-        "SELECT p.revision, p.body, p.schema_version, p.published_at, p.body_sha256 \
-         FROM network_policies p WHERE p.household_id = $1 \
-         AND (p.revision = (SELECT MAX(revision) FROM network_policies WHERE household_id = $1) \
-              OR EXISTS (SELECT 1 FROM network_gateway_desired_policy d \
-                         WHERE d.household_id = $1 AND d.revision = p.revision)) \
-         ORDER BY p.revision",
-    )
-    .bind(household_id)
-    .fetch(&mut *tx);
+    let revisions = referenced_policy_revisions_on_conn(tx, household_id).await?;
     let mut referenced = false;
-    while let Some((revision, bytes, schema, published_at, checksum)) = rows.try_next().await? {
-        let policy = decode_stored_policy(
-            &bytes,
-            schema,
-            published_at,
-            &checksum,
-            household_id,
-            revision,
-        )?;
+    for revision in revisions {
+        let policy = load_stored_policy_on_conn(tx, household_id, revision).await?;
         referenced |= match subject {
             PolicyInventorySubject::Device(device_id) => {
                 policy.device_profile_assignments.as_ref()
@@ -183,12 +203,9 @@ async fn prepare_origin_plan(
         plan.include_policy(policy)?;
     }
     if include_all_desired {
-        let mut rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, DateTime<Utc>, String)>(
-            "SELECT DISTINCT p.revision,p.body,p.schema_version,p.published_at,p.body_sha256 FROM network_policies p JOIN network_gateway_desired_policy d ON d.household_id=p.household_id AND d.revision=p.revision WHERE p.household_id=$1 ORDER BY p.revision",
-        ).bind(household_id).fetch(&mut *conn);
-        while let Some((revision, bytes, schema, published, checksum)) = rows.try_next().await? {
-            let policy =
-                decode_stored_policy(&bytes, schema, published, &checksum, household_id, revision)?;
+        let revisions = referenced_policy_revisions_on_conn(conn, household_id).await?;
+        for revision in revisions {
+            let policy = load_stored_policy_on_conn(conn, household_id, revision).await?;
             plan.include_policy(&policy)?;
         }
     }
@@ -205,6 +222,151 @@ async fn load_stored_policy_on_conn(
             .await?
             .ok_or_else(|| ApiError::not_found("policy revision not found in this household"))?;
     decode_stored_policy(&bytes, schema, published, &checksum, household_id, revision)
+}
+
+/// A prepared runtime reference is not authority. Its complete origin plan
+/// must be consumed before gateway/credential/ledger rows are locked.
+pub(super) struct PreparedRuntimePolicy {
+    household_id: Uuid,
+    revision: i64,
+    body_sha256: String,
+    policy: Policy,
+    transaction_id: i64,
+    plan: super::policy_approvals_service::TransactionOriginPlan,
+}
+
+pub(super) struct LockedRuntimePolicy {
+    household_id: Uuid,
+    revision: i64,
+    body_sha256: String,
+    policy: Policy,
+    transaction_id: i64,
+    locks: super::policy_approvals_service::TransactionOriginLocks,
+}
+
+/// Private construction; no Deserialize/Clone or caller-supplied proof fields.
+/// This is policy authority only, not worker credential or listener authority.
+pub(super) struct ValidatedRuntimePolicy {
+    policy: Policy,
+    body_sha256: String,
+    original_published_at: DateTime<Utc>,
+    authority_valid_until: DateTime<Utc>,
+}
+
+async fn require_runtime_transaction(
+    conn: &mut sqlx::PgConnection,
+    expected: i64,
+) -> ApiResult<()> {
+    if !conn.is_in_transaction()
+        || sqlx::query_scalar::<_, i64>("SELECT txid_current()")
+            .fetch_one(&mut *conn)
+            .await?
+            != expected
+    {
+        return Err(ApiError::conflict("runtime policy proof belongs to a different transaction"));
+    }
+    Ok(())
+}
+
+/// Caller holds the household lock and has completed any publisher-account
+/// existence lock. This selects immutable bytes only; it creates no pin or lease.
+pub(super) async fn prepare_runtime_policy_on_conn(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    revision: i64,
+    expected_sha256: &str,
+) -> ApiResult<PreparedRuntimePolicy> {
+    if !conn.is_in_transaction() || household_id.is_nil() || revision <= 0 {
+        return Err(ApiError::conflict("runtime policy reference is unavailable"));
+    }
+    let transaction_id = sqlx::query_scalar::<_, i64>("SELECT txid_current()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let policy = load_stored_policy_on_conn(conn, household_id, revision).await?;
+    let body_sha256 = digest(&canonical_bytes(&policy)?);
+    if body_sha256 != expected_sha256 {
+        return Err(ApiError::conflict("runtime policy digest differs from the stored policy"));
+    }
+    let plan = prepare_origin_plan(conn, household_id, &[&policy], true).await?;
+    Ok(PreparedRuntimePolicy {
+        household_id,
+        revision,
+        body_sha256,
+        policy,
+        transaction_id,
+        plan,
+    })
+}
+
+impl PreparedRuntimePolicy {
+    pub(super) async fn lock_origins_on_conn(
+        self,
+        conn: &mut sqlx::PgConnection,
+        now: DateTime<Utc>,
+    ) -> ApiResult<LockedRuntimePolicy> {
+        require_runtime_transaction(conn, self.transaction_id).await?;
+        let locks = self.plan.lock(conn, now).await?;
+        Ok(LockedRuntimePolicy {
+            household_id: self.household_id,
+            revision: self.revision,
+            body_sha256: self.body_sha256,
+            policy: self.policy,
+            transaction_id: self.transaction_id,
+            locks,
+        })
+    }
+}
+
+impl LockedRuntimePolicy {
+    /// Invoke after scoped worker/desired/epoch checks, and again after the
+    /// final write which may wait. `authority_cap` is server-derived, never a
+    /// request field. No service or endpoint calls this precursor yet.
+    pub(super) async fn validate_delivery_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        now: DateTime<Utc>,
+        authority_cap: DateTime<Utc>,
+    ) -> ApiResult<ValidatedRuntimePolicy> {
+        require_runtime_transaction(conn, self.transaction_id).await?;
+        if self.policy.household_id != self.household_id
+            || self.policy.revision != self.revision as u64
+            || digest(&canonical_bytes(&self.policy)?) != self.body_sha256
+        {
+            return Err(ApiError::conflict("runtime policy proof differs from its reference"));
+        }
+        let now = super::policy_approvals_service::fresh_clock(conn, now).await?;
+        super::policy_approvals_service::validate_references_on_conn(
+            conn, &self.policy, &self.locks, now,
+        ).await?;
+        let now = super::policy_approvals_service::fresh_clock(conn, now).await?;
+        super::policy_approvals_service::validate_survivor_time_on_conn(conn, &self.policy, now)
+            .await?;
+        let now = super::policy_approvals_service::fresh_clock(conn, now).await?;
+        let stale_secs = i64::try_from(self.policy.stale_after_secs)
+            .map_err(|_| ApiError::conflict("runtime policy time is out of range"))?;
+        let stale = chrono::Duration::try_seconds(stale_secs)
+            .ok_or_else(|| ApiError::conflict("runtime policy time is out of range"))?;
+        let horizon = self.policy.published_at.checked_add_signed(stale)
+            .ok_or_else(|| ApiError::conflict("runtime policy time is out of range"))?;
+        let authority_valid_until = self.policy.exceptions.iter()
+            .fold(authority_cap.min(horizon), |expiry, exception| expiry.min(exception.expires_at));
+        if authority_valid_until <= now {
+            return Err(ApiError::conflict("runtime policy authority expired"));
+        }
+        Ok(ValidatedRuntimePolicy {
+            policy: self.policy.clone(),
+            body_sha256: self.body_sha256.clone(),
+            original_published_at: self.policy.published_at,
+            authority_valid_until,
+        })
+    }
+}
+
+impl ValidatedRuntimePolicy {
+    /// Internal wire attachment parts; not an applied/credential/stop proof.
+    pub(super) fn into_parts(self) -> (Policy, String, DateTime<Utc>, DateTime<Utc>) {
+        (self.policy, self.body_sha256, self.original_published_at, self.authority_valid_until)
+    }
 }
 
 fn check_worker_credential(
@@ -764,12 +926,15 @@ pub async fn disable_device_profiles(
         actor,
     )
     .await?;
-    let mut gateways_still_pinned_to_managed = Vec::new();
+    let mut gateways_still_pinned_to_managed = BTreeSet::new();
     let mut pins = sqlx::query_as::<_, (Uuid, i64, Vec<u8>, i32, DateTime<Utc>, String)>(
         "SELECT d.gateway_id, p.revision, p.body, p.schema_version, p.published_at, p.body_sha256 \
-         FROM network_gateway_desired_policy d JOIN network_policies p \
+         FROM (SELECT household_id,gateway_id,revision FROM network_gateway_desired_policy \
+               UNION SELECT household_id,gateway_id,policy_revision AS revision \
+               FROM network_proxy_runtime_desired WHERE policy_revision IS NOT NULL) d \
+         JOIN network_policies p \
          ON p.household_id = d.household_id AND p.revision = d.revision \
-         WHERE d.household_id = $1 ORDER BY d.gateway_id",
+         WHERE d.household_id = $1 ORDER BY d.gateway_id,p.revision",
     )
     .bind(household_id)
     .fetch(&mut *tx);
@@ -785,7 +950,7 @@ pub async fn disable_device_profiles(
             pinned_revision,
         )?;
         if pinned.device_profile_assignments.is_some() {
-            gateways_still_pinned_to_managed.push(gateway);
+            gateways_still_pinned_to_managed.insert(gateway);
         }
     }
     drop(pins);
@@ -800,7 +965,7 @@ pub async fn disable_device_profiles(
         source_revision: body.source_revision,
         operation,
         changed_fields,
-        gateways_still_pinned_to_managed,
+        gateways_still_pinned_to_managed: gateways_still_pinned_to_managed.into_iter().collect(),
     })
 }
 
