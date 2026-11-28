@@ -441,3 +441,6 @@ mod policy_runtime_pin_tests;
 
 #[cfg(test)]
 mod policy_approval_http_tests;
+
+#[cfg(test)]
+mod frontend_policy_authoring_contract_tests;

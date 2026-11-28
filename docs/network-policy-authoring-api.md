@@ -116,3 +116,15 @@ Implementation: `policy_dto.rs`, `policy_http_input.rs`,
 The legacy pure builder remains closed to protected layers; the mounted service
 uses its structural authorized builder only after locked authority validation.
 The test OIDC constructor is separate from the earlier real callback tests.
+
+## Actual-module HTTP validation
+
+The assembled backend fixture exercises actual frontend endpoint/builder modules
+against real cookie/CSRF routes in four phases (42/11/2/7 assertions), including
+ordered exception carry, exact origin refusal, repeated revoke with full-ledger
+preservation, unavailable batch detach, immutable history, explicit gateway pins
+and real approval expiry. Separate Rust worker requests establish live policy
+retrieval refusal without credential-usage mutation. Six cleanup ownership cases
+and the four-phase scenario passed separately; exact evidence and limitations are
+in the continuation checkpoint. These are HTTP/module results, not browser UI,
+callback cryptography, dynamic enforcement or installed device-trust acceptance.

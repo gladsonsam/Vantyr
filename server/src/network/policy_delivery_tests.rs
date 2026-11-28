@@ -100,7 +100,31 @@ pub(super) struct Http {
 }
 
 impl Http {
-    fn new(base: &str, token: String, csrf: String) -> Self {
+    /// Only the nonsecret origin is exposed to the external contract runner.
+    pub(super) fn contract_base_url(&self) -> &str { &self.base }
+
+    /// Write Http-owned cookies directly into an already private fixture file.
+    /// No raw-cookie accessor or setup endpoint is provided.
+    pub(super) fn write_contract_fixture(
+        file: std::fs::File,
+        mut fixture: Value,
+        actors: &[(&str, &Http)],
+    ) {
+        let mut cookies = serde_json::Map::new();
+        for (name, http) in actors {
+            cookies.insert((*name).to_owned(), Value::String(format!("session={}", http.token)));
+        }
+        fixture["cookies"] = Value::Object(cookies);
+        serde_json::to_writer(file, &fixture).expect("write private contract fixture");
+    }
+
+    /// End precisely this dashboard origin using the maintained session API.
+    pub(super) async fn contract_end_dashboard_origin(&self, pool: &PgPool) {
+        crate::auth::users::db::sessions::dashboard_session_delete(
+            pool, &crate::auth::secrets::sha256_hex_bytes(self.token.as_bytes()),
+        ).await.expect("end exact contract dashboard origin");
+    }
+    pub(super) fn new(base: &str, token: String, csrf: String) -> Self {
         Self {
             base: base.to_string(),
             client: reqwest::Client::builder()
@@ -163,7 +187,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    fn new(base: &str, bearer: String) -> Self {
+    pub(super) fn new(base: &str, bearer: String) -> Self {
         Self {
             base: base.to_string(),
             client: reqwest::Client::builder()
@@ -176,7 +200,7 @@ impl Worker {
         }
     }
 
-    async fn read(&self, body: Value) -> (u16, Value) {
+    pub(super) async fn read(&self, body: Value) -> (u16, Value) {
         let response = self
             .client
             .post(format!("{}/worker/network/policy/read", self.base))
