@@ -19,13 +19,13 @@ export function describeScriptResult(result: Record<string, unknown>): ScriptOut
   const error = text(result.error) || null;
   const base = { stdout: text(result.stdout), stderr: text(result.stderr), error };
   if (exit !== null && (result.ok !== true || exit !== 0)) {
-    return { ...base, tone: "failed", headline: `Failed · exit code ${exit}` };
+    return { ...base, tone: "failed", headline: `Failed / exit code ${exit}` };
   }
   if (result.ok === true) {
     return {
       ...base,
       tone: "ok",
-      headline: exit === null ? "Finished" : `Finished · exit code ${exit}`,
+      headline: exit === null ? "Finished" : `Finished / exit code ${exit}`,
     };
   }
   return { ...base, tone: "error", headline: "Didn’t finish" };

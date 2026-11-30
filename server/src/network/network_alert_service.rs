@@ -1,5 +1,6 @@
-//! Transaction-bound network-alert store. SOURCE ONLY: no public rule route,
-//! provider adapter or dispatcher is registered. External delivery is disabled.
+//! Transaction-bound network-alert store. Household rule routes and the owned
+//! browser dispatcher reuse this store; the legacy generic provider prototype
+//! below stays disconnected from production notification delivery.
 //!
 //! Required caller prefix: global advisory lock (when the operation uses it),
 //! then sorted households, users, sorted dashboard origins, then downstream.
@@ -22,7 +23,9 @@ use super::network_alert_dto::*;
 use super::network_alert_match::{evaluate_rules, MatchObservation, MatchOutcome, MatchedField};
 
 pub const MAX_BINDINGS: i64 = 256;
-pub const MAX_ADMISSIONS: i64 = 100_000;
+// Compact exact identities live for30d even after visible query retention. The
+// production budget must cover sustained Home traffic, not a small test run.
+pub const MAX_ADMISSIONS: i64 = 10_000_000;
 pub const MAX_EVALUATIONS: i64 = 262_144;
 pub const MAX_COOLDOWNS: i64 = 4096;
 pub const MAX_HISTORY: i64 = 5000;
@@ -180,7 +183,8 @@ async fn approved_binding(
             let approver = row.approved_by.ok_or(StoreError::Forbidden)?;
             ctx.user(approver)?;
             if db::live_user_role(conn, approver).await?.as_deref() != Some("admin")
-                || !db::can_read(conn,ctx.household_id,approver).await? {
+                || !db::can_read(conn, ctx.household_id, approver).await?
+            {
                 return Err(StoreError::Forbidden);
             }
         }
@@ -304,6 +308,14 @@ pub async fn save_rule(
                 if !db::cas_rule(&mut sp, ctx.household_id, id, revision, &body, now).await? {
                     return Err(StoreError::Conflict("rule revision changed or absent"));
                 }
+                db::cancel_withdrawn_rule_jobs(
+                    &mut sp,
+                    ctx.household_id,
+                    id,
+                    settings.enabled,
+                    &settings.recipient_binding_ids,
+                )
+                .await?;
                 Ok((id, revision + 1))
             }
         }
@@ -351,6 +363,7 @@ pub struct RetainedAdmission {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdmissionOutcome {
+    CapacitySkipped,
     Replay,
     Novel {
         evaluations: usize,
@@ -487,15 +500,27 @@ pub async fn admit_observation(
 }
 /// Only actual source intake supplies this one-use transaction-bound token.
 pub(super) async fn admit_reserved_observation(
-    tx: &mut Transaction<'_, Postgres>, ctx: &PrelockedHousehold,
-    token: &mut super::network_alert_intake::NovelSource, input: &RetainedAdmission,
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &PrelockedHousehold,
+    token: &mut super::network_alert_intake::NovelSource,
+    input: &RetainedAdmission,
     now: DateTime<Utc>,
 ) -> StoreResult<AdmissionOutcome> {
     ctx.validate(&mut **tx).await?;
-    token.consume(&mut **tx,input).await?;
-    let mut sp=tx.begin().await?;
-    let result=admit_inner(&mut sp,ctx,input,now,true).await;
-    finish(sp,result).await
+    token.consume(&mut **tx, input).await?;
+    let mut sp = tx.begin().await?;
+    let result = admit_inner(&mut sp, ctx, input, now, true).await;
+    if matches!(&result, Err(StoreError::Capacity(_))) {
+        // The already-retained query AND exact replay guard stay in the outer
+        // transaction. Roll back all partial rule firings, record the gap once,
+        // and never re-alert this source later. Auth/SQL/privacy errors still
+        // roll back the source owner's complete transaction.
+        sp.rollback().await?;
+        db::note_capacity_skip(tx, ctx.household_id, now).await?;
+        Ok(AdmissionOutcome::CapacitySkipped)
+    } else {
+        finish(sp, result).await
+    }
 }
 async fn admit_inner(
     conn: &mut PgConnection,
@@ -533,13 +558,17 @@ async fn admit_inner(
     .map_err(StoreError::Invalid)?;
     let key = identity(&input.source_key);
     if !reserved {
-    if let Some(prior) = db::admission_digest(conn, ctx.household_id, &key).await? {
-        return match prior {
-            db::AdmissionDigest::LegacyDnsUnknown=>Ok(AdmissionOutcome::Replay),
-            db::AdmissionDigest::Known(hash) if hash==input.payload_sha256=>Ok(AdmissionOutcome::Replay),
-            db::AdmissionDigest::Known(_)=>Err(StoreError::Conflict("source event digest changed")),
-        };
-    }
+        if let Some(prior) = db::admission_digest(conn, ctx.household_id, &key).await? {
+            return match prior {
+                db::AdmissionDigest::LegacyDnsUnknown => Ok(AdmissionOutcome::Replay),
+                db::AdmissionDigest::Known(hash) if hash == input.payload_sha256 => {
+                    Ok(AdmissionOutcome::Replay)
+                }
+                db::AdmissionDigest::Known(_) => {
+                    Err(StoreError::Conflict("source event digest changed"))
+                }
+            };
+        }
     }
     if !db::gateway_owned(conn, ctx.household_id, input.gateway_id, key.source).await? {
         return Err(StoreError::Invalid("gateway is outside source household"));
@@ -569,18 +598,27 @@ async fn admit_inner(
         return Err(StoreError::Capacity("admission tombstone cap"));
     }
     if counts.evaluations + rows.len() as i64 > MAX_EVALUATIONS {
-        return Err(StoreError::Capacity("evaluation cap"));
+        db::prune_evaluation_diagnostics(
+            conn,
+            ctx.household_id,
+            (counts.evaluations + rows.len() as i64 - MAX_EVALUATIONS).max(64),
+        )
+        .await?;
+        counts = db::counts(conn, ctx.household_id).await?;
+        if counts.evaluations + rows.len() as i64 > MAX_EVALUATIONS {
+            return Err(StoreError::Capacity("evaluation cap"));
+        }
     }
     if !reserved {
-    db::insert_admission(
-        conn,
-        ctx.household_id,
-        &key,
-        &input.payload_sha256,
-        input.observed_at,
-        input.observed_at + Duration::days(30) + Duration::seconds(60),
-    )
-    .await?;
+        db::insert_admission(
+            conn,
+            ctx.household_id,
+            &key,
+            &input.payload_sha256,
+            input.observed_at,
+            input.observed_at + Duration::days(30) + Duration::seconds(60),
+        )
+        .await?;
     }
     let mut alerts = 0;
     let mut jobs = 0;
@@ -613,7 +651,13 @@ async fn admit_inner(
                 if counts.history >= MAX_HISTORY
                     || counts.outbox + eligible.len() as i64 > MAX_OUTBOX
                 {
-                    return Err(StoreError::Capacity("history or outbox cap"));
+                    db::prune_completed_history(conn, ctx.household_id, now).await?;
+                    counts = db::counts(conn, ctx.household_id).await?;
+                    if counts.history >= MAX_HISTORY
+                        || counts.outbox + eligible.len() as i64 > MAX_OUTBOX
+                    {
+                        return Err(StoreError::Capacity("history or outbox cap"));
+                    }
                 }
                 if settings.cooldown_secs > 0
                     && cooldown.is_none()
@@ -756,9 +800,9 @@ pub enum DeliveryResult {
     Terminal,
 }
 
-/// No implementation exists in this slice. An owned fake sink may implement
-/// this later; real adapters need scoped subscription/destination auth and
-/// another current grant/lease/privacy check immediately before provider I/O.
+/// Legacy generic provider prototype, not the registered browser dispatcher.
+/// Owned browser delivery uses immutable targets and fresh authorization in
+/// network_alert_push; never send household data through the agent broadcast.
 /// Generic retries are at-least-once on uncertain provider acknowledgement.
 #[async_trait::async_trait]
 pub trait ScopedDeliveryAdapter: Send + Sync {
@@ -916,4 +960,26 @@ pub async fn read_rule(
     ctx.validate(&mut **tx).await?;
     admin(tx, ctx, actor).await?;
     Ok(db::get_rule(tx, ctx.household_id, rule).await?)
+}
+
+/// One-way binding disable. Keep immutable history/terminal outcomes; never
+/// DELETE the binding or silently revive it from a duplicate create request.
+pub async fn disable_binding(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &PrelockedHousehold,
+    actor: Uuid,
+    id: Uuid,
+) -> StoreResult<()> {
+    ctx.validate(&mut **tx).await?;
+    admin(tx, ctx, actor).await?;
+    all_coordinates(tx, ctx).await?;
+    let mut sp = tx.begin().await?;
+    let result=async {
+        let found=sqlx::query("UPDATE network_alert_bindings SET enabled=false WHERE household_id=$1 AND id=$2").bind(ctx.household_id).bind(id).execute(&mut *sp).await?.rows_affected();
+        if found!=1 {return Err(StoreError::Conflict("binding changed or absent"));}
+        sqlx::query("UPDATE network_alert_outbox SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' WHERE household_id=$1 AND binding_id=$2 AND state IN ('pending','retry','sending')").bind(ctx.household_id).bind(id).execute(&mut *sp).await?;
+        sqlx::query("UPDATE network_alert_push_targets t SET display_revoked=true FROM network_alert_outbox o WHERE t.household_id=$1 AND o.household_id=t.household_id AND o.id=t.job_id AND o.binding_id=$2 AND NOT t.display_revoked").bind(ctx.household_id).bind(id).execute(&mut *sp).await?;
+        Ok(())
+    }.await;
+    finish(sp, result).await
 }

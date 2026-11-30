@@ -20,10 +20,14 @@ const DEFAULT_RETENTION_SECS: u64 = 24 * 60 * 60;
 pub enum HttpVisibility {
     PlainHttp,
     InspectedHttps,
+    /// Only the CONNECT head was observed; no tunneled URL or path is known.
+    Connect,
 }
 
 #[derive(Clone, Debug)]
 pub struct HttpObservation {
+    /// Assigned at capture and retained across uploader retries.
+    pub event_id: Uuid,
     pub at: DateTime<Utc>,
     pub household_id: Uuid,
     pub device_id: Uuid,
@@ -32,11 +36,14 @@ pub struct HttpObservation {
     pub visibility: HttpVisibility,
     pub method: String,
     /// A validated origin, including its explicit port, with no userinfo.
+    /// CONNECT-only observations use connect:// and do not claim a web URL.
     pub origin: String,
-    /// Canonical encoded path only; never a query or fragment.
+    /// Canonical encoded path only; empty for CONNECT-only observations.
     pub path: String,
     pub allowed: bool,
     pub reason_code: String,
+    /// Observed list/service provenance, separate from person attribution.
+    pub filter_source: Option<crate::blocking::FilterEvidence>,
     /// Only the response head was observed; this is not transfer completion.
     pub response_status: Option<u16>,
     pub policy_revision: u64,
@@ -168,13 +175,26 @@ impl ProxyObservations {
         // Defense in depth: event producers only pass parsed bounded fields.
         // Refuse malformed records rather than truncate an authority or leak
         // query data. Method is a fixed supported HTTP method at the producer.
-        let safe = event.path.starts_with('/')
+        let safe_path = match event.visibility {
+            HttpVisibility::Connect => {
+                event.path.is_empty()
+                    && event.method == "CONNECT"
+                    && event.origin.starts_with("connect://")
+            }
+            _ => event.path.starts_with('/'),
+        };
+        let safe = safe_path
             && event.path.len() <= 2048
             && !event.path.contains(['?', '#'])
             && event.origin.len() <= 300
             && !event.origin.contains(['@', '?', '#'])
             && event.method.len() <= 16
             && event.reason_code.len() <= 64
+            && event.filter_source.as_ref().is_none_or(|source| {
+                source.source_id.len() <= vantyr_network_filter::MAX_FIELD_LEN
+                    && !source.source_id.bytes().any(|b| b.is_ascii_control())
+                    && matches!(source.source_kind, "list" | "service")
+            })
             && !event.path.bytes().any(|b| b.is_ascii_control())
             && event.at <= now;
         let mut state = self.state.lock().expect("proxy observation lock");
@@ -222,6 +242,7 @@ mod tests {
     use super::*;
     fn event(now: DateTime<Utc>) -> HttpObservation {
         HttpObservation {
+            event_id: Uuid::new_v4(),
             at: now,
             household_id: Uuid::nil(),
             device_id: Uuid::nil(),
@@ -233,6 +254,7 @@ mod tests {
             path: "/feed".into(),
             allowed: true,
             reason_code: "device_profile".into(),
+            filter_source: None,
             response_status: Some(200),
             policy_revision: 1,
         }

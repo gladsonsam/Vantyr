@@ -16,6 +16,10 @@ export const notificationsEndpoints = {
 
   /** Web Push: the server VAPID public key (for `applicationServerKey`) and whether push is configured. */
   pushVapidPublicKey: (): Promise<PushVapidKey> => get("/push/vapid-public-key"),
+  pushSubscriptionStatus: (
+    endpoint: string,
+  ): Promise<{ registered: boolean; agent_registered: boolean; network_registered: boolean }> =>
+    postJsonRes("/push/subscription-status", { endpoint }),
 
   /** Web Push: register this browser's push subscription for the signed-in user. */
   pushSubscribe: (body: PushSubscribeBody): Promise<{ ok: boolean }> =>

@@ -159,7 +159,12 @@ impl PresentedCredential {
 
     pub fn from_basic(basic: &Basic) -> Option<Self> {
         let id = Uuid::parse_str(basic.username()).ok()?;
-        let secret = basic.password()?.to_owned();
+        Self::from_parts(id, basic.password()?)
+    }
+
+    /// A trusted embedding application already using another maintained HTTP
+    /// stack can supply decoded Basic fields with the same strict bounds.
+    pub fn from_parts(id: Uuid, secret: &str) -> Option<Self> {
         if !(MIN_SECRET_CHARS..=MAX_SECRET_CHARS).contains(&secret.len()) {
             return None;
         }
@@ -169,7 +174,10 @@ impl PresentedCredential {
         {
             return None;
         }
-        Some(Self { id, secret })
+        Some(Self {
+            id,
+            secret: secret.to_owned(),
+        })
     }
 
     pub fn secret(&self) -> &str {

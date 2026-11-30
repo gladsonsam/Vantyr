@@ -96,7 +96,7 @@ struct MockIdp {
     callback_url: String,
     client_secret: String,
     // Test-issued authorization codes are one-use entries, not ID-token parsing.
-    tokens_by_code: Mutex<BTreeMap<String, String>>,
+    tokens_by_code: Mutex<BTreeMap<String, CodeRecord>>,
     discoveries: AtomicUsize,
     jwks_reads: AtomicUsize,
     token_responses: AtomicUsize,
@@ -125,32 +125,51 @@ async fn jwks(State(idp): State<Arc<MockIdp>>) -> Json<Value> {
     Json(json!({"keys": []}))
 }
 
+struct CodeRecord {
+    signed: String,
+    redirect: String,
+    challenge: Option<String>,
+}
 #[derive(Deserialize)]
 struct CodeExchange {
     code: String,
     grant_type: String,
     redirect_uri: String,
+    code_verifier: Option<String>,
 }
 
 async fn token(
     State(idp): State<Arc<MockIdp>>,
     Form(body): Form<CodeExchange>,
 ) -> Result<Json<Value>, StatusCode> {
-    if body.grant_type != "authorization_code" || body.redirect_uri != idp.callback_url {
+    if body.grant_type != "authorization_code" {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let signed = idp
+    let record = idp
         .tokens_by_code
         .lock()
         .expect("mock authorization-code map poisoned")
         .remove(&body.code)
         .ok_or(StatusCode::BAD_REQUEST)?;
+    if record.redirect != body.redirect_uri {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(challenge) = record.challenge {
+        let verifier = openidconnect::PkceCodeVerifier::new(
+            body.code_verifier.ok_or(StatusCode::BAD_REQUEST)?,
+        );
+        if openidconnect::PkceCodeChallenge::from_code_verifier_sha256(&verifier).as_str()
+            != challenge
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     idp.token_responses.fetch_add(1, Ordering::SeqCst);
     Ok(Json(json!({
         "access_token": "owned-mock-access-token",
         "token_type": "Bearer",
         "expires_in": 300,
-        "id_token": signed
+        "id_token": record.signed
     })))
 }
 
@@ -163,7 +182,22 @@ async fn session_probe(Extension(user): Extension<AuthUser>) -> Json<Value> {
     }))
 }
 
+#[cfg(target_os = "linux")]
+struct OwnedHome {
+    root: std::path::PathBuf,
+    control: Option<crate::local_control::Control>,
+}
+#[cfg(target_os = "linux")]
+impl Drop for OwnedHome {
+    fn drop(&mut self) {
+        self.control.take();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
 struct Fixture {
+    state: Arc<crate::state::AppState>,
+    #[cfg(target_os = "linux")]
+    home: Option<OwnedHome>,
     base: String,
     client: Client,
     idp: Arc<MockIdp>,
@@ -192,6 +226,21 @@ fn require_proxy_free_process() {
 
 impl Fixture {
     async fn new(pool: &PgPool) -> Self {
+        Self::with_groups(pool, vec![], None).await
+    }
+    async fn with_groups(
+        pool: &PgPool,
+        allowed_groups: Vec<String>,
+        admin_group: Option<String>,
+    ) -> Self {
+        Self::with_runtime(pool, allowed_groups, admin_group, false).await
+    }
+    async fn with_runtime(
+        pool: &PgPool,
+        allowed_groups: Vec<String>,
+        admin_group: Option<String>,
+        owned_home: bool,
+    ) -> Self {
         require_proxy_free_process();
         let idp_listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -230,23 +279,61 @@ impl Fixture {
             .settings;
         settings.cookie_secure = false;
         settings.allow_insecure_dashboard_open = false;
+        settings.public_base_url = Some("https://family.example.test".into());
+        settings.trusted_proxies =
+            Arc::new(crate::http::trusted_proxy::TrustedProxies::parse_list("127.0.0.1/32").0);
         settings.oidc = Some(OidcConfig {
             issuer_url: issuer,
             client_id: CLIENT_ID.into(),
             client_secret: idp.client_secret.clone(),
             redirect_url: idp.callback_url.clone(),
             scopes: vec!["profile".into()],
-            admin_group: None,
+            admin_group,
             operator_group: None,
-            allowed_groups: vec![],
+            allowed_groups,
             auto_login: false,
         });
+        #[cfg(target_os = "linux")]
+        let home = if owned_home {
+            use std::os::unix::fs::DirBuilderExt;
+            let root = std::env::temp_dir().join(format!("vf-{}", Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
+            let mut home = OwnedHome {
+                root: root.clone(),
+                control: None,
+            };
+            Arc::get_mut(&mut state).unwrap().local_appliance = Some(Arc::new(
+                crate::network::local_appliance::LocalAppliance::open(
+                    root.join("dns"),
+                    &root.join("control"),
+                    Some("192.0.2.30".parse().unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ));
+            home.control = Some(
+                crate::local_control::start(&root.join("control"), state.clone())
+                    .await
+                    .unwrap(),
+            );
+            Some(home)
+        } else {
+            None
+        };
         let probe = Router::new()
             .route("/__test/session-origin", get(session_probe))
+            .nest("/api", crate::network::routes())
             .route_layer(from_fn_with_state(state.clone(), crate::auth::require_auth));
         let app = serve(
             app_listener,
-            crate::auth::public_routes().merge(probe).with_state(state),
+            crate::auth::public_routes()
+                .merge(crate::network::family_routes())
+                .merge(crate::network::device_routes())
+                .merge(probe)
+                .with_state(state.clone()),
         );
         let client = Client::builder()
             .no_proxy()
@@ -256,6 +343,9 @@ impl Fixture {
             .build()
             .expect("build bounded test client");
         Self {
+            state,
+            #[cfg(target_os = "linux")]
+            home,
             base,
             client,
             idp,
@@ -269,11 +359,18 @@ impl Fixture {
             client,
             _app,
             _provider,
-            ..
+            state,
+            #[cfg(target_os = "linux")]
+            home,
+            base: _,
+            idp: _,
         } = self;
         drop(client);
         _app.shutdown().await;
         _provider.shutdown().await;
+        #[cfg(target_os = "linux")]
+        drop(home);
+        drop(state);
     }
 
     async fn start_login(&self) -> LoginRoundTrip {
@@ -343,7 +440,14 @@ impl Fixture {
             .tokens_by_code
             .lock()
             .expect("mock code map poisoned")
-            .insert(code.clone(), signed);
+            .insert(
+                code.clone(),
+                CodeRecord {
+                    signed,
+                    redirect: self.idp.callback_url.clone(),
+                    challenge: None,
+                },
+            );
         let state = if matches!(case, TokenCase::InvalidState) {
             "unrelated-state"
         } else {
@@ -405,9 +509,15 @@ enum TokenCase {
     InvalidAudience,
     Expired,
     BadSignature,
+    AllowedGroups,
+    WrongGroups,
+    OversizedGroups,
 }
 
 fn signed_token(idp: &MockIdp, nonce: &str, case: TokenCase) -> String {
+    signed_identity(idp, nonce, case, SUBJECT)
+}
+fn signed_identity(idp: &MockIdp, nonce: &str, case: TokenCase, subject: &str) -> String {
     let now = Utc::now();
     let issuer = if matches!(case, TokenCase::InvalidIssuer) {
         format!("{}different-issuer/", idp.issuer)
@@ -435,12 +545,40 @@ fn signed_token(idp: &MockIdp, nonce: &str, case: TokenCase) -> String {
     } else {
         nonce
     };
+    if matches!(
+        case,
+        TokenCase::AllowedGroups | TokenCase::WrongGroups | TokenCase::OversizedGroups
+    ) {
+        let groups = match case {
+            TokenCase::AllowedGroups => vec!["family".into(), "parents".into()],
+            TokenCase::WrongGroups => vec!["family-other".into(), "parents".into()],
+            _ => vec!["family".into(); 65],
+        };
+        let claims = super::verified::ProviderIdTokenClaims::new(
+            IssuerUrl::new(issuer).unwrap(),
+            vec![Audience::new(audience.into())],
+            expires,
+            issued,
+            StandardClaims::new(SubjectIdentifier::new(subject.into())),
+            super::verified::ProviderClaims { groups },
+        )
+        .set_nonce(Some(Nonce::new(nonce.into())));
+        return super::verified::ProviderIdToken::new(
+            claims,
+            &CoreHmacKey::new(idp.client_secret.as_bytes().to_vec()),
+            CoreJwsSigningAlgorithm::HmacSha256,
+            None,
+            None,
+        )
+        .unwrap()
+        .to_string();
+    }
     let claims = CoreIdTokenClaims::new(
         IssuerUrl::new(issuer).expect("owned issuer URL"),
         vec![Audience::new(audience.into())],
         expires,
         issued,
-        StandardClaims::new(SubjectIdentifier::new(SUBJECT.into())),
+        StandardClaims::new(SubjectIdentifier::new(subject.into())),
         EmptyAdditionalClaims {},
     )
     .set_nonce(Some(Nonce::new(nonce.into())));
@@ -463,10 +601,35 @@ fn signed_token(idp: &MockIdp, nonce: &str, case: TokenCase) -> String {
 }
 
 async fn send(request: RequestBuilder) -> Response {
-    request
-        .send()
-        .await
-        .unwrap_or_else(|_| panic!("bounded HTTP request failed (URL/response redacted)"))
+    let path = request
+        .try_clone()
+        .and_then(|r| r.build().ok())
+        .map(|r| r.url().path().to_owned())
+        .unwrap_or_default();
+    let label = if path.starts_with("/device/network/web-protection/") {
+        "private phone"
+    } else if path.starts_with("/api/family/") {
+        "family portal"
+    } else if path.contains("/assignments") {
+        "parent assignments"
+    } else if path.contains("/persons") {
+        "parent people"
+    } else if path.contains("/devices") {
+        "parent devices"
+    } else if path.contains("/family") {
+        "parent family access"
+    } else if path.ends_with("/bootstrap") {
+        "parent home bootstrap"
+    } else {
+        "dashboard authentication"
+    };
+    request.send().await.unwrap_or_else(|error| {
+        panic!(
+            "bounded {label} HTTP failed (timeout={}, connect={}; URL/body redacted)",
+            error.is_timeout(),
+            error.is_connect()
+        )
+    })
 }
 
 fn cookies(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -740,4 +903,740 @@ async fn logout_reports_delete_failure_then_revokes_exact_origin(pool: PgPool) {
         assert_eq!(count, 0);
         fixture.shutdown().await;
     }).await.expect("bounded logout fixture");
+}
+
+#[sqlx::test]
+async fn authentic_provider_groups_gate_first_provisioning_and_preserve_managed_roles(
+    pool: PgPool,
+) {
+    let fixture = Fixture::with_groups(&pool, vec!["family".into()], Some("parents".into())).await;
+    let login = fixture.start_login().await;
+    let response = fixture.callback(&login, TokenCase::AllowedGroups).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM dashboard_users WHERE role='admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let origin = stored_session(&pool, cookies(response.headers()).get("session").unwrap()).await;
+    assert_eq!(origin.authentication_method, "oidc");
+    // A subsequent valid IdP login must not overwrite the role an admin saved.
+    let actor = crate::auth::users::service::create_user(
+        &pool,
+        "owned-role-admin",
+        "owned-strong-password",
+        "admin",
+        "",
+    )
+    .await
+    .unwrap();
+    crate::auth::users::service::set_role(&pool, actor, id, "viewer")
+        .await
+        .unwrap();
+    let login = fixture.start_login().await;
+    assert_eq!(
+        fixture
+            .callback(&login, TokenCase::AllowedGroups)
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT role FROM dashboard_users WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "viewer"
+    );
+    fixture.shutdown().await;
+}
+
+#[sqlx::test]
+async fn wrong_or_oversized_provider_groups_do_not_create_an_account_or_session(pool: PgPool) {
+    let fixture = Fixture::with_groups(&pool, vec!["family".into()], Some("parents".into())).await;
+    for case in [TokenCase::WrongGroups, TokenCase::OversizedGroups] {
+        let login = fixture.start_login().await;
+        let response = fixture.callback(&login, case).await;
+        assert!(!response.status().is_success() && !response.status().is_redirection());
+        assert!(!cookies(response.headers()).contains_key("session"));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM dashboard_users")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM dashboard_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    fixture.shutdown().await;
+}
+
+const FAMILY_CALLBACK: &str = "https://family.example.test/api/family/callback";
+const FAMILY_SESSION: &str = "__Host-vantyr-family";
+struct FamilyLogin {
+    state: String,
+    code: String,
+    browser: String,
+}
+impl Fixture {
+    async fn family_start(&self, hid: Uuid) -> FamilyLogin {
+        tokio::time::sleep(Duration::from_secs(1)).await; // actual public route governor
+        let response = send(
+            self.client
+                .get(format!("{}/api/family/{hid}/login", self.base))
+                .header("x-forwarded-proto", "https"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let redirect = Url::parse(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let q: BTreeMap<String, String> = redirect.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], FAMILY_CALLBACK);
+        assert_eq!(q["code_challenge_method"], "S256");
+        let browser = cookies(response.headers())["__Host-vantyr-family-login"].clone();
+        let code = Uuid::new_v4().to_string();
+        self.idp.tokens_by_code.lock().unwrap().insert(
+            code.clone(),
+            CodeRecord {
+                signed: signed_identity(
+                    &self.idp,
+                    &q["nonce"],
+                    TokenCase::AllowedGroups,
+                    "owned-child-subject",
+                ),
+                redirect: FAMILY_CALLBACK.into(),
+                challenge: Some(q["code_challenge"].clone()),
+            },
+        );
+        FamilyLogin {
+            state: q["state"].clone(),
+            code,
+            browser,
+        }
+    }
+    async fn family_callback(&self, login: &FamilyLogin, browser: &str) -> Response {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut url = Url::parse(&format!("{}/api/family/callback", self.base)).unwrap();
+        url.query_pairs_mut()
+            .append_pair("code", &login.code)
+            .append_pair("state", &login.state);
+        send(
+            self.client
+                .get(url)
+                .header("x-forwarded-proto", "https")
+                .header(
+                    header::COOKIE,
+                    format!("__Host-vantyr-family-login={browser}"),
+                ),
+        )
+        .await
+    }
+    async fn family_me(&self, token: &str) -> Response {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        send(
+            self.client
+                .get(format!("{}/api/family/me", self.base))
+                .header("x-forwarded-proto", "https")
+                .header(header::COOKIE, format!("{FAMILY_SESSION}={token}")),
+        )
+        .await
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[sqlx::test]
+async fn family_oidc_stays_isolated_and_parent_approval_and_revocation_are_current(pool: PgPool) {
+    crate::network::run_owned_proxy_case(pool, |pool| Box::pin(case_family_phone(pool))).await;
+}
+#[cfg(target_os = "linux")]
+async fn case_family_phone(pool: PgPool) {
+    // Match the existing Home/proxy harness's cumulative budget; the OIDC,
+    // handoff, revocation and per-request deadlines remain independently bounded.
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let fixture =
+            Fixture::with_runtime(&pool, vec!["family".into()], Some("parents".into()), true).await;
+        // Parent uses the real ordinary callback, then normal network setup.
+        let login = fixture.start_login().await;
+        let parent = fixture.callback(&login, TokenCase::AllowedGroups).await;
+        assert_eq!(parent.status(), StatusCode::SEE_OTHER);
+        let parent_cookie = cookies(parent.headers())["session"].clone();
+        let parent_origin = stored_session(&pool, &parent_cookie).await;
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM dashboard_sessions WHERE id=$1")
+                .bind(parent_origin.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let parent_request = |method: reqwest::Method, path: String| {
+            fixture
+                .client
+                .request(method, format!("{}{path}", fixture.base))
+                .header(header::COOKIE, format!("session={parent_cookie}"))
+                .header("x-csrf-token", &csrf)
+        };
+        let response = send(
+            parent_request(reqwest::Method::POST, "/api/network/bootstrap".into())
+                // Durable first-run setup uses the maintained Home HTTP
+                // harness's 20s bound, rather than the OIDC-only client's 8s.
+                .timeout(Duration::from_secs(20))
+                .json(&json!({"name":"Owned family"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let hid: Uuid = response.json::<Value>().await.unwrap()["household_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let family_path = format!("/api/network/households/{hid}/family");
+        let response = send(
+            parent_request(reqwest::Method::PUT, family_path.clone())
+                .json(&json!({"enabled":true,"expected_revision":0})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let settings: Value = response.json().await.unwrap();
+        assert_eq!(settings["callback_url"], FAMILY_CALLBACK);
+        let response = send(
+            parent_request(
+                reqwest::Method::POST,
+                format!("/api/network/households/{hid}/persons"),
+            )
+            .json(&json!({"display_name":"Child"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let person: Value = response.json().await.unwrap();
+        let pid: Uuid = person["id"].as_str().unwrap().parse().unwrap();
+
+        let login = fixture.family_start(hid).await;
+        // A different browser cannot consume the server-held continuation.
+        let wrong = "a".repeat(43);
+        assert_eq!(
+            fixture.family_callback(&login, &wrong).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = fixture.family_callback(&login, &login.browser).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/family");
+        let session_header = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find(|h| h.to_str().unwrap().starts_with(FAMILY_SESSION))
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            session_header.contains("HttpOnly")
+                && session_header.contains("Secure")
+                && session_header.contains("SameSite=Lax")
+        );
+        let family_cookie = cookies(response.headers())[FAMILY_SESSION].clone();
+        assert!(!cookies(response.headers()).contains_key("session"));
+        assert_eq!(
+            fixture
+                .family_callback(&login, &login.browser)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "one-use continuation"
+        );
+        let me = fixture.family_me(&family_cookie).await;
+        assert_eq!(me.status(), StatusCode::OK);
+        let me: Value = me.json().await.unwrap();
+        assert_eq!(me["home_id"], json!(hid));
+        assert_eq!(me["member"]["state"], "pending");
+        assert!(me["member"]["person_id"].is_null());
+        let mid: Uuid = me["member"]["id"].as_str().unwrap().parse().unwrap();
+        let response = send(
+            fixture
+                .client
+                .get(format!("{}/__test/session-origin", fixture.base))
+                .header(header::COOKIE, format!("{FAMILY_SESSION}={family_cookie}")),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "family cookie grants no dashboard access"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM dashboard_users")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "family login creates no dashboard user"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM network_grants")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "family login creates no network grant"
+        );
+
+        // First parent approval resumes this exact verified pending identity;
+        // a later person reassignment or revocation closes the old authority.
+        let member_path = format!("{family_path}/members/{mid}");
+        let response = send(
+            parent_request(reqwest::Method::PATCH, member_path.clone())
+                .json(&json!({"enabled":true,"person_id":pid,"expected_revision":0})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            fixture.family_me(&family_cookie).await.status(),
+            StatusCode::OK,
+            "initial approval resumes the same verified pending sign-in"
+        );
+        let login = fixture.family_start(hid).await;
+        let response = fixture.family_callback(&login, &login.browser).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let family_cookie = cookies(response.headers())[FAMILY_SESSION].clone();
+        let response = fixture.family_me(&family_cookie).await;
+        let me: Value = response.json().await.unwrap();
+        assert_eq!(me["member"]["state"], "approved");
+        assert_eq!(me["member"]["person_id"], json!(pid));
+        // Family writes require the exact independent CSRF and trusted origin.
+        let logout_url = format!("{}/api/family/logout", fixture.base);
+        let response = send(
+            fixture
+                .client
+                .post(&logout_url)
+                .header("x-forwarded-proto", "https")
+                .header(header::COOKIE, format!("{FAMILY_SESSION}={family_cookie}"))
+                .header("x-csrf-token", me["csrf_token"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = send(
+            fixture
+                .client
+                .post(&logout_url)
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://family.example.test")
+                .header(header::COOKIE, format!("{FAMILY_SESSION}={family_cookie}"))
+                .header("x-csrf-token", me["csrf_token"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            fixture.family_me(&family_cookie).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let login = fixture.family_start(hid).await;
+        let response = fixture.family_callback(&login, &login.browser).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let family_cookie = cookies(response.headers())[FAMILY_SESSION].clone();
+        // Real family sign-in joins the existing private phone handoff and TLS
+        // runtime, with only a parent's exact personal-device assignment.
+        let child_me: Value = fixture
+            .family_me(&family_cookie)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let family_csrf = child_me["csrf_token"].as_str().unwrap();
+        let mut device_ids = Vec::new();
+        for (key, label) in [
+            ("aabbcc001122", "Child phone"),
+            ("aabbcc001133", "Other phone"),
+        ] {
+            let response = send(
+                parent_request(
+                    reqwest::Method::POST,
+                    format!("/api/network/households/{hid}/devices"),
+                )
+                .json(&json!({"canonical_key":key,"label":label,"device_type":"phone"})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            device_ids.push(
+                response.json::<Value>().await.unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            );
+        }
+        let phone = device_ids[0];
+        let response = send(
+            parent_request(
+                reqwest::Method::POST,
+                format!("/api/network/households/{hid}/assignments"),
+            )
+            .json(&json!({"person_id":pid,"device_id":phone,"role":"member"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let assignment: Uuid = response.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (web, endpoint) = fixture.family_web_runtime(hid).await;
+        // No silent manual fallback on the family path. This owned saved
+        // scope fixture is separate from the actual UniFi discovery/CAS test.
+        let response=fixture.family_devices(&family_cookie).await;
+        let missing_scope:Value=response.json().await.unwrap();
+        assert_eq!(missing_scope["setup_available"],false);
+        assert_eq!(fixture.family_setup(&family_cookie,family_csrf,phone,false).await.status(),StatusCode::CONFLICT);
+        sqlx::query("UPDATE network_households SET phone_network_scope=$2 WHERE id=$1").bind(hid)
+            .bind(json!({"version":1,"revision":1,"connection_id":Uuid::new_v4(),"site_id":"home","connection_revision":1,"selected_at":Utc::now(),
+                "network":{"network_id":"wifi","label":"Owned family Wi-Fi","ranges":["192.168.40.0/24"],"wifi_ssids":["Owned family Wi-Fi"],"fingerprint":"a".repeat(64)}}))
+            .execute(&pool).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let response = fixture.family_devices(&family_cookie).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let devices: Value = response.json().await.unwrap();
+                assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+                assert_eq!(devices["devices"][0]["device_id"], json!(phone));
+                if devices["setup_available"] == true {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("family setup becomes available from actual owned Home runtime");
+        assert_eq!(
+            fixture
+                .family_setup(&family_cookie, family_csrf, device_ids[1], false)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "unassigned device cannot be enrolled"
+        );
+        let response = fixture
+            .family_setup(&family_cookie, family_csrf, phone, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: Value = response.json().await.unwrap();
+        let first = fixture.consume_phone_setup(&created).await;
+        assert_eq!(first["mode"],"home_wifi");
+        assert_eq!(first["home_wifi"]["wifi_ssids"][0],"Owned family Wi-Fi");
+        assert_eq!(
+            fixture
+                .family_setup(&family_cookie, family_csrf, phone, false)
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+            "replacement must be explicit"
+        );
+        family_proxy_denies_saved_domain(endpoint, &first).await;
+        let renew = |handoff: &Value| {
+            fixture
+                .client
+                .post(format!(
+                    "{}/device/network/web-protection/renew",
+                    fixture.base
+                ))
+                .header("x-forwarded-proto", "https")
+                .bearer_auth(format!(
+                    "{}.{}",
+                    handoff["credential_id"].as_str().unwrap(),
+                    handoff["secret"].as_str().unwrap()
+                ))
+                .json(&json!({}))
+        };
+        assert_eq!(send(renew(&first)).await.status(), StatusCode::OK);
+        // Removing the exact assignment immediately closes renewal/profile
+        // authority; no old session or secret can revive that view row.
+        let response = send(parent_request(
+            reqwest::Method::DELETE,
+            format!("/api/network/households/{hid}/assignments/{assignment}"),
+        ))
+        .await;
+        assert!(response.status().is_success());
+        assert_eq!(send(renew(&first)).await.status(), StatusCode::UNAUTHORIZED);
+        let response = send(
+            parent_request(
+                reqwest::Method::POST,
+                format!("/api/network/households/{hid}/assignments"),
+            )
+            .json(&json!({"person_id":pid,"device_id":phone,"role":"member"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = fixture
+            .family_setup(&family_cookie, family_csrf, phone, false)
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "deleted assignment cascaded only its family-issued setup"
+        );
+        let handoff = fixture
+            .consume_phone_setup(&response.json::<Value>().await.unwrap())
+            .await;
+        // A stale parent revision cannot revoke/replace a newer person link.
+        let response = send(
+            parent_request(reqwest::Method::PATCH, member_path.clone())
+                .json(&json!({"enabled":false,"expected_revision":0})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = send(
+            parent_request(reqwest::Method::PATCH, member_path)
+                .json(&json!({"enabled":false,"expected_revision":1})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            send(renew(&handoff)).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "member revocation closes phone renewal"
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let response = send(parent_request(
+                    reqwest::Method::GET,
+                    format!("/api/network/households/{hid}/web-protection/devices"),
+                ))
+                .await;
+                let status: Value = response.json().await.unwrap();
+                if status["service"]["phase"] == "not_enabled" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("real proxy closes its revoked family credential cohort");
+        assert!(
+            tokio::net::TcpStream::connect(endpoint).await.is_err(),
+            "revoked-only listener actually stops"
+        );
+        web.stop().await;
+        assert_eq!(
+            fixture.family_me(&family_cookie).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let login = fixture.family_start(hid).await;
+        assert_eq!(
+            fixture
+                .family_callback(&login, &login.browser)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "revocation survives a new IdP login"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM network_family_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let response = send(
+            fixture
+                .client
+                .get(format!("{}/api/family/callback", fixture.base))
+                .header("x-forwarded-proto", "https")
+                .header(header::ACCEPT, "text/html"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/family?signin=failed"
+        );
+        assert!(!cookies(response.headers()).contains_key(FAMILY_SESSION));
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("bounded real family callback/approval flow");
+}
+
+#[cfg(target_os = "linux")]
+impl Fixture {
+    async fn family_web_runtime(
+        &self,
+        home: Uuid,
+    ) -> (crate::network::home_proxy_runtime::Handle, SocketAddr) {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = &self.home.as_ref().unwrap().root;
+        let gateway: Uuid = sqlx::query_scalar(
+            "SELECT id FROM network_gateways WHERE household_id=$1 AND kind='dns'",
+        )
+        .bind(home)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        // Save an owned accepted bundle through the maintained store. No DNS
+        // listener, external lookup, public list download or router is involved.
+        let config=family_dns::Config::parse(&serde_json::to_vec(&json!({
+            "household_id":home,"policy_revision":1,"timezone":"UTC","stale_after_secs":0,
+            "bind":{"address":"127.0.0.1","port":0},"upstreams":["127.0.0.1:9"],
+            "profiles":{"home":[{"effect":"deny","match":{"type":"suffix","value":"blocked.family.test"},"reason":"Family block"},
+                {"effect":"allow","match":{"type":"any"},"reason":"Home"}]},"default_device_profile":"home"
+        })).unwrap()).unwrap();
+        let store = family_dns::bundle::BundleStore::open_with_limit(
+            root.join("dns/bundle.json"),
+            home,
+            &gateway.to_string(),
+            family_dns::bundle::BundleValidator,
+            family_dns::MAX_FILTER_BUNDLE_BYTES,
+        )
+        .unwrap();
+        store
+            .apply(
+                family_dns::bundle::Bundle::build(&config, Utc::now()).unwrap(),
+                Utc::now(),
+            )
+            .unwrap();
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = reservation.local_addr().unwrap();
+        drop(reservation);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("web"))
+            .unwrap();
+        let options = crate::network::home_proxy_runtime::Options {
+            directory: root.join("web/certificates"),
+            endpoint,
+            bind_address: endpoint.ip(),
+            dns_server: "127.0.0.1:9".parse().unwrap(),
+            dns_worker: gateway.to_string(),
+        };
+        options.validate(&root.join("dns")).unwrap();
+        let service = crate::network::home_proxy_runtime::start(
+            Arc::downgrade(&self.state),
+            self.state.home_web_protection.clone(),
+            options,
+        );
+        (service, endpoint)
+    }
+    async fn family_devices(&self, token: &str) -> Response {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        send(
+            self.client
+                .get(format!("{}/api/family/devices", self.base))
+                .header("x-forwarded-proto", "https")
+                .header(header::COOKIE, format!("{FAMILY_SESSION}={token}")),
+        )
+        .await
+    }
+    async fn family_setup(&self, token: &str, csrf: &str, device: Uuid, replace: bool) -> Response {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        send(
+            self.client
+                .post(format!("{}/api/family/devices/{device}/setup", self.base))
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://family.example.test")
+                .header(header::COOKIE, format!("{FAMILY_SESSION}={token}"))
+                .header("x-csrf-token", csrf)
+                .json(&json!({"replace_existing":replace})),
+        )
+        .await
+    }
+    async fn consume_phone_setup(&self, created: &Value) -> Value {
+        let url = Url::parse(created["setup_url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://family.example.test"
+        );
+        assert_eq!(url.path(), "/network/device-setup");
+        let token = url.fragment().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let response = send(
+                    self.client
+                        .post(format!("{}/device/network/web-protection/setup", self.base))
+                        .header("x-forwarded-proto", "https")
+                        .json(&json!({"token":token})),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let value: Value = response.json().await.unwrap();
+                if value["ready"] == true {
+                    break;
+                }
+                assert!(value.get("secret").is_none());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("family phone runtime preparation");
+        let response = send(
+            self.client
+                .post(format!("{}/device/network/web-protection/setup", self.base))
+                .header("x-forwarded-proto", "https")
+                .json(&json!({"token":token,"consume":true})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        response.json().await.unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn family_proxy_denies_saved_domain(endpoint: SocketAddr, handoff: &Value) {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cert = base64::engine::general_purpose::STANDARD
+        .decode(handoff["certificate_der_base64"].as_str().unwrap())
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(cert))
+        .unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls::pki_types::ServerName::IpAddress(endpoint.ip().into()),
+            socket,
+        )
+        .await
+        .unwrap();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+        "{}:{}",
+        handoff["credential_id"].as_str().unwrap(),
+        handoff["secret"].as_str().unwrap()
+    ));
+    tls.write_all(format!("GET http://blocked.family.test/ HTTP/1.1\r\nHost: blocked.family.test\r\nProxy-Authorization: Basic {basic}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut buffer = [0u8; 1024];
+            let n = tls.read(&mut buffer).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+            assert!(bytes.len() < 8192);
+        }
+        bytes
+    })
+    .await
+    .expect("real family TLS proxy response");
+    assert!(
+        response.starts_with(b"HTTP/1.1 403 "),
+        "saved family block must be enforced over verified TLS"
+    );
 }

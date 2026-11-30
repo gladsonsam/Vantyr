@@ -358,7 +358,7 @@ function DesignScene() {
   return (
     <div style={{ position: "absolute", inset: 0, background: "#15171c", display: "flex" }}>
       <div style={{ width: 150, borderRight: `1px solid ${C.line}`, padding: 12 }}>
-        {["Frame · Dashboard", "Sidebar", "Agent card", "Vitals", "Tabs", "Timeline"].map(
+        {["Frame / Dashboard", "Sidebar", "Agent card", "Vitals", "Tabs", "Timeline"].map(
           (t, i) => (
             <div
               key={t}
@@ -480,7 +480,7 @@ function EmailScene() {
       </div>
       <div style={{ flex: 1, padding: 20 }}>
         <div style={{ fontSize: 17, color: C.tx, fontWeight: 600 }}>Build #2291 succeeded</div>
-        <div style={{ fontSize: 13, color: C.dim, marginTop: 6 }}>ci@vantyr.local · 2 min ago</div>
+        <div style={{ fontSize: 13, color: C.dim, marginTop: 6 }}>ci@vantyr.local / 2 min ago</div>
         <div
           style={{
             marginTop: 16,
@@ -540,7 +540,7 @@ function BrowserScene() {
             fontFamily: "var(--font, sans-serif)",
           }}
         >
-          Cross-platform agent build · #482
+          Cross-platform agent build / #482
         </div>
         <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
           <span

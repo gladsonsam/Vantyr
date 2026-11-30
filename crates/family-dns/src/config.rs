@@ -149,6 +149,14 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// True for an unspecified/wildcard listener address after canonicalisation.
+/// An IPv4-mapped IPv6 wildcard (`::ffff:0.0.0.0`) is the IPv4 wildcard and is
+/// treated the same as `0.0.0.0`; native `::` stays the IPv6 wildcard. This is
+/// only a bind-shape test: the opt-ins are enforced separately in `validate`.
+pub(crate) fn is_wildcard_bind(ip: IpAddr) -> bool {
+    normalize_ip(ip).is_unspecified()
+}
+
 /// Parse an IP literal and return its canonical form.
 fn parsed_ip(raw: &str, field: &str) -> Result<IpAddr> {
     let ip = IpAddr::from_str(raw)
@@ -364,6 +372,7 @@ fn default_bind() -> BindConfig {
         address: default_loopback(),
         port: default_port(),
         allow_non_loopback: false,
+        allow_wildcard: false,
     }
 }
 fn default_true() -> bool {
@@ -418,6 +427,11 @@ pub struct BindConfig {
     pub port: u16,
     #[serde(default)]
     pub allow_non_loopback: bool,
+    /// Defaults to false. An unspecified/wildcard bind (`0.0.0.0` or `::`)
+    /// needs BOTH this opt-in and `allow_non_loopback = true`; it is a separate
+    /// permission and never grants any client access or relaxes admission.
+    #[serde(default)]
+    pub allow_wildcard: bool,
 }
 
 /// Explicit operator opt-in for a DNS-over-TLS server listener. There is no
@@ -1021,18 +1035,18 @@ impl PrivateReverseTarget {
     }
 
     /// Re-check one group with exactly the root/route helpers, including the
-    /// configured-bind self-loop guard. No parallel upstream policy exists.
-    fn validate(&self, what: &str, bind: &BindConfig) -> Result<()> {
+    /// shared self-loop guard. No parallel upstream policy exists.
+    fn validate(&self, what: &str, bind: &BindConfig, denied: &[SocketAddr]) -> Result<()> {
         if self.is_forwarder() && !(1..=MAX_UPSTREAMS).contains(&self.upstream_count()) {
             bail!("{what} must contain 1..={MAX_UPSTREAMS} upstreams");
         }
         match self {
             Self::Empty {} => {}
             Self::Plain { upstreams } => {
-                validate_plaintext_upstreams(upstreams, what, bind)?;
+                validate_plaintext_upstreams(upstreams, what, bind, denied)?;
             }
             Self::Encrypted { upstreams } => {
-                validate_encrypted_upstreams(upstreams, what, bind)?;
+                validate_encrypted_upstreams(upstreams, what, bind, denied)?;
             }
         }
         Ok(())
@@ -1044,8 +1058,9 @@ impl PrivateReverseConfig {
     /// is published. Target groups are validated even when `enabled == false`:
     /// a disabled block is inert at runtime but must not hide a malformed or
     /// self-looping latent configuration.
-    pub(crate) fn validate(&self, bind: &BindConfig) -> Result<()> {
-        self.target.validate("private reverse target", bind)?;
+    pub(crate) fn validate(&self, bind: &BindConfig, denied: &[SocketAddr]) -> Result<()> {
+        self.target
+            .validate("private reverse target", bind, denied)?;
         if self.zones.len() > MAX_PRIVATE_REVERSE_ZONES {
             bail!("private_reverse.zones has more than {MAX_PRIVATE_REVERSE_ZONES} entries");
         }
@@ -1077,7 +1092,7 @@ impl PrivateReverseConfig {
             if !seen.insert(folded) {
                 bail!("private_reverse zone key '{origin}' is duplicated after case folding");
             }
-            target.validate(&format!("private reverse zone '{origin}'"), bind)?;
+            target.validate(&format!("private reverse zone '{origin}'"), bind, denied)?;
         }
         Ok(())
     }
@@ -1099,6 +1114,32 @@ pub struct RouteSpec {
     pub fallback: Option<RouteTarget>,
 }
 
+/// Parse the operator-local additional self endpoints once, with the same
+/// strict shape as a literal upstream: `IP:port`, non-zero port, canonicalised
+/// and duplicate-free. These are explicitly declared endpoints, never values
+/// inferred from Docker, NAT or the host interface list.
+fn validate_self_loop_denylist(raw: &[String]) -> Result<Vec<SocketAddr>> {
+    if raw.len() > MAX_UPSTREAMS {
+        bail!("at most {MAX_UPSTREAMS} additional self endpoints are allowed");
+    }
+    let mut seen = BTreeSet::new();
+    let mut canonical = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let addr = SocketAddr::from_str(entry).map_err(|_| {
+            anyhow::anyhow!("additional self endpoint '{entry}' must be an IP:port literal")
+        })?;
+        if addr.port() == 0 {
+            bail!("additional self endpoint port must not be zero");
+        }
+        let normalized = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+        if !seen.insert(normalized) {
+            bail!("duplicate additional self endpoint {addr}");
+        }
+        canonical.push(normalized);
+    }
+    Ok(canonical)
+}
+
 /// Validate one literal plaintext group with exactly the root rules. `what`
 /// is the diagnostic label ("upstream" for the root pool), so the shared
 /// checks produce the same messages for root and for a route.
@@ -1106,6 +1147,7 @@ fn validate_plaintext_upstreams(
     upstreams: &[String],
     what: &str,
     bind: &BindConfig,
+    denied: &[SocketAddr],
 ) -> Result<Vec<SocketAddr>> {
     let mut seen = BTreeSet::new();
     let mut canonical = Vec::with_capacity(upstreams.len());
@@ -1119,9 +1161,14 @@ fn validate_plaintext_upstreams(
         if !seen.insert(normalized) {
             bail!("duplicate {what} {addr}");
         }
-        // A configured port lets us reject the self-loop before binding,
-        // including the IPv4-mapped/IPv4 direction in either order.
-        if bind.port != 0 && forwards_to_self(&addr, &bind.configured_addr()) {
+        // The shared guard rejects a same-port loop back to the configured
+        // listener (including the IPv4-mapped/IPv4 direction in either order)
+        // and a loop back to any operator-listed self endpoint, which may use a
+        // different port (Docker host publish -> container listener). An
+        // ephemeral bind port (0) is never equal to a validated upstream port,
+        // so the configured-bind half stays inert there while the explicit
+        // denylist still applies.
+        if forwards_to_self_or_denied(&addr, &bind.configured_addr(), denied) {
             bail!("{what} {addr} points back at the listener");
         }
         canonical.push(normalized);
@@ -1135,6 +1182,7 @@ fn validate_encrypted_upstreams(
     specs: &[EncryptedUpstreamSpec],
     what: &str,
     bind: &BindConfig,
+    denied: &[SocketAddr],
 ) -> Result<()> {
     for spec in specs {
         let bootstrap = spec.bootstrap();
@@ -1151,12 +1199,11 @@ fn validate_encrypted_upstreams(
         if port == 0 {
             bail!("{what} port must not be zero");
         }
-        if bind.port != 0
-            && forwards_to_self(
-                &SocketAddr::new(normalize_ip(ip), port),
-                &bind.configured_addr(),
-            )
-        {
+        if forwards_to_self_or_denied(
+            &SocketAddr::new(normalize_ip(ip), port),
+            &bind.configured_addr(),
+            denied,
+        ) {
             bail!("{what} points back at the listener");
         }
         let name = spec.server_name();
@@ -1193,7 +1240,12 @@ fn validate_encrypted_upstreams(
 /// `Default` is never a fallback: that would be an implicit return to the root
 /// pool. A fallback may be plaintext or a verified encrypted upgrade, but an
 /// encrypted primary never receives one in this first fallback step.
-fn validate_fallback_group(target: &RouteTarget, what: &str, bind: &BindConfig) -> Result<()> {
+fn validate_fallback_group(
+    target: &RouteTarget,
+    what: &str,
+    bind: &BindConfig,
+    denied: &[SocketAddr],
+) -> Result<()> {
     if target.upstream_count() > MAX_UPSTREAMS {
         bail!("{what} has more than {MAX_UPSTREAMS} upstreams");
     }
@@ -1205,13 +1257,13 @@ fn validate_fallback_group(target: &RouteTarget, what: &str, bind: &BindConfig) 
             if upstreams.is_empty() {
                 bail!("{what} has an empty plaintext group");
             }
-            validate_plaintext_upstreams(upstreams, what, bind)?;
+            validate_plaintext_upstreams(upstreams, what, bind, denied)?;
         }
         RouteTarget::Encrypted { upstreams } => {
             if upstreams.is_empty() {
                 bail!("{what} has an empty encrypted group");
             }
-            validate_encrypted_upstreams(upstreams, what, bind)?;
+            validate_encrypted_upstreams(upstreams, what, bind, denied)?;
         }
     }
     Ok(())
@@ -1733,9 +1785,7 @@ impl CacheConfig {
         let mut ranges = Vec::with_capacity(self.bogus_nxdomain_ips.len());
         for raw in &self.bogus_nxdomain_ips {
             if raw.len() > MAX_NAME_LEN {
-                bail!(
-                    "cache.bogus_nxdomain_ips contains an invalid IP literal or CIDR '{raw}'"
-                );
+                bail!("cache.bogus_nxdomain_ips contains an invalid IP literal or CIDR '{raw}'");
             }
             ranges.push(parsed_bogus_range(raw)?);
         }
@@ -2022,6 +2072,8 @@ pub struct Config {
     pub published_policy: Option<Policy>,
     #[serde(default = "default_timezone")]
     pub timezone: String,
+    /// Zero keeps operator-local configuration active until explicitly changed.
+    /// Controller-authored published policies must retain a positive lifetime.
     #[serde(default = "default_stale_secs")]
     pub stale_after_secs: u64,
     /// Bounded event retention, carried verbatim from a controller policy when
@@ -2030,6 +2082,17 @@ pub struct Config {
     pub event_retention_secs: Option<u64>,
     #[serde(default)]
     pub bind: BindConfig,
+    /// Operator-local additional self endpoints that must never be used as a
+    /// forward destination. Each entry is an explicit `IP:port` literal that the
+    /// operator knows routes back to this worker (for example a Docker
+    /// host-published address whose port is DNAT'd to the listener). These are
+    /// checked by the same self-loop guard as the configured and actual bind,
+    /// across every upstream, encrypted bootstrap, route, fallback and private
+    /// reverse destination. Nothing is discovered or inferred: a wildcard or
+    /// host address is only excluded when the operator lists it here. Omitted in
+    /// older bundles and omitted again on serialisation so they round-trip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_self_endpoints: Vec<String>,
     /// Optional, explicit DoT server listener. Omitted or `enabled = false`
     /// means no encrypted listener is created; nothing enables it implicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2212,8 +2275,10 @@ impl Config {
         if self.timezone.is_empty() || self.timezone.len() > MAX_TIMEZONE_LEN {
             bail!("timezone must be 1..={MAX_TIMEZONE_LEN} characters");
         }
-        if !(1..=MAX_STALE_SECS).contains(&self.stale_after_secs) {
-            bail!("stale_after_secs must be 1..={MAX_STALE_SECS}");
+        if self.stale_after_secs > MAX_STALE_SECS
+            || (self.stale_after_secs == 0 && self.published_policy.is_some())
+        {
+            bail!("stale_after_secs must be 1..={MAX_STALE_SECS} for published policies, or 0 for local configuration");
         }
         self.filter.validate("filter")?;
         self.cache.validate()?;
@@ -2222,6 +2287,9 @@ impl Config {
 
         // Parse fallibly before any accessor that assumes validation.
         parsed_ip(&self.bind.address, "bind address")?;
+        // Operator-local explicit self endpoints are checked by the one shared
+        // guard below, before any socket is bound and again after binding.
+        let self_loop_denylist = validate_self_loop_denylist(&self.additional_self_endpoints)?;
         // Classify the canonical address: `::ffff:127.0.0.1` is a loopback
         // bind just like `127.0.0.1`, while native `::1` stays IPv6.
         let bind_ip = normalize_ip(self.bind.address());
@@ -2236,16 +2304,18 @@ impl Config {
                 bail!("non-loopback bind requires bind.allow_non_loopback = true");
             }
             if bind_ip.is_unspecified() {
-                bail!("an unspecified bind address is never allowed");
+                if !self.bind.allow_wildcard {
+                    bail!("an unspecified bind address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
+                }
             }
             if is_public_address(bind_ip) {
                 bail!("a public bind address is never allowed");
             }
         }
-        self.validate_dot_listener()?;
-        self.validate_doh_listener()?;
-        self.validate_doq_listener()?;
-        self.validate_sinkhole_page_listener()?;
+        self.validate_dot_listener(&self_loop_denylist)?;
+        self.validate_doh_listener(&self_loop_denylist)?;
+        self.validate_doq_listener(&self_loop_denylist)?;
+        self.validate_sinkhole_page_listener(&self_loop_denylist)?;
 
         if self.upstreams.len() + self.encrypted_upstreams.len() > MAX_UPSTREAMS {
             bail!("at most {MAX_UPSTREAMS} upstreams are allowed");
@@ -2253,15 +2323,20 @@ impl Config {
         if !self.upstreams.is_empty() && !self.encrypted_upstreams.is_empty() {
             bail!("mixing plaintext and encrypted upstreams is not allowed");
         }
-        validate_encrypted_upstreams(&self.encrypted_upstreams, "encrypted upstream", &self.bind)?;
-        validate_plaintext_upstreams(&self.upstreams, "upstream", &self.bind)?;
+        validate_encrypted_upstreams(
+            &self.encrypted_upstreams,
+            "encrypted upstream",
+            &self.bind,
+            &self_loop_denylist,
+        )?;
+        validate_plaintext_upstreams(&self.upstreams, "upstream", &self.bind, &self_loop_denylist)?;
 
         // Private reverse groups reuse those exact upstream rules, including
         // the configured-bind self-loop guard. They are checked even when the
         // guard is disabled so an invalid latent block cannot be published on
         // reload.
         if let Some(private_reverse) = &self.private_reverse {
-            private_reverse.validate(&self.bind)?;
+            private_reverse.validate(&self.bind, &self_loop_denylist)?;
         }
 
         // Root fallback is allowed only for a plaintext root primary. An
@@ -2272,7 +2347,7 @@ impl Config {
             if self.upstreams.is_empty() {
                 bail!("root fallback requires a plaintext root upstream pool");
             }
-            validate_fallback_group(fallback, "root fallback", &self.bind)?;
+            validate_fallback_group(fallback, "root fallback", &self.bind, &self_loop_denylist)?;
         }
 
         // Per-suffix routes. Each is an isolated group; the explicit `Default`
@@ -2346,14 +2421,24 @@ impl Config {
                         bail!("upstream route '{suffix}' has an empty plaintext group");
                     }
                     let what = format!("upstream route '{suffix}' upstream");
-                    validate_plaintext_upstreams(upstreams, &what, &self.bind)?;
+                    validate_plaintext_upstreams(
+                        upstreams,
+                        &what,
+                        &self.bind,
+                        &self_loop_denylist,
+                    )?;
                 }
                 RouteTarget::Encrypted { upstreams } => {
                     if upstreams.is_empty() {
                         bail!("upstream route '{suffix}' has an empty encrypted group");
                     }
                     let what = format!("encrypted upstream in route '{suffix}'");
-                    validate_encrypted_upstreams(upstreams, &what, &self.bind)?;
+                    validate_encrypted_upstreams(
+                        upstreams,
+                        &what,
+                        &self.bind,
+                        &self_loop_denylist,
+                    )?;
                 }
             }
             if let Some(fallback) = route.fallback.as_ref() {
@@ -2363,7 +2448,7 @@ impl Config {
                     bail!("upstream route '{suffix}' fallback requires a plaintext primary group");
                 }
                 let what = format!("upstream route '{suffix}' fallback");
-                validate_fallback_group(fallback, &what, &self.bind)?;
+                validate_fallback_group(fallback, &what, &self.bind, &self_loop_denylist)?;
             }
         }
 
@@ -2622,6 +2707,11 @@ impl Config {
                 bail!("sinkhole TTL must be 1..={MAX_TTL_SECS}");
             }
         }
+
+        // Wildcard listeners also reject a concrete local self-forward at the
+        // listening port. Kept last so every pre-existing diagnostic, including
+        // the locator/certificate priority fix, keeps its order.
+        self.validate_wildcard_self_loops()?;
         Ok(())
     }
 
@@ -2762,7 +2852,7 @@ impl Config {
     /// Validate the optional DoT listener block without reading a file or
     /// opening a socket. Public bind, privileged port, path bounds,
     /// distinct-port and self-loop checks all run before any listener exists.
-    fn validate_dot_listener(&self) -> Result<()> {
+    fn validate_dot_listener(&self, denied: &[SocketAddr]) -> Result<()> {
         let Some(dot) = &self.dot_listener else {
             return Ok(());
         };
@@ -2792,7 +2882,9 @@ impl Config {
                 bail!("non-loopback DoT listener requires dot_listener.bind.allow_non_loopback = true");
             }
             if canonical.is_unspecified() {
-                bail!("an unspecified DoT listener address is never allowed");
+                if !dot.bind.allow_wildcard {
+                    bail!("an unspecified DoT listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
+                }
             }
             if is_public_address(canonical) {
                 bail!("a public DoT listener address is never allowed");
@@ -2809,7 +2901,7 @@ impl Config {
             for raw in &self.upstreams {
                 let addr = SocketAddr::from_str(raw)
                     .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
-                if forwards_to_self(&addr, &dot_addr) {
+                if forwards_to_self_or_denied(&addr, &dot_addr, denied) {
                     bail!("upstream {addr} points back at the DoT listener");
                 }
             }
@@ -2817,7 +2909,7 @@ impl Config {
                 let bootstrap = IpAddr::from_str(spec.bootstrap())
                     .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
                 let candidate = SocketAddr::new(normalize_ip(bootstrap), spec.port());
-                if forwards_to_self(&candidate, &dot_addr) {
+                if forwards_to_self_or_denied(&candidate, &dot_addr, denied) {
                     bail!(
                         "{} encrypted upstream points back at the DoT listener",
                         spec.scheme()
@@ -2834,7 +2926,7 @@ impl Config {
     /// any listener exists. Port zero is allowed for loopback test binds; the
     /// ACTUAL bound address is checked for cross-listener collisions in
     /// `server::serve` after every socket is bound.
-    fn validate_doh_listener(&self) -> Result<()> {
+    fn validate_doh_listener(&self, denied: &[SocketAddr]) -> Result<()> {
         let Some(doh) = &self.doh_listener else {
             return Ok(());
         };
@@ -2905,7 +2997,9 @@ impl Config {
                 bail!("non-loopback DoH listener requires doh_listener.bind.allow_non_loopback = true");
             }
             if canonical.is_unspecified() {
-                bail!("an unspecified DoH listener address is never allowed");
+                if !doh.bind.allow_wildcard {
+                    bail!("an unspecified DoH listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
+                }
             }
             if is_public_address(canonical) {
                 bail!("a public DoH listener address is never allowed");
@@ -2933,7 +3027,7 @@ impl Config {
             for raw in &self.upstreams {
                 let addr = SocketAddr::from_str(raw)
                     .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
-                if forwards_to_self(&addr, &doh_addr) {
+                if forwards_to_self_or_denied(&addr, &doh_addr, denied) {
                     bail!("upstream {addr} points back at the DoH listener");
                 }
             }
@@ -2941,7 +3035,7 @@ impl Config {
                 let bootstrap = IpAddr::from_str(spec.bootstrap())
                     .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
                 let candidate = SocketAddr::new(normalize_ip(bootstrap), spec.port());
-                if forwards_to_self(&candidate, &doh_addr) {
+                if forwards_to_self_or_denied(&candidate, &doh_addr, denied) {
                     bail!(
                         "{} encrypted upstream points back at the DoH listener",
                         spec.scheme()
@@ -2958,7 +3052,7 @@ impl Config {
     /// listener exists. A zero port is allowed for loopback test binds; the
     /// ACTUAL bound address is checked for cross-listener collisions in
     /// `server::serve` after every socket is bound.
-    fn validate_doq_listener(&self) -> Result<()> {
+    fn validate_doq_listener(&self, denied: &[SocketAddr]) -> Result<()> {
         let Some(doq) = &self.doq_listener else {
             return Ok(());
         };
@@ -2988,7 +3082,9 @@ impl Config {
                 bail!("non-loopback DoQ listener requires doq_listener.bind.allow_non_loopback = true");
             }
             if canonical.is_unspecified() {
-                bail!("an unspecified DoQ listener address is never allowed");
+                if !doq.bind.allow_wildcard {
+                    bail!("an unspecified DoQ listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
+                }
             }
             if is_public_address(canonical) {
                 bail!("a public DoQ listener address is never allowed");
@@ -3028,7 +3124,7 @@ impl Config {
             for raw in &self.upstreams {
                 let addr = SocketAddr::from_str(raw)
                     .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
-                if forwards_to_self(&addr, &doq_addr) {
+                if forwards_to_self_or_denied(&addr, &doq_addr, denied) {
                     bail!("upstream {addr} points back at the DoQ listener");
                 }
             }
@@ -3036,7 +3132,7 @@ impl Config {
                 let bootstrap = IpAddr::from_str(spec.bootstrap())
                     .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
                 let candidate = SocketAddr::new(normalize_ip(bootstrap), spec.port());
-                if forwards_to_self(&candidate, &doq_addr) {
+                if forwards_to_self_or_denied(&candidate, &doq_addr, denied) {
                     bail!(
                         "{} encrypted upstream points back at the DoQ listener",
                         spec.scheme()
@@ -3054,7 +3150,7 @@ impl Config {
     /// explicitly opted in AND exactly port 80; port zero is the bounded test
     /// seam. The ACTUAL bound address is checked for cross-listener collisions
     /// and upstream self-loops after every socket is bound in `server::serve`.
-    fn validate_sinkhole_page_listener(&self) -> Result<()> {
+    fn validate_sinkhole_page_listener(&self, denied: &[SocketAddr]) -> Result<()> {
         let Some(page) = &self.sinkhole_page_listener else {
             return Ok(());
         };
@@ -3066,7 +3162,9 @@ impl Config {
         let ip = parsed_ip(&page.bind.address, "block page listener address")?;
         let canonical = normalize_ip(ip);
         if canonical.is_unspecified() {
-            bail!("an unspecified block page listener address is never allowed");
+            if !page.bind.allow_wildcard {
+                bail!("an unspecified block page listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
+            }
         }
         if canonical.is_multicast() {
             bail!("a multicast block page listener address is never allowed");
@@ -3133,7 +3231,7 @@ impl Config {
             for raw in &self.upstreams {
                 let addr = SocketAddr::from_str(raw)
                     .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
-                if forwards_to_self(&addr, &page_addr) {
+                if forwards_to_self_or_denied(&addr, &page_addr, denied) {
                     bail!("upstream {addr} points back at the block page listener");
                 }
             }
@@ -3141,7 +3239,7 @@ impl Config {
                 let bootstrap = IpAddr::from_str(spec.bootstrap())
                     .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
                 let candidate = SocketAddr::new(normalize_ip(bootstrap), spec.port());
-                if forwards_to_self(&candidate, &page_addr) {
+                if forwards_to_self_or_denied(&candidate, &page_addr, denied) {
                     bail!(
                         "{} encrypted upstream points back at the block page listener",
                         spec.scheme()
@@ -3338,6 +3436,126 @@ impl Config {
             })
             .collect()
     }
+
+    /// Canonicalised operator-local self endpoints. Validated in `validate`
+    /// before any accessor is used, so the post-bind guard can reuse the exact
+    /// same values as config-time validation.
+    pub(crate) fn self_loop_denylist(&self) -> Vec<SocketAddr> {
+        self.additional_self_endpoints
+            .iter()
+            .map(|raw| {
+                let addr = SocketAddr::from_str(raw).expect("self endpoint validated");
+                SocketAddr::new(normalize_ip(addr.ip()), addr.port())
+            })
+            .collect()
+    }
+
+    /// Every forward destination this config can use, canonicalised and paired
+    /// with a short diagnostic label. Pure: no interface discovery, no I/O and
+    /// no inference. Every literal here was validated before this is called.
+    pub(crate) fn forward_destinations(&self) -> Result<Vec<(String, SocketAddr)>> {
+        let mut out = Vec::new();
+        for raw in &self.upstreams {
+            let addr = SocketAddr::from_str(raw)
+                .map_err(|_| anyhow::anyhow!("upstream '{raw}' must be an IP:port literal"))?;
+            out.push((
+                "upstream".to_owned(),
+                SocketAddr::new(normalize_ip(addr.ip()), addr.port()),
+            ));
+        }
+        for spec in &self.encrypted_upstreams {
+            let ip = IpAddr::from_str(spec.bootstrap())
+                .map_err(|_| anyhow::anyhow!("encrypted bootstrap is not an IP literal"))?;
+            out.push((
+                format!("{} encrypted upstream", spec.scheme()),
+                SocketAddr::new(normalize_ip(ip), spec.port()),
+            ));
+        }
+        if let Some(fallback) = &self.upstream_fallback {
+            push_route_destinations(&mut out, fallback, "root fallback")?;
+        }
+        for route in &self.upstream_routes {
+            let label = format!("upstream route '{}'", route.suffix);
+            push_route_destinations(&mut out, &route.target, &label)?;
+            if let Some(fallback) = &route.fallback {
+                push_route_destinations(&mut out, fallback, &format!("{label} fallback"))?;
+            }
+        }
+        if let Some(private) = &self.private_reverse {
+            if let Some(target) = crate::private_reverse_runtime::forwarding_target(&private.target)
+            {
+                push_route_destinations(&mut out, &target, "private reverse target")?;
+            }
+            for (origin, target) in &private.zones {
+                if let Some(target) = crate::private_reverse_runtime::forwarding_target(target) {
+                    push_route_destinations(
+                        &mut out,
+                        &target,
+                        &format!("private reverse zone '{origin}'"),
+                    )?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Canonical configured addresses of wildcard listeners that will actually
+    /// be bound. Port zero is excluded (no concrete port until the OS assigns
+    /// one; the post-bind guard covers it), as are disabled listeners.
+    fn wildcard_listener_addrs(&self) -> Vec<SocketAddr> {
+        let mut addrs = Vec::new();
+        push_wildcard_addr(&mut addrs, &self.bind);
+        for bind in [
+            self.dot_listener
+                .as_ref()
+                .filter(|l| l.enabled)
+                .map(|l| &l.bind),
+            self.doh_listener
+                .as_ref()
+                .filter(|l| l.enabled)
+                .map(|l| &l.bind),
+            self.doq_listener
+                .as_ref()
+                .filter(|l| l.enabled)
+                .map(|l| &l.bind),
+            self.sinkhole_page_listener
+                .as_ref()
+                .filter(|l| l.enabled)
+                .map(|l| &l.bind),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_wildcard_addr(&mut addrs, bind);
+        }
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    }
+
+    /// Before-bind wildcard guard. An unspecified bind is otherwise compared
+    /// only with its literal address, so a self-forward to a concrete local
+    /// interface on the same port would slip through. Discover local addresses
+    /// once and reject every destination that matches one at the wildcard
+    /// port. Discovery failure is fatal; no literal-only fallback is allowed.
+    fn validate_wildcard_self_loops(&self) -> Result<()> {
+        let bounds = self.wildcard_listener_addrs();
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        let locals = wildcard_local_addresses()?;
+        let denied = self.self_loop_denylist();
+        for (label, destination) in self.forward_destinations()? {
+            for bound in &bounds {
+                if forwards_to_self_or_denied(&destination, bound, &denied)
+                    || forwards_to_wildcard_local(&destination, bound, &locals)
+                {
+                    bail!("{label} {destination} points back at the wildcard listener {bound}");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Read only a DNS configuration envelope. Every caller must then use
@@ -3389,19 +3607,127 @@ fn is_public_address(ip: IpAddr) -> bool {
     }
 }
 
-/// Self-loop guard after canonicalising IPv4-mapped addresses. IPv4 loopback
-/// aliases share one namespace; native IPv6 addresses (including `::1`) are
-/// compared exactly and never conflated with IPv4.
-pub fn forwards_to_self(upstream: &SocketAddr, bound: &SocketAddr) -> bool {
-    if upstream.port() != bound.port() {
+/// One comparison implementation shared by every self-loop check. Canonicalises
+/// IPv4-mapped addresses: IPv4 loopback aliases share one namespace, while
+/// native IPv6 addresses (including `::1`) are compared exactly and never
+/// conflated with IPv4.
+fn same_self_endpoint(candidate: &SocketAddr, self_endpoint: &SocketAddr) -> bool {
+    if candidate.port() != self_endpoint.port() {
         return false;
     }
-    match (normalize_ip(upstream.ip()), normalize_ip(bound.ip())) {
+    match (
+        normalize_ip(candidate.ip()),
+        normalize_ip(self_endpoint.ip()),
+    ) {
         (IpAddr::V4(up), IpAddr::V4(local)) => {
             up == local || (up.is_loopback() && local.is_loopback())
         }
         (IpAddr::V6(up), IpAddr::V6(local)) => up == local,
         _ => false,
+    }
+}
+
+/// Self-loop guard against the configured or actual bind address.
+pub fn forwards_to_self(upstream: &SocketAddr, bound: &SocketAddr) -> bool {
+    same_self_endpoint(upstream, bound)
+}
+
+/// Shared guard used by every destination path at both validation and runtime:
+/// a candidate is a self-loop when it matches the listener OR any operator-listed
+/// additional self endpoint. The explicit list may use a different port (for
+/// example a Docker host publish DNAT'd to the listener), so each endpoint is
+/// matched whole rather than only by the listener's port. No address is ever
+/// discovered or inferred here.
+pub(crate) fn forwards_to_self_or_denied(
+    upstream: &SocketAddr,
+    bound: &SocketAddr,
+    denied: &[SocketAddr],
+) -> bool {
+    same_self_endpoint(upstream, bound)
+        || denied
+            .iter()
+            .any(|endpoint| same_self_endpoint(upstream, endpoint))
+}
+
+/// Discover the concrete local interface addresses used by the wildcard
+/// listener guard. Callers MUST propagate a discovery error: the literal-only
+/// configured-bind check is never accepted as a fallback for a wildcard bind.
+/// Only maintained local-interface enumeration is used; no custom scanner,
+/// probe, hostname lookup or query-path work is introduced.
+pub(crate) fn wildcard_local_addresses() -> Result<Vec<IpAddr>> {
+    let interfaces = if_addrs::get_if_addrs().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot enumerate local interfaces for the wildcard self-forward guard: {error}"
+        )
+    })?;
+    Ok(interfaces
+        .into_iter()
+        .map(|interface| normalize_ip(interface.ip()))
+        .collect())
+}
+
+/// Wildcard-listener extension of the shared guard. Only an unspecified
+/// `bound` opts in; a concrete bind keeps exactly its previous behaviour. Each
+/// discovered local interface is treated as a self endpoint at the listener's
+/// own (configured or OS-assigned) port. `same_self_endpoint` enforces family
+/// equality and IPv4-mapped canonicalisation, so a remote address on the same
+/// port never matches and no blanket equal-port rejection is introduced.
+pub(crate) fn forwards_to_wildcard_local(
+    upstream: &SocketAddr,
+    bound: &SocketAddr,
+    locals: &[IpAddr],
+) -> bool {
+    if !is_wildcard_bind(bound.ip()) {
+        return false;
+    }
+    locals
+        .iter()
+        .any(|local| same_self_endpoint(upstream, &SocketAddr::new(*local, bound.port())))
+}
+
+/// Append one explicit forward group to the destination list. Reuses the same
+/// parse shape as the existing validation helpers; no value is inferred.
+fn push_route_destinations(
+    out: &mut Vec<(String, SocketAddr)>,
+    target: &RouteTarget,
+    label: &str,
+) -> Result<()> {
+    match target {
+        RouteTarget::Default {} => {}
+        RouteTarget::Plain { upstreams } => {
+            for raw in upstreams {
+                let addr = SocketAddr::from_str(raw)
+                    .map_err(|_| anyhow::anyhow!("{label} '{raw}' must be an IP:port literal"))?;
+                out.push((
+                    label.to_owned(),
+                    SocketAddr::new(normalize_ip(addr.ip()), addr.port()),
+                ));
+            }
+        }
+        RouteTarget::Encrypted { upstreams } => {
+            for spec in upstreams {
+                let ip = IpAddr::from_str(spec.bootstrap())
+                    .map_err(|_| anyhow::anyhow!("{label} bootstrap is not an IP literal"))?;
+                out.push((
+                    format!("{label} {} encrypted upstream", spec.scheme()),
+                    SocketAddr::new(normalize_ip(ip), spec.port()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect one configured wildcard bind address. Port zero is deferred to the
+/// post-bind guard because no concrete port exists yet; disabled listeners
+/// create no socket and are skipped by the caller.
+fn push_wildcard_addr(addrs: &mut Vec<SocketAddr>, bind: &BindConfig) {
+    if bind.port == 0 {
+        return;
+    }
+    let ip = bind.address();
+    if is_wildcard_bind(ip) {
+        addrs.push(SocketAddr::new(normalize_ip(ip), bind.port));
     }
 }
 
@@ -3595,6 +3921,19 @@ mod tests {
     }
 
     #[test]
+    fn nonexpiring_local_choices_do_not_disable_controller_expiry() {
+        let mut config = Config::parse(VALID.as_bytes()).unwrap();
+        config.stale_after_secs = 0;
+        config.validate().unwrap();
+        let local_policy = config.policy(Utc::now());
+        assert_eq!(local_policy.stale_after_secs, 0);
+        assert!(
+            crate::compile::compile(&config, &local_policy).is_err(),
+            "a controller cannot publish a non-expiring policy"
+        );
+    }
+
+    #[test]
     fn rejects_oversize_unknown_and_self_looping_config() {
         let over = format!("{{\"household_id\": \"{}\"}}", "x".repeat(MAX_CONFIG_BYTES));
         assert!(Config::parse(over.as_bytes()).is_err());
@@ -3609,6 +3948,55 @@ mod tests {
         assert!(Config::parse(self_loop.as_bytes()).is_err());
         let alias_loop = VALID.replace("127.0.0.1:5353", "127.0.0.2:15353");
         assert!(Config::parse(alias_loop.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn additional_self_endpoints_reject_only_the_listed_destinations() {
+        let base: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        let mut value = base.clone();
+        value["additional_self_endpoints"] = serde_json::json!(["10.77.0.53:53", "[::1]:53"]);
+
+        // A Docker host publish uses a different port from the listener but is
+        // still a self-loop once the operator lists that endpoint.
+        value["upstreams"] = serde_json::json!(["10.77.0.53:53"]);
+        assert!(Config::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+
+        // Native IPv6 listed endpoints are matched exactly, not conflated with
+        // IPv4 and not inferred from the bind address.
+        value["upstreams"] = serde_json::json!(["[::1]:53"]);
+        assert!(Config::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+
+        // No blanket same-port rejection: an unlisted address on the listener's
+        // own port is still accepted.
+        value["upstreams"] = serde_json::json!(["192.0.2.53:15353"]);
+        assert!(Config::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn additional_self_endpoints_are_validated_and_default_to_empty() {
+        let base: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        for (entry, marker) in [
+            (serde_json::json!(["not-an-ip:53"]), "IP:port literal"),
+            (serde_json::json!(["127.0.0.1:0"]), "port must not be zero"),
+            (
+                serde_json::json!(["127.0.0.1:53", "[::ffff:127.0.0.1]:53"]),
+                "duplicate",
+            ),
+        ] {
+            let mut value = base.clone();
+            value["additional_self_endpoints"] = entry;
+            let error = Config::parse(&serde_json::to_vec(&value).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(marker), "{error}");
+        }
+
+        // Older configs omit the field and omit it again on serialisation.
+        let config = Config::parse(VALID.as_bytes()).unwrap();
+        assert!(config.additional_self_endpoints.is_empty());
+        let value: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(value.get("additional_self_endpoints").is_none());
     }
 
     #[test]
@@ -3630,6 +4018,75 @@ mod tests {
         assert!(Config::parse(public.as_bytes()).is_err());
         let privileged = VALID.replace("\"port\": 15353", "\"port\": 53");
         assert!(Config::parse(privileged.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn wildcard_bind_requires_both_distinct_opt_ins() {
+        let wildcard = VALID.replace("\"address\": \"127.0.0.1\"", "\"address\": \"0.0.0.0\"");
+        assert!(Config::parse(wildcard.as_bytes()).is_err());
+        let non_loopback_only = wildcard.replace(
+            "\"port\": 15353",
+            "\"port\": 15353, \"allow_non_loopback\": true",
+        );
+        assert!(Config::parse(non_loopback_only.as_bytes()).is_err());
+        let both = non_loopback_only.replace(
+            "\"allow_non_loopback\": true",
+            "\"allow_non_loopback\": true, \"allow_wildcard\": true",
+        );
+        assert!(Config::parse(both.as_bytes()).is_ok());
+        // The wildcard is a bind permission only. It never grants a client
+        // access, relaxes admission or permits a public bind.
+        let public = VALID
+            .replace("\"address\": \"127.0.0.1\"", "\"address\": \"8.8.8.8\"")
+            .replace(
+                "\"port\": 15353",
+                "\"port\": 15353, \"allow_non_loopback\": true, \"allow_wildcard\": true",
+            );
+        assert!(Config::parse(public.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn wildcard_local_guard_matches_only_concrete_local_same_port() {
+        // Family is compared pairwise between the upstream and a concrete local
+        // interface by the shared guard; it is never inferred from the wildcard
+        // label. IPv4-mapped forms fold to IPv4 exactly as elsewhere.
+        let v4_wildcard = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 15353);
+        let locals = [
+            IpAddr::V4(Ipv4Addr::new(10, 77, 0, 53)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        ];
+        let matches = |raw: &str, bound: &SocketAddr| {
+            forwards_to_wildcard_local(&SocketAddr::from_str(raw).unwrap(), bound, &locals)
+        };
+        assert!(matches("10.77.0.53:15353", &v4_wildcard));
+        assert!(
+            !matches("10.77.0.53:5353", &v4_wildcard),
+            "a different port is not a loop"
+        );
+        assert!(
+            !matches("8.8.8.8:15353", &v4_wildcard),
+            "a remote same-port address is allowed"
+        );
+        assert!(
+            matches("[::ffff:10.77.0.53]:15353", &v4_wildcard),
+            "mapped folds to IPv4"
+        );
+
+        let v6_wildcard = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 15353);
+        assert!(
+            matches("[2001:db8::1]:15353", &v6_wildcard),
+            "native IPv6 local at the port"
+        );
+        assert!(
+            matches("10.77.0.53:15353", &v6_wildcard),
+            "the concrete local endpoint decides the family, not the wildcard label"
+        );
+
+        let concrete = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 15353);
+        assert!(
+            !matches("10.77.0.53:15353", &concrete),
+            "a concrete bind keeps its previous literal-only behaviour"
+        );
     }
 
     #[test]
@@ -4843,7 +5300,10 @@ mod tests {
 
         // A bare literal is a singleton in its own family only.
         assert_eq!(ranges[0].prefix_len(), 32);
-        assert_eq!(ranges[0].network(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30)));
+        assert_eq!(
+            ranges[0].network(),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))
+        );
         assert!(ranges[0].contains(&"192.0.2.30".parse::<IpAddr>().unwrap()));
         assert!(!ranges[0].contains(&"192.0.2.31".parse::<IpAddr>().unwrap()));
         assert_eq!(ranges[1].prefix_len(), 128);
@@ -4892,17 +5352,29 @@ mod tests {
 
         // The device-source parser folds mapped CIDRs to IPv4; the bogus-answer
         // parser deliberately does not. This is a different selection contract.
-        assert!(matches!(parsed_range("::ffff:198.51.100.0/120").unwrap(), IpNet::V4(_)));
+        assert!(matches!(
+            parsed_range("::ffff:198.51.100.0/120").unwrap(),
+            IpNet::V4(_)
+        ));
         assert!(matches!(mapped, IpNet::V6(_)));
         assert!(matches!(compatible, IpNet::V6(_)));
 
         let mapped_addr = IpAddr::V6(Ipv6Addr::from_str("::ffff:198.51.100.9").unwrap());
-        assert!(!v4.contains(&mapped_addr), "IPv4 CIDR matched mapped AAAA data");
-        assert!(mapped.contains(&mapped_addr), "mapped IPv6 CIDR is an IPv6 range");
+        assert!(
+            !v4.contains(&mapped_addr),
+            "IPv4 CIDR matched mapped AAAA data"
+        );
+        assert!(
+            mapped.contains(&mapped_addr),
+            "mapped IPv6 CIDR is an IPv6 range"
+        );
 
         let native_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
         assert!(v4.contains(&native_v4));
-        assert!(!mapped.contains(&native_v4), "IPv6 CIDR matched native IPv4");
+        assert!(
+            !mapped.contains(&native_v4),
+            "IPv6 CIDR matched native IPv4"
+        );
 
         let compatible_addr = IpAddr::V6(Ipv6Addr::from_str("::198.51.100.9").unwrap());
         assert!(!v4.contains(&compatible_addr));
@@ -4922,13 +5394,17 @@ mod tests {
         ] {
             let mut config = Config::parse(VALID.as_bytes()).unwrap();
             config.cache.bogus_nxdomain_ips = vec![bad.to_owned()];
-            assert!(config.validate().is_err(), "invalid bogus rule accepted: {bad}");
+            assert!(
+                config.validate().is_err(),
+                "invalid bogus rule accepted: {bad}"
+            );
         }
         let mut overlong = Config::parse(VALID.as_bytes()).unwrap();
         overlong.cache.bogus_nxdomain_ips = vec!["1".repeat(MAX_NAME_LEN + 1)];
         assert!(overlong.validate().is_err());
         let mut too_many = Config::parse(VALID.as_bytes()).unwrap();
-        too_many.cache.bogus_nxdomain_ips = vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS + 1];
+        too_many.cache.bogus_nxdomain_ips =
+            vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS + 1];
         assert!(too_many.validate().is_err());
 
         // Defaults keep the old serialized shape and round-trip byte for byte.
@@ -4945,7 +5421,10 @@ mod tests {
             bogus_nxdomain_ips: vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS],
             ..CacheConfig::default()
         };
-        assert_eq!(at_limit.bogus_ranges().unwrap().len(), MAX_BOGUS_NXDOMAIN_IPS);
+        assert_eq!(
+            at_limit.bogus_ranges().unwrap().len(),
+            MAX_BOGUS_NXDOMAIN_IPS
+        );
 
         // A CIDR is carried verbatim through parse, serialization and reparse;
         // the compatibility accessor stays literal-only, not the selector.
@@ -4968,7 +5447,10 @@ mod tests {
         let bytes = serde_json::to_vec(&config).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         for raw in &raws {
-            assert!(text.contains(raw), "raw operator string was rewritten: {text}");
+            assert!(
+                text.contains(raw),
+                "raw operator string was rewritten: {text}"
+            );
         }
         let reparsed = Config::parse(&bytes).unwrap();
         assert_eq!(reparsed.cache.bogus_nxdomain_ips, raws);

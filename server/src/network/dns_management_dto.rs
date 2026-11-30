@@ -852,6 +852,7 @@ fn validate_intervals(source: &SubscriptionSourceDto) -> ApiResult<()> {
 fn validate_source(source: &SubscriptionSourceDto) -> ApiResult<()> {
     validate_source_id(&source.id)?;
     validate_source_url(&source.url)?;
+    super::dns_blocking_catalog::validate_curated_source(source)?;
     validate_intervals(source)?;
     validate_text(
         &source.metadata.title,
@@ -1560,7 +1561,8 @@ mod tests {
 
     #[test]
     fn block_page_html_writes_sanitize_and_stored_values_validate_strictly() {
-        let raw = "<h1 onclick=\"bad()\">Blocked<script>alert(1)</script></h1><p class=\"x\">Contact</p>";
+        let raw =
+            "<h1 onclick=\"bad()\">Blocked<script>alert(1)</script></h1><p class=\"x\">Contact</p>";
         let canonical = canonicalize_block_page_html(raw).unwrap();
         // Exact bytes are bound to the shared policy, not to a hardcoded guess.
         assert_eq!(canonical, shared_canonicalize(raw).unwrap().into_string());

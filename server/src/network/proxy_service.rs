@@ -624,8 +624,14 @@ pub async fn worker_sync(
     // oversized live cohort fails the entire sync rather than truncating live
     // authority.
     let cap = proxy_db::worker_sync_row_cap();
-    let credentials =
+    let mut credentials =
         proxy_db::worker_credentials_on_conn(&mut tx, body.household_id, now, cap).await?;
+    credentials
+        .extend(super::home_proxy::worker_credentials(&mut tx, body.household_id, cap).await?);
+    let mut ids = std::collections::BTreeSet::new();
+    if credentials.iter().any(|row| !ids.insert(row.id)) {
+        return Err(ApiError::conflict("Ambiguous proxy credential authority"));
+    }
     if credentials.len() as i64 > cap {
         return Err(ApiError::status(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -633,6 +639,11 @@ pub async fn worker_sync(
         ));
     }
     let assignments = proxy_db::worker_assignments_on_conn(&mut tx, body.household_id).await?;
+    let final_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    authorize_proxy_worker_on_conn(&mut tx, bearer, &body, final_now).await?;
+
     tx.commit().await?;
     Ok(WorkerSyncOutcome {
         credentials,

@@ -16,6 +16,7 @@ export function ConfirmDeleteDialog({
   open,
   pending,
   title,
+  confirmLabel = "Delete",
   children,
   onClose,
   onConfirm,
@@ -23,6 +24,8 @@ export function ConfirmDeleteDialog({
   open: boolean;
   pending: boolean;
   title: string;
+  /** The confirm button's text. Say what happens ("Revoke"), not just "Delete". */
+  confirmLabel?: string;
   children: ReactNode;
   onClose: () => void;
   onConfirm: () => void;
@@ -34,7 +37,7 @@ export function ConfirmDeleteDialog({
         if (!open && !pending) onClose();
       }}
     >
-      <AlertDialogContent className="sm:max-w-md">
+      <AlertDialogContent className="rounded-xl border border-border/70 sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{children}</AlertDialogDescription>
@@ -42,7 +45,7 @@ export function ConfirmDeleteDialog({
         <AlertDialogFooter>
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
           <AlertDialogAction variant="destructive" disabled={pending} onClick={onConfirm}>
-            {pending && <Spinner />} Delete
+            {pending && <Spinner />} {confirmLabel}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -1,6 +1,19 @@
 import { EmptyState } from "@/components/common/EmptyState";
-import { useMemo, useState, type ComponentProps } from "react";
-import { FolderPlus, Plus, SearchX, ServerOff, SquareTerminal, Trash2, X } from "lucide-react";
+import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  ChevronRight,
+  FolderPlus,
+  House,
+  MonitorSmartphone,
+  Plus,
+  RotateCcw,
+  SearchX,
+  ServerOff,
+  ShieldCheck,
+  SquareTerminal,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import {
   AlertDialog,
@@ -16,20 +29,37 @@ import { Button } from "@vantyr/ui/components/button";
 import { Skeleton } from "@vantyr/ui/components/skeleton";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import type { FleetStatusFilter } from "@/features/fleet/lib/fleetPreferences";
+import { DEFAULT_FLEET_SORT } from "@/features/fleet/lib/fleetSort";
 import type { TabKey } from "@/features/agent-detail/lib/agentTabNav";
 import type { FleetRow } from "@/features/fleet/types";
 import { useFleetTable, type FleetTableProps } from "@/features/fleet/hooks/useFleetTable";
 import type { AgentActionHandlers, PowerAction } from "./AgentActionsMenu";
-import { FleetGridView } from "./FleetGridView";
+import { FLEET_COMPACT_GRID_CLASS, FLEET_GRID_CLASS, FleetGridView } from "./FleetGridView";
 import { FleetTableView } from "./FleetTableView";
+import {
+  DEFAULT_FLEET_COLUMNS,
+  FLEET_COLUMNS,
+  type FleetColumnId,
+} from "@/features/fleet/lib/fleetColumns";
+import { TablePager } from "@/components/common/data-table/TablePager";
+import { paginate } from "@/components/common/data-table/pagination";
 import { FleetToolbar, type StatusCounts } from "./FleetToolbar";
+import { FleetStatStrip } from "./FleetStatStrip";
 import { BulkScriptModal } from "./BulkScriptModal";
 import { BulkAddToGroupModal } from "./BulkAddToGroupModal";
+import { RemovedDevices } from "@/features/devices/components/RemoveDevice";
+import { DeviceCard } from "@/features/devices/components/DeviceCard";
+import type { DeviceRow } from "@/features/devices/lib/deviceModel";
+import { connectedCount } from "@/features/devices/lib/deviceModel";
+import { filterDevices } from "@/features/devices/lib/filterDevices";
+import { groupAgentlessDevices, type DeviceTier } from "@/features/devices/lib/devicePriority";
 
 interface Props extends FleetTableProps {
   loadingAgents: boolean;
   onSelectAgent: (agentId: string, tab?: TabKey, scroll?: boolean) => void;
   onAddAgent?: () => void;
+  /** Devices that reach Vantyr without an agent. They share the grid with the agent devices. */
+  otherDevices?: DeviceRow[];
 }
 
 const POWER_COPY: Record<
@@ -48,11 +78,28 @@ const POWER_COPY: Record<
   },
 };
 
+/** Arcane's grid-view skeleton: outlined cards with a header row and a couple of meta lines. */
 function FleetSkeleton() {
   return (
-    <div className="grid grid-cols-1 gap-5 md:grid-cols-2 min-[87.5rem]:grid-cols-3 min-[120rem]:grid-cols-4">
+    <div className={FLEET_GRID_CLASS}>
       {Array.from({ length: 6 }, (_, index) => (
-        <Skeleton key={index} className="h-72 rounded-xl" />
+        <div
+          key={index}
+          className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/10 p-4"
+        >
+          <div className="flex items-center gap-3 border-b border-border/40 pb-3">
+            <Skeleton className="size-10 rounded-xl" />
+            <div className="flex flex-1 flex-col gap-2">
+              <Skeleton className="h-4 w-32" />
+              <Skeleton className="h-3 w-20" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+            <Skeleton className="col-span-2 h-8 w-full" />
+            <Skeleton className="h-4 w-20" />
+            <Skeleton className="h-4 w-24" />
+          </div>
+        </div>
       ))}
     </div>
   );
@@ -67,19 +114,22 @@ export function FleetOverview({ loadingAgents, onAddAgent, ...props }: Props) {
   if (loadingAgents) {
     return (
       <div className="flex flex-col gap-6">
-        <Skeleton className="h-8 w-full max-w-xl" />
+        <Skeleton className="h-5 w-72" />
+        <div className="flex flex-wrap items-center gap-2">
+          <Skeleton className="h-9 w-64 rounded-lg" />
+          <Skeleton className="h-9 w-24 rounded-lg" />
+          <Skeleton className="ml-auto h-9 w-20 rounded-lg" />
+        </div>
         <FleetSkeleton />
       </div>
     );
   }
-  if (Object.keys(props.agents).length === 0) {
+  if (Object.keys(props.agents).length === 0 && !props.otherDevices?.length) {
     return (
       <EmptyState
-        title="No agents yet"
+        title="No devices yet"
         description={
-          onAddAgent
-            ? "Install the Vantyr agent on a device, then enroll it here."
-            : "Ask an admin to enroll a device."
+          onAddAgent ? "Enroll a device to see it here." : "Ask an admin to enroll a device."
         }
         icon={
           <>
@@ -139,8 +189,42 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
   } | null>(null);
   const [bulkScriptIds, setBulkScriptIds] = useState<string[] | null>(null);
   const [bulkGroupIds, setBulkGroupIds] = useState<string[] | null>(null);
+  const [columns, setColumns] = useState<ReadonlySet<FleetColumnId>>(DEFAULT_FLEET_COLUMNS);
+  const [pageSize, setPageSize] = useState(20);
+  // The page resets to the first whenever the filters or sort change.
+  const pageSignature = [
+    query,
+    currentFilters.status,
+    currentFilters.favoritesOnly,
+    fleetSort.key,
+    fleetSort.direction,
+    pageSize,
+  ].join("|");
+  const [pageState, setPageState] = useState({ signature: pageSignature, page: 1 });
+  const page = pageState.signature === pageSignature ? pageState.page : 1;
+  const setPage = (next: number) => setPageState({ signature: pageSignature, page: next });
+  const toggleColumn = (id: string) =>
+    setColumns((previous) => {
+      const next = new Set(previous);
+      if (next.has(id as FleetColumnId)) next.delete(id as FleetColumnId);
+      else next.add(id as FleetColumnId);
+      return next;
+    });
 
-  const counts = useMemo(() => countFleetStatuses(rows), [rows]);
+  // Devices without an agent count too, so the numbers match the cards on screen.
+  const counts = useMemo(() => {
+    const base = { ...countFleetStatuses(rows) };
+    for (const other of props.otherDevices ?? []) {
+      const live = connectedCount(other) > 0;
+      base.all += 1;
+      if (live) {
+        base.online += 1;
+        base.active += 1;
+      } else base.offline += 1;
+    }
+    return base;
+  }, [rows, props.otherDevices]);
+  const updates = useMemo(() => rows.filter((row) => row.updateNeeded).length, [rows]);
 
   const setStatus = (status: FleetStatusFilter) => changeFilters({ status });
   const clearFilters = () => {
@@ -163,6 +247,9 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
     onToggleFavorite: preferenceScope ? toggleFavorite : undefined,
     latestAgentVersion: versionPayload?.latest_agent_version,
     handlers,
+    sort: fleetSort,
+    onSort: setFleetSort,
+    columns,
     selection: canDelete
       ? {
           selected,
@@ -176,10 +263,22 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
   const filtered = Boolean(
     query.trim() || currentFilters.status !== "all" || currentFilters.favoritesOnly,
   );
+  const otherDevices = filterDevices(props.otherDevices ?? [], {
+    query,
+    status: currentFilters.status,
+    favoritesOnly: currentFilters.favoritesOnly,
+  });
 
   return (
     <div className="flex flex-col gap-6">
+      <FleetStatStrip
+        counts={counts}
+        updates={updates}
+        status={currentFilters.status}
+        onStatus={setStatus}
+      />
       <FleetToolbar
+        extraActions={<RemovedDevices />}
         key={preferenceScope ?? "unverified"}
         current={{
           search: query,
@@ -220,15 +319,26 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
           }))
         }
         onClear={clearFilters}
+        columns={FLEET_COLUMNS.map((column) => ({
+          id: column.id,
+          label: column.label,
+          visible: columns.has(column.id),
+        }))}
+        onToggleColumn={toggleColumn}
       />
 
       <FleetRows
         viewProps={viewProps}
+        otherDevices={otherDevices}
         query={query}
         filtered={filtered}
         viewMode={viewMode}
         isMobile={isMobile}
         clearFilters={clearFilters}
+        page={page}
+        pageSize={pageSize}
+        onPage={setPage}
+        onPageSize={setPageSize}
       />
 
       <FleetSelectionBar
@@ -303,7 +413,7 @@ function FleetSelectionBar({
     <>
       {canDelete && selectedIds.length > 0 && (
         <div className="pointer-events-none sticky bottom-4 z-20 flex justify-center">
-          <div className="pointer-events-auto flex max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-1 rounded-xl bg-popover p-1.5 pl-3.5 text-sm shadow-2xl shadow-black/50 ring-1 ring-foreground/10 animate-in fade-in-0 slide-in-from-bottom-2">
+          <div className="pointer-events-auto flex max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-1 rounded-xl border border-border/70 bg-popover p-1.5 pl-3.5 text-sm animate-in fade-in-0 slide-in-from-bottom-2">
             <span className="mr-2 font-medium tabular-nums">{selectedIds.length} selected</span>
             {selectedIds.length < filteredRows.length && (
               <Button
@@ -478,51 +588,166 @@ function createFleetActionHandlers({
   };
 }
 
+const TIER_HEADING: Record<DeviceTier, { title: string; icon: typeof ShieldCheck }> = {
+  agent: { title: "With Vantyr agent", icon: ShieldCheck },
+  personal: { title: "Phones, tablets and computers", icon: MonitorSmartphone },
+  other: { title: "Other devices", icon: House },
+};
+
+/** Native disclosure keeps each device group keyboard-accessible and quiet. */
+function FleetSection({
+  tier,
+  total,
+  children,
+}: {
+  tier: DeviceTier;
+  total: number;
+  children: ReactNode;
+}) {
+  const { title, icon: Icon } = TIER_HEADING[tier];
+  return (
+    <details open className="group/device-section min-w-0">
+      <summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 rounded-md px-1 text-sm outline-none hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          className="size-4 shrink-0 text-muted-foreground transition-transform group-open/device-section:rotate-90"
+          aria-hidden="true"
+        />
+        <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <h2 className="min-w-0 truncate font-semibold">{title}</h2>
+        <span className="text-xs text-muted-foreground tabular-nums">{total}</span>
+      </summary>
+      <div className="pt-2">{children}</div>
+    </details>
+  );
+}
+
+type FleetEntry =
+  { tier: "agent"; agent: FleetRow } | { tier: Exclude<DeviceTier, "agent">; other: DeviceRow };
+
 function FleetRows({
   viewProps,
+  otherDevices,
   query,
   filtered,
   viewMode,
   isMobile,
   clearFilters,
+  page,
+  pageSize,
+  onPage,
+  onPageSize,
 }: {
-  viewProps: ComponentProps<typeof FleetGridView>;
+  viewProps: Omit<ComponentProps<typeof FleetGridView>, "extra">;
+  otherDevices: DeviceRow[];
   query: string;
   filtered: boolean;
   viewMode: ReturnType<typeof useFleetTable>["viewMode"];
   isMobile: boolean;
   clearFilters: () => void;
+  page: number;
+  pageSize: number;
+  onPage: (page: number) => void;
+  onPageSize: (size: number) => void;
 }) {
-  return (
-    <>
-      {" "}
-      {viewProps.rows.length === 0 ? (
-        <EmptyState
-          title="No devices match"
-          description={
-            query.trim() ? `Nothing matches “${query.trim()}”.` : "No device matches these filters."
-          }
-          icon={
+  if (viewProps.rows.length === 0 && otherDevices.length === 0) {
+    return (
+      <EmptyState
+        title="No devices match"
+        description={
+          query.trim() ? `Nothing matches “${query.trim()}”.` : "No device matches these filters."
+        }
+        icon={
+          <>
+            <SearchX />
+          </>
+        }
+        iconVariant="icon"
+        action={
+          filtered && (
             <>
-              <SearchX />
+              <Button variant="outline" onClick={clearFilters}>
+                <RotateCcw /> Clear filters
+              </Button>
             </>
-          }
-          iconVariant="icon"
-          action={
-            filtered && (
-              <>
-                <Button variant="outline" onClick={clearFilters}>
-                  Clear filters
-                </Button>
-              </>
-            )
-          }
-        />
-      ) : viewMode === "table" && !isMobile ? (
-        <FleetTableView {...viewProps} />
+          )
+        }
+      />
+    );
+  }
+
+  // Priority order: agent devices (in the chosen sort), then phones, tablets and computers, then
+  // everything else. The sort orders devices within each group; the pager walks all of them once.
+  const tiers = groupAgentlessDevices(otherDevices, viewProps.sort ?? DEFAULT_FLEET_SORT);
+  const combined: FleetEntry[] = [
+    ...viewProps.rows.map((agent) => ({ tier: "agent" as const, agent })),
+    ...tiers.personal.map((other) => ({ tier: "personal" as const, other })),
+    ...tiers.other.map((other) => ({ tier: "other" as const, other })),
+  ];
+  const totals: Record<DeviceTier, { total: number; online: number }> = {
+    agent: {
+      total: viewProps.rows.length,
+      online: viewProps.rows.filter((row) => row.online).length,
+    },
+    personal: {
+      total: tiers.personal.length,
+      online: tiers.personal.filter((row) => connectedCount(row) > 0).length,
+    },
+    other: {
+      total: tiers.other.length,
+      online: tiers.other.filter((row) => connectedCount(row) > 0).length,
+    },
+  };
+
+  const paged = paginate(combined, page, pageSize);
+  const pageAgents = paged.items.flatMap((entry) => ("agent" in entry ? [entry.agent] : []));
+  const pageOthers = (tier: Exclude<DeviceTier, "agent">) =>
+    paged.items.flatMap((entry) => (entry.tier === tier && "other" in entry ? [entry.other] : []));
+  const pager = (
+    <TablePager
+      total={combined.length}
+      page={paged.page}
+      pages={paged.pages}
+      pageSize={pageSize}
+      onPage={onPage}
+      onPageSize={onPageSize}
+    />
+  );
+  const asTable = viewMode === "table" && !isMobile;
+
+  const sections: { tier: DeviceTier; body: ReactNode }[] = [];
+  if (pageAgents.length > 0) {
+    sections.push({
+      tier: "agent",
+      body: asTable ? (
+        <FleetTableView {...viewProps} rows={pageAgents} />
       ) : (
-        <FleetGridView {...viewProps} />
-      )}
-    </>
+        <FleetGridView {...viewProps} rows={pageAgents} />
+      ),
+    });
+  }
+  for (const tier of ["personal", "other"] as const) {
+    const rows = pageOthers(tier);
+    if (rows.length === 0) continue;
+    sections.push({
+      tier,
+      body: (
+        <div className={FLEET_COMPACT_GRID_CLASS}>
+          {rows.map((row) => (
+            <DeviceCard key={row.key} row={row} />
+          ))}
+        </div>
+      ),
+    });
+  }
+
+  return (
+    <div className="flex flex-col gap-6">
+      {sections.map(({ tier, body }) => (
+        <FleetSection key={tier} tier={tier} total={totals[tier].total}>
+          {body}
+        </FleetSection>
+      ))}
+      <div className="rounded-xl border border-border/70 bg-card/10 px-4 py-2.5">{pager}</div>
+    </div>
   );
 }

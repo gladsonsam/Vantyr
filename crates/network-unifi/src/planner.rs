@@ -113,7 +113,7 @@ fn before_of(current: &Option<Vec<String>>) -> BeforeValue {
     }
 }
 
-fn fingerprint_of(plan: &SetupPlan) -> String {
+pub(crate) fn fingerprint_of(plan: &SetupPlan) -> String {
     let material = json!({
         "identity": plan.identity,
         "created_at": plan.created_at,

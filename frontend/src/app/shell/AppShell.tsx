@@ -8,6 +8,7 @@ import {
   History,
   LogOut,
   MonitorSmartphone,
+  Network,
   ScrollText,
   Search,
   Settings2,
@@ -56,6 +57,7 @@ import { cn } from "@/lib/utils";
 import { VI } from "@/components/common/Icons";
 import { HelpTip } from "@/components/common/HelpTip";
 import { DashboardUserAvatar } from "@/features/users/DashboardUserAvatar";
+import { useServerVersionPayload } from "@/api/serverVersionStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import type { NotificationItem } from "@/app/providers/useNotificationStore";
 import type { Agent, DashboardNavUser } from "@/api/types";
@@ -72,12 +74,18 @@ interface AppShellProps {
   onLogout: () => void;
   onShowPreferences: () => void;
   onOpenUsers?: () => void;
+  /** Vantyr Network is its own access scope; the shell lists it only once the server confirms it. */
+  showNetwork?: boolean;
   onOpenActivityLog?: () => void;
   onOpenNotifications?: () => void;
   notifications: NotificationItem[];
   onDismissNotification: (id: string) => void;
   /** Devices offered by the ⌘K palette and counted on the nav item. */
   agents?: Agent[];
+  /** Devices online across every kind (agent, DNS, proxy). Falls back to online agents when unknown. */
+  onlineDevices?: number;
+  /** Total devices listed on the Devices page, paired with `onlineDevices`. */
+  totalDevices?: number;
   onSelectAgent?: (agentId: string) => void;
   /**
    * Hide the breadcrumb bar and the page title block (the agent detail page
@@ -136,7 +144,7 @@ function SidebarSearch({ onOpen }: { onOpen: () => void }) {
       type="button"
       onClick={onOpen}
       aria-label="Search devices and pages"
-      className="flex h-9 w-full items-center gap-2.5 rounded-md bg-sidebar-accent/60 px-2.5 text-sm text-sidebar-foreground/55 outline-none hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&_svg]:size-4"
+      className="flex h-9 w-full items-center gap-2.5 rounded-lg border border-border/60 bg-transparent px-2.5 text-sm text-sidebar-foreground/55 outline-none hover:bg-sidebar-accent/60 hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&_svg]:size-4"
     >
       <Search />
       <span>Search…</span>
@@ -147,6 +155,17 @@ function SidebarSearch({ onOpen }: { onOpen: () => void }) {
         </KbdGroup>
       )}
     </button>
+  );
+}
+
+/** App version in mono, hidden when the sidebar is collapsed to icons. */
+function SidebarVersion() {
+  const version = useServerVersionPayload()?.server_version;
+  if (!version) return null;
+  return (
+    <div className="px-2.5 pb-1 font-mono text-[11px] text-sidebar-foreground/40 group-data-[collapsible=icon]:hidden">
+      v{version.replace(/^v/, "")}
+    </div>
   );
 }
 
@@ -203,7 +222,7 @@ function SidebarBrand() {
             <PanelLeftClose />
           </TooltipTrigger>
           <TooltipContent side="right">
-            Collapse <span className="opacity-60">· Ctrl B</span>
+            Collapse <span className="opacity-60">/ Ctrl B</span>
           </TooltipContent>
         </Tooltip>
       )}
@@ -232,7 +251,7 @@ function ShellNotifications({
               />
               <div className="min-w-0 flex-1">
                 <span className="font-medium">{n.header}</span>
-                {n.content && <span className="text-muted-foreground"> · {n.content}</span>}
+                {n.content && <span className="text-muted-foreground"> / {n.content}</span>}
               </div>
               {n.action}
               {n.dismissible !== false && (
@@ -254,23 +273,23 @@ function ShellNotifications({
 
 function navigationSections(
   currentUser: AppShellProps["currentUser"],
-  agents: NonNullable<AppShellProps["agents"]>,
   onOpenNotifications: AppShellProps["onOpenNotifications"],
   onOpenActivityLog: AppShellProps["onOpenActivityLog"],
   onOpenUsers: AppShellProps["onOpenUsers"],
+  showNetwork: boolean,
+  fleet: { online: number; total: number },
 ): NavSection[] {
   const isAdmin = currentUser?.role === "admin";
-  const onlineCount = agents.filter((agent) => agent.online).length;
   // Add pages here; empty sections are dropped, so role-gated items just disappear.
   return [
     {
       label: "Fleet",
       items: [
         {
-          label: "Agents",
+          label: "Devices",
           path: "/",
           icon: MonitorSmartphone,
-          badge: agents.length ? `${onlineCount} online` : undefined,
+          badge: fleet.total ? `${fleet.online} online` : undefined,
         },
         ...(isAdmin ? [{ label: "Groups", path: "/groups", icon: Boxes }] : []),
         ...(currentUser && currentUser.role !== "viewer"
@@ -282,13 +301,14 @@ function navigationSections(
       label: "Policy",
       items: [
         ...(onOpenNotifications ? [{ label: "Rules", path: "/rules", icon: ShieldCheck }] : []),
+        ...(showNetwork ? [{ label: "Network", path: "/network", icon: Network }] : []),
         ...(onOpenActivityLog ? [{ label: "Audit log", path: "/logs", icon: ScrollText }] : []),
       ],
     },
     {
       label: "Admin",
       items: [
-        ...(isAdmin && onOpenUsers ? [{ label: "Users", path: "/users", icon: Users }] : []),
+        ...(isAdmin && onOpenUsers ? [{ label: "People", path: "/users", icon: Users }] : []),
         { label: "Settings", path: "/settings", icon: Settings2 },
       ],
     },
@@ -305,11 +325,14 @@ export function AppShell({
   onLogout,
   onShowPreferences,
   onOpenUsers,
+  showNetwork = false,
   onOpenActivityLog,
   onOpenNotifications,
   notifications,
   onDismissNotification,
   agents = EMPTY_AGENTS,
+  onlineDevices,
+  totalDevices,
   onSelectAgent,
   hideTopBar = false,
 }: AppShellProps) {
@@ -342,10 +365,14 @@ export function AppShell({
 
   const sections = navigationSections(
     currentUser,
-    agents,
     onOpenNotifications,
     onOpenActivityLog,
     onOpenUsers,
+    showNetwork,
+    {
+      online: onlineDevices ?? agents.filter((agent) => agent.online).length,
+      total: totalDevices ?? agents.length,
+    },
   );
   const isActive = (path: string) => (path === "/" ? pathname === "/" : pathname.startsWith(path));
   const commandPages: CommandPage[] = sections.flatMap((section) =>
@@ -357,19 +384,18 @@ export function AppShell({
   );
   commandPages.push({ label: "Account settings", icon: UserCog, onSelect: onShowPreferences });
   // Inside a device the palette also lists that device's tools, using the tool switcher's names.
-  const openAgentId = matchPath("/agents/:agentId", pathname)?.params.agentId;
-  const openAgent = openAgentId ? agents.find((agent) => agent.id === openAgentId) : undefined;
-  const commandTools = openAgentId
+  const openDeviceKey = matchPath("/devices/:deviceKey/agent", pathname)?.params.deviceKey;
+  // The tools live under the device's Agent tab.
+  const toolsPath = `/devices/${openDeviceKey}/agent`;
+  const commandTools = openDeviceKey
     ? {
-        heading: `Tools · ${openAgent?.name?.trim() || "this device"}`,
+        heading: `Tools / ${title || "this device"}`,
         items: searchAgentTabs("").map((tab) => ({
           id: tab,
           ...AGENT_TAB_META[tab],
           // scroll=activity brings the tool bar to the top, as the Agents list's Activity button does.
           onSelect: () =>
-            navigate(
-              `/agents/${openAgentId}?tab=${tab}${tab === "live" ? "" : "&scroll=activity"}`,
-            ),
+            navigate(`${toolsPath}?tab=${tab}${tab === "live" ? "" : "&scroll=activity"}`),
         })),
       }
     : undefined;
@@ -422,6 +448,7 @@ export function AppShell({
           </SidebarContent>
 
           <SidebarFooter className="p-3 group-data-[collapsible=icon]:p-2">
+            <SidebarVersion />
             <SidebarMenu>
               <SidebarMenuItem>
                 <DropdownMenu>

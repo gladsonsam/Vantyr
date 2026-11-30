@@ -125,7 +125,7 @@ export function formatProcessor(info: Pick<AgentInfo, "cpu_brand" | "cpu_cores">
   const cores = info.cpu_cores
     ? `${info.cpu_cores} ${info.cpu_cores === 1 ? "core" : "cores"}`
     : "";
-  return [brand, cores].filter(Boolean).join(" · ");
+  return [brand, cores].filter(Boolean).join(" / ");
 }
 
 export interface Fact {

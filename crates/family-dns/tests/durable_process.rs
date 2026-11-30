@@ -206,7 +206,9 @@ fn abrupt_restart_loads_the_bundle_and_keeps_the_original_publication_time() {
         .unwrap();
     assert_eq!(
         published,
-        policy_stamp().parse::<chrono::DateTime<chrono::Utc>>().unwrap(),
+        policy_stamp()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap(),
         "restart rejuvenated the policy age: {text}"
     );
 }

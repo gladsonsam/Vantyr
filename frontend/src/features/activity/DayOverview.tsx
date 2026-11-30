@@ -83,7 +83,7 @@ export function TimelineOverview({
                 key={s.id}
                 type="button"
                 onClick={() => onSelect(s.id)}
-                title={`${idle ? "Idle" : s.appDisplayName || s.appName} · ${formatTimeRange(s.startTime, s.endTime)} · ${formatDuration(s.duration)}${alerted ? " · alert" : ""}`}
+                title={`${idle ? "Idle" : s.appDisplayName || s.appName} / ${formatTimeRange(s.startTime, s.endTime)} / ${formatDuration(s.duration)}${alerted ? " / alert" : ""}`}
                 aria-label={`${idle ? "Idle" : s.appDisplayName || s.appName}, ${fmtTime(s.startTime)}${alerted ? ", alert" : ""}`}
                 style={{
                   left: `${left}%`,

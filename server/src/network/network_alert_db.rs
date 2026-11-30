@@ -87,8 +87,59 @@ pub struct Counts {
     pub outbox: i64,
 }
 pub async fn counts(conn: &mut PgConnection, hid: Uuid) -> sqlx::Result<Counts> {
-    sqlx::query_as("SELECT (SELECT count(*) FROM network_alert_rules WHERE household_id=$1) AS rules,(SELECT count(*) FROM network_alert_bindings WHERE household_id=$1) AS bindings,(SELECT count(*) FROM network_alert_admissions WHERE household_id=$1) AS admissions,(SELECT count(*) FROM network_alert_evaluations WHERE household_id=$1) AS evaluations,(SELECT count(*) FROM network_alert_cooldowns WHERE household_id=$1) AS cooldowns,(SELECT count(*) FROM network_alert_history WHERE household_id=$1) AS history,(SELECT count(*) FROM network_alert_outbox WHERE household_id=$1) AS outbox")
+    sqlx::query_as("SELECT rules,bindings,admissions,evaluations,cooldowns,history,outbox FROM network_alert_usage WHERE household_id=$1")
         .bind(hid).fetch_one(conn).await
+}
+
+/// Only optional diagnostics are evicted. The exact source/digest admission
+/// survives, so a replay cannot evaluate again after its diagnostic rolls out.
+pub(super) async fn prune_evaluation_diagnostics(
+    conn: &mut PgConnection,
+    hid: Uuid,
+    limit: i64,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query("DELETE FROM network_alert_evaluations WHERE (household_id,source,source_gateway,event_id,rule_id) IN (SELECT e.household_id,e.source,e.source_gateway,e.event_id,e.rule_id FROM network_alert_evaluations e WHERE e.household_id=$1 AND NOT EXISTS(SELECT 1 FROM network_alert_history h WHERE h.household_id=e.household_id AND h.source=e.source AND h.source_gateway=e.source_gateway AND h.event_id=e.event_id AND h.rule_id=e.rule_id) ORDER BY e.source,e.source_gateway,e.event_id,e.rule_id LIMIT $2)")
+        .bind(hid).bind(limit.clamp(0,2048)).execute(conn).await?.rows_affected())
+}
+
+/// Rolling retained alert history. Pending delivery and a recently accepted
+/// browser hint are pinned; source privacy expiry still overrides these pins.
+/// Counts are maintained by the same-transaction cascade triggers.
+pub(super) async fn prune_completed_history(
+    conn: &mut PgConnection,
+    hid: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query("DELETE FROM network_alert_history WHERE (household_id,id) IN (SELECT h.household_id,h.id FROM network_alert_history h WHERE h.household_id=$1 AND h.matched_at<=$2::timestamptz-interval '5 minutes' AND NOT EXISTS(SELECT 1 FROM network_alert_outbox o WHERE o.household_id=h.household_id AND o.history_id=h.id AND o.state IN ('pending','retry','sending')) AND NOT EXISTS(SELECT 1 FROM network_alert_outbox o JOIN network_alert_push_targets t ON t.household_id=o.household_id AND t.job_id=o.id WHERE o.household_id=h.household_id AND o.history_id=h.id AND t.accepted_at>$2::timestamptz-interval '5 minutes') ORDER BY h.matched_at,h.id LIMIT 64)")
+        .bind(hid).bind(now).execute(conn).await?.rows_affected())
+}
+
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct StorageStatus {
+    pub skipped_observations: i32,
+    pub skipped_saturated: bool,
+    pub last_skipped_at: Option<DateTime<Utc>>,
+}
+pub(super) async fn storage_status(
+    conn: &mut PgConnection,
+    hid: Uuid,
+) -> sqlx::Result<StorageStatus> {
+    sqlx::query_as("SELECT skipped_observations,skipped_saturated,last_skipped_at FROM network_alert_usage WHERE household_id=$1")
+        .bind(hid).fetch_one(conn).await
+}
+pub(super) async fn note_capacity_skip(
+    conn: &mut PgConnection,
+    hid: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let changed=sqlx::query("UPDATE network_alert_usage SET skipped_observations=LEAST(skipped_observations::bigint+1,2147483647)::integer,skipped_saturated=skipped_saturated OR skipped_observations=2147483647,last_skipped_at=GREATEST(COALESCE(last_skipped_at,$2),$2) WHERE household_id=$1")
+        .bind(hid).bind(now).execute(conn).await?.rows_affected();
+    if changed != 1 {
+        return Err(sqlx::Error::Protocol(
+            "alert usage coordinate missing".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn list_rules(conn: &mut PgConnection, hid: Uuid) -> sqlx::Result<Vec<RuleRow>> {
@@ -153,18 +204,44 @@ pub async fn cancel_rule_jobs(conn: &mut PgConnection, hid: Uuid, rule: Uuid) ->
         .bind(hid).bind(rule).execute(conn).await?.rows_affected())
 }
 
+/// A successful settings change withdraws queued delivery to removed recipients.
+/// History and already completed sends remain immutable. The caller holds the
+/// household/user prefix, and this runs in the same savepoint as the rule CAS.
+pub async fn cancel_withdrawn_rule_jobs(
+    conn: &mut PgConnection,
+    hid: Uuid,
+    rule: Uuid,
+    enabled: bool,
+    recipients: &[Uuid],
+) -> sqlx::Result<u64> {
+    let cancelled=sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_history h WHERE o.household_id=$1 AND h.household_id=o.household_id AND h.id=o.history_id AND h.rule_id=$2 AND o.state IN ('pending','retry','sending') AND (NOT $3 OR NOT (o.binding_id=ANY($4::uuid[])))")
+        .bind(hid).bind(rule).bind(enabled).bind(recipients).execute(&mut *conn).await?.rows_affected();
+    sqlx::query("UPDATE network_alert_push_targets t SET display_revoked=true FROM network_alert_outbox o JOIN network_alert_history h ON h.household_id=o.household_id AND h.id=o.history_id WHERE t.household_id=$1 AND t.job_id=o.id AND o.household_id=t.household_id AND h.rule_id=$2 AND (NOT $3 OR NOT(o.binding_id=ANY($4::uuid[]))) AND NOT t.display_revoked")
+        .bind(hid).bind(rule).bind(enabled).bind(recipients).execute(conn).await?;
+    Ok(cancelled)
+}
+
 #[derive(Debug)]
-pub enum AdmissionDigest { Known(String), LegacyDnsUnknown }
+pub enum AdmissionDigest {
+    Known(String),
+    LegacyDnsUnknown,
+}
 pub async fn admission_digest(
-    conn: &mut PgConnection, hid: Uuid, key: &SourceIdentity,
+    conn: &mut PgConnection,
+    hid: Uuid,
+    key: &SourceIdentity,
 ) -> sqlx::Result<Option<AdmissionDigest>> {
     let row:Option<(Option<String>,String)>=sqlx::query_as("SELECT payload_sha256,digest_kind FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
         .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).fetch_optional(conn).await?;
     match row {
-        None=>Ok(None),
-        Some((None,kind)) if kind=="legacy_dns_unknown"=>Ok(Some(AdmissionDigest::LegacyDnsUnknown)),
-        Some((Some(hash),_))=>Ok(Some(AdmissionDigest::Known(hash))),
-        _=>Err(sqlx::Error::Protocol("invalid admission digest state".into())),
+        None => Ok(None),
+        Some((None, kind)) if kind == "legacy_dns_unknown" => {
+            Ok(Some(AdmissionDigest::LegacyDnsUnknown))
+        }
+        Some((Some(hash), _)) => Ok(Some(AdmissionDigest::Known(hash))),
+        _ => Err(sqlx::Error::Protocol(
+            "invalid admission digest state".into(),
+        )),
     }
 }
 
@@ -422,8 +499,11 @@ pub async fn households_for_user(conn: &mut PgConnection, user: Uuid) -> sqlx::R
         .bind(user).fetch_all(conn).await
 }
 pub async fn cancel_user_jobs(conn: &mut PgConnection, hid: Uuid, user: Uuid) -> sqlx::Result<u64> {
-    Ok(sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_bindings b WHERE o.household_id=$1 AND b.household_id=o.household_id AND b.id=o.binding_id AND (b.recipient_user_id=$2 OR b.approved_by=$2) AND o.state IN ('pending','retry','sending')")
-        .bind(hid).bind(user).execute(conn).await?.rows_affected())
+    let cancelled=sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_bindings b WHERE o.household_id=$1 AND b.household_id=o.household_id AND b.id=o.binding_id AND (b.recipient_user_id=$2 OR b.approved_by=$2) AND o.state IN ('pending','retry','sending')")
+        .bind(hid).bind(user).execute(&mut *conn).await?.rows_affected();
+    sqlx::query("UPDATE network_alert_push_targets t SET display_revoked=true FROM network_alert_outbox o JOIN network_alert_bindings b ON b.household_id=o.household_id AND b.id=o.binding_id WHERE t.household_id=$1 AND o.household_id=t.household_id AND o.id=t.job_id AND (b.recipient_user_id=$2 OR b.approved_by=$2) AND NOT t.display_revoked")
+        .bind(hid).bind(user).execute(conn).await?;
+    Ok(cancelled)
 }
 /// Gateway deletion/revocation privacy hook; does not erase replay identities.
 pub async fn erase_gateway_payload(
@@ -443,7 +523,14 @@ pub async fn erase_gateway_payload(
 
 /// Soft gateway revocation cancels unsent jobs only; source/history are retained
 /// under existing privacy policy and no first-terminal metadata is replaced.
-pub(super) async fn cancel_gateway_jobs(conn:&mut PgConnection,hid:Uuid,gid:Uuid) -> sqlx::Result<u64> {
-    Ok(sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_history h WHERE o.household_id=$1 AND h.household_id=o.household_id AND h.id=o.history_id AND h.gateway_id=$2 AND o.state IN ('pending','retry','sending')")
-        .bind(hid).bind(gid).execute(conn).await?.rows_affected())
+pub(super) async fn cancel_gateway_jobs(
+    conn: &mut PgConnection,
+    hid: Uuid,
+    gid: Uuid,
+) -> sqlx::Result<u64> {
+    let cancelled=sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_history h WHERE o.household_id=$1 AND h.household_id=o.household_id AND h.id=o.history_id AND h.gateway_id=$2 AND o.state IN ('pending','retry','sending')")
+        .bind(hid).bind(gid).execute(&mut *conn).await?.rows_affected();
+    sqlx::query("UPDATE network_alert_push_targets t SET display_revoked=true FROM network_alert_outbox o JOIN network_alert_history h ON h.household_id=o.household_id AND h.id=o.history_id WHERE t.household_id=$1 AND o.household_id=t.household_id AND o.id=t.job_id AND h.gateway_id=$2 AND NOT t.display_revoked")
+        .bind(hid).bind(gid).execute(conn).await?;
+    Ok(cancelled)
 }

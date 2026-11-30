@@ -60,7 +60,7 @@ export function ScheduledScriptDialog({ target, onClose, ...rest }: ScheduledScr
         <DialogHeader>
           <DialogTitle className="break-words">
             {target?.mode === "edit"
-              ? `Edit script · ${target.script.name}`
+              ? `Edit script / ${target.script.name}`
               : "New scheduled script"}
           </DialogTitle>
           <DialogDescription>

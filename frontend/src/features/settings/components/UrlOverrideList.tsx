@@ -232,7 +232,7 @@ function OverrideRow({
         <div className="text-sm font-medium break-all">{row.value}</div>
         <div className="text-xs text-muted-foreground">
           {KIND_LABEL[row.kind]} → {row.category_label || row.category_key}
-          {row.note ? ` · ${row.note}` : ""}
+          {row.note ? ` / ${row.note}` : ""}
         </div>
         <div className="text-xs text-muted-foreground">
           Added {new Date(row.created_at).toLocaleString()}

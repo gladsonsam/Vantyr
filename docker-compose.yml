@@ -29,8 +29,10 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-monitor}:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB:-monitor}
       LOG_FORCE_COLOR: "1"
       SCREEN_HISTORY_DIR: /app/screen_history
+      VANTYR_NOTIFICATION_KEY_DIR: /var/lib/vantyr-notifications/keys
     volumes:
       - screen_history:/app/screen_history
+      - notification_keys:/var/lib/vantyr-notifications
     depends_on:
       db:
         condition: service_healthy
@@ -38,3 +40,4 @@ services:
 volumes:
   pgdata:
   screen_history:
+  notification_keys:

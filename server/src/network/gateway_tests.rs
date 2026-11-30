@@ -717,3 +717,105 @@ async fn reports_are_bounded_and_gateway_ops_never_touch_agent_credentials(pool:
         .all(|d| !d.contains(secret)));
     handle.abort();
 }
+
+/// Renewable service authority is opt-in and bounded; retries do not churn
+/// tokens, and the renewal path cannot revive expired/revoked credentials.
+#[sqlx::test]
+async fn appliance_renewal_is_scoped_idempotent_and_never_revives(pool: PgPool) {
+    let admin_id = insert_user(&pool, "renew-parent", "admin").await;
+    let (cookie, csrf) = session_for(&pool, admin_id, "renew-parent").await;
+    let (base, server) = spawn_router(pool.clone()).await;
+    struct Stop(JoinHandle<()>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut server = Stop(server);
+    let admin = Http::new(&base, cookie, csrf);
+    let household = bootstrap_as(&admin, "Home").await;
+    let gateway = create_gateway(&admin, household, "dns", "Home protection").await;
+    let (_, legacy) = issue(&admin, household, gateway).await;
+    let endpoint = format!("{base}/worker/network/gateway/renew");
+    let body = json!({"audience":"vantyr-gateway-worker", "command":"renew_worker_credential", "household_id":household, "gateway_id":gateway, "kind":"dns"});
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth(legacy.strip_prefix("Bearer ").unwrap_or(&legacy))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let (status, issued) = admin
+        .post(
+            &format!("/api/network/households/{household}/gateways/{gateway}/credentials"),
+            json!({"expires_in_hours":24,"commands":["heartbeat","renew_worker_credential"]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let token = issued["token"].as_str().unwrap();
+    let id = Uuid::parse_str(issued["credential_id"].as_str().unwrap()).unwrap();
+    let request = || {
+        client
+            .post(&endpoint)
+            .bearer_auth(token.strip_prefix("Bearer ").unwrap_or(token))
+            .json(&body)
+    };
+    let response = request().send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let first: Value = response.json().await.unwrap();
+    assert_eq!(first["renewed"], true);
+    assert_eq!(first["credential_id"], id.to_string());
+    let expiry =
+        chrono::DateTime::parse_from_rfc3339(first["expires_at"].as_str().unwrap()).unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339(first["server_time"].as_str().unwrap()).unwrap();
+    assert!(
+        expiry > now + ChronoDuration::days(29)
+            && expiry <= now + ChronoDuration::days(30) + ChronoDuration::seconds(1)
+    );
+    let repeat: Value = request().send().await.unwrap().json().await.unwrap();
+    assert_eq!(repeat["renewed"], false);
+    assert_eq!(repeat["expires_at"], first["expires_at"]);
+    let commands: Vec<String> =
+        sqlx::query_scalar("SELECT allowed_commands FROM network_gateway_credentials WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(commands, vec!["heartbeat", "renew_worker_credential"]);
+    let mut foreign = body.clone();
+    foreign["kind"] = json!("proxy");
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth(token.strip_prefix("Bearer ").unwrap_or(token))
+            .json(&foreign)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    sqlx::query(
+        "UPDATE network_gateway_credentials SET issued_at=NOW()-INTERVAL '2 days', expires_at=NOW()-INTERVAL '1 second' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(request().send().await.unwrap().status().as_u16(), 401);
+    sqlx::query("UPDATE network_gateway_credentials SET expires_at=NOW()+INTERVAL '1 day',revoked_at=NOW() WHERE id=$1").bind(id).execute(&pool).await.unwrap();
+    assert_eq!(request().send().await.unwrap().status().as_u16(), 401);
+    server.0.abort();
+    let _ = (&mut server.0).await;
+}

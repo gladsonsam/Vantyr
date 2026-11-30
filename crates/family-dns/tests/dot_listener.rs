@@ -846,13 +846,23 @@ async fn rotation_swaps_fresh_identities_and_restart_loads_new_disk_keys() {
     dot_exchange(&mut established, "www.allowed.example.")
         .await
         .expect("old connection must answer before rotation");
-    assert!(dot_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
-        .await
-        .is_ok());
+    assert!(dot_query(
+        addr,
+        "www.allowed.example.",
+        &old.ca_pem,
+        "dns.example.test"
+    )
+    .await
+    .is_ok());
     assert!(
-        dot_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
-            .await
-            .is_err(),
+        dot_query(
+            addr,
+            "www.allowed.example.",
+            &new.ca_pem,
+            "dns.example.test"
+        )
+        .await
+        .is_err(),
         "new CA must not verify before rotation"
     );
 
@@ -863,15 +873,25 @@ async fn rotation_swaps_fresh_identities_and_restart_loads_new_disk_keys() {
         .await
         .expect("valid in-place material must rotate");
 
-    let allowed = dot_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
-        .await
-        .expect("new CA must verify a fresh handshake after rotation");
+    let allowed = dot_query(
+        addr,
+        "www.allowed.example.",
+        &new.ca_pem,
+        "dns.example.test",
+    )
+    .await
+    .expect("new CA must verify a fresh handshake after rotation");
     assert_code(&allowed, ResponseCode::NoError);
     assert_flags(&allowed);
     assert!(
-        dot_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
-            .await
-            .is_err(),
+        dot_query(
+            addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            "dns.example.test"
+        )
+        .await
+        .is_err(),
         "old CA must fail a fresh handshake after rotation"
     );
     // TLS state already negotiated on the old connection is unchanged.
@@ -884,22 +904,40 @@ async fn rotation_swaps_fresh_identities_and_restart_loads_new_disk_keys() {
     // Rotation changes neither durable bytes nor any status counter.
     assert_eq!(fs::read(&st.state).unwrap(), before);
     assert_eq!(server.status(), status);
-    assert_eq!(server.local_config().dot_listener.as_ref().unwrap().cert_path, st.cert.to_str().unwrap());
+    assert_eq!(
+        server
+            .local_config()
+            .dot_listener
+            .as_ref()
+            .unwrap()
+            .cert_path,
+        st.cert.to_str().unwrap()
+    );
 
     server.stop().await;
     drop(established);
 
     // Restart from the same durable state: the new disk keys are authoritative.
     let server = DnsServer::start_durable(options()).await.unwrap();
-    let allowed = dot_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
-        .await
-        .expect("restart must load the new disk keys");
+    let allowed = dot_query(
+        addr,
+        "www.allowed.example.",
+        &new.ca_pem,
+        "dns.example.test",
+    )
+    .await
+    .expect("restart must load the new disk keys");
     assert_code(&allowed, ResponseCode::NoError);
     assert_flags(&allowed);
     assert!(
-        dot_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
-            .await
-            .is_err(),
+        dot_query(
+            addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            "dns.example.test"
+        )
+        .await
+        .is_err(),
         "restart must not fall back to the superseded identity"
     );
     server.stop().await;
@@ -910,13 +948,12 @@ async fn rotation_swaps_fresh_identities_and_restart_loads_new_disk_keys() {
 #[tokio::test]
 async fn rotation_without_enabled_listener_is_a_safe_noop() {
     let (plain_port, dot_port) = two_free_ports();
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&config(plain_port, dot_spec(dot_port, "/no/cert", "/no/key", false)))
-            .unwrap();
-    value
-        .as_object_mut()
-        .unwrap()
-        .remove("dot_listener");
+    let mut value: serde_json::Value = serde_json::from_slice(&config(
+        plain_port,
+        dot_spec(dot_port, "/no/cert", "/no/key", false),
+    ))
+    .unwrap();
+    value.as_object_mut().unwrap().remove("dot_listener");
     let server = DnsServer::start(Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap())
         .await
         .unwrap();

@@ -52,6 +52,8 @@ use rama::service::BoxService;
 use rama::tcp::server::TcpListener as RamaTcpListener;
 use rama::tls::client::TlsClientConfig;
 use rama::tls::rustls::client::TlsConnector;
+use rama::tls::rustls::dep::tokio_rustls::TlsAcceptor;
+use rama::tls::rustls::server::TlsStream;
 use rama::{Layer, Service};
 use tokio::sync::{oneshot, Semaphore};
 #[cfg(test)]
@@ -99,6 +101,7 @@ impl std::error::Error for ForwardError {}
 struct ProxyService {
     auth: Arc<AuthState>,
     policy: Arc<Policy>,
+    filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
     devices: BTreeMap<String, family_policy::Device>,
     upgrade: Upgrade,
     inspect_upgrade: Option<Upgrade>,
@@ -120,11 +123,15 @@ struct LimitedService<S> {
     permits: Arc<Semaphore>,
     ingress_write_timeout: Duration,
     admission: AdmissionGate,
+    tls: Option<TlsAcceptor>,
+    handshake_timeout: Duration,
 }
 
 impl<S> Service<rama::tcp::TcpStream> for LimitedService<S>
 where
-    S: Service<BoundedIngress, Output = (), Error = rama::error::BoxError> + Clone,
+    S: Service<BoundedIngress, Output = (), Error = rama::error::BoxError>
+        + Service<TlsStream<BoundedIngress>, Output = (), Error = rama::error::BoxError>
+        + Clone,
 {
     type Output = ();
     type Error = rama::error::BoxError;
@@ -141,10 +148,22 @@ where
         bounded
             .extensions()
             .insert(IngressTimeoutOff(bypass.clone()));
+        let serve = async {
+            if let Some(tls) = &self.tls {
+                let stream = tokio::time::timeout(self.handshake_timeout, tls.accept(bounded))
+                    .await
+                    .map_err(|_| {
+                        rama::error::BoxError::from_static_str("proxy TLS handshake timed out")
+                    })??;
+                self.inner.serve(TlsStream::new(stream)).await
+            } else {
+                self.inner.serve(bounded).await
+            }
+        };
         tokio::select! {
             biased;
             _ = self.admission.closed() => Ok(()),
-            result = self.inner.serve(bounded) => result,
+            result = serve => result,
         }
     }
 }
@@ -324,6 +343,8 @@ pub struct ProxyServer {
 
 #[derive(Default)]
 struct StartOptions {
+    ingress_tls: Option<TlsAcceptor>,
+    filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
     #[cfg(test)]
     pause: Option<StartupPause>,
     #[cfg(test)]
@@ -360,8 +381,7 @@ impl Drop for ProxyServer {
 impl ProxyServer {
     /// Start using Rama's maintained Hickory resolver and system config.
     pub async fn start(config: Config) -> Result<Self> {
-        let resolver = rama::dns::client::HickoryDnsResolver::try_new_system()
-            .map_err(|error| anyhow::anyhow!("Hickory resolver init failed: {error}"))?;
+        let resolver = config.build_resolver()?;
         Self::start_with(config, resolver).await
     }
 
@@ -373,6 +393,32 @@ impl ProxyServer {
     {
         let inspection = InspectionRuntime::from_config(&config)?;
         Self::start_with_upstream_tls(config, resolver, inspection, None, None).await
+    }
+
+    /// The owning application supplies the same accepted domain-list snapshot
+    /// as DNS. A changed snapshot requires a new generation, including closure
+    /// of older opaque tunnels; this constructor performs no fetch or refresh.
+    pub async fn start_with_filter<R>(
+        config: Config,
+        resolver: R,
+        filter: Arc<vantyr_network_filter::FilterSnapshot>,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
+        let inspection = InspectionRuntime::from_config(&config)?;
+        Self::start_owned(
+            config,
+            resolver,
+            inspection,
+            None,
+            None,
+            StartOptions {
+                filter: Some(filter),
+                ..StartOptions::default()
+            },
+        )
+        .await
     }
 
     /// Opt-in seam for centrally issued proxy credentials and verified session
@@ -396,6 +442,19 @@ impl ProxyServer {
     where
         R: DnsAddressResolver + Clone + Send + Sync + 'static,
     {
+        Self::start_with_session_auth_and_filter(config, resolver, authority, evidence, None).await
+    }
+
+    pub async fn start_with_session_auth_and_filter<R>(
+        config: Config,
+        resolver: R,
+        authority: AuthoritySnapshotSource,
+        evidence: Arc<dyn SessionEvidenceVerifier>,
+        filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
+    ) -> Result<Self>
+    where
+        R: DnsAddressResolver + Clone + Send + Sync + 'static,
+    {
         let inspection = InspectionRuntime::from_config(&config)?;
         let auth = AuthState::with_session_auth(
             &config,
@@ -403,7 +462,18 @@ impl ProxyServer {
             authority,
             evidence,
         );
-        Self::start_with_upstream_tls(config, resolver, inspection, None, Some(auth)).await
+        Self::start_owned(
+            config,
+            resolver,
+            inspection,
+            None,
+            Some(auth),
+            StartOptions {
+                filter,
+                ..StartOptions::default()
+            },
+        )
+        .await
     }
 
     /// Convenience opt-in seam for the system resolver. Callers that do not
@@ -414,9 +484,39 @@ impl ProxyServer {
         authority: AuthoritySnapshotSource,
         evidence: Arc<dyn SessionEvidenceVerifier>,
     ) -> Result<Self> {
-        let resolver = rama::dns::client::HickoryDnsResolver::try_new_system()
-            .map_err(|error| anyhow::anyhow!("Hickory resolver init failed: {error}"))?;
+        let resolver = config.build_resolver()?;
         Self::start_with_session_auth(config, resolver, authority, evidence).await
+    }
+
+    /// App-owned generation using its existing private CA and accepted list
+    /// snapshot. No second vault unlock or bootstrap authentication fallback.
+    pub async fn start_with_session_auth_filter_and_signer(
+        config: Config,
+        authority: AuthoritySnapshotSource,
+        evidence: Arc<dyn SessionEvidenceVerifier>,
+        filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
+        signer: Arc<vantyr_network_pki::CaSigner>,
+    ) -> Result<Self> {
+        let inspection = InspectionRuntime::from_unlocked_signer(&config, signer)?;
+        let resolver = config.build_resolver()?;
+        let auth = AuthState::with_session_auth(
+            &config,
+            crate::auth::AuthPolicy::default(),
+            authority,
+            evidence,
+        );
+        Self::start_owned(
+            config,
+            resolver,
+            inspection,
+            None,
+            Some(auth),
+            StartOptions {
+                filter,
+                ..StartOptions::default()
+            },
+        )
+        .await
     }
 
     /// Test-only injection seam: an in-memory inspection signer and explicit
@@ -540,12 +640,35 @@ impl ProxyServer {
         inspection: InspectionRuntime,
         upstream_tls: Option<TlsClientConfig>,
         auth_override: Option<AuthState>,
-        options: StartOptions,
+        mut options: StartOptions,
     ) -> Result<Self>
     where
         R: DnsAddressResolver + Clone + Send + Sync + 'static,
     {
         config.validate()?;
+        if config.client_auth == crate::config::ClientAuthentication::Central
+            && !auth_override
+                .as_ref()
+                .is_some_and(AuthState::has_central_authority)
+        {
+            anyhow::bail!("central client authentication requires a live authority");
+        }
+        // The explicit runtime authority also covers older --server-auth
+        // configurations whose client_auth field still defaults to bootstrap.
+        if auth_override
+            .as_ref()
+            .is_some_and(AuthState::has_central_authority)
+            && !crate::config::normalize_ip(config.bind_addr().ip()).is_loopback()
+            && config.transport_tls.is_none()
+        {
+            anyhow::bail!("centrally managed clients require TLS on a non-loopback listener");
+        }
+        // Material is checked before generation reservation or socket bind.
+        options.ingress_tls = config
+            .transport_tls
+            .as_ref()
+            .map(|tls| tls.load())
+            .transpose()?;
         let generation = Generation::reserve(config.bind_addr())
             .map_err(|_| anyhow::anyhow!("proxy generation reservation unavailable"))?;
         tracing::debug!(generation_id = %generation.id(), "proxy generation reserved");
@@ -767,6 +890,7 @@ impl ProxyServer {
         let service = ProxyService {
             auth: Arc::new(auth_override.unwrap_or_else(|| AuthState::new(&config))),
             policy,
+            filter: _options.filter,
             devices,
             upgrade,
             inspect_upgrade,
@@ -798,6 +922,13 @@ impl ProxyServer {
             // 502 can still be written before the client socket is failed.
             ingress_write_timeout: Duration::from_secs(limits.request_timeout_secs + 1),
             admission: admission.clone(),
+            tls: _options.ingress_tls,
+            handshake_timeout: Duration::from_secs(
+                config
+                    .transport_tls
+                    .as_ref()
+                    .map_or(10, |tls| tls.handshake_timeout_secs),
+            ),
         };
 
         let tcp = tokio::select! {
@@ -832,6 +963,13 @@ impl ProxyServer {
     /// that all traffic used the worker.
     pub fn observations(&self) -> ProxyObservations {
         self.observations.clone()
+    }
+
+    /// Begin shutdown and return true only after the retained engine joins
+    /// produce an actual stop proof. On false, keep this facade and retry;
+    /// neither pending nor failed cleanup permits a replacement takeover.
+    pub async fn stop_and_confirm(&mut self, budget: Duration) -> bool {
+        matches!(self.stop_checked(budget).await, StopOutcome::Stopped(_))
     }
 
     /// Compatibility facade: unresolved cleanup stays in the process registry.
@@ -1015,7 +1153,7 @@ impl ProxyService {
             }
             None => base_device.clone(),
         };
-        let decision = evaluate(
+        let mut decision = evaluate(
             &self.policy,
             &EvaluationContext {
                 now: Utc::now(),
@@ -1038,24 +1176,32 @@ impl ProxyService {
                 heartbeat_ttl_secs: self.heartbeat_ttl_secs,
             },
         );
-        let observation = if !is_connect {
-            let target = request.connector_target_with_default_port(80);
+        let filter_source = crate::blocking::apply(self.filter.as_deref(), &host, &mut decision);
+        let observation = if !is_connect || filter_source.is_some() {
+            let target =
+                request.connector_target_with_default_port(if is_connect { 443 } else { 80 });
             target.map(|target| HttpObservation {
+                event_id: uuid::Uuid::new_v4(),
                 at: Utc::now(),
                 household_id: self.policy.household_id,
                 device_id: device.id,
                 credential_id: client.id,
                 verified_person_id: client.verified.as_ref().and_then(|v| v.person),
-                visibility: HttpVisibility::PlainHttp,
+                visibility: if is_connect {
+                    HttpVisibility::Connect
+                } else {
+                    HttpVisibility::PlainHttp
+                },
                 method: if request.method().as_str().len() <= 16 {
                     request.method().as_str().into()
                 } else {
                     "OTHER".into()
                 },
-                origin: format!("http://{target}"),
-                path,
+                origin: format!("{}://{target}", if is_connect { "connect" } else { "http" }),
+                path: if is_connect { String::new() } else { path },
                 allowed: decision.allow,
                 reason_code: decision.reason_code.clone(),
+                filter_source,
                 response_status: None,
                 policy_revision: self.policy.revision,
             })
@@ -1142,6 +1288,7 @@ impl ProxyService {
                     self.auth.clone(),
                     &client,
                     self.policy.clone(),
+                    self.filter.clone(),
                     device,
                     self.observations.clone(),
                     self.heartbeat_ttl_secs,

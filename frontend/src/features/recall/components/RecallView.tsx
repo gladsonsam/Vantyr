@@ -220,9 +220,9 @@ export function RecallView(props: RecallViewProps) {
             {shortDateIn(dayTimezone, range.fromMs)} {timeWithSecondsIn(dayTimezone, range.fromMs)}{" "}
             – {shortDateIn(dayTimezone, range.toMs)} {timeWithSecondsIn(dayTimezone, range.toMs)}
           </span>
-          <span aria-hidden="true">·</span>
+
           <span>{rangeStatus}</span>
-          <span aria-hidden="true">·</span>
+
           <span className="flex items-center gap-1">
             Times in {tzLabel}
             <HelpTip>

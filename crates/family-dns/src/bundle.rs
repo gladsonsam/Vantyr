@@ -48,6 +48,23 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// Rebuild the exact applied local/managed filter from its persisted bytes.
+    /// Shared with the home application's proxy composition; no fetching and
+    /// no source-file reread can change the accepted list selection.
+    pub fn compile_filter(
+        &self,
+    ) -> std::result::Result<
+        Option<std::sync::Arc<vantyr_network_filter::FilterSnapshot>>,
+        crate::filter::FilterError,
+    > {
+        let effective = match &self.management {
+            Some(state) => crate::management_worker::merge_config(&self.config, &state.config)
+                .map_err(|error| crate::filter::FilterError::Invalid(error.to_string()))?,
+            None => self.config.filter.clone(),
+        };
+        crate::filter::compile_from_material(self.filter.as_ref(), &effective)
+    }
+
     /// Assemble a candidate without the local-only consistency check. The
     /// worker calls `with_generation`/`with_management` and the store's own
     /// `check` validates the complete candidate before it is persisted.

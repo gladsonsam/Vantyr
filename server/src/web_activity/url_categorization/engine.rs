@@ -6,17 +6,14 @@
 //! - Categorization is async via a DB queue to keep ingest fast.
 
 use anyhow::Result;
-use flate2::read::GzDecoder;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::FutureExt;
 use idna::domain_to_ascii;
 use sqlx::PgPool;
-use std::collections::HashMap;
-use std::io::Read;
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tar::Archive;
 
 use super::db;
 use crate::agents::db as agents_db;
@@ -123,160 +120,120 @@ fn suffix_candidates(hostname: &str) -> Vec<String> {
     out
 }
 
-/// Fire-and-forget download/import job with persisted progress for the dashboard UI.
-pub fn spawn_update_job(pool: PgPool, source_url: String) {
-    tokio::spawn(async move {
-        let cur: Option<String> = db::settings::job_state(&pool).await.ok().flatten();
-        if matches!(cur.as_deref(), Some("downloading" | "importing")) {
-            return;
-        }
-
-        let _ = db::settings::job_reset(&pool).await;
-        let _ =
-            db::settings::job_set(&pool, "downloading", 0, None, Some("Starting download")).await;
-
-        // Guard against panics/timeouts leaving the persisted job state stuck forever.
-        let res = AssertUnwindSafe(async {
-            tokio::time::timeout(Duration::from_secs(30 * 60), async {
-                let client = reqwest::Client::new();
-                let resp = client.get(&source_url).send().await?;
-                let total = resp.content_length().and_then(|u| i64::try_from(u).ok());
-
-                let mut bytes_done: i64 = 0;
-                let mut buf: Vec<u8> = Vec::new();
-                let mut stream = resp.bytes_stream();
-
-                let mut last_update = std::time::Instant::now();
-                while let Some(chunk) = stream.next().await {
-                    let chunk: bytes::Bytes = chunk?;
-                    bytes_done = bytes_done.saturating_add(chunk.len() as i64);
-                    buf.extend_from_slice(&chunk);
-
-                    if last_update.elapsed() >= Duration::from_millis(500) {
-                        let _ =
-                            db::settings::job_set(&pool, "downloading", bytes_done, total, None)
-                                .await;
-                        last_update = std::time::Instant::now();
-                    }
-                }
-
-                let _ = db::settings::job_set(
-                    &pool,
-                    "importing",
-                    bytes_done,
-                    total,
-                    Some("Importing lists"),
-                )
-                .await;
-                let sha256 = secrets::sha256_hex_bytes(&buf);
-                import_from_targz_bytes(&pool, &buf, &sha256).await?;
-                db::settings::record_update_ok(&pool).await?;
-                let _ =
-                    db::settings::job_set(&pool, "ready", bytes_done, total, Some("Ready")).await;
-                Ok::<(), anyhow::Error>(())
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("update job timed out"))?
-        })
-        .catch_unwind()
-        .await;
-
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let msg = format!("{e:#}");
-                let _ = db::settings::record_update_err(&pool, &msg).await;
-                let _ = db::settings::job_set(&pool, "error", 0, None, Some(msg.as_str())).await;
-            }
-            Err(_) => {
-                let msg = "update job panicked".to_string();
-                let _ = db::settings::record_update_err(&pool, &msg).await;
-                let _ = db::settings::job_set(&pool, "error", 0, None, Some(msg.as_str())).await;
-            }
-        }
-    });
+/// Canonicalize only the historical default redirect to its exact same public
+/// repository archive. Every other source must already be a direct public HTTPS
+/// archive URL. No arbitrary redirect, userinfo, query or proxy is accepted.
+pub(super) fn download_url(raw: &str) -> Result<vantyr_network_subscriptions::url::ValidatedUrl> {
+    use vantyr_network_subscriptions::{config::QueryPolicy, url::ValidatedUrl};
+    anyhow::ensure!(raw.len() <= 2048, "category source URL exceeds its bound");
+    let canonical = match raw {
+        super::LEGACY_SOURCE => super::LEGACY_DIRECT_SOURCE,
+        value => value,
+    };
+    ValidatedUrl::parse(canonical, &QueryPolicy::Reject, 512)
+        .map_err(|_| anyhow::anyhow!("category_source_invalid"))
 }
 
-async fn import_from_targz_bytes(pool: &PgPool, bytes: &[u8], sha256: &str) -> Result<()> {
-    // Create release metadata row (not strictly required, but useful for UI).
-    let release_id = db::lists::insert_release(pool, sha256).await?;
-
-    // Parse archive and accumulate entries per category.
-    let mut gz = GzDecoder::new(bytes);
-    let mut tar_bytes = Vec::new();
-    gz.read_to_end(&mut tar_bytes)?;
-    let mut ar = Archive::new(std::io::Cursor::new(tar_bytes));
-
-    // category_key -> { domains, url_prefixes }
-    let mut cat_domains: HashMap<String, Vec<String>> = HashMap::new();
-    let mut cat_urls: HashMap<String, Vec<String>> = HashMap::new();
-
-    for entry in ar.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?;
-        let path_str = path.to_string_lossy().to_string();
-        // Support both UT1 tarball and GitHub repo tarball layouts.
-        // We look for .../blacklists/<category>/(domains|urls)
-        let parts: Vec<&str> = path_str.split('/').collect();
-        let mut idx = None;
-        for (i, p) in parts.iter().enumerate() {
-            if *p == "blacklists" {
-                idx = Some(i);
-                break;
-            }
-        }
-        let Some(i) = idx else {
-            continue;
-        };
-        if parts.len() < i + 3 {
-            continue;
-        }
-        let category = parts[i + 1];
-        let leaf = parts[i + 2];
-        if category.is_empty() {
-            continue;
-        }
-        if leaf != "domains" && leaf != "urls" {
-            continue;
-        }
-        let mut s = String::new();
-        entry.read_to_string(&mut s).ok();
-        if s.trim().is_empty() {
-            continue;
-        }
-        if leaf == "domains" {
-            let v = cat_domains.entry(category.to_string()).or_default();
-            for line in s.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                let d = normalize_hostname(t);
-                if !d.is_empty() {
-                    v.push(d);
-                }
-            }
-        } else {
-            let v = cat_urls.entry(category.to_string()).or_default();
-            for line in s.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                // Store a normalized absolute prefix if possible, else keep raw.
-                let norm = if let Ok(u) = url::Url::parse(t) {
-                    u.to_string()
-                } else if t.starts_with("http://") || t.starts_with("https://") {
-                    t.to_string()
-                } else {
-                    format!("https://{t}")
-                };
-                v.push(norm);
-            }
-        }
+/// The existing settings/job rows stay authoritative. One owned PG session
+/// lock serializes updates across processes and automatically releases on crash.
+/// Closing its connection on drop prevents a pooled session retaining the lock.
+pub async fn start_update_job(
+    pool: PgPool,
+    source_url: String,
+    directory: PathBuf,
+) -> Result<bool> {
+    let mut lease = pool.acquire().await?;
+    lease.close_on_drop();
+    let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1,1)")
+        .bind(super::IMPORT_LOCK)
+        .fetch_one(&mut *lease)
+        .await?;
+    if !locked {
+        return Ok(false);
     }
-
-    db::lists::activate_release(pool, release_id, cat_domains, cat_urls).await
+    let expected = db::settings::get_settings(&pool).await?;
+    if expected.source_url != source_url {
+        return Ok(false);
+    }
+    // Owning the live DB lease proves no older importer owns a stale marker.
+    db::settings::job_reset(&pool).await?;
+    db::settings::job_set(
+        &pool,
+        "downloading",
+        0,
+        None,
+        Some("Downloading categories"),
+    )
+    .await?;
+    tokio::spawn(async move {
+        let _lease = lease;
+        let mut phase = "category_download_failed";
+        let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30 * 60), async {
+            use vantyr_network_subscriptions::{
+                config::Limits,
+                transport::{ConditionalHeaders, HttpTransport, ReqwestTransport},
+            };
+            let url = download_url(&source_url)?;
+            let limits = Limits {
+                request_timeout_secs: 180,
+                max_concurrency: 1,
+                ..Limits::default()
+            };
+            let client = ReqwestTransport::new(&limits, None, None)
+                .map_err(|_| anyhow::anyhow!("category_download_failed"))?;
+            let response = client
+                .get(
+                    &url,
+                    ConditionalHeaders::default(),
+                    super::archive::MAX_DOWNLOAD,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("category_download_failed"))?;
+            anyhow::ensure!(response.status == 200, "category_download_failed");
+            let bytes_done = response.body.len() as i64;
+            db::settings::job_set(
+                &pool,
+                "importing",
+                bytes_done,
+                Some(bytes_done),
+                Some("Preparing categories"),
+            )
+            .await?;
+            phase = "category_archive_rejected";
+            let sha256 = secrets::sha256_hex_bytes(&response.body);
+            let prepared = tokio::task::spawn_blocking(move || {
+                super::archive::prepare(response.body, &directory)
+            })
+            .await??;
+            let rejected = prepared.rejected;
+            phase = "category_import_failed";
+            db::lists::activate_release(&pool, &sha256, prepared, &expected).await?;
+            let message = if rejected == 0 {
+                "Ready".to_owned()
+            } else {
+                format!("Ready; {rejected} unsupported entries skipped")
+            };
+            db::settings::job_set(&pool, "ready", bytes_done, Some(bytes_done), Some(&message))
+                .await?;
+            Ok::<(), anyhow::Error>(())
+        }))
+        .catch_unwind()
+        .await;
+        let error = match result {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(_))) => Some(phase),
+            Ok(Err(_)) => Some("category_update_timed_out"),
+            Err(_) => Some("category_update_panicked"),
+        };
+        if let Some(code) = error {
+            // No arbitrary provider body, archive line or URL enters saved
+            // diagnostics. LKG and the import transaction remain untouched.
+            let _ = db::settings::record_update_err(&pool, code).await;
+            let _ = db::settings::job_set(&pool, "error", 0, None, Some(code)).await;
+            tracing::warn!(code, "Category preparation failed");
+        }
+    });
+    Ok(true)
 }
 
 /// Spawn background tasks (queue worker + optional auto-update loop).
@@ -332,7 +289,12 @@ pub fn spawn(state: Arc<AppState>) {
                 }
             };
             if settings.enabled && settings.auto_update {
-                spawn_update_job(state.db.clone(), settings.source_url.clone());
+                let _ = start_update_job(
+                    state.db.clone(),
+                    settings.source_url.clone(),
+                    state.settings.screen_history_dir.clone(),
+                )
+                .await;
             }
             tokio::time::sleep(Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS)).await;
         }
@@ -469,6 +431,27 @@ pub async fn recategorize_recent_sessions(pool: &PgPool, limit: i64) -> Result<i
 #[cfg(test)]
 mod navigation_url_tests {
     use super::looks_like_complete_navigation_url;
+
+    #[test]
+    fn category_sources_are_direct_public_https_without_credentials_or_redirect_guesses() {
+        let historical = super::download_url(
+            "https://github.com/olbat/ut1-blacklists/archive/refs/heads/master.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(
+            historical.as_str(),
+            "https://codeload.github.com/olbat/ut1-blacklists/tar.gz/refs/heads/master"
+        );
+        for source in [
+            "http://example.org/categories.tar.gz",
+            "https://127.0.0.1/categories.tar.gz",
+            "https://user:secret@example.org/categories.tar.gz",
+            "https://example.org/categories.tar.gz?token=secret",
+            "https://github.com/other/repo/archive/main.tar.gz",
+        ] {
+            assert!(super::download_url(source).is_err());
+        }
+    }
 
     #[test]
     fn rejects_partial_omnibox_host() {

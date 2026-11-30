@@ -6,6 +6,7 @@ import { Field, FieldDescription, FieldLabel } from "@vantyr/ui/components/field
 import { Input } from "@vantyr/ui/components/input";
 import { Separator } from "@vantyr/ui/components/separator";
 import { Spinner } from "@vantyr/ui/components/spinner";
+import { FirstRunPage } from "./FirstRunPage";
 import { AuthLayout } from "./AuthLayout";
 import { api, apiUrl } from "@/api";
 import { authQueries } from "@/api/queries/auth";
@@ -28,7 +29,8 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
   const totpRef = useRef<HTMLInputElement>(null);
 
   // A failed config load just leaves the SSO button hidden.
-  const authConfig = useQuery(authQueries.config()).data;
+  const configQuery = useQuery(authQueries.config());
+  const authConfig = configQuery.data;
   const oidcEnabled = authConfig?.oidc_enabled === true;
 
   // Opt-in server flag (OIDC_AUTO_LOGIN=1): skip this screen entirely and hop
@@ -36,6 +38,7 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
   // cookie — no click needed after a session expiry. Derived during render so
   // the redirect notice shows on the same commit the config arrives.
   const ssoRedirecting =
+    authConfig?.setup_required !== true &&
     authConfig?.oidc_enabled === true &&
     authConfig.oidc_auto_login === true &&
     canAutoRedirectToSso();
@@ -82,6 +85,17 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
     }
   };
 
+  if (configQuery.isPending)
+    return (
+      <AuthLayout>
+        <div role="status" className="flex justify-center">
+          <Spinner />
+        </div>
+      </AuthLayout>
+    );
+  if (authConfig?.setup_required === true)
+    return <FirstRunPage nonce={authConfig.setup_nonce ?? ""} onLoginSuccess={onLoginSuccess} />;
+
   if (ssoRedirecting) {
     return (
       <AuthLayout>
@@ -110,7 +124,7 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
           void handleSubmit();
         }}
       >
-        <div className="flex flex-col gap-5">
+        <div className="flex flex-col gap-4">
           {error && (
             <Alert variant="destructive">
               <AlertTitle>Sign-in failed</AlertTitle>
@@ -199,6 +213,7 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
                   type="button"
                   variant="outline"
                   size="lg"
+                  className="hover:bg-muted/40"
                   onClick={goToSso}
                   disabled={loading}
                 >

@@ -141,15 +141,17 @@ pub fn router(state: Arc<AppState>, cfg: &ServerConfig) -> anyhow::Result<Router
         // dashboard cookie or CSRF layer applies to it.
         .merge(crate::network::worker_routes())
         .merge(crate::network::proxy_worker_routes())
+        .merge(crate::network::device_routes())
+        .merge(crate::network::family_routes())
         .merge(protected)
         // SPA fallback: any path that isn't an API/WS route or a real file under `static_dir`
         // serves `index.html`, so client-side routes (`/agents/:id`, `/logs`, `/rules`,
-        // `/groups`, `/users`, …) deep-link correctly. `not_found_service` handles every client
-        // route uniformly — there's no need to enumerate them here.
+        // `/groups`, `/users`, …) deep-link with HTTP200. API misses retain
+        // their separate JSON404 handler above.
         .fallback_service(
             ServeDir::new(&static_dir)
                 .append_index_html_on_directories(true)
-                .not_found_service(ServeFile::new(index_path)),
+                .fallback(ServeFile::new(index_path)),
         )
         .layer(from_fn(middleware::set_static_cache_headers))
         .layer(from_fn_with_state(

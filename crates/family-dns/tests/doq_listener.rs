@@ -320,14 +320,9 @@ async fn wrong_ca_and_wrong_hostname_are_rejected() {
     .is_ok());
     let unrelated = cert_for(&["unrelated.invalid"], false).ca_pem;
     assert!(
-        doq_query(
-            addr,
-            "www.allowed.example.",
-            &unrelated,
-            "dns.example.test"
-        )
-        .await
-        .is_err(),
+        doq_query(addr, "www.allowed.example.", &unrelated, "dns.example.test")
+            .await
+            .is_err(),
         "wrong CA must not verify the server chain"
     );
     assert!(
@@ -780,11 +775,15 @@ async fn doq_coexists_with_dot_and_doh_on_one_handler() {
     let cfg = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
     let server = DnsServer::start(cfg).await.unwrap();
     assert!(
-        tokio::net::TcpListener::bind(("127.0.0.1", dot)).await.is_err(),
+        tokio::net::TcpListener::bind(("127.0.0.1", dot))
+            .await
+            .is_err(),
         "the DoT port must remain held"
     );
     assert!(
-        tokio::net::TcpListener::bind(("127.0.0.1", doh)).await.is_err(),
+        tokio::net::TcpListener::bind(("127.0.0.1", doh))
+            .await
+            .is_err(),
         "the DoH port must remain held"
     );
     assert!(
@@ -890,15 +889,25 @@ async fn rotation_doq_new_ca_succeeds_old_fails_and_restart_uses_new_keys() {
     let before = fs::read(&st.state).unwrap();
     let status = server.status();
 
-    let allowed = doq_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
-        .await
-        .expect("old CA must verify before rotation");
+    let allowed = doq_query(
+        addr,
+        "www.allowed.example.",
+        &old.ca_pem,
+        "dns.example.test",
+    )
+    .await
+    .expect("old CA must verify before rotation");
     assert_code(&allowed, ResponseCode::NoError);
     assert_flags(&allowed);
     assert!(
-        doq_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
-            .await
-            .is_err(),
+        doq_query(
+            addr,
+            "www.allowed.example.",
+            &new.ca_pem,
+            "dns.example.test"
+        )
+        .await
+        .is_err(),
         "new CA must not verify before rotation"
     );
 
@@ -908,15 +917,25 @@ async fn rotation_doq_new_ca_succeeds_old_fails_and_restart_uses_new_keys() {
         .await
         .expect("valid rotation must be applied");
 
-    let allowed = doq_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
-        .await
-        .expect("new CA must verify a fresh DoQ handshake after rotation");
+    let allowed = doq_query(
+        addr,
+        "www.allowed.example.",
+        &new.ca_pem,
+        "dns.example.test",
+    )
+    .await
+    .expect("new CA must verify a fresh DoQ handshake after rotation");
     assert_code(&allowed, ResponseCode::NoError);
     assert_flags(&allowed);
     assert!(
-        doq_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
-            .await
-            .is_err(),
+        doq_query(
+            addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            "dns.example.test"
+        )
+        .await
+        .is_err(),
         "old CA must fail a fresh DoQ handshake after rotation"
     );
     assert_eq!(fs::read(&st.state).unwrap(), before);
@@ -924,15 +943,25 @@ async fn rotation_doq_new_ca_succeeds_old_fails_and_restart_uses_new_keys() {
 
     stop_released(&server).await;
     let server = DnsServer::start_durable(options()).await.unwrap();
-    let allowed = doq_query(addr, "www.allowed.example.", &new.ca_pem, "dns.example.test")
-        .await
-        .expect("restart must load the new disk keys");
+    let allowed = doq_query(
+        addr,
+        "www.allowed.example.",
+        &new.ca_pem,
+        "dns.example.test",
+    )
+    .await
+    .expect("restart must load the new disk keys");
     assert_code(&allowed, ResponseCode::NoError);
     assert_flags(&allowed);
     assert!(
-        doq_query(addr, "www.allowed.example.", &old.ca_pem, "dns.example.test")
-            .await
-            .is_err(),
+        doq_query(
+            addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            "dns.example.test"
+        )
+        .await
+        .is_err(),
         "restart must not fall back to the superseded identity"
     );
     stop_released(&server).await;

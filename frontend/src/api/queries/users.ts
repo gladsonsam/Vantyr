@@ -31,6 +31,7 @@ export function useReloadAccounts() {
     Promise.all([
       queryClient.invalidateQueries({ queryKey: authKeys.me() }),
       queryClient.invalidateQueries({ queryKey: userKeys.list() }),
+      queryClient.invalidateQueries({ queryKey: ["network"] }),
     ]);
 }
 
@@ -48,6 +49,7 @@ export function useSetUserRoleMutation() {
       Promise.all([
         queryClient.invalidateQueries({ queryKey: authKeys.me() }),
         queryClient.invalidateQueries({ queryKey: userKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: ["network"] }),
       ]),
   });
 }
@@ -62,6 +64,7 @@ export function useDeleteUserMutation(options?: { onDeleted?: () => void }) {
       return Promise.all([
         queryClient.invalidateQueries({ queryKey: authKeys.me() }),
         queryClient.invalidateQueries({ queryKey: userKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: ["network"] }),
       ]);
     },
   });
@@ -78,6 +81,7 @@ export function useUpdateUserProfileMutation(options?: { onUpdated?: () => void 
       return Promise.all([
         queryClient.invalidateQueries({ queryKey: authKeys.me() }),
         queryClient.invalidateQueries({ queryKey: userKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: ["network"] }),
       ]);
     },
   });
@@ -91,6 +95,7 @@ export function useCreateUserMutation() {
       Promise.all([
         queryClient.invalidateQueries({ queryKey: authKeys.me() }),
         queryClient.invalidateQueries({ queryKey: userKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: ["network"] }),
       ]),
   });
 }

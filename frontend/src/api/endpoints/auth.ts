@@ -12,8 +12,16 @@ export const authEndpoints = {
     return requestJson("/auth/status", { method: "GET" }, { allowStatuses: [401] });
   },
 
-  authConfig: (): Promise<{ oidc_enabled: boolean; oidc_auto_login?: boolean }> =>
-    get("/auth/config"),
+  authConfig: (): Promise<{
+    oidc_enabled: boolean;
+    oidc_auto_login?: boolean;
+    setup_required?: boolean;
+    setup_nonce?: string | null;
+  }> => get("/auth/config"),
+
+  setupAccount: async (username: string, password: string, nonce: string): Promise<void> => {
+    await postJsonRes("/auth/setup", { username, password, nonce });
+  },
 
   /** Submit credentials; throws with the server error message on failure.
    *  When the account has 2FA, the first call throws a 401 with `totp_required`;

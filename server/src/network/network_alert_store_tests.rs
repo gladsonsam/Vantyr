@@ -550,6 +550,19 @@ async fn tombstones_thirty_day_boundary_and_hard_cap_backpressure(pool: PgPool) 
     assert_eq!(expiry, clock() + Duration::days(30) + Duration::seconds(60));
     sqlx::query("INSERT INTO network_alert_admissions(household_id,source,source_gateway,event_id,payload_sha256,observed_at,dedupe_until) SELECT $1,'dns','00000000-0000-0000-0000-000000000000',gen_random_uuid(),repeat('a',64),$2,$3 FROM generate_series(1,99999)")
         .bind(f.hid).bind(clock()).bind(expiry).execute(&mut *tx).await.unwrap();
+    assert_eq!(
+        db::counts(&mut tx, f.hid).await.unwrap().admissions,
+        100_000
+    );
+    // Model the new full budget without allocating ten million identities.
+    // The fixture deliberately overcounts; independent accounting tests check
+    // trigger agreement against actual rows. No ten-million-row load claim.
+    sqlx::query("UPDATE network_alert_usage SET admissions=$2 WHERE household_id=$1")
+        .bind(f.hid)
+        .bind(MAX_ADMISSIONS)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     assert!(matches!(
         admit_observation(&mut tx, &ctx, &f.observation(id(101), clock()), clock()).await,
         Err(StoreError::Capacity("admission tombstone cap"))

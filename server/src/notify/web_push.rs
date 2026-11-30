@@ -24,7 +24,6 @@ use web_push_native::{Auth, WebPushBuilder};
 use crate::config::VapidConfig;
 use crate::platform::push::db as push_db;
 
-use super::util::http_client;
 use super::{message, AlertMatchPayload, AlertNotifier};
 
 /// Keep browsers from queueing a stale alert for too long if the device is offline.
@@ -49,14 +48,15 @@ impl WebPushNotifier {
     pub const ID: &'static str = "web_push";
 
     /// Constructed only when VAPID keys are configured (see [`crate::config::VapidConfig`]).
-    pub fn new(db: PgPool, vapid: &VapidConfig) -> Self {
-        Self {
+    pub fn new(db: PgPool, vapid: &VapidConfig) -> anyhow::Result<Self> {
+        super::keys::validate(vapid)?;
+        Ok(Self {
             db,
-            client: http_client(),
+            client: super::network_push::public_client()?,
             public_key: vapid.public_key.clone(),
             private_key_b64: vapid.private_key.clone(),
             subject: vapid.subject.clone(),
-        }
+        })
     }
 
     /// The base64url VAPID public key the frontend needs for `applicationServerKey`.
@@ -70,6 +70,17 @@ impl WebPushNotifier {
         &self,
         sub: &push_db::WebPushSubscription,
         content: &[u8],
+    ) -> anyhow::Result<http::Request<Vec<u8>>> {
+        self.build_request_with_ttl(sub, content, PUSH_TTL)
+    }
+
+    /// Shared maintained encryption/signing seam. Scoped network delivery uses
+    /// a shorter source-bound lifetime and its own recipient/transport checks.
+    pub(super) fn build_request_with_ttl(
+        &self,
+        sub: &push_db::WebPushSubscription,
+        content: &[u8],
+        ttl: Duration,
     ) -> anyhow::Result<http::Request<Vec<u8>>> {
         let endpoint: http::Uri = sub
             .endpoint
@@ -99,7 +110,7 @@ impl WebPushNotifier {
             .map_err(|e| anyhow::anyhow!("invalid VAPID key pair: {e}"))?;
 
         WebPushBuilder::new(endpoint, ua_public, ua_auth)
-            .with_valid_duration(PUSH_TTL)
+            .with_valid_duration(ttl)
             .with_vapid(&key_pair, &self.subject)
             .build(content.to_vec())
             .map_err(|e| anyhow::anyhow!("web push encryption failed: {e}"))
@@ -111,6 +122,9 @@ impl WebPushNotifier {
         sub: &push_db::WebPushSubscription,
         content: &[u8],
     ) -> anyhow::Result<SendOutcome> {
+        if !super::network_push::valid_subscription(&sub.endpoint, &sub.p256dh, &sub.auth) {
+            anyhow::bail!("Invalid browser push subscription");
+        }
         let req = self.build_request(sub, content)?;
         let (parts, body) = req.into_parts();
 
@@ -119,7 +133,11 @@ impl WebPushNotifier {
             rb = rb.header(name.as_str(), value.as_bytes());
         }
 
-        let res = rb.body(body).send().await?;
+        let res = rb
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Push service request failed"))?;
         let status = res.status();
         if status.is_success() {
             return Ok(SendOutcome::Sent);
@@ -127,8 +145,7 @@ impl WebPushNotifier {
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             return Ok(SendOutcome::Gone);
         }
-        let text = res.text().await.unwrap_or_default();
-        anyhow::bail!("push service returned {status}: {text}");
+        anyhow::bail!("Push service returned HTTP {}", status.as_u16());
     }
 }
 
@@ -168,12 +185,15 @@ impl AlertNotifier for WebPushNotifier {
                     let _ = push_db::mark_web_push_success(&self.db, sub.id).await;
                 }
                 Ok(SendOutcome::Gone) => {
-                    tracing::info!(endpoint = %sub.endpoint, "pruning expired web push subscription");
-                    let _ = push_db::prune_web_push_subscription(&self.db, sub.id).await;
+                    tracing::info!(
+                        subscription_id = sub.id,
+                        "pruning expired web push subscription"
+                    );
+                    let _ = push_db::prune_web_push_subscription(&self.db, sub).await;
                 }
                 Err(e) => {
                     last_err = Some(e.to_string());
-                    tracing::warn!(endpoint = %sub.endpoint, error = %e, "web push send failed");
+                    tracing::warn!(subscription_id = sub.id, error = %e, "web push send failed");
                     let _ = push_db::mark_web_push_failure(&self.db, sub.id).await;
                 }
             }
@@ -187,5 +207,50 @@ impl AlertNotifier for WebPushNotifier {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::elliptic_curve::{sec1::ToSec1Point, Generate};
+
+    #[tokio::test]
+    async fn legacy_stored_private_channels_are_rejected_before_any_connection() {
+        let signing = p256::SecretKey::generate();
+        let vapid = VapidConfig {
+            public_key: URL_SAFE_NO_PAD
+                .encode(signing.public_key().to_sec1_point(false).as_bytes()),
+            private_key: URL_SAFE_NO_PAD.encode(signing.to_bytes()),
+            subject: "mailto:parent@example.test".into(),
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@localhost/unused")
+            .unwrap();
+        let notifier = WebPushNotifier::new(pool, &vapid).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let browser = p256::SecretKey::generate();
+        for endpoint in [
+            format!("http://{addr}/secret"),
+            format!("https://{addr}/secret"),
+            "https://[::1]/secret".into(),
+            "https://push.example.test:444/secret".into(),
+        ] {
+            let sub = push_db::WebPushSubscription {
+                id: 1,
+                endpoint,
+                p256dh: URL_SAFE_NO_PAD
+                    .encode(browser.public_key().to_sec1_point(false).as_bytes()),
+                auth: URL_SAFE_NO_PAD.encode([17; 16]),
+            };
+            assert!(notifier.send_one(&sub, b"owned alert").await.is_err());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "stored private subscriptions must not open a connection"
+        );
     }
 }

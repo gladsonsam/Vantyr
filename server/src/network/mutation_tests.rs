@@ -49,11 +49,13 @@ async fn spawn_router(pool: PgPool) -> (String, JoinHandle<()>) {
     let state = crate::test_support::app_state(pool);
     let api = Router::new()
         .merge(super::routes())
-        .merge(crate::platform::routes());
+        .merge(crate::platform::routes())
+        .merge(crate::auth::routes());
     let app = Router::new()
         .nest("/api", api)
         .route_layer(from_fn_with_state(state.clone(), crate::auth::require_auth))
         .merge(super::worker_routes())
+        .merge(crate::auth::public_routes())
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1169,4 +1171,627 @@ async fn damaged_current_policy_refuses_device_delete_without_repair(pool: PgPoo
 #[sqlx::test(migrations = "./migrations")]
 async fn damaged_older_desired_policy_refuses_device_delete_without_repair(pool: PgPool) {
     damaged_pinned_policy_cannot_release_device(pool, true).await;
+}
+
+#[sqlx::test]
+async fn device_merge_is_reviewed_scoped_reversible_and_preserves_inventory(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "merge-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "merge-owner").await;
+    let admin = Http::new(&base, token.clone(), csrf);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let a = create_device(&admin, hid, "aabbcc001122").await;
+    let b = create_device(&admin, hid, "aabbcc003344").await;
+    let c = create_device(&admin, hid, "aabbcc005566").await;
+    let path = format!("/api/network/households/{hid}/device-links");
+    let selection = json!({"primary_device_id":a,"secondary_device_id":b});
+    let (status, preview) = admin
+        .post(&format!("{path}/preview"), selection.clone())
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["blockers"], json!([]));
+    assert_eq!(
+        admin.post(&path, selection.clone()).await.0,
+        409,
+        "a review is required"
+    );
+    let no_csrf = admin
+        .client
+        .post(format!("{base}{path}"))
+        .header("cookie", format!("session={token}"))
+        .json(&json!({"primary_device_id":a,"secondary_device_id":b,"review":preview["review"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status().as_u16(), 403);
+    // A settings change invalidates the preview rather than applying stale choices.
+    sqlx::query("UPDATE network_devices SET label='Ethernet' WHERE id=$1")
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        admin
+            .post(
+                &path,
+                json!({"primary_device_id":a,"secondary_device_id":b,"review":preview["review"]})
+            )
+            .await
+            .0,
+        409
+    );
+    let (_, preview) = admin.post(&format!("{path}/preview"), selection).await;
+    assert_eq!(
+        admin
+            .post(
+                &path,
+                json!({"primary_device_id":a,"secondary_device_id":b,"review":preview["review"]})
+            )
+            .await
+            .0,
+        200
+    );
+    let (_, links) = admin.get(&path).await;
+    assert_eq!(
+        links["links"],
+        json!([{"primary_device_id":a,"secondary_device_id":b}])
+    );
+    // Chaining a member into another group must not hide or lose its parent.
+    assert_eq!(
+        admin
+            .post(
+                &format!("{path}/preview"),
+                json!({"primary_device_id":b,"secondary_device_id":c})
+            )
+            .await
+            .0,
+        409
+    );
+    let outsider = insert_user(&pool, "merge-outsider", "admin").await;
+    let (token, csrf) = session_for(&pool, outsider, "merge-outsider").await;
+    let other = Http::new(&base, token, csrf);
+    assert_eq!(other.get(&path).await.0, 403);
+    assert_eq!(other.delete(&format!("{path}/{b}")).await.0, 403);
+    let other_home = create_household(&admin, "Other home").await;
+    let foreign = create_device(&admin, other_home, "aabbcc007788").await;
+    assert_eq!(
+        admin
+            .post(
+                &format!("{path}/preview"),
+                json!({"primary_device_id":a,"secondary_device_id":foreign})
+            )
+            .await
+            .0,
+        404
+    );
+    assert_eq!(admin.delete(&format!("{path}/{b}")).await.0, 200);
+    assert_eq!(admin.get(&path).await.1["links"], json!([]));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM network_devices WHERE household_id=$1 AND id=ANY($2)",
+    )
+    .bind(hid)
+    .bind(vec![a, b, c])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 3, "merging never deletes original identities");
+    let audit:i64=sqlx::query_scalar("SELECT count(*) FROM network_audit WHERE household_id=$1 AND action IN ('device_merge','device_separate')")
+        .bind(hid).fetch_one(&pool).await.unwrap();
+    assert_eq!(audit, 2);
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn device_merge_flags_conflicting_people(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "merge-conflict-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "merge-conflict-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let a = create_device(&admin, hid, "wifi112233").await;
+    let b = create_device(&admin, hid, "ethernet112233").await;
+    let p = create_person(&admin, hid, "Person one", false).await;
+    let q = create_person(&admin, hid, "Person two", false).await;
+    create_assignment(&admin, hid, p, a).await;
+    create_assignment(&admin, hid, q, b).await;
+    let path = format!("/api/network/households/{hid}/device-links");
+    let (status, preview) = admin
+        .post(
+            &format!("{path}/preview"),
+            json!({"primary_device_id":a,"secondary_device_id":b}),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert!(preview["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap().contains("different people")));
+    assert_eq!(
+        admin
+            .post(
+                &path,
+                json!({"primary_device_id":a,"secondary_device_id":b,"review":preview["review"]})
+            )
+            .await
+            .0,
+        409
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM network_assignments WHERE household_id=$1 AND active",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn device_remove_and_restore_preserve_group_history_and_discovery_key(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "device-remove-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "device-remove-owner").await;
+    let admin = Http::new(&base, token.clone(), csrf);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let a = create_device(&admin, hid, "aabbcc887766").await;
+    let b = create_device(&admin, hid, "aabbcc887755").await;
+    let person = create_person(&admin, hid, "Saved owner", false).await;
+    create_assignment(&admin, hid, person, b).await;
+    let links = format!("/api/network/households/{hid}/device-links");
+    let (_, preview) = admin
+        .post(
+            &format!("{links}/preview"),
+            json!({"primary_device_id":a,"secondary_device_id":b}),
+        )
+        .await;
+    assert_eq!(
+        admin
+            .post(
+                &links,
+                json!({"primary_device_id":a,"secondary_device_id":b,"review":preview["review"]})
+            )
+            .await
+            .0,
+        200
+    );
+    let root = format!("/api/network/households/{hid}");
+    let response = admin
+        .client
+        .post(format!("{base}{root}/devices/{a}/remove"))
+        .header("cookie", format!("session={token}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    assert_eq!(
+        admin
+            .post(&format!("{root}/devices/{a}/remove"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert!(admin.get(&format!("{root}/devices")).await.1["devices"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (_, removed) = admin.get(&format!("{root}/removed-devices")).await;
+    assert_eq!(
+        removed["devices"].as_array().unwrap().len(),
+        1,
+        "one removed physical device, not two interfaces"
+    );
+    // Router discovery's idempotent key upsert must keep the same removed identity.
+    let rediscovered:Uuid=sqlx::query_scalar("INSERT INTO network_devices(household_id,canonical_key,label,device_type,shared) VALUES($1,'aabbcc887766','Router name','other',false) ON CONFLICT(household_id,canonical_key) DO UPDATE SET canonical_key=EXCLUDED.canonical_key RETURNING id")
+        .bind(hid).fetch_one(&pool).await.unwrap();
+    assert_eq!(rediscovered, a);
+    assert!(admin.get(&format!("{root}/devices")).await.1["devices"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM network_assignments WHERE household_id=$1 AND device_id=$2 AND active").bind(hid).bind(b).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+    let outsider = insert_user(&pool, "device-remove-outsider", "admin").await;
+    let (token, csrf) = session_for(&pool, outsider, "device-remove-outsider").await;
+    let other = Http::new(&base, token, csrf);
+    assert_eq!(
+        other
+            .post(&format!("{root}/devices/{a}/restore"), json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(other.get(&format!("{root}/removed-devices")).await.0, 403);
+    assert_eq!(
+        admin
+            .post(&format!("{root}/devices/{b}/restore"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        admin.get(&format!("{root}/devices")).await.1["devices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        admin.get(&format!("{root}/removed-devices")).await.1["devices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn device_people_edit_is_atomic_scoped_and_keeps_agent_identity(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "device-people-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "device-people-owner").await;
+    let admin = Http::new(&base, token.clone(), csrf);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let a = create_device(&admin, hid, "peoplewifi112233").await;
+    let b = create_device(&admin, hid, "peoplewired112233").await;
+    let p = create_person(&admin, hid, "First owner", false).await;
+    let q = create_person(&admin, hid, "New owner", false).await;
+    let assignment = create_assignment(&admin, hid, p, a).await;
+    let links = format!("/api/network/households/{hid}/device-links");
+    let (_, preview) = admin
+        .post(
+            &format!("{links}/preview"),
+            json!({"primary_device_id":a,"secondary_device_id":b}),
+        )
+        .await;
+    assert_eq!(
+        admin
+            .post(
+                &links,
+                json!({"primary_device_id":a,"secondary_device_id":b,"review":preview["review"]})
+            )
+            .await
+            .0,
+        200
+    );
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents(name) VALUES('device-people-preserved-agent') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_household_agents(household_id,agent_id,enrolled_by) VALUES($1,$2,$3)",
+    )
+    .bind(hid)
+    .bind(agent)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE network_assignments SET agent_id=$1 WHERE id=$2")
+        .bind(agent)
+        .bind(assignment)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let path = format!("/api/network/households/{hid}/devices/{a}/people");
+    assert_eq!(
+        admin
+            .put(&path, json!({"person_ids":[q],"device_ids":[a]}))
+            .await
+            .0,
+        409,
+        "stale group must be reviewed again"
+    );
+    let body = json!({"person_ids":[q],"device_ids":[a,b]});
+    let response = admin
+        .client
+        .put(format!("{base}{path}"))
+        .header("cookie", format!("session={token}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let other_home = create_household(&admin, "Other home").await;
+    let foreign = create_person(&admin, other_home, "Other person", false).await;
+    assert_eq!(
+        admin
+            .put(&path, json!({"person_ids":[foreign],"device_ids":[a,b]}))
+            .await
+            .0,
+        404
+    );
+    let (status, result) = admin.put(&path, body).await;
+    assert_eq!(status, 200, "{result}");
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM network_assignments WHERE household_id=$1 AND person_id=$2 AND active").bind(hid).bind(q).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 2);
+    let wrong_agent:i64=sqlx::query_scalar("SELECT count(*) FROM network_assignments WHERE household_id=$1 AND person_id=$2 AND agent_id IS NOT NULL").bind(hid).bind(q).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        wrong_agent, 0,
+        "ownership must not transfer a verified agent identity"
+    );
+    let retained:i64=sqlx::query_scalar("SELECT count(*) FROM network_connections WHERE household_id=$1 AND device_id=$2 AND enrolled_agent_id=$3 AND status='unknown'").bind(hid).bind(a).bind(agent).fetch_one(&pool).await.unwrap();
+    assert_eq!(retained, 1);
+    assert_eq!(
+        admin
+            .put(&path, json!({"person_ids":[],"device_ids":[a,b]}))
+            .await
+            .0,
+        200
+    );
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM network_assignments WHERE household_id=$1 AND active",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0);
+    // Agent removal stays explicit; clearing an owner is not deleting an agent.
+    assert_eq!(
+        admin
+            .post(
+                &format!("/api/network/households/{hid}/devices/{a}/remove"),
+                json!({})
+            )
+            .await
+            .0,
+        409
+    );
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn people_directory_unifies_verified_profiles_and_controls_signin(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "people-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "people-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let existing = insert_user(&pool, "existing-member", "viewer").await;
+    let pid = create_person(&admin, hid, "Existing family name", false).await;
+    sqlx::query("INSERT INTO dashboard_identities(issuer,subject,user_id,preferred_username,name) VALUES('https://id.example/','existing-subject',$1,'existing-member','Existing member')").bind(existing).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO network_family_members(household_id,issuer,subject,display_name,person_id,approved_at) VALUES($1,'https://id.example/','existing-subject','Existing member',$2,clock_timestamp())").bind(hid).bind(pid).execute(&pool).await.unwrap();
+    let device = create_device(&admin, hid, "people-directory-device").await;
+    create_assignment(&admin, hid, pid, device).await;
+    let entries = vec![
+        super::people_directory::DirectoryPerson {
+            issuer: "https://id.example/".into(),
+            subject: "existing-subject".into(),
+            username: "existing-member".into(),
+            name: "Existing member".into(),
+            email: None,
+            active: true,
+        },
+        super::people_directory::DirectoryPerson {
+            issuer: "https://id.example/".into(),
+            subject: "new-subject".into(),
+            username: "new-member".into(),
+            name: "Existing family name".into(),
+            email: None,
+            active: true,
+        },
+    ];
+    let mut tx = pool.begin().await.unwrap();
+    crate::auth::users::db::lifecycle::account_lock(&mut tx)
+        .await
+        .unwrap();
+    super::db::lock_household(&mut tx, hid).await.unwrap();
+    assert_eq!(
+        super::people_directory::import_on_conn(
+            &mut tx,
+            hid,
+            &entries,
+            &["unusable".into(), "unusable".into()]
+        )
+        .await
+        .unwrap(),
+        2
+    );
+    tx.commit().await.unwrap();
+    let linked: Option<Uuid> =
+        sqlx::query_scalar("SELECT account_user_id FROM network_persons WHERE id=$1")
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        linked,
+        Some(existing),
+        "reuse exact verified family identity, not a duplicate profile"
+    );
+    let (new_pid,new_uid):(Uuid,Uuid)=sqlx::query_as("SELECT id,account_user_id FROM network_persons WHERE household_id=$1 AND directory_subject='new-subject'").bind(hid).fetch_one(&pool).await.unwrap();
+    assert_ne!(new_pid, pid, "same name cannot merge different identities");
+    let enabled: bool = sqlx::query_scalar("SELECT login_enabled FROM dashboard_users WHERE id=$1")
+        .bind(new_uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!enabled);
+    let last_login: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_login_at FROM dashboard_identities WHERE user_id=$1")
+            .bind(new_uid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(last_login.is_none(), "directory sync is not a login");
+    let token = "new-person-oidc-cookie";
+    let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
+    assert!(
+        crate::auth::users::db::sessions::dashboard_oidc_session_create(
+            &pool,
+            &hash,
+            new_uid,
+            Utc::now() + ChronoDuration::hours(1),
+            None,
+            "new-csrf",
+            "https://id.example/",
+            "new-subject"
+        )
+        .await
+        .is_err(),
+        "disabled account cannot obtain a session"
+    );
+    let path = format!("/api/network/households/{hid}/people/{new_pid}/sign-in");
+    assert_eq!(admin.post(&path, json!({"enabled":true})).await.0, 200);
+    crate::auth::users::db::sessions::dashboard_oidc_session_create(
+        &pool,
+        &hash,
+        new_uid,
+        Utc::now() + ChronoDuration::hours(1),
+        None,
+        "new-csrf",
+        "https://id.example/",
+        "new-subject",
+    )
+    .await
+    .unwrap();
+    let member = Http::new(&base, token.into(), "new-csrf".into());
+    assert_eq!(member.get("/api/me").await.0, 200);
+    assert_eq!(
+        member
+            .get(&format!("/api/network/households/{hid}/people"))
+            .await
+            .0,
+        403,
+        "sign-in does not confer administrator access"
+    );
+    assert_eq!(member.post(&path, json!({"enabled":false})).await.0, 403);
+    assert_eq!(admin.post(&path, json!({"enabled":false})).await.0, 200);
+    assert_eq!(
+        member.get("/api/me").await.0,
+        401,
+        "turning off sign-in revokes the active cookie"
+    );
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM network_assignments WHERE household_id=$1 AND person_id=$2 AND device_id=$3 AND active").bind(hid).bind(pid).bind(device).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        count, 1,
+        "device ownership and history remain linked to the original profile"
+    );
+    // Sync is idempotent and cannot turn sign-in back on.
+    let mut tx = pool.begin().await.unwrap();
+    crate::auth::users::db::lifecycle::account_lock(&mut tx)
+        .await
+        .unwrap();
+    super::db::lock_household(&mut tx, hid).await.unwrap();
+    super::people_directory::import_on_conn(
+        &mut tx,
+        hid,
+        &entries,
+        &["unusable".into(), "unusable".into()],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let again: Uuid = sqlx::query_scalar(
+        "SELECT id FROM network_persons WHERE household_id=$1 AND directory_subject='new-subject'",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(again, new_pid);
+    let enabled: bool = sqlx::query_scalar("SELECT login_enabled FROM dashboard_users WHERE id=$1")
+        .bind(new_uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!enabled);
+    let root_pid: Uuid = sqlx::query_scalar(
+        "SELECT id FROM network_persons WHERE household_id=$1 AND account_user_id=$2",
+    )
+    .bind(hid)
+    .bind(owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        admin
+            .post(
+                &format!("/api/network/households/{hid}/people/{root_pid}/sign-in"),
+                json!({"enabled":false})
+            )
+            .await
+            .0,
+        409,
+        "parent login stays protected"
+    );
+    handle.abort();
+}
+
+#[sqlx::test]
+async fn people_local_profile_has_optional_signin_without_extra_admin_grants(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "optional-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "optional-owner").await;
+    let admin = Http::new(&base, token.clone(), csrf);
+    let hid = bootstrap_as(&admin, "Home").await;
+    let pid = create_person(&admin, hid, "Optional login", false).await;
+    let path = format!("/api/network/households/{hid}/people/{pid}/sign-in");
+    let response = admin
+        .client
+        .post(format!("{base}{path}"))
+        .header("cookie", format!("session={token}"))
+        .json(&json!({"enabled":true,"username":"optional","password":"long-test-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    assert_eq!(
+        admin
+            .post(
+                &path,
+                json!({"enabled":true,"username":"optional","password":"long-test-password"})
+            )
+            .await
+            .0,
+        200
+    );
+    let uid: Uuid = sqlx::query_scalar("SELECT account_user_id FROM network_persons WHERE id=$1")
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (role, enabled): (String, bool) =
+        sqlx::query_as("SELECT role,login_enabled FROM dashboard_users WHERE id=$1")
+            .bind(uid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(role, "viewer");
+    assert!(enabled);
+    let response = admin
+        .client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"username":"optional","password":"long-test-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(admin.post(&path, json!({"enabled":false})).await.0, 200);
+    let response = admin
+        .client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"username":"optional","password":"long-test-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    let other = create_household(&admin, "Other").await;
+    let foreign = create_person(&admin, other, "Other member", false).await;
+    assert_eq!(
+        admin
+            .post(
+                &format!("/api/network/households/{hid}/people/{foreign}/sign-in"),
+                json!({"enabled":true})
+            )
+            .await
+            .0,
+        404
+    );
+    handle.abort();
 }

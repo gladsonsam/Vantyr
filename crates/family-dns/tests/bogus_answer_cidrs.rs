@@ -35,8 +35,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use family_dns::config::MAX_NAME_LEN;
 use family_dns::{
-    CacheSettingsDto, Config, DecisionObservation, DnsEventDto, DnsServer, DurableOptions, EventQueue, ReloadError,
-    MAX_BOGUS_NXDOMAIN_IPS,
+    CacheSettingsDto, Config, DecisionObservation, DnsEventDto, DnsServer, DurableOptions,
+    EventQueue, ReloadError, MAX_BOGUS_NXDOMAIN_IPS,
 };
 use hickory_server::proto::op::{
     Edns, Message, MessageType, Metadata, OpCode, Query, ResponseCode,
@@ -80,7 +80,8 @@ fn fixture(name: &str) -> Fixture {
     let serial = DIR_SERIAL.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "vantyr-dns-bogus-cidr-{}-{name}-{serial}-{}",
-        std::process::id(), uuid::Uuid::new_v4()
+        std::process::id(),
+        uuid::Uuid::new_v4()
     ));
     fs::create_dir(&dir).unwrap();
     Fixture {
@@ -127,19 +128,25 @@ impl CountedUpstream {
             .filter(|view| view.name == name)
             .count()
     }
-
-
 }
 
 fn record_query(log: &Mutex<Vec<QueryView>>, view: QueryView) {
     let mut log = log.lock().unwrap();
-    assert!(log.len() < MAX_LOGGED_UPSTREAM_QUERIES, "owned upstream query log overflow");
+    assert!(
+        log.len() < MAX_LOGGED_UPSTREAM_QUERIES,
+        "owned upstream query log overflow"
+    );
     log.push(view);
 }
 
 fn view_request(request: &Message) -> QueryView {
-    let question = request.queries.first().expect("forwarded query carries one question");
-    QueryView { name: question.name().to_string().to_ascii_lowercase() }
+    let question = request
+        .queries
+        .first()
+        .expect("forwarded query carries one question");
+    QueryView {
+        name: question.name().to_string().to_ascii_lowercase(),
+    }
 }
 
 fn answer_request(request: &Message, specs: &Mutex<HashMap<String, ResponseSpec>>) -> Message {
@@ -157,8 +164,12 @@ fn answer_request(request: &Message, specs: &Mutex<HashMap<String, ResponseSpec>
     response.set_edns(edns);
     if let Some(spec) = specs.lock().unwrap().get(&name) {
         response.answers.extend(spec.answers.iter().cloned());
-        response.authorities.extend(spec.authorities.iter().cloned());
-        response.additionals.extend(spec.additionals.iter().cloned());
+        response
+            .authorities
+            .extend(spec.authorities.iter().cloned());
+        response
+            .additionals
+            .extend(spec.additionals.iter().cloned());
     }
     response
 }
@@ -225,33 +236,37 @@ async fn spawn_upstream(specs: HashMap<String, ResponseSpec>) -> CountedUpstream
             let specs = Arc::clone(&tcp_specs);
             connections.spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(6), async {
-                loop {
-                    let mut prefix = [0u8; 2];
-                    if !read_exact_bounded(&mut stream, &mut prefix).await {
-                        break;
+                    loop {
+                        let mut prefix = [0u8; 2];
+                        if !read_exact_bounded(&mut stream, &mut prefix).await {
+                            break;
+                        }
+                        let length = u16::from_be_bytes(prefix) as usize;
+                        if length > 4096 {
+                            break;
+                        }
+                        let mut buffer = vec![0u8; length];
+                        if !read_exact_bounded(&mut stream, &mut buffer).await {
+                            break;
+                        }
+                        let Ok(query) = Message::from_vec(&buffer) else {
+                            break;
+                        };
+                        record_query(&queries, view_request(&query));
+                        let Ok(bytes) = answer_request(&query, &specs).to_vec() else {
+                            break;
+                        };
+                        if stream
+                            .write_all(&(bytes.len() as u16).to_be_bytes())
+                            .await
+                            .is_err()
+                            || stream.write_all(&bytes).await.is_err()
+                        {
+                            break;
+                        }
                     }
-                    let length = u16::from_be_bytes(prefix) as usize;
-                    if length > 4096 {
-                        break;
-                    }
-                    let mut buffer = vec![0u8; length];
-                    if !read_exact_bounded(&mut stream, &mut buffer).await {
-                        break;
-                    }
-                    let Ok(query) = Message::from_vec(&buffer) else {
-                        break;
-                    };
-                    record_query(&queries, view_request(&query));
-                    let Ok(bytes) = answer_request(&query, &specs).to_vec() else {
-                        break;
-                    };
-                    if stream.write_all(&(bytes.len() as u16).to_be_bytes()).await.is_err()
-                        || stream.write_all(&bytes).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                }).await;
+                })
+                .await;
             });
         }
     });
@@ -274,8 +289,7 @@ fn worker_config(upstream: SocketAddr, cache: Value, revision: u64) -> String {
 }
 
 fn durable_config(upstream: SocketAddr, cache: Value, revision: u64, published: &str) -> String {
-    let mut value: Value =
-        serde_json::from_str(&worker_config(upstream, cache, revision)).unwrap();
+    let mut value: Value = serde_json::from_str(&worker_config(upstream, cache, revision)).unwrap();
     value["policy_published_at"] = json!(published);
     value.to_string()
 }
@@ -293,11 +307,7 @@ fn durable_options(st: &Fixture, now: DateTime<Utc>) -> DurableOptions {
 // --- Typed record builders --------------------------------------------------
 
 fn a_record(owner: &str, ip: Ipv4Addr) -> Record {
-    Record::from_rdata(
-        Name::from_str(owner).unwrap(),
-        60,
-        RData::A(AData(ip)),
-    )
+    Record::from_rdata(Name::from_str(owner).unwrap(), 60, RData::A(AData(ip)))
 }
 
 fn aaaa_record(owner: &str, ip: Ipv6Addr) -> Record {
@@ -375,11 +385,7 @@ fn svcb_record(
     Record::from_rdata(
         Name::from_str(owner).unwrap(),
         60,
-        RData::SVCB(SVCB::new(
-            priority,
-            Name::from_str(target).unwrap(),
-            params,
-        )),
+        RData::SVCB(SVCB::new(priority, Name::from_str(target).unwrap(), params)),
     )
 }
 
@@ -415,14 +421,12 @@ fn hint_ips(message: &Message) -> Vec<IpAddr> {
         .filter_map(|record| svcb_of(&record.data))
         .flat_map(|svcb| svcb.svc_params.iter())
         .flat_map(|(_, value)| match value {
-            SvcParamValue::Ipv4Hint(IpHint(ips)) => ips
-                .iter()
-                .map(|ip| IpAddr::V4(ip.0))
-                .collect::<Vec<_>>(),
-            SvcParamValue::Ipv6Hint(IpHint(ips)) => ips
-                .iter()
-                .map(|ip| IpAddr::V6(ip.0))
-                .collect::<Vec<_>>(),
+            SvcParamValue::Ipv4Hint(IpHint(ips)) => {
+                ips.iter().map(|ip| IpAddr::V4(ip.0)).collect::<Vec<_>>()
+            }
+            SvcParamValue::Ipv6Hint(IpHint(ips)) => {
+                ips.iter().map(|ip| IpAddr::V6(ip.0)).collect::<Vec<_>>()
+            }
             _ => Vec::new(),
         })
         .collect()
@@ -452,9 +456,11 @@ fn client_message(id: u16, name: &str, qtype: RecordType, do_bit: bool, payload:
     edns.set_max_payload(payload);
     edns.set_version(0);
     edns.flags_mut().z = 0x7fff;
-    edns.options_mut().insert(
-        hickory_server::proto::rr::rdata::opt::EdnsOption::Unknown(65_200, vec![1, 2]),
-    );
+    edns.options_mut()
+        .insert(hickory_server::proto::rr::rdata::opt::EdnsOption::Unknown(
+            65_200,
+            vec![1, 2],
+        ));
     message.set_edns(edns);
     message
 }
@@ -468,10 +474,11 @@ async fn wire_query(server: SocketAddr, request: Message, tcp: bool) -> Message 
                 .unwrap();
             client.send_to(&bytes, server).await.unwrap();
             let mut buffer = vec![0u8; 4096];
-            let (len, _) = tokio::time::timeout(Duration::from_secs(6), client.recv_from(&mut buffer))
-                .await
-                .expect("UDP query timed out")
-                .unwrap();
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(6), client.recv_from(&mut buffer))
+                    .await
+                    .expect("UDP query timed out")
+                    .unwrap();
             Message::from_vec(&buffer[..len]).unwrap()
         } else {
             let socket = TcpSocket::new_v4().unwrap();
@@ -488,7 +495,10 @@ async fn wire_query(server: SocketAddr, request: Message, tcp: bool) -> Message 
                 .expect("TCP header timed out")
                 .unwrap();
             let length = u16::from_be_bytes(prefix) as usize;
-            assert!(length <= 4096, "owned fixture response exceeded its bounded buffer");
+            assert!(
+                length <= 4096,
+                "owned fixture response exceeded its bounded buffer"
+            );
             let mut body = vec![0u8; length];
             tokio::time::timeout(Duration::from_secs(6), stream.read_exact(&mut body))
                 .await
@@ -496,7 +506,9 @@ async fn wire_query(server: SocketAddr, request: Message, tcp: bool) -> Message 
                 .unwrap();
             Message::from_vec(&body).unwrap()
         }
-    }).await.expect("whole wire exchange timed out")
+    })
+    .await
+    .expect("whole wire exchange timed out")
 }
 
 async fn simple_query(server: &DnsServer, tcp: bool, name: &str, qtype: RecordType) -> Message {
@@ -506,7 +518,9 @@ async fn simple_query(server: &DnsServer, tcp: bool, name: &str, qtype: RecordTy
         } else {
             udp_query(MAPPED_SOURCE, server.bind_addr(), name, qtype).await
         }
-    }).await.expect("whole simple query timed out")
+    })
+    .await
+    .expect("whole simple query timed out")
 }
 
 // --- Assertions -------------------------------------------------------------
@@ -541,7 +555,10 @@ fn assert_header_preserved(response: &Message, request: &Message) {
         response.metadata.id, request.metadata.id,
         "the original ID was replaced"
     );
-    assert_eq!(response.queries, request.queries, "the question was replaced");
+    assert_eq!(
+        response.queries, request.queries,
+        "the question was replaced"
+    );
     assert_eq!(response.message_type, MessageType::Response);
     assert_eq!(
         response.queries[0].name(),
@@ -585,7 +602,9 @@ fn assert_header_preserved(response: &Message, request: &Message) {
 // client, reporting worker, HTTP sender or external endpoint is constructed.
 async fn start_with_final_events(config: Config) -> (DnsServer, Arc<EventQueue>) {
     let events = Arc::new(EventQueue::new(256));
-    let server = DnsServer::start_with_events(config, events.clone()).await.unwrap();
+    let server = DnsServer::start_with_events(config, events.clone())
+        .await
+        .unwrap();
     (server, events)
 }
 
@@ -595,13 +614,24 @@ async fn final_event(events: &EventQueue, name: &str) -> DnsEventDto {
             let metrics = events.metrics();
             assert_eq!(metrics.lost_queue, 0, "owned final event queue overflowed");
             assert_eq!(metrics.invalid, 0, "owned final event was invalid");
-            if let Some(event) = events.drain(256).into_iter().rev().find(|event| event.name == name.trim_end_matches('.')) {
-                assert!(!event.allow, "final bogus-answer event must record denial");
+            if let Some(event) = events
+                .drain(256)
+                .into_iter()
+                .rev()
+                .find(|event| event.name.as_deref() == Some(name.trim_end_matches('.')))
+            {
+                assert_eq!(
+                    event.allow,
+                    Some(false),
+                    "final bogus-answer event must record denial"
+                );
                 return event;
             }
             tokio::task::yield_now().await;
         }
-    }).await.expect("owned final event did not arrive")
+    })
+    .await
+    .expect("owned final event did not arrive")
 }
 
 fn observation(server: &DnsServer, name: &str) -> DecisionObservation {
@@ -647,7 +677,8 @@ fn config_preserves_exact_and_cidr_input_strings_and_literal_accessor() {
     );
     let serialized = serde_json::to_value(&config).unwrap();
     assert_eq!(
-        serialized["cache"]["bogus_nxdomain_ips"], json!(&all),
+        serialized["cache"]["bogus_nxdomain_ips"],
+        json!(&all),
         "serialization must not expand a host-bit CIDR to a canonical network"
     );
     assert!(
@@ -752,8 +783,16 @@ async fn cidr_inside_network_end_and_adjacent_outside_over_udp_and_tcp() {
         ("inside.cidr.test.", Ipv4Addr::new(192, 0, 2, 200), true),
         ("network.cidr.test.", Ipv4Addr::new(192, 0, 2, 128), true),
         ("end.cidr.test.", Ipv4Addr::new(192, 0, 2, 255), true),
-        ("outside-below.cidr.test.", Ipv4Addr::new(192, 0, 2, 127), false),
-        ("outside-next.cidr.test.", Ipv4Addr::new(192, 0, 3, 0), false),
+        (
+            "outside-below.cidr.test.",
+            Ipv4Addr::new(192, 0, 2, 127),
+            false,
+        ),
+        (
+            "outside-next.cidr.test.",
+            Ipv4Addr::new(192, 0, 3, 0),
+            false,
+        ),
     ];
     let mut specs = HashMap::new();
     for (name, ip, _) in cases {
@@ -813,32 +852,60 @@ async fn cidr_inside_network_end_and_adjacent_outside_over_udp_and_tcp() {
         ("v6-below.cidr.test.", "2001:db8::3", false),
         ("v6-above.cidr.test.", "2001:db8::8", false),
     ];
-    let specs = v6_cases.iter().map(|(name, ip, _)| (
-        (*name).to_owned(),
-        ResponseSpec { answers: vec![aaaa_record(name, ip.parse().unwrap())], ..ResponseSpec::default() },
-    )).collect();
+    let specs = v6_cases
+        .iter()
+        .map(|(name, ip, _)| {
+            (
+                (*name).to_owned(),
+                ResponseSpec {
+                    answers: vec![aaaa_record(name, ip.parse().unwrap())],
+                    ..ResponseSpec::default()
+                },
+            )
+        })
+        .collect();
     let v6_upstream = spawn_upstream(specs).await;
-    let (v6, v6_events) = start_with_final_events(Config::parse(worker_config(
-        v6_upstream.addr, json!({"bogus_nxdomain_ips":["2001:db8::5/126"]}), 7,
-    ).as_bytes()).unwrap()).await;
+    let (v6, v6_events) = start_with_final_events(
+        Config::parse(
+            worker_config(
+                v6_upstream.addr,
+                json!({"bogus_nxdomain_ips":["2001:db8::5/126"]}),
+                7,
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+    )
+    .await;
     for tcp in [false, true] {
         for do_bit in [false, true] {
             for (index, (name, ip, inside)) in v6_cases.iter().enumerate() {
-                let request = client_message(0x4200 + index as u16, name, RecordType::AAAA, do_bit, 1232);
+                let request =
+                    client_message(0x4200 + index as u16, name, RecordType::AAAA, do_bit, 1232);
                 let answer = wire_query(v6.bind_addr(), request.clone(), tcp).await;
                 if *inside {
                     assert_denied(&answer);
-                    assert_eq!(final_event(&v6_events, name).await.reason_code, "bogus_answer_ip");
+                    assert_eq!(
+                        final_event(&v6_events, name).await.reason_code,
+                        "bogus_answer_ip"
+                    );
                 } else {
                     assert_allowed(&answer);
-                    assert_eq!(support::addresses(&answer), vec![ip.parse::<IpAddr>().unwrap()]);
+                    assert_eq!(
+                        support::addresses(&answer),
+                        vec![ip.parse::<IpAddr>().unwrap()]
+                    );
                 }
                 assert_header_preserved(&answer, &request);
             }
         }
     }
     for (name, _, _) in v6_cases {
-        assert_eq!(v6_upstream.count_for(name), 1, "IPv6 warm queries re-fetched their origin");
+        assert_eq!(
+            v6_upstream.count_for(name),
+            1,
+            "IPv6 warm queries re-fetched their origin"
+        );
     }
     v6.stop().await;
 }
@@ -856,7 +923,10 @@ async fn exact_legacy_controls_and_default_keep_genuine_answers_on_both_transpor
         (
             "neighbor.cidr.test.".to_owned(),
             ResponseSpec {
-                answers: vec![a_record("neighbor.cidr.test.", Ipv4Addr::new(192, 0, 2, 31))],
+                answers: vec![a_record(
+                    "neighbor.cidr.test.",
+                    Ipv4Addr::new(192, 0, 2, 31),
+                )],
                 ..ResponseSpec::default()
             },
         ),
@@ -1049,7 +1119,8 @@ async fn cidr_denial_clears_addresses_and_hints_and_preserves_header_metadata() 
             .as_bytes(),
         )
         .unwrap(),
-    ).await;
+    )
+    .await;
 
     for (index, name) in [
         "hint-v4.cidr.test.",
@@ -1062,14 +1133,21 @@ async fn cidr_denial_clears_addresses_and_hints_and_preserves_header_metadata() 
         for tcp in [false, true] {
             for do_bit in [true, false] {
                 let id = 0x6000u16 + index as u16 + if tcp { 0x0100u16 } else { 0u16 };
-                let qtype = if *name == "hint-v6.cidr.test." { RecordType::HTTPS } else { RecordType::SVCB };
+                let qtype = if *name == "hint-v6.cidr.test." {
+                    RecordType::HTTPS
+                } else {
+                    RecordType::SVCB
+                };
                 let request = client_message(id, name, qtype, do_bit, 1232);
                 let response = wire_query(server.bind_addr(), request.clone(), tcp).await;
                 assert_denied(&response);
                 assert_header_preserved(&response, &request);
             }
         }
-        assert_eq!(final_event(&events, name).await.reason_code, "bogus_answer_ip");
+        assert_eq!(
+            final_event(&events, name).await.reason_code,
+            "bogus_answer_ip"
+        );
     }
     // The maintained forwarder keeps only answer records, so this wire coverage
     // is deliberately limited to the answer section; no authority/additional
@@ -1108,14 +1186,24 @@ async fn ipv6_cidr_matches_before_disable_ipv6_and_clean_hints_strip_with_mandat
         (
             "v6-hint-only.cidr.test.".to_owned(),
             ResponseSpec {
-                answers: vec![svcb_record("v6-hint-only.cidr.test.", 1, ".", hint_params(&[], &[bogus_v6]))],
+                answers: vec![svcb_record(
+                    "v6-hint-only.cidr.test.",
+                    1,
+                    ".",
+                    hint_params(&[], &[bogus_v6]),
+                )],
                 ..ResponseSpec::default()
             },
         ),
         (
             "v6-https-only.cidr.test.".to_owned(),
             ResponseSpec {
-                answers: vec![https_record("v6-https-only.cidr.test.", 1, ".", hint_params(&[], &[bogus_v6]))],
+                answers: vec![https_record(
+                    "v6-https-only.cidr.test.",
+                    1,
+                    ".",
+                    hint_params(&[], &[bogus_v6]),
+                )],
                 ..ResponseSpec::default()
             },
         ),
@@ -1155,7 +1243,8 @@ async fn ipv6_cidr_matches_before_disable_ipv6_and_clean_hints_strip_with_mandat
             .as_bytes(),
         )
         .unwrap(),
-    ).await;
+    )
+    .await;
 
     for tcp in [false, true] {
         for (name, qtype) in [
@@ -1165,8 +1254,11 @@ async fn ipv6_cidr_matches_before_disable_ipv6_and_clean_hints_strip_with_mandat
         ] {
             let denied = simple_query(&server, tcp, name, qtype).await;
             assert_denied(&denied);
-            assert_eq!(final_event(&events, name).await.reason_code, "bogus_answer_ip",
-                "each IPv6 address/hint form must be matched before stripping");
+            assert_eq!(
+                final_event(&events, name).await.reason_code,
+                "bogus_answer_ip",
+                "each IPv6 address/hint form must be matched before stripping"
+            );
         }
 
         let clean = simple_query(&server, tcp, "v6-clean.cidr.test.", RecordType::SVCB).await;
@@ -1184,14 +1276,30 @@ async fn ipv6_cidr_matches_before_disable_ipv6_and_clean_hints_strip_with_mandat
             let svcb = svcb_of(&record.data).expect("typed SVCB/HTTPS answer survived");
             assert_eq!(record.name, Name::from_str("v6-clean.cidr.test.").unwrap());
             assert_eq!(record.ttl, 60);
-            let expected_priority = if matches!(&record.data, RData::SVCB(_)) { 1 } else { 2 };
-            let expected_target = if expected_priority == 1 { "svc.cidr.test." } else { "." };
+            let expected_priority = if matches!(&record.data, RData::SVCB(_)) {
+                1
+            } else {
+                2
+            };
+            let expected_target = if expected_priority == 1 {
+                "svc.cidr.test."
+            } else {
+                "."
+            };
             assert_eq!(svcb.svc_priority, expected_priority);
             assert_eq!(svcb.target_name, Name::from_str(expected_target).unwrap());
             let expected_params: Vec<_> = params_with_mandatory(
-                &[clean_v4], &[clean_v6], vec![SvcParamKey::Alpn, SvcParamKey::Key(65280)],
-            ).into_iter().filter(|(key, _)| *key != SvcParamKey::Ipv6Hint).collect();
-            assert_eq!(svcb.svc_params, expected_params, "unrelated parameter values changed");
+                &[clean_v4],
+                &[clean_v6],
+                vec![SvcParamKey::Alpn, SvcParamKey::Key(65280)],
+            )
+            .into_iter()
+            .filter(|(key, _)| *key != SvcParamKey::Ipv6Hint)
+            .collect();
+            assert_eq!(
+                svcb.svc_params, expected_params,
+                "unrelated parameter values changed"
+            );
             assert!(
                 svcb.svc_params
                     .iter()
@@ -1342,12 +1450,8 @@ async fn family_distinct_v4_v6_mapped_and_compatible_ranges_never_cross_match() 
     for (range, denied_names, allowed_names) in scenarios {
         let server = DnsServer::start(
             Config::parse(
-                worker_config(
-                    upstream.addr,
-                    json!({ "bogus_nxdomain_ips": [range] }),
-                    7,
-                )
-                .as_bytes(),
+                worker_config(upstream.addr, json!({ "bogus_nxdomain_ips": [range] }), 7)
+                    .as_bytes(),
             )
             .unwrap(),
         )
@@ -1438,26 +1542,46 @@ async fn svcb_https_hint_matrix_and_alias_policy_precedence() {
     );
     let upstream = spawn_upstream(specs).await;
 
-    let mut config: Value =
-        serde_json::from_str(&worker_config(upstream.addr, json!({
+    let mut config: Value = serde_json::from_str(&worker_config(
+        upstream.addr,
+        json!({
             "bogus_nxdomain_ips": ["192.0.2.128/25", "2001:db8:1::/48"]
-        }), 7))
-        .unwrap();
-    config["profiles"]["adult"].as_array_mut().unwrap().push(json!({
-        "effect": "deny",
-        "match": {"type": "exact", "value": "policy-only.cidr.test"},
-        "reason": "policy-only deny"
-    }));
-    let (server, events) = start_with_final_events(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap()).await;
+        }),
+        7,
+    ))
+    .unwrap();
+    config["profiles"]["adult"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "effect": "deny",
+            "match": {"type": "exact", "value": "policy-only.cidr.test"},
+            "reason": "policy-only deny"
+        }));
+    let (server, events) =
+        start_with_final_events(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap())
+            .await;
 
     for tcp in [false, true] {
-        for (name, qtype) in [("svcb-v4.cidr.test.", RecordType::SVCB), ("https-v6.cidr.test.", RecordType::HTTPS)] {
+        for (name, qtype) in [
+            ("svcb-v4.cidr.test.", RecordType::SVCB),
+            ("https-v6.cidr.test.", RecordType::HTTPS),
+        ] {
             assert_denied(&simple_query(&server, tcp, name, qtype).await);
-            assert_eq!(final_event(&events, name).await.reason_code, "bogus_answer_ip");
+            assert_eq!(
+                final_event(&events, name).await.reason_code,
+                "bogus_answer_ip"
+            );
         }
         // The owner is allowed, but its denied canonical target wins before the
         // bogus scan: the reason is the policy reason, with alias attribution.
-        let aliased = simple_query(&server, tcp, "alias-precedence.cidr.test.", RecordType::SVCB).await;
+        let aliased = simple_query(
+            &server,
+            tcp,
+            "alias-precedence.cidr.test.",
+            RecordType::SVCB,
+        )
+        .await;
         assert_denied(&aliased);
         // The owner decision stays allowed; the canonical target carries the
         // alias denial evidence, as in the existing alias tests.
@@ -1465,7 +1589,10 @@ async fn svcb_https_hint_matrix_and_alias_policy_precedence() {
         let seen = observation(&server, "policy-only.cidr.test.");
         assert!(!seen.allow);
         assert_ne!(seen.reason_code, "bogus_answer_ip");
-        assert_eq!(seen.denied_alias_target.as_deref(), Some("policy-only.cidr.test."));
+        assert_eq!(
+            seen.denied_alias_target.as_deref(),
+            Some("policy-only.cidr.test.")
+        );
         assert!(!seen.filter_blocked);
 
         // Direct policy denial never reaches the counted upstream and is not
@@ -1486,9 +1613,18 @@ async fn svcb_https_hint_matrix_and_alias_policy_precedence() {
             .expect("clean SVCB answer survived");
         assert_eq!(svcb.svc_priority, 1);
         assert_eq!(svcb.target_name, Name::from_str("svc.cidr.test.").unwrap());
-        assert!(svcb.svc_params.iter().any(|(key, _)| *key == SvcParamKey::Alpn));
-        assert!(svcb.svc_params.iter().any(|(key, _)| *key == SvcParamKey::Port));
-        assert!(svcb.svc_params.iter().any(|(key, _)| *key == SvcParamKey::EchConfigList));
+        assert!(svcb
+            .svc_params
+            .iter()
+            .any(|(key, _)| *key == SvcParamKey::Alpn));
+        assert!(svcb
+            .svc_params
+            .iter()
+            .any(|(key, _)| *key == SvcParamKey::Port));
+        assert!(svcb
+            .svc_params
+            .iter()
+            .any(|(key, _)| *key == SvcParamKey::EchConfigList));
     }
     assert_eq!(
         upstream.count_for("policy-only.cidr.test."),
@@ -1506,14 +1642,20 @@ async fn durable_startup_reload_and_restart_preserve_raw_cidrs_and_publication_t
         (
             "durable-in1.cidr.test.".to_owned(),
             ResponseSpec {
-                answers: vec![a_record("durable-in1.cidr.test.", Ipv4Addr::new(192, 0, 2, 200))],
+                answers: vec![a_record(
+                    "durable-in1.cidr.test.",
+                    Ipv4Addr::new(192, 0, 2, 200),
+                )],
                 ..ResponseSpec::default()
             },
         ),
         (
             "durable-in2.cidr.test.".to_owned(),
             ResponseSpec {
-                answers: vec![a_record("durable-in2.cidr.test.", Ipv4Addr::new(198, 51, 100, 9))],
+                answers: vec![a_record(
+                    "durable-in2.cidr.test.",
+                    Ipv4Addr::new(198, 51, 100, 9),
+                )],
                 ..ResponseSpec::default()
             },
         ),
@@ -1535,7 +1677,9 @@ async fn durable_startup_reload_and_restart_preserve_raw_cidrs_and_publication_t
     )
     .unwrap();
 
-    let first = DnsServer::start_durable(durable_options(&st, now)).await.unwrap();
+    let first = DnsServer::start_durable(durable_options(&st, now))
+        .await
+        .unwrap();
     assert_eq!(first.local_config().cache.bogus_nxdomain_ips, raw1);
     assert_eq!(first.status().policy_published_at, now);
     assert_eq!(first.published_at(), now);
@@ -1554,7 +1698,10 @@ async fn durable_startup_reload_and_restart_preserve_raw_cidrs_and_publication_t
         )
         .unwrap();
     assert_eq!(outcome.revision, 8);
-    assert_eq!(outcome.published_at, now, "reload must keep the original publication time");
+    assert_eq!(
+        outcome.published_at, now,
+        "reload must keep the original publication time"
+    );
     assert_eq!(first.local_config().cache.bogus_nxdomain_ips, raw2);
     assert_eq!(first.status().policy_published_at, now);
     assert_denied(&simple_query(&first, true, "durable-in2.cidr.test.", RecordType::A).await);
@@ -1562,7 +1709,10 @@ async fn durable_startup_reload_and_restart_preserve_raw_cidrs_and_publication_t
     first.stop().await;
 
     let on_disk: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
-    assert_eq!(on_disk["policy"]["config"]["cache"]["bogus_nxdomain_ips"], json!(&raw2));
+    assert_eq!(
+        on_disk["policy"]["config"]["cache"]["bogus_nxdomain_ips"],
+        json!(&raw2)
+    );
     assert_eq!(
         on_disk["policy"]["policy"]["published_at"]
             .as_str()
@@ -1579,7 +1729,9 @@ async fn durable_startup_reload_and_restart_preserve_raw_cidrs_and_publication_t
         durable_config(upstream.addr, json!({}), 42, "2026-11-27T00:00:00Z"),
     )
     .unwrap();
-    let restarted = DnsServer::start_durable(durable_options(&st, now)).await.unwrap();
+    let restarted = DnsServer::start_durable(durable_options(&st, now))
+        .await
+        .unwrap();
     assert_eq!(restarted.local_config().cache.bogus_nxdomain_ips, raw2);
     assert_eq!(restarted.published_at(), now);
     assert_eq!(restarted.status().policy_published_at, now);
@@ -1602,7 +1754,10 @@ async fn invalid_cidr_candidate_leaves_lkg_files_runtime_config_policy_and_check
         (
             "lkg-out.cidr.test.".to_owned(),
             ResponseSpec {
-                answers: vec![a_record("lkg-out.cidr.test.", Ipv4Addr::new(192, 0, 2, 127))],
+                answers: vec![a_record(
+                    "lkg-out.cidr.test.",
+                    Ipv4Addr::new(192, 0, 2, 127),
+                )],
                 ..ResponseSpec::default()
             },
         ),
@@ -1622,7 +1777,9 @@ async fn invalid_cidr_candidate_leaves_lkg_files_runtime_config_policy_and_check
         ),
     )
     .unwrap();
-    let server = DnsServer::start_durable(durable_options(&st, now)).await.unwrap();
+    let server = DnsServer::start_durable(durable_options(&st, now))
+        .await
+        .unwrap();
 
     let state_bytes = fs::read(&st.state).unwrap();
     let config_bytes = fs::read(&st.config).unwrap();
@@ -1661,9 +1818,21 @@ async fn invalid_cidr_candidate_leaves_lkg_files_runtime_config_policy_and_check
             matches!(&error, ReloadError::InvalidConfig(_)),
             "candidate {index}: {error}"
         );
-        assert_eq!(fs::read(&st.state).unwrap(), state_bytes, "candidate {index} changed the LKG bytes/checksum");
-        assert_eq!(fs::read(&st.config).unwrap(), config_bytes, "candidate {index} changed the config file");
-        assert_eq!(server.status(), status, "candidate {index} changed runtime status");
+        assert_eq!(
+            fs::read(&st.state).unwrap(),
+            state_bytes,
+            "candidate {index} changed the LKG bytes/checksum"
+        );
+        assert_eq!(
+            fs::read(&st.config).unwrap(),
+            config_bytes,
+            "candidate {index} changed the config file"
+        );
+        assert_eq!(
+            server.status(),
+            status,
+            "candidate {index} changed runtime status"
+        );
         assert_eq!(
             server.local_config().cache.bogus_nxdomain_ips,
             local.cache.bogus_nxdomain_ips,
@@ -1674,12 +1843,27 @@ async fn invalid_cidr_candidate_leaves_lkg_files_runtime_config_policy_and_check
             serde_json::to_vec(&local).unwrap(),
             "candidate {index} changed part of the local config"
         );
-        assert_eq!(server.published_at(), published_at, "candidate {index} changed policy age");
-        assert_denied(&simple_query(&server, index % 2 == 0, "lkg-in.cidr.test.", RecordType::A).await);
-        assert_allowed(&simple_query(&server, index % 2 != 0, "lkg-out.cidr.test.", RecordType::A).await);
-        assert_eq!(fs::read_dir(&st.dir).unwrap().count(), file_count, "candidate {index} leaked a file");
+        assert_eq!(
+            server.published_at(),
+            published_at,
+            "candidate {index} changed policy age"
+        );
+        assert_denied(
+            &simple_query(&server, index % 2 == 0, "lkg-in.cidr.test.", RecordType::A).await,
+        );
+        assert_allowed(
+            &simple_query(&server, index % 2 != 0, "lkg-out.cidr.test.", RecordType::A).await,
+        );
+        assert_eq!(
+            fs::read_dir(&st.dir).unwrap().count(),
+            file_count,
+            "candidate {index} leaked a file"
+        );
         let after: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
-        assert_eq!(after, disk, "candidate {index} changed persisted config/policy");
+        assert_eq!(
+            after, disk,
+            "candidate {index} changed persisted config/policy"
+        );
     }
 
     // Runtime remains usable: a valid newer candidate still applies as a whole.

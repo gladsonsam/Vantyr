@@ -61,8 +61,8 @@ export function scopeLabels(
       s.kind === "all"
         ? "All devices"
         : s.kind === "group"
-          ? `Group · ${(s.group_id ? groupNames.get(s.group_id) : undefined) ?? "unknown"}`
-          : `Agent · ${(s.agent_id ? agentsById[s.agent_id]?.name : undefined) ?? "unknown"}`;
+          ? `Group / ${(s.group_id ? groupNames.get(s.group_id) : undefined) ?? "unknown"}`
+          : `Agent / ${(s.agent_id ? agentsById[s.agent_id]?.name : undefined) ?? "unknown"}`;
     if (!seen.has(label)) {
       seen.add(label);
       labels.push(label);
@@ -72,11 +72,11 @@ export function scopeLabels(
   return labels.includes("All devices") ? ["All devices"] : labels;
 }
 
-/** Counts shown above the list: "6 rules · 5 on". */
+/** Counts shown above the list: "6 rules / 5 on". */
 export function ruleCountSummary(rules: AlertRule[]): string {
   const on = rules.filter((r) => r.enabled).length;
   const noun = rules.length === 1 ? "rule" : "rules";
   return on === rules.length
-    ? `${rules.length} ${noun} · all on`
-    : `${rules.length} ${noun} · ${on} on`;
+    ? `${rules.length} ${noun} / all on`
+    : `${rules.length} ${noun} / ${on} on`;
 }

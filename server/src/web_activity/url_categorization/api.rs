@@ -65,6 +65,8 @@ pub async fn put_settings(
     if source_url.is_empty() {
         return Err(ApiError::bad_request("source_url is required"));
     }
+    super::engine::download_url(source_url)
+        .map_err(|_| ApiError::bad_request("Use a direct public HTTPS category archive URL"))?;
     let ip = audit_ip(&headers, addr);
     db::settings::set_settings(&s.db, body.enabled, body.auto_update, source_url).await?;
     audit::insert_audit_log_traced(
@@ -92,7 +94,12 @@ pub async fn post_update_now(
 ) -> ApiResult<Json<Value>> {
     let ip = audit_ip(&headers, addr);
     let set = db::settings::get_settings(&s.db).await?;
-    super::engine::spawn_update_job(s.db.clone(), set.source_url.clone());
+    super::engine::start_update_job(
+        s.db.clone(),
+        set.source_url.clone(),
+        s.settings.screen_history_dir.clone(),
+    )
+    .await?;
     audit::insert_audit_log_traced(
         &s.db,
         user.username.as_str(),

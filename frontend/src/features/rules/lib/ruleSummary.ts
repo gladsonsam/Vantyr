@@ -11,7 +11,7 @@ import { joinOvernight, type ScheduleWindow } from "./scheduleRows";
 
 type ScopeLike = { kind: string; group_id?: string | null; agent_id?: string | null };
 
-/** Every place a rule or script applies, one label each ("All devices", "Group · Lab", "Agent · Alpha"). */
+/** Every place a rule or script applies, one label each ("All devices", "Group / Lab", "Agent / Alpha"). */
 export function ruleScopeLabels(
   scopes: ScopeLike[] | undefined,
   groups: AgentGroup[],
@@ -94,13 +94,13 @@ export function scheduleCaption(schedules: ScheduleWindow[] | undefined | null):
   return !schedules || schedules.length === 0 ? "Always" : "Only during set hours (device time)";
 }
 
-/** Plural-aware count line shown above a list: "3 rules · 2 on". */
+/** Plural-aware count line shown above a list: "3 rules / 2 on". */
 export function enabledCount(items: { enabled: boolean }[], noun: string): string {
   const on = items.filter((i) => i.enabled).length;
   const word = items.length === 1 ? noun : `${noun}s`;
   return on === items.length
-    ? `${items.length} ${word} · all on`
-    : `${items.length} ${word} · ${on} on`;
+    ? `${items.length} ${word} / all on`
+    : `${items.length} ${word} / ${on} on`;
 }
 
 /** When a script fires, one label per schedule ("Every day at 03:00", "Mondays at 02:00", "Every hour at :15"). */

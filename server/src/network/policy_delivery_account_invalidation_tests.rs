@@ -265,9 +265,7 @@ async fn positive_delivery(f: &Fixture) -> super::policy_approvals_dto::Approval
 // ─── Regressions ──────────────────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn account_delete_service_leaves_old_protected_pin_refused_and_history_intact(
-    pool: PgPool,
-) {
+async fn account_delete_service_leaves_old_protected_pin_refused_and_history_intact(pool: PgPool) {
     let f = fixture(&pool, "invalidate-delete").await;
     let change = positive_delivery(&f).await;
 
@@ -385,7 +383,10 @@ async fn role_invalidation_service_leaves_old_protected_pin_refused_and_history_
     let tombstone = approval_tombstone(&f.pool, f.hid, approval_id).await;
     assert!(tombstone.0.is_some());
     assert_eq!(tombstone.1, Some(survivor.id));
-    assert_eq!(approval_core(&f.pool, f.hid, approval_id).await, core_before);
+    assert_eq!(
+        approval_core(&f.pool, f.hid, approval_id).await,
+        core_before
+    );
     assert_eq!(ledger_count(&f.pool, f.hid).await, 1);
     assert!(!gateway_credential_revoked(&f.pool, f.credential_id).await);
 
@@ -397,10 +398,17 @@ async fn role_invalidation_service_leaves_old_protected_pin_refused_and_history_
     let (status, body) = read(&f).await;
     assert_invalid_approval(status, &body);
     assert_eq!(used_at(&f).await, used_before);
-    assert_eq!(desired_revision(&f).await, 2, "demotion never rewrites a pin");
+    assert_eq!(
+        desired_revision(&f).await,
+        2,
+        "demotion never rewrites a pin"
+    );
 
     let (status, body) = survivor.http.get(&history_path(f.hid, 2)).await;
-    assert_eq!(status, 200, "history must survive role invalidation: {body}");
+    assert_eq!(
+        status, 200,
+        "history must survive role invalidation: {body}"
+    );
     assert_eq!(
         body["policy"]["body_sha256"].as_str().unwrap(),
         change.body_sha256.as_str()
@@ -418,9 +426,7 @@ async fn role_invalidation_service_leaves_old_protected_pin_refused_and_history_
 }
 
 #[sqlx::test]
-async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old_pin(
-    pool: PgPool,
-) {
+async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old_pin(pool: PgPool) {
     let label = "invalidate-oidc";
     let f = fixture(&pool, label).await;
     let change = positive_delivery(&f).await;
@@ -496,12 +502,13 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
     )
     .await
     .unwrap();
-    let new_session_id =
-        sqlx::query_scalar::<_, i64>("SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1")
-            .bind(&hash)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
+    let new_session_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1",
+    )
+    .bind(&hash)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
     assert_ne!(new_session_id, f.dashboard_session_id);
 
     // Real authority for enrollment: admin HTTP grant, maintained binding and
@@ -513,7 +520,10 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
             json!({ "user_id": new_user, "grant": "network_enroll" }),
         )
         .await;
-    assert_eq!(status, 200, "enroll grant for the new account failed: {body}");
+    assert_eq!(
+        status, 200,
+        "enroll grant for the new account failed: {body}"
+    );
     let person = super::db::insert_person(&f.pool, f.hid, "reborn-person", None, false)
         .await
         .unwrap();
@@ -560,7 +570,10 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
 
     // Nothing about the new account revives the old approval, origin or read.
     assert!(!dashboard_session_exists(&f.pool, f.dashboard_session_id).await);
-    assert_eq!(approval_core(&f.pool, f.hid, approval_id).await, core_before);
+    assert_eq!(
+        approval_core(&f.pool, f.hid, approval_id).await,
+        core_before
+    );
     let tombstone = approval_tombstone(&f.pool, f.hid, approval_id).await;
     assert!(tombstone.0.is_some());
     let approvals_for_new: i64 = sqlx::query_scalar(
@@ -572,18 +585,31 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert_eq!(approvals_for_new, 0, "no approval is revived for the new UUID");
+    assert_eq!(
+        approvals_for_new, 0,
+        "no approval is revived for the new UUID"
+    );
 
     let (status, body) = survivor.http.get(&desired_path(f.hid, f.gid)).await;
-    assert_eq!(status, 200, "surviving admin must still read the pin: {body}");
+    assert_eq!(
+        status, 200,
+        "surviving admin must still read the pin: {body}"
+    );
     assert_eq!(body["desired"]["revision"], json!(2));
     let (status, body) = read(&f).await;
     assert_invalid_approval(status, &body);
     assert_eq!(used_at(&f).await, used_before);
-    assert_eq!(desired_revision(&f).await, 2, "the old pin is never auto-applied");
+    assert_eq!(
+        desired_revision(&f).await,
+        2,
+        "the old pin is never auto-applied"
+    );
 
     let (status, body) = survivor.http.get(&history_path(f.hid, 2)).await;
-    assert_eq!(status, 200, "history stays readable after OIDC re-provision: {body}");
+    assert_eq!(
+        status, 200,
+        "history stays readable after OIDC re-provision: {body}"
+    );
     assert_eq!(
         body["policy"]["policy"]["exceptions"][0]["id"],
         approval_id.to_string()

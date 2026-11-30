@@ -149,6 +149,15 @@ p AS (SELECT household_id,id FROM network_proxy_sessions WHERE (household_id,cre
 r AS (SELECT household_id,id FROM network_alert_bindings WHERE recipient_user_id=$1),
 d AS (SELECT household_id,id FROM network_alert_bindings WHERE approved_by=$1),
 o AS (SELECT household_id,id FROM network_alert_outbox WHERE (household_id,binding_id) IN (SELECT * FROM r UNION SELECT * FROM d)),
+-- 0097: discover both household coordinates before any origin/downstream lock.
+-- dashboard_session_id is the exact originating cookie session and cascades on
+-- logout/account removal; no historical actor or device/person row is stored.
+k AS (SELECT c.household_id, c.challenge_id::text AS id
+      FROM network_dns_verification_challenges c
+      WHERE c.dashboard_session_id IN (SELECT id FROM s)),
+l AS (SELECT v.household_id, v.id::text AS id
+      FROM network_dns_verifications v
+      WHERE v.dashboard_session_id IN (SELECT id FROM s)),
 coordinates AS (
  SELECT 'S'::text AS kind, NULL::uuid AS household, id::text AS id FROM s
  UNION ALL SELECT 'B', household_id, id::text FROM b
@@ -163,6 +172,8 @@ coordinates AS (
  UNION ALL SELECT 'R',household_id,id::text FROM r
  UNION ALL SELECT 'D',household_id,id::text FROM d
  UNION ALL SELECT 'O',household_id,id::text FROM o
+ UNION ALL SELECT 'K', household_id, id::text FROM k
+ UNION ALL SELECT 'L', household_id, id::text FROM l
  UNION ALL SELECT DISTINCT 'H',id,'network_households:' || (id::text) FROM network_households WHERE created_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_household_agents:' || (agent_id::text) FROM network_household_agents WHERE enrolled_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_grants:' || (user_id::text || ':' || grant_name) FROM network_grants WHERE granted_by=$1
@@ -179,6 +190,9 @@ coordinates AS (
  UNION ALL SELECT DISTINCT 'H',household_id,'network_controller_connections:' || (id::text) FROM network_controller_connections WHERE created_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_controller_plans:' || (id::text) FROM network_controller_plans WHERE created_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_policy_approvals:' || (id::text) FROM network_policy_approvals WHERE revoked_by=$1
+ UNION ALL SELECT DISTINCT 'H',m.household_id,'network_family_members:' || m.id::text FROM network_family_members m JOIN dashboard_identities i ON i.issuer=m.issuer AND i.subject=m.subject WHERE i.user_id=$1
+ UNION ALL SELECT DISTINCT 'H',household_id,'network_persons:' || (id::text) FROM network_persons WHERE account_user_id=$1
+ UNION ALL SELECT DISTINCT 'H',household_id,'network_device_links:' || (secondary_device_id::text) FROM network_device_links WHERE created_by=$1
  UNION ALL SELECT DISTINCT 'H',household_id,'network_proxy_runtime_desired:' || (gateway_id::text) FROM network_proxy_runtime_desired WHERE updated_by=$1
  ) SELECT DISTINCT kind,household,id FROM coordinates LIMIT 16385
 "#).bind(user).bind(deleting).fetch(&mut *conn);
@@ -216,9 +230,13 @@ enum LockTable {
     DnsConfig,
     DnsRefresh,
     DnsClear,
+    DnsChallenges,
+    DnsVerifications,
     ControllerConnections,
     ControllerPlans,
     RuntimeAttribution,
+    People,
+    DeviceLinks,
     AlertBindings,
     AlertOutbox,
 }
@@ -244,6 +262,8 @@ fn downstream_plan(closure: &Closure, user: Uuid) -> ApiResult<BTreeMap<LockKey,
             "N" => LockTable::NetworkGrants,
             "R" | "D" => LockTable::AlertBindings,
             "O" => LockTable::AlertOutbox,
+            "K" => LockTable::DnsChallenges,
+            "L" => LockTable::DnsVerifications,
             "S" | "H" => continue,
             _ => return Err(scope_conflict()),
         };
@@ -282,6 +302,9 @@ fn downstream_plan(closure: &Closure, user: Uuid) -> ApiResult<BTreeMap<LockKey,
             "network_controller_connections" => LockTable::ControllerConnections,
             "network_controller_plans" => LockTable::ControllerPlans,
             "network_proxy_runtime_desired" => LockTable::RuntimeAttribution,
+            "network_persons" => LockTable::People,
+            "network_device_links" => LockTable::DeviceLinks,
+            "network_family_members" => continue,
             _ => return Err(scope_conflict()),
         };
         let household = row.household.ok_or_else(scope_conflict)?;
@@ -350,6 +373,12 @@ async fn prelock_downstream(
                 LockTable::DnsRefresh => unreachable!("bounded text key handled above"),
                 LockTable::DnsClear => sqlx::query_scalar::<_, Uuid>("SELECT household_id FROM network_dns_cache_clear_request WHERE household_id=$1 AND household_id=$2 AND (NOT $3 OR requested_by=$4) FOR UPDATE")
                     .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
+                // 0097 challenge/latest rows are authority coordinates with no
+                // mutable attribution: exact household + discovered id lock.
+                LockTable::DnsChallenges => sqlx::query_scalar::<_, Uuid>("SELECT challenge_id FROM network_dns_verification_challenges WHERE household_id=$1 AND challenge_id=$2 AND (NOT $3 AND $4::uuid IS NOT NULL) FOR UPDATE")
+                    .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
+                LockTable::DnsVerifications => sqlx::query_scalar::<_, Uuid>("SELECT id FROM network_dns_verifications WHERE household_id=$1 AND id=$2 AND (NOT $3 AND $4::uuid IS NOT NULL) FOR UPDATE")
+                    .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
                 LockTable::ControllerConnections => sqlx::query_scalar::<_, Uuid>("SELECT id FROM network_controller_connections WHERE household_id=$1 AND id=$2 AND (NOT $3 OR created_by=$4) FOR UPDATE")
                     .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
                 LockTable::ControllerPlans => sqlx::query_scalar::<_, Uuid>("SELECT id FROM network_controller_plans WHERE household_id=$1 AND id=$2 AND (NOT $3 OR created_by=$4) FOR UPDATE")
@@ -360,6 +389,8 @@ async fn prelock_downstream(
                     .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
                 LockTable::AlertOutbox => sqlx::query_scalar::<_, Uuid>("SELECT o.id FROM network_alert_outbox o WHERE o.household_id=$1 AND o.id=$2 AND NOT $3 AND EXISTS(SELECT 1 FROM network_alert_bindings b WHERE b.household_id=o.household_id AND b.id=o.binding_id AND (b.recipient_user_id=$4 OR b.approved_by=$4)) FOR UPDATE OF o")
                     .bind(hid).bind(id).bind(attribution).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
+                LockTable::People => sqlx::query_scalar::<_,Uuid>("SELECT id FROM network_persons WHERE household_id=$1 AND id=$2 AND account_user_id=$3 FOR UPDATE").bind(hid).bind(id).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
+                LockTable::DeviceLinks => sqlx::query_scalar::<_,Uuid>("SELECT secondary_device_id FROM network_device_links WHERE household_id=$1 AND secondary_device_id=$2 AND created_by=$3 FOR UPDATE").bind(hid).bind(id).bind(locked.user).fetch_optional(&mut *conn).await?.is_some(),
                 LockTable::NetworkGrants => unreachable!("handled above"),
             }
         };
@@ -470,11 +501,32 @@ pub(crate) async fn change(
     user: Uuid,
     next_role: Option<&str>,
 ) -> ApiResult<ChangeSummary> {
-    let deleting = next_role.is_none();
+    change_inner(pool, actor, user, next_role, None).await
+}
+pub(crate) async fn set_login(
+    pool: &PgPool,
+    actor: Uuid,
+    user: Uuid,
+    enabled: bool,
+) -> ApiResult<ChangeSummary> {
+    change_inner(pool, actor, user, Some("viewer"), Some(enabled)).await
+}
+pub(crate) async fn account_lock(conn: &mut PgConnection) -> ApiResult<()> {
+    enter(conn).await
+}
+
+async fn change_inner(
+    pool: &PgPool,
+    actor: Uuid,
+    user: Uuid,
+    requested_role: Option<&str>,
+    login: Option<bool>,
+) -> ApiResult<ChangeSummary> {
+    let deleting = requested_role.is_none() && login.is_none();
     if deleting && actor == user {
         return Err(ApiError::bad_request("cannot delete your own user"));
     }
-    if next_role.is_some_and(|r| !matches!(r, "admin" | "operator" | "viewer")) {
+    if requested_role.is_some_and(|r| !matches!(r, "admin" | "operator" | "viewer")) {
         return Err(ApiError::bad_request("invalid role"));
     }
     let mut retry_households = BTreeSet::new();
@@ -503,6 +555,37 @@ pub(crate) async fn change(
                 .await?;
         if target.is_none() {
             return Err(ApiError::not_found("user not found"));
+        }
+        let current_role = role(&mut tx, user)
+            .await?
+            .ok_or_else(|| ApiError::not_found("user not found"))?;
+        let next_role = if login.is_some() {
+            Some(current_role.as_str())
+        } else {
+            requested_role
+        };
+        let enabled: bool =
+            sqlx::query_scalar("SELECT login_enabled FROM dashboard_users WHERE id=$1")
+                .bind(user)
+                .fetch_one(&mut *tx)
+                .await?;
+        if login == Some(enabled) {
+            require_admin(&mut tx, actor).await?;
+            tx.rollback().await?;
+            return Ok(ChangeSummary {
+                user_id: user,
+                ..Default::default()
+            });
+        }
+        if login == Some(false) && (current_role == "admin" || actor == user) {
+            return Err(ApiError::conflict(
+                "Parent accounts keep sign-in enabled. Change the role first.",
+            ));
+        }
+        if next_role == Some("admin") && !enabled {
+            return Err(ApiError::conflict(
+                "Enable sign-in before assigning the administrator role",
+            ));
         }
         let before = discover(&mut tx, user, deleting).await?;
         if missing_household || !before.households().is_subset(&households) {
@@ -540,6 +623,16 @@ pub(crate) async fn change(
                 return Err(error);
             }
         };
+        if let Some(enabled) = login {
+            if !enabled {
+                sqlx::query("DELETE FROM network_family_sessions s USING network_family_members m WHERE s.household_id=m.household_id AND s.member_id=m.id AND EXISTS(SELECT 1 FROM dashboard_identities i WHERE i.user_id=$1 AND i.issuer=m.issuer AND i.subject=m.subject)").bind(user).execute(&mut *tx).await?;
+            }
+            sqlx::query("UPDATE dashboard_users SET login_enabled=$2 WHERE id=$1")
+                .bind(user)
+                .bind(enabled)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         return Ok(summary);
     }

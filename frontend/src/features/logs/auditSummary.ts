@@ -47,7 +47,7 @@ export function auditSummary(input: {
   if (uniformActor) parts.push(`all by ${uniformActor}`);
   if (capped) parts.push(`newest ${AUDIT_LIMIT} loaded, older ones may exist`);
   if (refreshing) parts.push("refreshing…");
-  return parts.join(" · ");
+  return parts.join(" / ");
 }
 
 const SCOPE_NOUN: Record<AuditScope, string> = {

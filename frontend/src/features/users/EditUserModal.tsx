@@ -111,7 +111,7 @@ function EditUserForm({
             className={`inline-flex items-center gap-1.5 text-sm font-medium ${ROLE_TEXT[user.role]}`}
           >
             <RoleIcon className="size-3.5" aria-hidden /> {user.role}
-            {isSelf && <span className="font-normal text-muted-foreground">· You</span>}
+            {isSelf && <span className="font-normal text-muted-foreground">/ You</span>}
           </span>
         </div>
         <UserAvatarFields

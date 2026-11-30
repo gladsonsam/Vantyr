@@ -160,7 +160,7 @@ export function RecallDayPicker(props: RecallDayPickerProps) {
             <option value="">Choose a recorded day</option>
             {covered.map((row) => (
               <option key={row.day} value={row.day}>
-                {row.day} · {row.frame_count} frames
+                {row.day} / {row.frame_count} frames
               </option>
             ))}
           </select>
@@ -268,10 +268,10 @@ function CoverageGrid({ id, day, coverage }: { id: string; day: string; coverage
                   aria-hidden="true"
                   title={
                     status !== "ready"
-                      ? `${date} · coverage unavailable`
+                      ? `${date} / coverage unavailable`
                       : row
-                        ? `${date} · ${row.frame_count} frames`
-                        : `${date} · no retained recordings reported`
+                        ? `${date} / ${row.frame_count} frames`
+                        : `${date} / no retained recordings reported`
                   }
                   style={{
                     display: "block",

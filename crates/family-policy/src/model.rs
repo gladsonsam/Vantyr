@@ -495,7 +495,9 @@ pub struct Policy {
     pub default_effect: Effect,
     pub timezone: String,
     /// If the effective snapshot is older than this, fail closed for new
-    /// allows (the worker keeps last-known-good denies).
+    /// allows (the worker keeps last-known-good denies). Zero explicitly means
+    /// a locally administered configuration that persists until changed.
+    /// Remote publication boundaries continue to require a positive lifetime.
     pub stale_after_secs: u64,
     /// Bounded retention for network events. `0` (unlimited) is NOT accepted —
     /// the existing retention convention in the server must not be reused here.

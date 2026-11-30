@@ -37,7 +37,7 @@ const LAYOUTS = {
 function optionsSummary(values: Partial<EnrollmentTokenValues>): string {
   const body = tokenValuesToBody({ ...DEFAULT_TOKEN_VALUES, ...values });
   const uses = body.uses === 1 ? "1 use" : `${body.uses} uses`;
-  return `${uses} · expires in ${body.expires_in_hours ? `${body.expires_in_hours}h` : "10 min"}`;
+  return `${uses} / expires in ${body.expires_in_hours ? `${body.expires_in_hours}h` : "10 min"}`;
 }
 
 export function EnrollmentTokenForm({

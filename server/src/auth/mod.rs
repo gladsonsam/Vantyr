@@ -27,6 +27,7 @@ pub mod middleware;
 pub mod oidc;
 pub mod secrets;
 mod session_cookie;
+mod setup;
 pub mod twofa;
 pub mod users;
 
@@ -37,6 +38,11 @@ pub use session_cookie::extract_session;
 pub fn public_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/login", post(login::login))
+        .merge(
+            Router::new()
+                .route("/api/auth/setup", post(setup::create))
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api/logout", post(login::logout))
         .route("/api/auth/status", get(login::status))
         .route("/api/auth/config", get(login::config))

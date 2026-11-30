@@ -25,24 +25,20 @@ FROM rust:1-trixie AS builder
 
 WORKDIR /workspace
 
-# Cache Cargo dependencies (invalidated only when manifests change).
+# All path dependencies are workspace members. Copy the real sources before
+# resolving the lockfile; partial manifests do not form a buildable workspace.
 COPY Cargo.toml Cargo.lock ./
-COPY server/Cargo.toml server/Cargo.toml
-COPY protocol/Cargo.toml protocol/Cargo.toml
-COPY server/patches/web-push-native/ server/patches/web-push-native/
-
-# Pre-fetch dependencies for better caching.
-# This avoids accidentally producing a "dummy" vantyr-server binary during cache warming.
-RUN cargo fetch --locked
-
-# Real build. `server/.sqlx` (copied with the crate) lets the `sqlx::query!` macros
-# compile without a database.
-ENV SQLX_OFFLINE=true
 COPY protocol/ protocol/
+COPY crates/ crates/
 COPY server/ server/
-# SQLx hashes raw bytes; CRLF from Windows Docker build contexts changes SHA-384 vs LF.
+
+# Build on CI/the development host, never inside the deployed runtime image.
+ENV SQLX_OFFLINE=true CARGO_INCREMENTAL=0
 RUN find server/migrations -name '*.sql' -exec sed -i 's/\r$//' {} +
-RUN cargo build --release --locked --package vantyr-server
+RUN cargo build --release --locked \
+    --package vantyr-server --package family-dns --package family-proxy \
+    --package vantyr-network-pki \
+    --bin vantyr-server --bin vantyr-dns --bin vantyr-proxy --bin vantyr-network-ca
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────────
 FROM debian:trixie-slim
@@ -53,18 +49,21 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY --from=builder   /workspace/target/release/vantyr-server /app/vantyr-server
+COPY --from=builder /workspace/target/release/vantyr-server /app/vantyr-server
+COPY --from=builder /workspace/target/release/vantyr-dns /app/vantyr-dns
+COPY --from=builder /workspace/target/release/vantyr-proxy /app/vantyr-proxy
+COPY --from=builder /workspace/target/release/vantyr-network-ca /app/vantyr-network-ca
 # Serve the React SPA; migrations are embedded via sqlx::migrate!()
 COPY --from=frontend  /js/frontend/dist                   /app/static
 
 ENV STATIC_DIR=/app/static \
     RUST_LOG=info
 
-EXPOSE 9000
+EXPOSE 9000 15354
 
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app \
- && mkdir -p -m 0700 /app/screen_history \
- && chown -R app:app /app
+ && mkdir -p -m 0700 /app/screen_history /var/lib/vantyr-dns /var/run/vantyr-dns /var/lib/vantyr-router /var/lib/vantyr-web /var/lib/vantyr-notifications \
+ && chown -R app:app /app /var/lib/vantyr-dns /var/run/vantyr-dns /var/lib/vantyr-router /var/lib/vantyr-web /var/lib/vantyr-notifications
 
 USER 10001:10001
 

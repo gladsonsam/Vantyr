@@ -17,7 +17,6 @@ export function StreamStatus({ state }: StreamStatusProps) {
   const tone = STATE_TONE[state] ?? { text: "text-muted-foreground", label: "Not streaming" };
   return (
     <span className={cn("inline-flex items-center gap-1.5 text-xs font-medium", tone.text)}>
-      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
       {tone.label}
     </span>
   );

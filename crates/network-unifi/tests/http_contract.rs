@@ -78,7 +78,10 @@ impl Listener for TlsListener {
 }
 
 async fn spawn_router(router: Router) -> (String, String) {
-    let cert = test_cert();
+    spawn_router_with_cert(router, test_cert()).await
+}
+
+async fn spawn_router_with_cert(router: Router, cert: TestCert) -> (String, String) {
     let ca_pem = cert.ca_pem.clone();
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = ServerConfig::builder_with_provider(provider)
@@ -447,4 +450,218 @@ async fn tls_verification_fails_without_explicit_trusted_ca() {
     let trusted = test_config(&base, &ca);
     let transport = HttpTransport::new(&trusted).unwrap();
     assert!(Discovery::new(&trusted, &transport).info().await.is_ok());
+}
+
+#[tokio::test]
+async fn session_login_cookie_preview_apply_and_restore_use_verified_tls() {
+    use axum::http::{header, Method};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vantyr_network_unifi::{
+        session::{SessionClient, SessionConfig},
+        session_setup,
+    };
+    let network = Arc::new(Mutex::new(json!({
+        "_id":NETWORK,"name":"Family Wi-Fi","enabled":true,"purpose":"corporate",
+        "dhcpd_enabled":true,"ipv6_interface_type":"none","dhcpd_dns_enabled":false,
+        "dhcpd_dns_1":"","dhcpd_dns_2":"","dhcpd_dns_3":"","dhcpd_dns_4":"",
+        "unrelated_setting":"keep"
+    })));
+    let original = network.lock().unwrap().clone();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let logins = Arc::new(AtomicUsize::new(0));
+    let (document, put_count, login_count) = (network.clone(), writes.clone(), logins.clone());
+    let router = Router::new().fallback(move |request: Request| {
+        let (document, put_count, login_count) = (document.clone(), put_count.clone(), login_count.clone());
+        async move {
+            let path=request.uri().path().to_owned();
+            let method=request.method().clone();
+            assert!(!request.headers().contains_key("x-api-key"));
+            if path=="/api/auth/login" {
+                assert_eq!(method, Method::POST);
+                let bytes=axum::body::to_bytes(request.into_body(),4096).await.unwrap();
+                let body:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body,json!({"username":"parent","password":"fixture-password","remember":false}));
+                login_count.fetch_add(1,Ordering::SeqCst);
+                return ([(header::SET_COOKIE,"TOKEN=fixture; Path=/; Secure; HttpOnly"),(axum::http::HeaderName::from_static("x-csrf-token"),"fixture-csrf")],axum::Json(json!({"ok":true}))).into_response();
+            }
+            assert_eq!(request.headers().get(header::COOKIE).unwrap(),"TOKEN=fixture");
+            if path=="/api/auth/logout" {return axum::Json(json!({"ok":true})).into_response();}
+            if path==format!("/proxy/network/api/s/{SITE}/stat/sysinfo") {return axum::Json(json!({"meta":{"rc":"ok"},"data":[{"version":"9.9.9"}]})).into_response();}
+            if path=="/proxy/network/status" {return axum::Json(json!({"meta":{"rc":"ok"},"data":[]})).into_response();}
+            if path=="/proxy/network/api/self/sites" {return axum::Json(json!({"meta":{"rc":"ok"},"data":[{"name":SITE,"desc":"Home","_id":"site-internal"}]})).into_response();}
+            if path==format!("/proxy/network/api/s/{SITE}/rest/networkconf") && method==Method::GET {
+                return axum::Json(json!({"meta":{"rc":"ok"},"data":[document.lock().unwrap().clone()]})).into_response();
+            }
+            if path==format!("/proxy/network/api/s/{SITE}/rest/networkconf/{NETWORK}") && method==Method::PUT {
+                assert_eq!(request.headers().get("x-csrf-token").unwrap(),"fixture-csrf");
+                assert!(request.headers().get(header::ORIGIN).unwrap().to_str().unwrap().starts_with("https://localhost:"));
+                let bytes=axum::body::to_bytes(request.into_body(),65536).await.unwrap();
+                let body:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["unrelated_setting"],"keep");
+                *document.lock().unwrap()=body;
+                put_count.fetch_add(1,Ordering::SeqCst);
+                return axum::Json(json!({"meta":{"rc":"ok"},"data":[]})).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+    let (base, ca) = spawn_router(router).await;
+    let root = base.strip_suffix(LOCAL_BASE_PATH).unwrap();
+    let config = SessionConfig::new(
+        root,
+        "parent".into(),
+        "fixture-password".into(),
+        vec![SITE.into()],
+        true,
+    )
+    .unwrap()
+    .with_trusted_ca_pem(ca)
+    .with_connect_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    .unwrap();
+    let client = SessionClient::new(config).unwrap();
+    assert!(matches!(
+        client.networks("unselected").await,
+        Err(Error::SiteNotAllowed(_))
+    ));
+    assert_eq!(logins.load(Ordering::SeqCst), 0);
+    assert_eq!(client.sites().await.unwrap()[0].id, SITE);
+    // UniFi OS application status can omit its version. The selected site's
+    // sysinfo remains the version authority for guarded plans.
+    assert_eq!(client.application_version().await.unwrap(), None);
+    assert_eq!(
+        client
+            .application_version_for_site(SITE)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("9.9.9")
+    );
+    let before = client.network(SITE, NETWORK).await.unwrap();
+    let now = chrono::Utc::now();
+    let plan = session_setup::plan(
+        ControllerIdentity {
+            authority: client.authority(),
+            site_id: SITE.into(),
+            application_version: client.application_version_for_site(SITE).await.unwrap(),
+            api_doc_version: session_setup::CONTRACT.into(),
+        },
+        before,
+        "192.0.2.53".parse().unwrap(),
+        true,
+        now,
+    )
+    .unwrap();
+    assert_eq!(plan.disposition, PlanDisposition::Ready);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    let executor = session_setup::SessionExecutor::new(&client);
+    assert_eq!(
+        executor.apply(&plan, now).await.unwrap().state,
+        RemoteState::AppliedAndVerified
+    );
+    assert_eq!(
+        executor.apply(&plan, now).await.unwrap().state,
+        RemoteState::AlreadyApplied
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor.rollback(&plan, now).await.unwrap().state,
+        RemoteState::RestoredAndVerified
+    );
+    assert_eq!(*network.lock().unwrap(), original);
+    network.lock().unwrap()["ipv6_interface_type"] = json!("static");
+    assert!(matches!(
+        executor.apply(&plan, now).await,
+        Err(Error::StalePlan)
+    ));
+    assert_eq!(writes.load(Ordering::SeqCst), 2);
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    client.logout().await.unwrap();
+}
+
+#[tokio::test]
+async fn certificate_review_stops_before_http_and_approved_tls_keeps_hostname_verification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let params = CertificateParams::new(vec!["console.test".into()]).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let expected_der = cert.der().as_ref().to_vec();
+    let material = TestCert {
+        ca_pem: cert.pem(),
+        cert_der: expected_der.clone(),
+        key_der: key.serialize_der(),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let router = Router::new().fallback(move |request: Request| {
+        let calls = observed.clone();
+        async move {
+            assert_eq!(
+                request.headers().get("x-api-key").unwrap(),
+                "approved-fixture-key"
+            );
+            calls.fetch_add(1, Ordering::SeqCst);
+            axum::Json(json!({"applicationVersion":"9.9.9"}))
+        }
+    });
+    let (base, _) = spawn_router_with_cert(router, material).await;
+    let mut entered = url::Url::parse(&base).unwrap();
+    entered.set_host(Some("127.0.0.1")).unwrap();
+    let review = certificate::inspect(entered.as_str()).await.unwrap();
+    assert!(review.requires_approval && review.usable);
+    assert_eq!(review.connect_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert_eq!(
+        url::Url::parse(&review.base_url).unwrap().host_str(),
+        Some("console.test")
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "Review must never send HTTP or credentials"
+    );
+    let config = ControllerConfig::from_base_url_allow_hostname(
+        &review.base_url,
+        ApiKey::new("approved-fixture-key"),
+        vec![SITE.into()],
+    )
+    .unwrap()
+    .with_connect_ip(review.connect_ip.unwrap())
+    .unwrap();
+    assert!(HttpTransport::new(&config)
+        .unwrap()
+        .get(Endpoint::Info)
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let config = config.with_trusted_ca_pem(review.certificate_pem);
+    assert_eq!(
+        HttpTransport::new(&config)
+            .unwrap()
+            .get(Endpoint::Info)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut wrong = url::Url::parse(&review.base_url).unwrap();
+    wrong.set_host(Some("wrong.test")).unwrap();
+    let wrong = ControllerConfig::from_base_url_allow_hostname(
+        wrong.as_str(),
+        ApiKey::new("approved-fixture-key"),
+        vec![SITE.into()],
+    )
+    .unwrap()
+    .with_connect_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    .unwrap()
+    .with_trusted_ca_pem(cert.pem());
+    assert!(HttpTransport::new(&wrong)
+        .unwrap()
+        .get(Endpoint::Info)
+        .await
+        .is_err());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "Approved trust must not bypass the hostname check"
+    );
 }

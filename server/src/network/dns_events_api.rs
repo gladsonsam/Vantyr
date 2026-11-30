@@ -58,9 +58,9 @@ pub async fn events_search(
     Query(params): Query<EventQueryParams>,
 ) -> ApiResult<Json<SearchOutcome>> {
     require_events_read(&s.db, user.user_id, hid).await?;
-    Ok(Json(
-        dns_events_service::search(&s.db, hid, &params, Utc::now()).await?,
-    ))
+    let mut result = dns_events_service::search(&s.db, hid, &params, Utc::now()).await?;
+    super::dns_client_names::enrich(hid, &mut result.rows).await;
+    Ok(Json(result))
 }
 
 pub async fn events_stats(

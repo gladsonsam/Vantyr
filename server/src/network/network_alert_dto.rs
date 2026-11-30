@@ -343,6 +343,8 @@ pub enum CategoryEvidence {
 pub enum HttpVisibility {
     PlainHttp,
     InspectedHttps,
+    /// A connection authority only. No visited page or URL path was observed.
+    Connect,
 }
 
 /// Available means the EXACT retained, screened/redacted representation. The

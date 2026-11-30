@@ -1,0 +1,60 @@
+# Vantyr DNS pilot — source only. See README.md BEFORE starting: the upstream
+# placeholder fails validation on purpose, so no listener starts until an
+# operator supplies a real IP:port. config.json binds 0.0.0.0:15353 INSIDE the
+# container only; the publish below is one explicit LAN address, never a
+# wildcard host. No deploy/live action is performed.
+#
+# Ordinary project-default Docker bridge. No network_mode: host, no static IP,
+# no custom IPAM/allocator, no Docker socket, no privileged mode.
+name: vantyr-dns-pilot
+
+services:
+  dns-pilot:
+    image: "${DNS_PILOT_IMAGE:-vantyr-dns-pilot:local}"
+
+    # Explicit host LAN address only. Long form makes host_ip unmistakable:
+    # never set DNS_PILOT_HOST_IP to 0.0.0.0, ::, or an empty value, which would
+    # turn this into an accidental wildcard host publication.
+    ports:
+      - target: 15353
+        published: "53"
+        host_ip: "${DNS_PILOT_HOST_IP:-10.77.0.53}"
+        protocol: udp
+      - target: 15353
+        published: "53"
+        host_ip: "${DNS_PILOT_HOST_IP:-10.77.0.53}"
+        protocol: tcp
+
+    # Real CLI seams: durable mode. --check-config / --state-status are used
+    # one-off in README.md. No --controller/--poll/--subscriptions/
+    # --dns-management/--dns-events: none of that control plane is required.
+    command:
+      - --config
+      - /etc/vantyr-dns/config.json
+      - --state
+      - /var/lib/vantyr-dns/state.json
+      - --worker
+      - "${DNS_PILOT_WORKER_ID:-dns-pilot-01}"
+
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+    volumes:
+      # Operator-authored config: readable, never writable by the container.
+      - ./config.json:/etc/vantyr-dns/config.json:ro
+      # Dedicated writable state dir, pre-created and owned 10001:10001.
+      - ./state:/var/lib/vantyr-dns
+
+    mem_limit: 192m
+    cpus: 0.25
+    pids_limit: 64
+
+    # The binary logs status lines to stderr; there is no log-level flag.
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+
+    restart: unless-stopped

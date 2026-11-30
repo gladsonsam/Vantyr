@@ -62,11 +62,20 @@ pub async fn ingest(
     let (events, digest) = validate_batch(&body, now)?;
 
     let mut tx = pool.begin().await?;
-    let Some(alert_ctx)=super::network_alert_intake::lock_prefix(&mut tx,body.household_id,body.gateway_id,bearer,"dns",gateway_auth::COMMAND_REPORT_DNS_EVENTS).await? else {
+    let Some(alert_ctx) = super::network_alert_intake::lock_prefix(
+        &mut tx,
+        body.household_id,
+        body.gateway_id,
+        bearer,
+        "dns",
+        gateway_auth::COMMAND_REPORT_DNS_EVENTS,
+    )
+    .await?
+    else {
         return Err(worker_auth_error());
     };
     // Recheck authority against a fresh post-wait server clock.
-    let now=Utc::now();
+    let now = Utc::now();
     let worker = gateway_service::authorize_worker_on_conn(
         &mut tx,
         bearer,
@@ -122,15 +131,28 @@ pub async fn ingest(
     }
 
     let mut inserted = 0usize;
-    let mut novel=Vec::new();
-    for (event,raw) in events.iter().zip(&body.events) {
-        let key=super::network_alert_dto::NetworkSourceKey::Dns {household_id:worker.household_id,event_id:event.event_id};
-        let digest=super::dns_events_dto::event_digest(raw)?;
-        let Some(token)=super::network_alert_intake::reserve(&mut tx,key,&digest,event.observed_at,now).await? else {continue;};
-        if !dns_events_db::insert_event(&mut tx,worker.household_id,worker.gateway_id,event).await? {
-            return Err(ApiError::conflict("source insert disagrees with novel identity"));
+    let mut novel = Vec::new();
+    for (event, raw) in events.iter().zip(&body.events) {
+        let key = super::network_alert_dto::NetworkSourceKey::Dns {
+            household_id: worker.household_id,
+            event_id: event.event_id,
+        };
+        let digest = super::dns_events_dto::event_digest(raw)?;
+        let Some(token) =
+            super::network_alert_intake::reserve(&mut tx, key, &digest, event.observed_at, now)
+                .await?
+        else {
+            continue;
+        };
+        if !dns_events_db::insert_event(&mut tx, worker.household_id, worker.gateway_id, event)
+            .await?
+        {
+            return Err(ApiError::conflict(
+                "source insert disagrees with novel identity",
+            ));
         }
-        inserted+=1;novel.push(token);
+        inserted += 1;
+        novel.push(token);
     }
     dns_events_db::insert_receipt(
         &mut tx,
@@ -160,7 +182,15 @@ pub async fn ingest(
     )
     .await?;
     for token in novel {
-        super::network_alert_intake::evaluate_dns(&mut tx,&alert_ctx,token,worker.gateway_id,cfg.max_age_days,now).await?;
+        super::network_alert_intake::evaluate_dns(
+            &mut tx,
+            &alert_ctx,
+            token,
+            worker.gateway_id,
+            cfg.max_age_days,
+            now,
+        )
+        .await?;
     }
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;
     tx.commit().await?;
@@ -257,6 +287,15 @@ fn resolve_window_and_paging(
 /// `network_observation` value — a DNS worker never verifies a person.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct EventView {
+    /// Classification from the current catalog snapshot at read time. This is
+    /// NOT the category/engine that caused a historical DNS blocking decision.
+    pub current_category: super::network_alert_dto::CategoryEvidence,
+    /// Purpose of the matched curated list, not per-domain classification.
+    /// Custom/unknown sources and non-blocking observations stay unclassified.
+    pub block_category: Option<super::dns_blocking_catalog::BlockCategory>,
+    pub block_list_title: Option<&'static str>,
+    /// Best-effort current local DNS/NSS name, not a verified device identity.
+    pub client_hostname: Option<String>,
     pub event_id: Uuid,
     /// Worker-reported observation time (alias of `observed_at`).
     pub time: DateTime<Utc>,
@@ -267,16 +306,20 @@ pub struct EventView {
     pub device_label: Option<String>,
     pub person_label: Option<String>,
     pub evidence: &'static str,
-    pub domain: String,
-    /// `allow` or `deny`, derived from the observation's decision.
+    /// NULL when the question was withheld before policy evaluation. Never a
+    /// fabricated domain. Some(value) serialises exactly as the legacy string.
+    pub domain: Option<String>,
+    /// `allow`, `deny` or `unknown`, derived ONLY from the policy decision.
+    /// A withheld decision is unknown, never silently allowed.
     pub effect: &'static str,
-    pub allow: bool,
+    pub allow: Option<bool>,
     pub reason: String,
     pub reason_code: String,
     pub policy_revision: Option<i64>,
     pub correlation_id: Option<String>,
     pub protocol: String,
-    pub query_type: String,
+    /// NULL when the question was withheld before policy evaluation.
+    pub query_type: Option<String>,
     pub cache_state: String,
     pub upstream: Option<String>,
     pub applied_rule: Option<String>,
@@ -288,11 +331,33 @@ pub struct EventView {
     pub flags_cd: bool,
     pub flags_ra: bool,
     pub flags_ad: bool,
+    /// Additive visibility facts. All optional: a missing key, an explicit
+    /// null and a stored NULL all mean unknown. Never an invented value.
+    pub client_addr: Option<String>,
+    pub response_rcode: Option<i64>,
+    pub response_outcome: Option<String>,
+    pub response_error: Option<String>,
 }
 
 impl From<EventRow> for EventView {
     fn from(row: EventRow) -> Self {
         Self {
+            current_category: super::network_alert_dto::CategoryEvidence::Unknown,
+            block_category: if row.filter_blocked && row.allow == Some(false) {
+                row.filter_source_id
+                    .as_deref()
+                    .and_then(super::dns_blocking_catalog::category_for_source)
+            } else {
+                None
+            },
+            block_list_title: if row.filter_blocked && row.allow == Some(false) {
+                row.filter_source_id
+                    .as_deref()
+                    .and_then(super::dns_blocking_catalog::title_for_source)
+            } else {
+                None
+            },
+            client_hostname: None,
             event_id: row.event_id,
             time: row.observed_at,
             observed_at: row.observed_at,
@@ -303,7 +368,11 @@ impl From<EventRow> for EventView {
             person_label: None,
             evidence: "network_observation",
             domain: row.name,
-            effect: if row.allow { "allow" } else { "deny" },
+            effect: match row.allow {
+                Some(true) => "allow",
+                Some(false) => "deny",
+                None => "unknown",
+            },
             allow: row.allow,
             reason: row.reason_code.clone(),
             reason_code: row.reason_code,
@@ -322,6 +391,10 @@ impl From<EventRow> for EventView {
             flags_cd: row.flags_cd,
             flags_ra: row.flags_ra,
             flags_ad: row.flags_ad,
+            client_addr: row.client_addr,
+            response_rcode: row.response_rcode,
+            response_outcome: row.response_outcome,
+            response_error: row.response_error,
         }
     }
 }
@@ -350,6 +423,11 @@ pub struct SearchOutcome {
     pub sources: Vec<&'static str>,
     pub unsupported_sources: Vec<&'static str>,
     pub retention: RetentionView,
+    /// Latest server clock at which this household actually ingested an
+    /// authenticated event batch (MAX(received_at) over retained rows). Null
+    /// when nothing is stored. This is a truthful report-freshness signal from
+    /// real ingest, not container health or an enforcement claim.
+    pub last_ingest_at: Option<DateTime<Utc>>,
     /// True when the page was capped or retention/count evictions may have
     /// removed observations that once matched this query.
     pub truncated: bool,
@@ -476,9 +554,15 @@ pub async fn search(
         .execute(&mut *tx)
         .await?;
     // Privacy shortening/count eviction and alert payload retirement share H.
-    super::db::lock_household(&mut tx,hid).await?;
-    let privacy=super::dns_events_retention::DnsEventRetention::from_env().clamped();
-    dns_events_db::prune_household_events(&mut tx,hid,privacy.cutoff(now),privacy.max_per_household).await?;
+    super::db::lock_household(&mut tx, hid).await?;
+    let privacy = super::dns_events_retention::DnsEventRetention::from_env().clamped();
+    dns_events_db::prune_household_events(
+        &mut tx,
+        hid,
+        privacy.cutoff(now),
+        privacy.max_per_household,
+    )
+    .await?;
     let total = dns_events_db::count_events(&mut tx, &filter).await?;
     let (raw_rows, has_more) = match cursor {
         Some((at, id)) => {
@@ -495,6 +579,18 @@ pub async fn search(
         }
     };
     let state = dns_events_db::retention_state(&mut tx, hid, None).await?;
+    // Only names already authorized for this household/page are classified.
+    // Withheld questions never gain a category; no catalog URL or domain entry
+    // is exposed. The event rows and current catalog use this same snapshot.
+    let hosts: Vec<_> = raw_rows
+        .iter()
+        .filter_map(|r| r.name.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let inputs: Vec<_> = hosts.iter().map(|host| (host.as_str(), None)).collect();
+    let categories = super::network_alert_catalog::classify_many(&mut tx, &inputs).await?;
+    let categories: std::collections::BTreeMap<_, _> = hosts.into_iter().zip(categories).collect();
     tx.commit().await?;
 
     let next_offset = if cursor.is_none() && has_more {
@@ -520,7 +616,21 @@ pub async fn search(
     let next = next_cursor
         .clone()
         .or_else(|| next_offset.map(|n| n.to_string()));
-    let rows: Vec<EventView> = raw_rows.into_iter().map(EventView::from).collect();
+    let rows: Vec<EventView> = raw_rows
+        .into_iter()
+        .map(|row| {
+            let category = row
+                .name
+                .as_deref()
+                .and_then(|host| categories.get(host))
+                .cloned();
+            let mut view = EventView::from(row);
+            if let Some(category) = category {
+                view.current_category = category;
+            }
+            view
+        })
+        .collect();
     let truncated = pagination_limited || state.stored_count >= cfg.max_per_household;
 
     Ok(SearchOutcome {
@@ -542,6 +652,7 @@ pub async fn search(
             stored_count: state.stored_count,
             cap_count: cfg.max_per_household,
         },
+        last_ingest_at: state.last_ingest_at,
         truncated,
     })
 }
@@ -560,6 +671,10 @@ pub struct StatsOutcome {
     pub retention_days: i64,
     pub oldest_stored: Option<DateTime<Utc>>,
     pub newest_stored: Option<DateTime<Utc>>,
+    /// Truthful report freshness: latest server clock at which this household
+    /// actually ingested an authenticated batch (MAX(received_at)). Derived
+    /// only from real ingest, never from container health or enforcement.
+    pub last_ingest_at: Option<DateTime<Utc>>,
     pub stored_count: i64,
     pub cap_count: i64,
     /// True when the requested window is not fully covered by retained data —
@@ -570,6 +685,8 @@ pub struct StatsOutcome {
     pub total_queries: i64,
     pub allowed: i64,
     pub blocked: i64,
+    /// Withheld / unknown policy decision count. Never folded into `allowed`.
+    pub unknown_decision: i64,
     pub top_domains: Vec<dns_events_db::NameCount>,
     pub top_domains_truncated: bool,
     pub top_blocked: Vec<dns_events_db::NameCount>,
@@ -628,18 +745,25 @@ pub async fn stats(
         .execute(&mut *tx)
         .await?;
     // Privacy shortening/count eviction and alert payload retirement share H.
-    super::db::lock_household(&mut tx,hid).await?;
-    let privacy=super::dns_events_retention::DnsEventRetention::from_env().clamped();
-    dns_events_db::prune_household_events(&mut tx,hid,privacy.cutoff(now),privacy.max_per_household).await?;
+    super::db::lock_household(&mut tx, hid).await?;
+    let privacy = super::dns_events_retention::DnsEventRetention::from_env().clamped();
+    dns_events_db::prune_household_events(
+        &mut tx,
+        hid,
+        privacy.cutoff(now),
+        privacy.max_per_household,
+    )
+    .await?;
     let total = dns_events_db::count_events(&mut tx, &filter).await?;
     let allow_rows = dns_events_db::allow_counts(&mut tx, &filter).await?;
     let mut allowed = 0i64;
     let mut blocked = 0i64;
+    let mut unknown_decision = 0i64;
     for row in allow_rows {
-        if row.allow {
-            allowed = row.count;
-        } else {
-            blocked = row.count;
+        match row.allow {
+            Some(true) => allowed = row.count,
+            Some(false) => blocked = row.count,
+            None => unknown_decision = row.count,
         }
     }
     let mut domains = dns_events_db::top_domains(&mut tx, &filter).await?;
@@ -688,6 +812,7 @@ pub async fn stats(
         retention_days: cfg.max_age_days,
         oldest_stored: scoped.oldest,
         newest_stored: scoped.newest,
+        last_ingest_at: household.last_ingest_at,
         stored_count: household.stored_count,
         cap_count: cfg.max_per_household,
         shortened,
@@ -695,6 +820,7 @@ pub async fn stats(
         total_queries: total,
         allowed,
         blocked,
+        unknown_decision,
         top_domains: domains,
         top_domains_truncated,
         top_blocked: blocked_domains,

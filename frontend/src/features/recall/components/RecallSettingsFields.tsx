@@ -296,7 +296,7 @@ export function RecallSettingsFields({
       />
 
       <AdvancedOptions
-        summary={`Duplicates ${value.dedup_hamming} · keyframe every ${units(value.keyframe_max_gap_ms, 60_000)} min`}
+        summary={`Duplicates ${value.dedup_hamming} / keyframe every ${units(value.keyframe_max_gap_ms, 60_000)} min`}
       >
         <NumberField
           id="recall-dedup"

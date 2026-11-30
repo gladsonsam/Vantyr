@@ -52,10 +52,13 @@ const REASON_CODES: &[&str] = &[
     "device_profile_deny",
     "household_default_allow",
     "household_default_deny",
+    "filter_list",
+    "blocked_service",
+    "invalid_host",
 ];
 
 const IDENTITIES: &[&str] = &["worker_device", "worker_session"];
-const VISIBILITIES: &[&str] = &["plain_http", "inspected_https"];
+const VISIBILITIES: &[&str] = &["plain_http", "inspected_https", "connect"];
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
 /// Best-effort screen for obvious credential-bearing path segments. This is
 /// not a proof that an arbitrary path is secret-free; see the module docs.
@@ -149,6 +152,29 @@ pub fn normalize_origin(value: &str) -> ApiResult<String> {
         return Err(bad("invalid origin host"));
     }
     Ok(url.origin().ascii_serialization())
+}
+
+/// An opaque CONNECT authority is not a visited HTTPS URL or an observed path.
+pub fn normalize_connect_origin(value: &str) -> ApiResult<String> {
+    if value.len() > MAX_ORIGIN_LEN {
+        return Err(bad("CONNECT authority exceeds the bound"));
+    }
+    let suffix = value
+        .strip_prefix("connect://")
+        .ok_or_else(|| bad("invalid CONNECT scheme"))?;
+    let url = Url::parse(value).map_err(|_| bad("invalid CONNECT authority"))?;
+    let port = url
+        .port()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| bad("CONNECT requires a port"))?;
+    let canonical = normalize_origin(&format!("https://{suffix}"))?;
+    let canonical = Url::parse(&canonical).map_err(|_| bad("invalid CONNECT authority"))?;
+    Ok(format!(
+        "connect://{}:{port}",
+        canonical
+            .host_str()
+            .ok_or_else(|| bad("invalid CONNECT host"))?
+    ))
 }
 
 /// Validate a worker-reported request path and return the exact accepted
@@ -251,9 +277,19 @@ pub struct ProxyEventDto {
     pub path: String,
     pub allowed: bool,
     pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_source: Option<FilterSource>,
     #[serde(default)]
     pub response_status: Option<u16>,
     pub policy_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterSource {
+    pub source_id: String,
+    pub source_kind: String,
+    pub revision: u64,
 }
 
 /// A fully validated event, ready for insertion. Every value is a server-owned
@@ -274,11 +310,13 @@ pub struct ValidEvent {
     pub path: String,
     pub allowed: bool,
     pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_source: Option<FilterSource>,
     pub response_status: Option<u16>,
     pub policy_revision: i64,
 }
 
-fn validate_event(raw: &ProxyEventDto, now: DateTime<Utc>) -> ApiResult<ValidEvent> {
+pub(super) fn validate_event(raw: &ProxyEventDto, now: DateTime<Utc>) -> ApiResult<ValidEvent> {
     let event_id = required_id(raw.event_id, "event_id must not be nil")?;
     let device_id = required_id(raw.device_id, "device_id must not be nil")?;
     let reported_person_id =
@@ -309,21 +347,49 @@ fn validate_event(raw: &ProxyEventDto, now: DateTime<Utc>) -> ApiResult<ValidEve
     if !VISIBILITIES.contains(&raw.visibility.as_str()) {
         return Err(bad("visibility must be plain_http or inspected_https"));
     }
-    let origin = normalize_origin(&raw.origin)?;
+    let connect = raw.visibility == "connect";
+    let origin = if connect {
+        normalize_connect_origin(&raw.origin)?
+    } else {
+        normalize_origin(&raw.origin)?
+    };
     let scheme_matches = (raw.visibility == "plain_http" && origin.starts_with("http://"))
-        || (raw.visibility == "inspected_https" && origin.starts_with("https://"));
+        || (raw.visibility == "inspected_https" && origin.starts_with("https://"))
+        || (connect && raw.method == "CONNECT" && raw.path.is_empty());
     if !scheme_matches {
         return Err(bad("visibility does not match the origin scheme"));
     }
 
-    if !METHODS.contains(&raw.method.as_str()) {
+    if !connect && !METHODS.contains(&raw.method.as_str()) {
         return Err(bad("method is not in the HTTP allowlist"));
     }
     if raw.reason_code.is_empty()
         || raw.reason_code.len() > MAX_REASON_LEN
         || !REASON_CODES.contains(&raw.reason_code.as_str())
     {
-        return Err(bad("reason_code is not in the family-policy allowlist"));
+        return Err(bad("unsupported decision identifier"));
+    }
+    let expected_kind = match raw.reason_code.as_str() {
+        "filter_list" => Some("list"),
+        "blocked_service" => Some("service"),
+        _ => None,
+    };
+    match (&raw.filter_source, expected_kind) {
+        (Some(source), Some(kind))
+            if !raw.allowed
+                && source.source_kind == kind
+                && !source.source_id.is_empty()
+                && source.source_id.len() <= 512
+                && !source
+                    .source_id
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                && source.revision <= i64::MAX as u64 => {}
+        (None, None) => {}
+        _ => return Err(bad("filter provenance does not match the decision")),
+    }
+    if raw.reason_code == "invalid_host" && raw.allowed {
+        return Err(bad("invalid host cannot be allowed"));
     }
 
     if raw.observed_at > now + MAX_FUTURE_SKEW || raw.observed_at < now - max_observation_age() {
@@ -347,9 +413,14 @@ fn validate_event(raw: &ProxyEventDto, now: DateTime<Utc>) -> ApiResult<ValidEve
         visibility: raw.visibility.clone(),
         method: raw.method.clone(),
         origin,
-        path: normalize_path(&raw.path)?,
+        path: if connect {
+            String::new()
+        } else {
+            normalize_path(&raw.path)?
+        },
         allowed: raw.allowed,
         reason_code: raw.reason_code.clone(),
+        filter_source: raw.filter_source.clone(),
         response_status: raw.response_status,
         policy_revision: raw.policy_revision as i64,
     })
@@ -452,6 +523,7 @@ mod tests {
             path: "/products".into(),
             allowed: true,
             reason_code: "device_profile_allow".into(),
+            filter_source: None,
             response_status: Some(200),
             policy_revision: 7,
         }

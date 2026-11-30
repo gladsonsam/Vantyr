@@ -77,7 +77,9 @@ async fn referenced_policy_revisions_on_conn(
     household_id: Uuid,
 ) -> ApiResult<Vec<i64>> {
     if !conn.is_in_transaction() {
-        return Err(ApiError::conflict("policy references require a transaction"));
+        return Err(ApiError::conflict(
+            "policy references require a transaction",
+        ));
     }
     let revisions = sqlx::query_scalar::<_, i64>(
         "SELECT p.revision FROM network_policies p WHERE p.household_id = $1 \
@@ -263,7 +265,9 @@ async fn require_runtime_transaction(
             .await?
             != expected
     {
-        return Err(ApiError::conflict("runtime policy proof belongs to a different transaction"));
+        return Err(ApiError::conflict(
+            "runtime policy proof belongs to a different transaction",
+        ));
     }
     Ok(())
 }
@@ -277,7 +281,9 @@ pub(super) async fn prepare_runtime_policy_on_conn(
     expected_sha256: &str,
 ) -> ApiResult<PreparedRuntimePolicy> {
     if !conn.is_in_transaction() || household_id.is_nil() || revision <= 0 {
-        return Err(ApiError::conflict("runtime policy reference is unavailable"));
+        return Err(ApiError::conflict(
+            "runtime policy reference is unavailable",
+        ));
     }
     let transaction_id = sqlx::query_scalar::<_, i64>("SELECT txid_current()")
         .fetch_one(&mut *conn)
@@ -285,7 +291,9 @@ pub(super) async fn prepare_runtime_policy_on_conn(
     let policy = load_stored_policy_on_conn(conn, household_id, revision).await?;
     let body_sha256 = digest(&canonical_bytes(&policy)?);
     if body_sha256 != expected_sha256 {
-        return Err(ApiError::conflict("runtime policy digest differs from the stored policy"));
+        return Err(ApiError::conflict(
+            "runtime policy digest differs from the stored policy",
+        ));
     }
     let plan = prepare_origin_plan(conn, household_id, &[&policy], true).await?;
     Ok(PreparedRuntimePolicy {
@@ -332,12 +340,18 @@ impl LockedRuntimePolicy {
             || self.policy.revision != self.revision as u64
             || digest(&canonical_bytes(&self.policy)?) != self.body_sha256
         {
-            return Err(ApiError::conflict("runtime policy proof differs from its reference"));
+            return Err(ApiError::conflict(
+                "runtime policy proof differs from its reference",
+            ));
         }
         let now = super::policy_approvals_service::fresh_clock(conn, now).await?;
         super::policy_approvals_service::validate_references_on_conn(
-            conn, &self.policy, &self.locks, now,
-        ).await?;
+            conn,
+            &self.policy,
+            &self.locks,
+            now,
+        )
+        .await?;
         let now = super::policy_approvals_service::fresh_clock(conn, now).await?;
         super::policy_approvals_service::validate_survivor_time_on_conn(conn, &self.policy, now)
             .await?;
@@ -346,10 +360,18 @@ impl LockedRuntimePolicy {
             .map_err(|_| ApiError::conflict("runtime policy time is out of range"))?;
         let stale = chrono::Duration::try_seconds(stale_secs)
             .ok_or_else(|| ApiError::conflict("runtime policy time is out of range"))?;
-        let horizon = self.policy.published_at.checked_add_signed(stale)
+        let horizon = self
+            .policy
+            .published_at
+            .checked_add_signed(stale)
             .ok_or_else(|| ApiError::conflict("runtime policy time is out of range"))?;
-        let authority_valid_until = self.policy.exceptions.iter()
-            .fold(authority_cap.min(horizon), |expiry, exception| expiry.min(exception.expires_at));
+        let authority_valid_until = self
+            .policy
+            .exceptions
+            .iter()
+            .fold(authority_cap.min(horizon), |expiry, exception| {
+                expiry.min(exception.expires_at)
+            });
         if authority_valid_until <= now {
             return Err(ApiError::conflict("runtime policy authority expired"));
         }
@@ -365,7 +387,12 @@ impl LockedRuntimePolicy {
 impl ValidatedRuntimePolicy {
     /// Internal wire attachment parts; not an applied/credential/stop proof.
     pub(super) fn into_parts(self) -> (Policy, String, DateTime<Utc>, DateTime<Utc>) {
-        (self.policy, self.body_sha256, self.original_published_at, self.authority_valid_until)
+        (
+            self.policy,
+            self.body_sha256,
+            self.original_published_at,
+            self.authority_valid_until,
+        )
     }
 }
 

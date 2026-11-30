@@ -14,17 +14,19 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::service_credential::ServiceCredential;
 use chrono::{DateTime, Utc};
 use hickory_server::net::xfer::Protocol;
 use reqwest::header::AUTHORIZATION;
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Certificate, Client, StatusCode};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::JoinHandle;
@@ -38,6 +40,53 @@ use crate::controller::{read_private_file, CONTROLLER_AUDIENCE};
 pub const EVENT_COMMAND: &str = "report_dns_events";
 pub const EVENT_KIND: &str = "dns";
 pub const EVENT_PATH: &str = "/worker/network/dns/events";
+/// Reporter-observation path on the SAME verified events-only route. It is not
+/// a gateway heartbeat and never claims online, enforcement or coverage.
+pub const EVENT_STATUS_PATH: &str = "/worker/network/dns/events/status";
+/// v1 is byte-identical to the original wire. v2 is opt-in and adds only the
+/// closed fields below; old `deny_unknown_fields` readers must never see it.
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
+const DEFAULT_SCHEMA_VERSION: u32 = 1;
+/// Reporter counters on the wire are u31, exactly as the server CHECK requires.
+const MAX_REPORT_COUNTER: u64 = 2_147_483_647;
+const MAX_CLIENT_ADDR_LEN: usize = 45;
+const MAX_ERROR_CODE_LEN: usize = 64;
+/// Closed, bounded outcome tokens. Never a free-text outcome.
+const RESPONSE_OUTCOMES: &[&str] = &[
+    "answered",
+    "denied",
+    "error",
+    "send_failed",
+    "encode_failed",
+    "no_response",
+    "not_processed",
+];
+/// Static failure codes only; never a raw transport error or a secret.
+const RESPONSE_ERROR_CODES: &[&str] = &[
+    "send_failed",
+    "encode_failed",
+    "no_response",
+    "parse_failed",
+];
+/// Bounded reason tokens for pre-policy observations whose question is
+/// deliberately withheld. `malformed`/`non_query` mean no usable question
+/// existed; the others mean a question existed but was withheld because the
+/// query was stopped before any policy evaluation.
+const PRE_POLICY_REASONS: &[&str] = &[
+    "malformed",
+    "non_query",
+    "badvers",
+    "admission_limited",
+    "admission_full",
+    "admission_any_guard",
+];
+
+fn default_schema_version() -> u32 {
+    DEFAULT_SCHEMA_VERSION
+}
+fn is_default_schema_version(version: &u32) -> bool {
+    *version == DEFAULT_SCHEMA_VERSION
+}
 
 /// Mirrors the accepted server caps in `dns_events_dto.rs`.
 pub const MAX_EVENTS_PER_BATCH: usize = 256;
@@ -50,7 +99,6 @@ pub const MAX_ID_LEN: usize = 64;
 const BATCH_BUDGET_BYTES: usize = MAX_REQUEST_BYTES - 16 * 1024;
 
 const MAX_OPTIONS_BYTES: usize = 16 * 1024;
-const MAX_BEARER_BYTES: usize = 128;
 const MAX_QUEUE_CAPACITY: usize = 4096;
 const MIN_FLUSH_SECS: u64 = 1;
 const MAX_FLUSH_SECS: u64 = 3600;
@@ -91,6 +139,13 @@ pub struct EventBatchBody {
     pub household_id: Uuid,
     pub gateway_id: Uuid,
     pub kind: String,
+    /// Absent on v1 batches (byte-identical to the original wire). Present and
+    /// `2` only on opt-in v2 batches. Server readers add it with default 1.
+    #[serde(
+        default = "default_schema_version",
+        skip_serializing_if = "is_default_schema_version"
+    )]
+    pub schema_version: u32,
     pub batch_id: Uuid,
     pub events: Vec<DnsEventDto>,
 }
@@ -102,10 +157,16 @@ pub struct DnsEventDto {
     pub observed_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<Uuid>,
-    pub name: String,
-    pub query_type: String,
+    /// Some(normalized domain) on v1 and on policy-evaluated v2 events. Null
+    /// when the question was never usable (malformed/non-query) or was stopped
+    /// before policy (BADVERS/admission). Never a fabricated domain.
+    pub name: Option<String>,
+    /// Null together with `name` and `allow`; never an empty-string sentinel.
+    pub query_type: Option<String>,
     pub protocol: String,
-    pub allow: bool,
+    /// Some(policy decision) after evaluation; null when policy never ran. The
+    /// three nullable identity fields (name/query_type/allow) move together.
+    pub allow: Option<bool>,
     pub reason_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_revision: Option<u64>,
@@ -125,6 +186,20 @@ pub struct DnsEventDto {
     pub denied_alias_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    /// Observed transport peer literal IP. Network observation, not a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_addr: Option<String>,
+    /// Actual maintained DNS RCODE as a numeric u16 (0..4095, extended codes
+    /// preserved). Null whenever no response was actually sent/encoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_rcode: Option<u16>,
+    /// One of `RESPONSE_OUTCOMES`. Describes the actual response, never the
+    /// chosen policy decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_outcome: Option<String>,
+    /// One of `RESPONSE_ERROR_CODES`. Static code only, no free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -149,6 +224,47 @@ pub struct BatchAck {
     pub replayed: bool,
 }
 
+/// Reporter's own bounded observation of its process-local counters. Sent on
+/// the same verified events-only route with the same scoped credential. Every
+/// value is a counter or an opaque time; there is no query content, address,
+/// policy digest, config version or free text.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReporterStatusBody {
+    pub audience: String,
+    pub command: String,
+    pub household_id: Uuid,
+    pub gateway_id: Uuid,
+    pub kind: String,
+    /// Fresh UUID per reporter start. Counts are cumulative for THIS boot only;
+    /// a restart is a new boot and prior-run losses remain unknown.
+    pub boot_id: Uuid,
+    pub observed_at: DateTime<Utc>,
+    /// Worker clock at the last accepted event batch, null until one exists.
+    pub last_accepted_at: Option<DateTime<Utc>>,
+    /// Seven counters, each explicitly bounded to 0..=2_147_483_647 (u31).
+    /// Internal metrics stay u64; conversion clamps and is never a wrap or an
+    /// implicit narrowing. `counters_saturated` is true if any value capped.
+    pub emitted: u32,
+    pub sent: u32,
+    pub acked: u32,
+    pub rejected: u32,
+    pub dropped_retry: u32,
+    pub lost_queue: u32,
+    pub invalid: u32,
+    pub counters_saturated: bool,
+    pub prior_run_losses_unknown: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReporterStatusAck {
+    pub ok: bool,
+    pub household_id: Uuid,
+    pub gateway_id: Uuid,
+    pub boot_id: Uuid,
+}
+
 // ─── One final, per-query decision ───────────────────────────────────────────
 
 /// The single decision recorded for ONE query, built after alias inspection and
@@ -162,7 +278,8 @@ pub struct FinalDecision {
     pub name: String,
     pub query_type: String,
     pub protocol: String,
-    pub allow: bool,
+    /// Some only after a real policy evaluation; None for pre-policy paths.
+    pub allow: Option<bool>,
     pub reason_code: String,
     pub policy_revision: Option<u64>,
     pub applied_rule: Option<String>,
@@ -171,6 +288,64 @@ pub struct FinalDecision {
     pub filter_source_kind: Option<String>,
     pub denied_alias_target: Option<String>,
     pub flags: FlagsDto,
+    /// Observed socket peer, captured from the accepted transport.
+    pub client_addr: Option<String>,
+    /// Actual RCODE from the maintained response seam, numeric u16.
+    pub response_rcode: Option<u16>,
+    /// Actual response outcome, one of `RESPONSE_OUTCOMES`.
+    pub response_outcome: Option<String>,
+    /// Static failure code, one of `RESPONSE_ERROR_CODES`.
+    pub response_error: Option<String>,
+}
+
+impl FinalDecision {
+    /// A pre-policy decision whose question is deliberately withheld. The
+    /// `name`, `query_type` and `allow` triple becomes null together on the
+    /// wire; `reason_code` carries the one bounded coverage token that tells a
+    /// reader why (no question, or stopped before policy evaluation).
+    pub fn withheld(reason: &'static str, source: IpAddr) -> Self {
+        Self {
+            event_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            device_id: None,
+            name: String::new(),
+            query_type: String::new(),
+            protocol: "unknown".to_owned(),
+            allow: None,
+            reason_code: reason.to_owned(),
+            policy_revision: None,
+            applied_rule: None,
+            filter_blocked: false,
+            filter_source_id: None,
+            filter_source_kind: None,
+            denied_alias_target: None,
+            flags: FlagsDto::default(),
+            client_addr: Some(source.to_string()),
+            response_rcode: None,
+            response_outcome: None,
+            response_error: None,
+        }
+    }
+
+    /// Record the ACTUAL maintained response. Policy fields are never touched
+    /// here: a chosen policy and an encoded/sent answer are different facts.
+    pub fn record_response(&mut self, code: u16, outcome: &'static str) {
+        self.response_rcode = Some(code);
+        self.response_outcome = Some(outcome.to_owned());
+    }
+
+    /// Record an actual failure. No RCODE is claimed when nothing was sent or
+    /// encoded; the bounded failure code is the only evidence.
+    pub fn record_failure(&mut self, outcome: &'static str, error: &'static str) {
+        self.response_rcode = None;
+        self.response_outcome = Some(outcome.to_owned());
+        self.response_error = Some(error.to_owned());
+    }
+
+    /// Whether this observation is a pre-policy one whose identity is withheld.
+    pub fn is_withheld(&self) -> bool {
+        self.allow.is_none() && PRE_POLICY_REASONS.contains(&self.reason_code.as_str())
+    }
 }
 
 /// Why one observation was not admitted. Counted only as bounded diagnostics.
@@ -191,14 +366,26 @@ impl FinalDecision {
     /// cache served the query; claiming `bypass` on a cached answer would be
     /// false. No hit/miss is inferred.
     pub fn into_event(self) -> Result<DnsEventDto, InvalidEvent> {
-        let name = self.name.trim().trim_end_matches('.').to_ascii_lowercase();
-        if name.is_empty() || name.len() > MAX_NAME_LEN || !clean_name(&name) {
-            return Err(InvalidEvent::RootOrEmptyName);
-        }
-        let query_type = self.query_type.trim().to_ascii_uppercase();
-        if !QUERY_TYPES.contains(&query_type.as_str()) {
-            return Err(InvalidEvent::UnsupportedQueryType);
-        }
+        // A pre-policy observation has NO exportable question and NO policy
+        // decision. Drop all three identity fields together; keep only the
+        // bounded coverage reason. Never fabricate a domain or an ALLOW.
+        let withheld = self.is_withheld();
+        let (name, query_type, allow) = if withheld {
+            (None, None, None)
+        } else {
+            let name = self.name.trim().trim_end_matches('.').to_ascii_lowercase();
+            if name.is_empty() || name.len() > MAX_NAME_LEN || !clean_name(&name) {
+                return Err(InvalidEvent::RootOrEmptyName);
+            }
+            let query_type = self.query_type.trim().to_ascii_uppercase();
+            if !QUERY_TYPES.contains(&query_type.as_str()) {
+                return Err(InvalidEvent::UnsupportedQueryType);
+            }
+            let Some(allow) = self.allow else {
+                return Err(InvalidEvent::RootOrEmptyName);
+            };
+            (Some(name), Some(query_type), Some(allow))
+        };
         if ![
             "udp", "tcp", "dot", "doh", "doq", "dnscrypt", "h3", "unknown",
         ]
@@ -239,6 +426,31 @@ impl FinalDecision {
             Some("service") => Some("service".to_owned()),
             _ => None,
         };
+        // New v2 fields are validated independently. A bad value is dropped,
+        // never invented: an unknown client address, RCODE, outcome or error
+        // stays absent rather than becoming a fabricated claim.
+        let client_addr = match self.client_addr.as_deref() {
+            Some(value)
+                if value.len() <= MAX_CLIENT_ADDR_LEN && value.parse::<IpAddr>().is_ok() =>
+            {
+                Some(value.parse::<IpAddr>().expect("just validated").to_string())
+            }
+            _ => None,
+        };
+        let response_outcome = match self.response_outcome.as_deref() {
+            Some(value) if RESPONSE_OUTCOMES.contains(&value) => Some(value.to_owned()),
+            _ => None,
+        };
+        let response_error = match self.response_error.as_deref() {
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= MAX_ERROR_CODE_LEN
+                    && RESPONSE_ERROR_CODES.contains(&value) =>
+            {
+                Some(value.to_owned())
+            }
+            _ => None,
+        };
         Ok(DnsEventDto {
             event_id: self.event_id,
             observed_at: self.observed_at,
@@ -246,7 +458,7 @@ impl FinalDecision {
             name,
             query_type,
             protocol: self.protocol,
-            allow: self.allow,
+            allow,
             reason_code: reason.to_owned(),
             policy_revision: self.policy_revision,
             applied_rule,
@@ -258,6 +470,10 @@ impl FinalDecision {
             filter_source_kind,
             denied_alias_target,
             correlation_id: None,
+            client_addr,
+            response_rcode: self.response_rcode.filter(|code| *code <= 4095),
+            response_outcome,
+            response_error,
         })
     }
 }
@@ -294,15 +510,17 @@ fn safe_token(value: &str) -> bool {
         && !SECRET_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Map hickory's transport enum onto the server's protocol allowlist. Encrypted
-/// transports are only reachable through an injected listener, so an unknown
-/// value degrades to `"unknown"` rather than a fabricated transport claim.
+/// Map hickory's ACTUAL request transport onto the server's existing protocol
+/// allowlist. This is the faithful transport field; no separate `transport`
+/// key is needed. H3 has no registered listener here, so it degrades to
+/// `"unknown"` rather than a fabricated transport claim.
 pub fn protocol_label(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Udp => "udp",
         Protocol::Tcp => "tcp",
-        // This worker registers only UDP and TCP listeners. Any other
-        // transport is reported as unknown rather than guessed.
+        Protocol::Tls => "dot",
+        Protocol::Https => "doh",
+        Protocol::Quic => "doq",
         _ => "unknown",
     }
 }
@@ -345,6 +563,13 @@ pub struct EventMetrics {
     pub rejected: u64,
     pub dropped_retry: u64,
     pub restored_on_shutdown: u64,
+    /// Coverage diagnostics only, never PII and never a coverage guarantee.
+    pub nonce_excluded: u64,
+    pub malformed: u64,
+    pub non_query: u64,
+    pub badvers: u64,
+    pub admission_denied: u64,
+    pub response_failures: u64,
 }
 
 /// A bounded FIFO queue with a declared loss strategy. When full it drops the
@@ -354,6 +579,9 @@ pub struct EventMetrics {
 pub struct EventQueue {
     entries: Mutex<VecDeque<DnsEventDto>>,
     capacity: usize,
+    /// Capture-side opt-in only. Never written on the wire; it decides whether
+    /// `into_event` keeps the v2 fields or strips them back to v1 shape.
+    extended_visibility: bool,
     emitted: AtomicU64,
     lost: AtomicU64,
     invalid: AtomicU64,
@@ -362,13 +590,58 @@ pub struct EventQueue {
     rejected: AtomicU64,
     dropped_retry: AtomicU64,
     restored: AtomicU64,
+    nonce_excluded: AtomicU64,
+    malformed: AtomicU64,
+    non_query: AtomicU64,
+    badvers: AtomicU64,
+    admission_denied: AtomicU64,
+    response_failures: AtomicU64,
+}
+
+/// Convert an internal u64 metric to the bounded u31 reporter counter. Values
+/// above the cap are clamped and flagged; there is no wrap or implicit narrowing.
+fn report_counter(value: u64, saturated: &mut bool) -> u32 {
+    if value > MAX_REPORT_COUNTER {
+        *saturated = true;
+        MAX_REPORT_COUNTER as u32
+    } else {
+        value as u32
+    }
+}
+
+/// Saturating add on a process-local counter. The counter stays truthful at
+/// u64::MAX instead of wrapping to zero; no lock and no new framework.
+fn saturating_add(counter: &AtomicU64, amount: u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(amount);
+        if next == current {
+            return;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 impl EventQueue {
+    /// Legacy v1 queue. Kept so every existing caller (and the shared E2E
+    /// fixtures) keep the exact old wire without opting in.
     pub fn new(capacity: usize) -> Self {
+        Self::with_visibility(capacity, false)
+    }
+
+    /// Opt-in constructor used by the binary from its events options file.
+    pub fn with_options(options: &EventOptions) -> Self {
+        Self::with_visibility(options.queue_capacity(), options.extended_visibility())
+    }
+
+    fn with_visibility(capacity: usize, extended_visibility: bool) -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
             capacity: capacity.clamp(1, MAX_QUEUE_CAPACITY),
+            extended_visibility,
             emitted: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             invalid: AtomicU64::new(0),
@@ -377,13 +650,24 @@ impl EventQueue {
             rejected: AtomicU64::new(0),
             dropped_retry: AtomicU64::new(0),
             restored: AtomicU64::new(0),
+            nonce_excluded: AtomicU64::new(0),
+            malformed: AtomicU64::new(0),
+            non_query: AtomicU64::new(0),
+            badvers: AtomicU64::new(0),
+            admission_denied: AtomicU64::new(0),
+            response_failures: AtomicU64::new(0),
         }
+    }
+
+    /// Capture-side flag; it is never serialised on the wire.
+    pub fn extended_visibility(&self) -> bool {
+        self.extended_visibility
     }
 
     /// Record one validated decision. Returns false only when the queue was
     /// full and the new observation was dropped (a counted, declared loss).
     pub fn push(&self, event: DnsEventDto) -> bool {
-        self.emitted.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.emitted, 1);
         let mut entries = self
             .entries
             .lock()
@@ -391,7 +675,7 @@ impl EventQueue {
         if entries.len() == self.capacity {
             // Drop the newest (incoming) observation and count it. The oldest
             // retained events are preserved; no concurrent writer is blocked.
-            self.lost.fetch_add(1, Ordering::Relaxed);
+            saturating_add(&self.lost, 1);
             return false;
         }
         entries.push_back(event);
@@ -399,7 +683,7 @@ impl EventQueue {
     }
 
     pub fn note_invalid(&self) {
-        self.invalid.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.invalid, 1);
     }
 
     /// Remove up to `max` oldest events for one bounded batch.
@@ -423,24 +707,50 @@ impl EventQueue {
         for event in events.into_iter().rev() {
             if entries.len() == self.capacity {
                 entries.pop_back();
-                self.lost.fetch_add(1, Ordering::Relaxed);
+                saturating_add(&self.lost, 1);
             }
             entries.push_front(event);
         }
-        self.restored.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.restored, 1);
     }
 
     pub fn note_sent(&self, count: u64) {
-        self.sent.fetch_add(count, Ordering::Relaxed);
-        self.acked.fetch_add(count, Ordering::Relaxed);
+        saturating_add(&self.sent, count);
+        saturating_add(&self.acked, count);
     }
 
     pub fn note_rejected(&self) {
-        self.rejected.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.rejected, 1);
     }
 
     pub fn note_dropped(&self) {
-        self.dropped_retry.fetch_add(1, Ordering::Relaxed);
+        saturating_add(&self.dropped_retry, 1);
+    }
+
+    /// A private verification nonce was answered/refused locally and excluded
+    /// from the event stream entirely. No name or proof reaches this counter.
+    pub fn note_nonce_excluded(&self) {
+        saturating_add(&self.nonce_excluded, 1);
+    }
+
+    pub fn note_malformed(&self) {
+        saturating_add(&self.malformed, 1);
+    }
+
+    pub fn note_non_query(&self) {
+        saturating_add(&self.non_query, 1);
+    }
+
+    pub fn note_badvers(&self) {
+        saturating_add(&self.badvers, 1);
+    }
+
+    pub fn note_admission_denied(&self) {
+        saturating_add(&self.admission_denied, 1);
+    }
+
+    pub fn note_response_failure(&self) {
+        saturating_add(&self.response_failures, 1);
     }
 
     pub fn len(&self) -> usize {
@@ -465,6 +775,12 @@ impl EventQueue {
             rejected: self.rejected.load(Ordering::Relaxed),
             dropped_retry: self.dropped_retry.load(Ordering::Relaxed),
             restored_on_shutdown: self.restored.load(Ordering::Relaxed),
+            nonce_excluded: self.nonce_excluded.load(Ordering::Relaxed),
+            malformed: self.malformed.load(Ordering::Relaxed),
+            non_query: self.non_query.load(Ordering::Relaxed),
+            badvers: self.badvers.load(Ordering::Relaxed),
+            admission_denied: self.admission_denied.load(Ordering::Relaxed),
+            response_failures: self.response_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -498,10 +814,18 @@ fn default_max_backoff() -> u64 {
 struct OptionsFile {
     origin: String,
     #[serde(default)]
+    unix_socket_file: Option<PathBuf>,
+    #[serde(default)]
     ca_pem_path: Option<String>,
     credential_file: String,
     household_id: String,
     gateway_id: String,
+    /// Capture-side v2 opt-in. Default false keeps every existing options file
+    /// and the v1 wire unchanged. Never sent on the wire.
+    #[serde(default)]
+    extended_visibility: bool,
+    #[serde(default)]
+    renew_credential: bool,
     #[serde(default = "default_flush")]
     flush_interval_secs: u64,
     #[serde(default = "default_batch")]
@@ -522,6 +846,7 @@ struct OptionsFile {
 #[derive(Clone, Debug)]
 pub struct EventOptions {
     origin: String,
+    unix_socket_file: Option<PathBuf>,
     ca_pem_path: Option<PathBuf>,
     credential_path: PathBuf,
     pub household_id: Uuid,
@@ -533,6 +858,8 @@ pub struct EventOptions {
     queue_capacity: usize,
     backoff: Duration,
     max_backoff: Duration,
+    extended_visibility: bool,
+    renew_credential: bool,
 }
 
 impl EventOptions {
@@ -550,7 +877,7 @@ impl EventOptions {
     fn from_file(raw: OptionsFile) -> Result<Self, EventError> {
         let url = Url::parse(&raw.origin)
             .map_err(|_| EventError::InvalidConfig("origin is not an absolute URL".into()))?;
-        if url.scheme() != "https"
+        if !crate::service_transport::origin_allowed(&url, raw.unix_socket_file.as_deref())
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -618,8 +945,14 @@ impl EventOptions {
                 "max_response_bytes out of range".into(),
             ));
         }
+        if raw.unix_socket_file.is_some() && raw.ca_pem_path.is_some() {
+            return Err(EventError::InvalidConfig(
+                "local service mode does not use a TLS certificate".into(),
+            ));
+        }
         Ok(Self {
-            origin: format!("https://{authority}"),
+            origin: format!("{}://{authority}", url.scheme()),
+            unix_socket_file: raw.unix_socket_file,
             ca_pem_path: raw.ca_pem_path.map(PathBuf::from),
             credential_path: PathBuf::from(raw.credential_file),
             household_id,
@@ -631,6 +964,8 @@ impl EventOptions {
             queue_capacity: raw.queue_capacity,
             backoff,
             max_backoff,
+            extended_visibility: raw.extended_visibility,
+            renew_credential: raw.renew_credential,
         })
     }
 
@@ -648,6 +983,10 @@ impl EventOptions {
     }
     pub fn max_backoff(&self) -> Duration {
         self.max_backoff
+    }
+    /// Capture-side v2 opt-in; never part of the wire batch or the credential.
+    pub fn extended_visibility(&self) -> bool {
+        self.extended_visibility
     }
 }
 
@@ -673,49 +1012,11 @@ pub enum EventError {
     Integrity(String),
 }
 
-#[derive(Clone)]
-struct Bearer(SecretString);
-impl fmt::Debug for Bearer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Bearer([REDACTED])")
-    }
-}
-impl Bearer {
-    fn load(path: &Path) -> Result<Self, EventError> {
-        let bytes = read_private_file(path, MAX_BEARER_BYTES + 1)
-            .map_err(|_| EventError::CredentialUnavailable)?;
-        let value = std::str::from_utf8(&bytes)
-            .map_err(|_| EventError::CredentialUnavailable)?
-            .trim();
-        let raw = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "))
-            .unwrap_or(value);
-        let (id, secret) = raw
-            .split_once('.')
-            .ok_or(EventError::CredentialUnavailable)?;
-        if value.is_empty()
-            || value.len() > MAX_BEARER_BYTES
-            || id.len() != 36
-            || Uuid::parse_str(id).is_err()
-            || secret.is_empty()
-            || secret.len() > 43
-            || !secret
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(EventError::CredentialUnavailable);
-        }
-        Ok(Self(SecretString::from(format!("Bearer {id}.{secret}"))))
-    }
-}
-
-// ─── Bounded HTTPS client ────────────────────────────────────────────────────
-
 pub struct EventClient {
     http: Client,
     url: Url,
-    credential: Bearer,
+    status_url: Url,
+    credential: ServiceCredential,
     household_id: Uuid,
     gateway_id: Uuid,
     max_response_bytes: usize,
@@ -734,12 +1035,21 @@ impl fmt::Debug for EventClient {
 
 impl EventClient {
     pub fn new(options: &EventOptions) -> Result<Self, EventError> {
-        let credential = Bearer::load(&options.credential_path)?;
+        let credential = ServiceCredential::load(&options.credential_path)
+            .map_err(|_| EventError::CredentialUnavailable)?;
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(RedirectPolicy::none())
             .connect_timeout(options.request_timeout)
             .timeout(options.request_timeout);
+        builder = crate::service_transport::configure(
+            builder,
+            &Url::parse(&options.origin)
+                .map_err(|_| EventError::InvalidConfig("origin invalid".into()))?,
+            options.unix_socket_file.as_deref(),
+            &options.credential_path,
+        )
+        .map_err(|reason| EventError::InvalidConfig(reason.into()))?;
         if let Some(path) = &options.ca_pem_path {
             let pem = read_private_file(path, MAX_OPTIONS_BYTES)
                 .map_err(|_| EventError::InvalidConfig("CA PEM unreadable".into()))?;
@@ -752,9 +1062,12 @@ impl EventClient {
             .map_err(|_| EventError::InvalidConfig("client build failed".into()))?;
         let url = Url::parse(&format!("{}{}", options.origin, EVENT_PATH))
             .map_err(|_| EventError::InvalidConfig("report URL invalid".into()))?;
+        let status_url = Url::parse(&format!("{}{}", options.origin, EVENT_STATUS_PATH))
+            .map_err(|_| EventError::InvalidConfig("status report URL invalid".into()))?;
         Ok(Self {
             http,
             url,
+            status_url,
             credential,
             household_id: options.household_id,
             gateway_id: options.gateway_id,
@@ -769,16 +1082,35 @@ impl EventClient {
         self.gateway_id
     }
 
+    pub(crate) async fn renew_credential(&self) -> Result<(), crate::renewal::RenewalError> {
+        let credential = self
+            .credential
+            .header()
+            .map_err(|_| crate::renewal::RenewalError::CredentialUnavailable)?;
+        crate::renewal::renew(
+            &self.http,
+            &self.url,
+            credential.expose_secret(),
+            self.household_id,
+            self.gateway_id,
+        )
+        .await
+    }
+
     /// One bounded POST. A non-2xx result never carries a body or credential.
     pub async fn send(&self, batch: &EventBatchBody) -> Result<BatchAck, EventError> {
         let bytes = serde_json::to_vec(batch).map_err(|_| EventError::Malformed)?;
         if bytes.len() > MAX_REQUEST_BYTES {
             return Err(EventError::BodyTooLarge);
         }
+        let credential = self
+            .credential
+            .header()
+            .map_err(|_| EventError::CredentialUnavailable)?;
         let mut response = self
             .http
             .post(self.url.clone())
-            .header(AUTHORIZATION, self.credential.0.expose_secret())
+            .header(AUTHORIZATION, credential.expose_secret())
             .header("content-type", "application/json")
             .body(bytes)
             .send()
@@ -820,6 +1152,58 @@ impl EventClient {
         }
         Ok(ack)
     }
+
+    /// One bounded reporter-observation POST on the same verified events-only
+    /// route. It carries only process-local counters; no query content, body,
+    /// credential or response text is ever logged on failure.
+    pub async fn send_status(
+        &self,
+        body: &ReporterStatusBody,
+    ) -> Result<ReporterStatusAck, EventError> {
+        let bytes = serde_json::to_vec(body).map_err(|_| EventError::Malformed)?;
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(EventError::BodyTooLarge);
+        }
+        let credential = self
+            .credential
+            .header()
+            .map_err(|_| EventError::CredentialUnavailable)?;
+        let mut response = self
+            .http
+            .post(self.status_url.clone())
+            .header(AUTHORIZATION, credential.expose_secret())
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| EventError::Transport)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(EventError::AuthDenied);
+        }
+        if !status.is_success() {
+            return Err(EventError::HttpStatus(status.as_u16()));
+        }
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| EventError::Transport)? {
+            if body_bytes.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                return Err(EventError::LimitExceeded);
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        let ack: ReporterStatusAck =
+            serde_json::from_slice(&body_bytes).map_err(|_| EventError::Malformed)?;
+        if !ack.ok
+            || ack.household_id != self.household_id
+            || ack.gateway_id != self.gateway_id
+            || ack.boot_id != body.boot_id
+        {
+            return Err(EventError::Integrity(
+                "status acknowledgement names another household, gateway or boot".into(),
+            ));
+        }
+        Ok(ack)
+    }
 }
 
 /// Split drained events into batches bounded by both count and encoded bytes.
@@ -853,11 +1237,20 @@ pub struct EventWorker {
     queue: Arc<EventQueue>,
     client: Arc<EventClient>,
     max_batch: usize,
+    schema_version: u32,
+    /// Per-boot identity for the reporter observation. Counts are cumulative
+    /// for this process only; a restart starts a new boot and says so.
+    boot_id: Uuid,
+    /// Worker clock at the last accepted event batch. Never inferred from a
+    /// server clock or a container health check.
+    last_accepted_at: Mutex<Option<DateTime<Utc>>>,
     flush_interval: Duration,
     backoff: Duration,
     max_backoff: Duration,
     cancel: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
+    renew_credential: bool,
+    last_renewal: Mutex<Option<std::time::Instant>>,
 }
 
 impl EventWorker {
@@ -866,11 +1259,20 @@ impl EventWorker {
             queue,
             client,
             max_batch: options.max_batch(),
+            schema_version: if options.extended_visibility() {
+                EVENT_SCHEMA_VERSION
+            } else {
+                DEFAULT_SCHEMA_VERSION
+            },
+            boot_id: Uuid::new_v4(),
+            last_accepted_at: Mutex::new(None),
             flush_interval: options.flush_interval(),
             backoff: options.backoff(),
             max_backoff: options.max_backoff(),
             cancel: CancellationToken::new(),
             task: Mutex::new(None),
+            renew_credential: options.renew_credential,
+            last_renewal: Mutex::new(None),
         }
     }
 
@@ -913,10 +1315,29 @@ impl EventWorker {
                             rejected = m.rejected,
                             dropped_retry = m.dropped_retry,
                             restored_on_shutdown = m.restored_on_shutdown,
+                            nonce_excluded = m.nonce_excluded,
+                            malformed = m.malformed,
+                            non_query = m.non_query,
+                            badvers = m.badvers,
+                            admission_denied = m.admission_denied,
+                            response_failures = m.response_failures,
                             prior_run_losses_unknown = true,
                             "DNS event reporter status"
                         );
+                        if worker.renew_credential {
+                            let due = {
+                                let mut last = worker.last_renewal.lock().unwrap();
+                                if last.is_some_and(|last| last.elapsed() < Duration::from_secs(60)) { false }
+                                else { *last = Some(std::time::Instant::now()); true }
+                            };
+                            if due {
+                                if let Err(reason) = worker.client.renew_credential().await {
+                                    tracing::warn!(%reason, "DNS reporter credential renewal failed");
+                                }
+                            }
+                        }
                         worker.flush_once().await;
+                        worker.report_status().await;
                     }
                 }
             }
@@ -943,9 +1364,62 @@ impl EventWorker {
             rejected = m.rejected,
             dropped_retry = m.dropped_retry,
             restored_on_shutdown = m.restored_on_shutdown,
+            nonce_excluded = m.nonce_excluded,
+            malformed = m.malformed,
+            non_query = m.non_query,
+            badvers = m.badvers,
+            admission_denied = m.admission_denied,
+            response_failures = m.response_failures,
             prior_run_losses_unknown = true,
             "DNS event reporter stopped; volatile queue discarded"
         );
+    }
+
+    /// One bounded reporter-observation POST per flush tick, on the same
+    /// verified events-only route. It is an observation of this process's own
+    /// counters, never a heartbeat, coverage or enforcement claim. Counters
+    /// are clamped to u31 with an explicit saturation flag; no implicit
+    /// narrowing and no wrap.
+    async fn report_status(&self) {
+        let metrics = self.metrics();
+        let mut saturated = false;
+        let emitted = report_counter(metrics.emitted, &mut saturated);
+        let sent = report_counter(metrics.sent, &mut saturated);
+        let acked = report_counter(metrics.acked, &mut saturated);
+        let rejected = report_counter(metrics.rejected, &mut saturated);
+        let dropped_retry = report_counter(metrics.dropped_retry, &mut saturated);
+        let lost_queue = report_counter(metrics.lost_queue as u64, &mut saturated);
+        let invalid = report_counter(metrics.invalid, &mut saturated);
+        let body = ReporterStatusBody {
+            audience: CONTROLLER_AUDIENCE.to_owned(),
+            command: EVENT_COMMAND.to_owned(),
+            household_id: self.client.household_id(),
+            gateway_id: self.client.gateway_id(),
+            kind: EVENT_KIND.to_owned(),
+            boot_id: self.boot_id,
+            observed_at: Utc::now(),
+            last_accepted_at: *self
+                .last_accepted_at
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            emitted,
+            sent,
+            acked,
+            rejected,
+            dropped_retry,
+            lost_queue,
+            invalid,
+            counters_saturated: saturated,
+            prior_run_losses_unknown: true,
+        };
+        match self.client.send_status(&body).await {
+            Ok(_) => {}
+            Err(error) => {
+                // Log only the bounded error category; never a body, credential
+                // or response. A failed report changes no DNS answer or queue.
+                tracing::warn!(%error, "reporter status observation failed");
+            }
+        }
     }
 
     /// One drain -> send -> acknowledge cycle. A full success removes exactly
@@ -965,6 +1439,7 @@ impl EventWorker {
                 household_id: self.client.household_id(),
                 gateway_id: self.client.gateway_id(),
                 kind: EVENT_KIND.to_owned(),
+                schema_version: self.schema_version,
                 batch_id,
                 events: batch.clone(),
             };
@@ -973,6 +1448,10 @@ impl EventWorker {
             for attempt in 0..MAX_ATTEMPTS {
                 match self.client.send(&body).await {
                     Ok(_ack) => {
+                        *self
+                            .last_accepted_at
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(Utc::now());
                         outcome = Some(true);
                         break;
                     }
@@ -1060,10 +1539,10 @@ mod tests {
             event_id: Uuid::from_u128(id as u128),
             observed_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
             device_id: None,
-            name: name.to_owned(),
-            query_type: "A".to_owned(),
+            name: Some(name.to_owned()),
+            query_type: Some("A".to_owned()),
             protocol: "udp".to_owned(),
-            allow: true,
+            allow: Some(true),
             reason_code: "policy".to_owned(),
             policy_revision: Some(1),
             applied_rule: None,
@@ -1080,6 +1559,10 @@ mod tests {
             filter_source_kind: None,
             denied_alias_target: None,
             correlation_id: None,
+            client_addr: None,
+            response_rcode: None,
+            response_outcome: None,
+            response_error: None,
         }
     }
 
@@ -1141,20 +1624,26 @@ mod tests {
                 .build()
                 .unwrap(),
             url: Url::parse(&format!("http://{address}/")).unwrap(),
-            credential: Bearer(SecretString::from("test-only".to_owned())),
+            credential: ServiceCredential::fixture("test-only"),
             household_id: Uuid::new_v4(),
             gateway_id: Uuid::new_v4(),
             max_response_bytes: 1024,
+            status_url: Url::parse("http://localhost/events/status").unwrap(),
         });
         let worker = Arc::new(EventWorker {
             queue: Arc::clone(&queue),
             client,
             max_batch: 256,
+            schema_version: DEFAULT_SCHEMA_VERSION,
+            boot_id: Uuid::new_v4(),
+            last_accepted_at: Mutex::new(None),
             flush_interval: Duration::from_secs(60),
             backoff: Duration::from_secs(30),
             max_backoff: Duration::from_secs(30),
             cancel: CancellationToken::new(),
             task: Mutex::new(None),
+            renew_credential: false,
+            last_renewal: Mutex::new(None),
         });
         worker.start();
         tokio::time::timeout(Duration::from_secs(5), requested.notified())
@@ -1197,8 +1686,8 @@ mod tests {
         assert!(!queue.push(event(3, "c.test")));
         let drained = queue.drain(2);
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0].name, "a.test");
-        assert_eq!(drained[1].name, "b.test");
+        assert_eq!(drained[0].name.as_deref(), Some("a.test"));
+        assert_eq!(drained[1].name.as_deref(), Some("b.test"));
         assert_eq!(queue.metrics().lost_queue, 1);
         assert_eq!(queue.metrics().emitted, 3);
     }
@@ -1213,7 +1702,9 @@ mod tests {
         queue.reinstate(batch);
         let all = queue.drain(4);
         assert_eq!(
-            all.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            all.iter()
+                .map(|e| e.name.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
             vec!["a.test", "b.test", "c.test"]
         );
         assert_eq!(queue.metrics().restored_on_shutdown, 1);
@@ -1228,7 +1719,7 @@ mod tests {
             name: "Example.COM.".to_owned(),
             query_type: "A".to_owned(),
             protocol: "udp".to_owned(),
-            allow: true,
+            allow: Some(true),
             reason_code: "policy".to_owned(),
             policy_revision: Some(4),
             applied_rule: None,
@@ -1237,9 +1728,13 @@ mod tests {
             filter_source_kind: None,
             denied_alias_target: None,
             flags: FlagsDto::default(),
+            client_addr: None,
+            response_rcode: None,
+            response_outcome: None,
+            response_error: None,
         };
         let good = base.clone().into_event().unwrap();
-        assert_eq!(good.name, "example.com");
+        assert_eq!(good.name.as_deref(), Some("example.com"));
         assert_eq!(good.cache_state, "unknown");
         assert!(good.upstream.is_none());
         assert!(base.clone().into_event().is_ok());
@@ -1316,10 +1811,13 @@ mod tests {
     fn options_require_bare_https_and_bounded_scopes() {
         let base = |origin: &str| OptionsFile {
             origin: origin.into(),
+            unix_socket_file: None,
             ca_pem_path: None,
             credential_file: "/tmp/cred".into(),
             household_id: "11111111-2222-3333-4444-555555555555".into(),
             gateway_id: "22222222-3333-4444-5555-666666666666".into(),
+            extended_visibility: false,
+            renew_credential: false,
             flush_interval_secs: 5,
             max_batch: 256,
             request_timeout_secs: 10,
@@ -1351,11 +1849,107 @@ mod tests {
                 household_id: Uuid::nil(),
                 gateway_id: Uuid::nil(),
                 kind: EVENT_KIND.to_owned(),
+                schema_version: DEFAULT_SCHEMA_VERSION,
                 batch_id: Uuid::nil(),
                 events: batch.clone(),
             })
             .unwrap();
             assert!(bytes.len() <= MAX_REQUEST_BYTES);
         }
+    }
+
+    #[test]
+    fn v1_wire_stays_byte_identical() {
+        let batch = EventBatchBody {
+            audience: CONTROLLER_AUDIENCE.to_owned(),
+            command: EVENT_COMMAND.to_owned(),
+            household_id: Uuid::nil(),
+            gateway_id: Uuid::nil(),
+            kind: EVENT_KIND.to_owned(),
+            schema_version: DEFAULT_SCHEMA_VERSION,
+            batch_id: Uuid::nil(),
+            events: vec![event(1, "a.test")],
+        };
+        let value = serde_json::to_value(&batch).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("schema_version"));
+        let event_value = &value["events"][0];
+        for key in [
+            "client_addr",
+            "response_rcode",
+            "response_outcome",
+            "response_error",
+        ] {
+            assert!(!event_value.as_object().unwrap().contains_key(key), "{key}");
+        }
+        assert_eq!(event_value["name"], "a.test");
+        assert_eq!(event_value["allow"], true);
+    }
+
+    #[test]
+    fn v2_withheld_event_nulls_identity_without_losing_actual_facts() {
+        let mut decision = FinalDecision::withheld("badvers", "2001:db8::9".parse().unwrap());
+        decision.protocol = "udp".to_owned();
+        decision.record_response(16, "denied");
+        let event = decision.into_event().unwrap();
+        assert_eq!(event.name, None);
+        assert_eq!(event.query_type, None);
+        assert_eq!(event.allow, None);
+        assert_eq!(event.reason_code, "badvers");
+        assert_eq!(event.client_addr.as_deref(), Some("2001:db8::9"));
+        assert_eq!(event.response_rcode, Some(16));
+        assert_eq!(event.response_outcome.as_deref(), Some("denied"));
+        assert_eq!(event.response_error, None);
+
+        let mut failed = FinalDecision::withheld("admission_full", "127.0.0.2".parse().unwrap());
+        failed.record_failure("send_failed", "send_failed");
+        let failed = failed.into_event().unwrap();
+        assert_eq!(failed.allow, None);
+        assert_eq!(failed.response_rcode, None);
+        assert_eq!(failed.response_outcome.as_deref(), Some("send_failed"));
+        assert_eq!(failed.response_error.as_deref(), Some("send_failed"));
+    }
+
+    #[test]
+    fn protocol_label_reports_the_faithful_transport() {
+        assert_eq!(protocol_label(Protocol::Udp), "udp");
+        assert_eq!(protocol_label(Protocol::Tcp), "tcp");
+        assert_eq!(protocol_label(Protocol::Tls), "dot");
+        assert_eq!(protocol_label(Protocol::Https), "doh");
+        assert_eq!(protocol_label(Protocol::Quic), "doq");
+    }
+
+    #[test]
+    fn coverage_counters_count_without_pii() {
+        let queue = EventQueue::new(4);
+        queue.note_nonce_excluded();
+        queue.note_malformed();
+        queue.note_non_query();
+        queue.note_badvers();
+        queue.note_admission_denied();
+        queue.note_response_failure();
+        let metrics = queue.metrics();
+        assert_eq!(metrics.nonce_excluded, 1);
+        assert_eq!(metrics.malformed, 1);
+        assert_eq!(metrics.non_query, 1);
+        assert_eq!(metrics.badvers, 1);
+        assert_eq!(metrics.admission_denied, 1);
+        assert_eq!(metrics.response_failures, 1);
+        assert!(!queue.extended_visibility());
+    }
+
+    #[test]
+    fn reporter_counter_conversion_saturates_without_wrapping() {
+        let mut saturated = false;
+        assert_eq!(report_counter(7, &mut saturated), 7);
+        assert!(!saturated);
+        assert_eq!(
+            report_counter(u64::MAX, &mut saturated),
+            MAX_REPORT_COUNTER as u32
+        );
+        assert!(saturated);
+
+        let counter = AtomicU64::new(u64::MAX - 1);
+        saturating_add(&counter, 10);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 }

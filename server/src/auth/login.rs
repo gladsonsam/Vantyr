@@ -104,7 +104,18 @@ pub async fn login(
 
     let user_row =
         match db::users::dashboard_user_get_by_username(&state.db, body.username.trim()).await {
-            Ok(v) => v,
+            Ok(Some(row)) => match sqlx::query_scalar::<_, bool>(
+                "SELECT login_enabled FROM dashboard_users WHERE id=$1",
+            )
+            .bind(row.0)
+            .fetch_optional(&state.db)
+            .await
+            {
+                Ok(Some(true)) => Some(row),
+                Ok(_) => None,
+                Err(e) => return crate::error::internal_error(e.into()),
+            },
+            Ok(None) => None,
             Err(e) => return crate::error::internal_error(e),
         };
     let Some((user_id, password_hash, _role)) = user_row else {
@@ -391,14 +402,38 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 }
 
 /// `GET /api/auth/config` — lets the SPA decide whether to show OIDC/local login.
-pub async fn config(State(state): State<Arc<AppState>>) -> Response {
+pub async fn config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let cfg = state.settings.oidc.as_ref();
     let oidc_enabled = cfg.is_some();
     let oidc_auto_login = cfg.is_some_and(|c| c.auto_login);
-    Json(serde_json::json!({
+    let setup_required = match db::users::dashboard_user_count(&state.db).await {
+        Ok(count) => count == 0,
+        Err(error) => return crate::error::internal_error(error),
+    };
+    let nonce = setup_required.then(|| super::setup::nonce(&headers));
+    let mut response = Json(serde_json::json!({
         "oidc_enabled": oidc_enabled,
         "oidc_auto_login": oidc_auto_login,
-        "local_enabled": true
+        "local_enabled": true,
+        "setup_required": setup_required,
+        "setup_nonce": nonce,
     }))
-    .into_response()
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(nonce) = nonce {
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            super::setup::nonce_cookie(
+                &nonce,
+                state.settings.cookie_secure
+                    || headers
+                        .get("x-forwarded-proto")
+                        .is_some_and(|value| value == "https"),
+                false,
+            ),
+        );
+    }
+    response
 }

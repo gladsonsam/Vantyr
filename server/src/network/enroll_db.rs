@@ -716,9 +716,20 @@ pub async fn end_session_on_conn(
     .bind(session_id)
     .bind(now)
     .bind(reason.as_str())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(res.rows_affected() == 1)
+    let ended = res.rows_affected() == 1;
+    if ended {
+        // Exact origin cancellation under the caller's household lock; the
+        // 0097 service revalidates authority on every later use anyway.
+        super::dns_verification_db::invalidate_for_origins_on_conn(
+            conn,
+            household_id,
+            &[session_id],
+        )
+        .await?;
+    }
+    Ok(ended)
 }
 
 /// Resolve the device of a session before ending it, so single-session logout
@@ -770,9 +781,18 @@ pub async fn end_own_session_on_conn(
     .bind(session_id)
     .bind(now)
     .bind(reason.as_str())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(res.rows_affected() == 1)
+    let ended = res.rows_affected() == 1;
+    if ended {
+        super::dns_verification_db::invalidate_for_origins_on_conn(
+            conn,
+            household_id,
+            &[session_id],
+        )
+        .await?;
+    }
+    Ok(ended)
 }
 
 pub async fn end_own_sessions_on_conn(
@@ -783,6 +803,10 @@ pub async fn end_own_sessions_on_conn(
     now: DateTime<Utc>,
     reason: EndReason,
 ) -> sqlx::Result<u64> {
+    let origins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM network_verified_sessions WHERE household_id = $1 AND binding_id = $2 AND dashboard_user = $3 AND ended_at IS NULL",
+    )
+    .bind(household_id).bind(binding_id).bind(user_id).fetch_all(&mut *conn).await?;
     let res = sqlx::query(
         r"
         UPDATE network_verified_sessions SET ended_at = $4, end_reason = $5
@@ -794,8 +818,10 @@ pub async fn end_own_sessions_on_conn(
     .bind(user_id)
     .bind(now)
     .bind(reason.as_str())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    super::dns_verification_db::invalidate_for_origins_on_conn(conn, household_id, &origins)
+        .await?;
     Ok(res.rows_affected())
 }
 
@@ -806,6 +832,10 @@ pub async fn end_sessions_for_binding_on_conn(
     now: DateTime<Utc>,
     reason: EndReason,
 ) -> sqlx::Result<u64> {
+    let origins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM network_verified_sessions WHERE household_id = $1 AND binding_id = $2 AND ended_at IS NULL",
+    )
+    .bind(household_id).bind(binding_id).fetch_all(&mut *conn).await?;
     let res = sqlx::query(
         r"
         UPDATE network_verified_sessions SET ended_at = $3, end_reason = $4
@@ -816,8 +846,10 @@ pub async fn end_sessions_for_binding_on_conn(
     .bind(binding_id)
     .bind(now)
     .bind(reason.as_str())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    super::dns_verification_db::invalidate_for_origins_on_conn(conn, household_id, &origins)
+        .await?;
     Ok(res.rows_affected())
 }
 
@@ -828,6 +860,10 @@ pub async fn end_sessions_for_device_on_conn(
     now: DateTime<Utc>,
     reason: EndReason,
 ) -> sqlx::Result<u64> {
+    let origins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM network_verified_sessions WHERE household_id = $1 AND device_id = $2 AND ended_at IS NULL",
+    )
+    .bind(household_id).bind(device_id).fetch_all(&mut *conn).await?;
     let res = sqlx::query(
         r"
         UPDATE network_verified_sessions SET ended_at = $3, end_reason = $4
@@ -838,8 +874,10 @@ pub async fn end_sessions_for_device_on_conn(
     .bind(device_id)
     .bind(now)
     .bind(reason.as_str())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    super::dns_verification_db::invalidate_for_origins_on_conn(conn, household_id, &origins)
+        .await?;
     Ok(res.rows_affected())
 }
 

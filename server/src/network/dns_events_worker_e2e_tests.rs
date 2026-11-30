@@ -128,7 +128,7 @@ fn server_config(c: &Cert) -> Arc<ServerConfig> {
     Arc::new(config)
 }
 
-struct Guard(JoinHandle<()>);
+pub(super) struct Guard(JoinHandle<()>);
 impl Drop for Guard {
     fn drop(&mut self) {
         self.0.abort();
@@ -137,6 +137,21 @@ impl Drop for Guard {
 
 async fn tls_router(config: Arc<ServerConfig>, router: Router) -> (String, Guard) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    tls_router_on(listener, config, router)
+}
+
+/// Shared actual TLS receiver for owned notification integration checks.
+pub(super) async fn owned_tls_receiver(router: Router) -> (String, String, Guard) {
+    let c = cert();
+    let (url, guard) = tls_router(server_config(&c), router).await;
+    (url, c.ca_pem, guard)
+}
+
+fn tls_router_on(
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+    router: Router,
+) -> (String, Guard) {
     let port = listener.local_addr().unwrap().port();
     let tls = TlsListener {
         inner: listener,
@@ -151,6 +166,42 @@ async fn tls_router(config: Arc<ServerConfig>, router: Router) -> (String, Guard
         .await;
     });
     (format!("https://localhost:{port}"), Guard(handle))
+}
+
+/// Actual TLS for the phone routes. Forwarded-HTTPS metadata is inserted only
+/// after this fixture's maintained TLS listener accepts the connection.
+#[cfg(target_os = "linux")]
+pub(super) async fn home_device_server(
+    state: &mut Arc<crate::state::AppState>,
+) -> (String, String, Guard) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let settings = &mut Arc::get_mut(state)
+        .expect("unshared fixture state")
+        .settings;
+    settings.public_base_url = Some(format!("https://localhost:{port}"));
+    settings.trusted_proxies =
+        Arc::new(crate::http::trusted_proxy::TrustedProxies::parse_list("127.0.0.1/32").0);
+    let router = Router::new()
+        .nest(
+            "/api",
+            super::home_proxy_api::routes().merge(super::proxy_events_routes()),
+        )
+        .route_layer(from_fn_with_state(state.clone(), crate::auth::require_auth))
+        .merge(super::home_proxy_api::device_routes())
+        .layer(axum::middleware::from_fn(
+            |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                request
+                    .headers_mut()
+                    .insert("x-forwarded-proto", "https".parse().unwrap());
+                next.run(request).await
+            },
+        ))
+        .with_state(state.clone());
+    let certificate = cert();
+    let ca = certificate.ca_pem.clone();
+    let (base, guard) = tls_router_on(listener, server_config(&certificate), router);
+    (base, ca, guard)
 }
 
 async fn spawn_server(pool: PgPool) -> (String, String, Guard) {
@@ -480,7 +531,7 @@ fn write_inputs(st: &Fixture, base: &str, ca_pem: &str, bearer: &str, hid: Uuid,
 
 fn worker_parts(st: &Fixture) -> (Arc<EventQueue>, Arc<EventClient>, EventOptions) {
     let options = EventOptions::load(&st.options).unwrap();
-    let queue = Arc::new(EventQueue::new(options.queue_capacity()));
+    let queue = Arc::new(EventQueue::with_options(&options));
     let client = Arc::new(EventClient::new(&options).unwrap());
     (queue, client, options)
 }
@@ -513,7 +564,7 @@ fn synthetic_event(name: &str) -> family_dns::DnsEventDto {
         name: name.to_owned(),
         query_type: "A".to_owned(),
         protocol: "udp".to_owned(),
-        allow: false,
+        allow: Some(false),
         reason_code: "device_profile_deny".to_owned(),
         policy_revision: Some(1),
         applied_rule: None,
@@ -522,6 +573,10 @@ fn synthetic_event(name: &str) -> family_dns::DnsEventDto {
         filter_source_kind: None,
         denied_alias_target: None,
         flags: FlagsDto::default(),
+        client_addr: None,
+        response_rcode: None,
+        response_outcome: None,
+        response_error: None,
     }
     .into_event()
     .unwrap()
@@ -542,6 +597,14 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
     grant_events(&http, hid, user).await;
     create_mapped_device(&pool, hid).await;
     write_inputs(&st, &base, &ca_pem, &bearer, hid, gid);
+    let mut visibility_options: Value =
+        serde_json::from_slice(&fs::read(&st.options).unwrap()).unwrap();
+    visibility_options["extended_visibility"] = json!(true);
+    fs::write(
+        &st.options,
+        serde_json::to_vec(&visibility_options).unwrap(),
+    )
+    .unwrap();
 
     let (queue, client, options) = worker_parts(&st);
     let published = Utc::now() - ChronoDuration::hours(1);
@@ -621,11 +684,12 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
     assert_eq!(stats["observed_only"], true);
     assert_eq!(stats["sources"][0], "dns");
 
-    let (_, allowed) = http
+    let (status, allowed) = http
         .get(&format!(
             "/api/network/households/{hid}/dns/events?domain=allow.test&limit=10"
         ))
         .await;
+    assert_eq!(status, 200, "event search: {allowed}");
     let items = allowed["rows"].as_array().unwrap();
     // Two mapped allows plus the unmapped-source deny for the same name.
     assert_eq!(items.len(), 3, "allow.test search: {allowed}");
@@ -637,6 +701,15 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
     assert!(protocols.contains(&"tcp"), "TCP protocol was not reported");
     assert!(protocols.contains(&"udp"), "UDP protocol was not reported");
     for item in items {
+        assert!(matches!(
+            item["client_addr"].as_str(),
+            Some("127.0.0.2" | "127.0.0.3")
+        ));
+        assert!(item["response_rcode"].as_u64().is_some());
+        assert!(matches!(
+            item["response_outcome"].as_str(),
+            Some("answered" | "denied")
+        ));
         assert_eq!(item["person_label"], Value::Null);
         assert_eq!(item["evidence"], "network_observation");
         assert_eq!(
@@ -681,26 +754,25 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
         "secret-marked name must be counted"
     );
 
-    // Exact replay of one accepted batch is acknowledged without inserting
-    // anything; event ids stay stable and no duplicates are created.
-    // The worker already flushed these, so rebuild the exact accepted events
-    // from the read rows using their stable server-side event ids.
-    let drained: Vec<family_dns::DnsEventDto> = allowed["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(2)
-        .map(|row| {
-            let mut event = synthetic_event("allow.test.");
-            event.event_id = Uuid::parse_str(row["event_id"].as_str().unwrap()).unwrap();
-            event.device_id = row["device_id"]
-                .as_str()
-                .and_then(|value| Uuid::parse_str(value).ok());
-            event.allow = row["allow"].as_bool().unwrap();
-            event
-        })
-        .collect();
-    assert_eq!(drained.len(), 2);
+    wait_until(15, "authenticated reporter status", || async {
+        let (status, body) = http
+            .get(&format!("/api/network/households/{hid}/dns/reporters"))
+            .await;
+        status == 200
+            && body["reporters"][0]["report_present"] == true
+            && body["reporters"][0]["counters"]["acked"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 5
+    })
+    .await;
+
+    // Replay the exact submitted bytes, rather than reconstructing a different
+    // payload from the read projection (which intentionally omits wire details).
+    let drained = vec![
+        synthetic_event("replay-one.test."),
+        synthetic_event("replay-two.test."),
+    ];
     let body = EventBatchBody {
         audience: "vantyr-gateway-worker".to_owned(),
         command: EVENT_COMMAND.to_owned(),
@@ -709,6 +781,7 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
         kind: EVENT_KIND.to_owned(),
         batch_id: Uuid::new_v4(),
         events: drained.clone(),
+        schema_version: 1,
     };
     let (status, first) = http
         .worker(
@@ -718,8 +791,8 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
         )
         .await;
     assert_eq!(status, 200, "first batch: {first}");
-    assert_eq!(first["inserted"].as_u64(), Some(0));
-    assert_eq!(first["duplicates"].as_u64(), Some(2));
+    assert_eq!(first["inserted"].as_u64(), Some(2));
+    assert_eq!(first["duplicates"].as_u64(), Some(0));
     let (status, replay) = http
         .worker(
             "/worker/network/dns/events",
@@ -736,7 +809,7 @@ async fn real_server_and_worker_dns_events_flow(pool: PgPool) {
         .await;
     assert_eq!(
         after["total_queries"].as_u64(),
-        Some(5),
+        Some(7),
         "replay double-counted"
     );
 

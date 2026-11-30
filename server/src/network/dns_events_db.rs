@@ -20,10 +20,10 @@ pub struct EventRow {
     pub device_id: Option<Uuid>,
     pub observed_at: DateTime<Utc>,
     pub received_at: DateTime<Utc>,
-    pub name: String,
-    pub query_type: String,
+    pub name: Option<String>,
+    pub query_type: Option<String>,
     pub protocol: String,
-    pub allow: bool,
+    pub allow: Option<bool>,
     pub reason_code: String,
     pub policy_revision: Option<i64>,
     pub applied_rule: Option<String>,
@@ -38,6 +38,11 @@ pub struct EventRow {
     pub filter_source_kind: Option<String>,
     pub denied_alias_target: Option<String>,
     pub correlation_id: Option<String>,
+    // Additive visibility facts. NULL means unknown, never an invented value.
+    pub client_addr: Option<String>,
+    pub response_rcode: Option<i64>,
+    pub response_outcome: Option<String>,
+    pub response_error: Option<String>,
     /// Join label from the household's device inventory; weak, never a person.
     pub device_label: Option<String>,
 }
@@ -64,7 +69,11 @@ const EVENT_COLUMNS: &str = r"
     network_dns_events.filter_source_id AS filter_source_id,
     network_dns_events.filter_source_kind AS filter_source_kind,
     network_dns_events.denied_alias_target AS denied_alias_target,
-    network_dns_events.correlation_id AS correlation_id
+    network_dns_events.correlation_id AS correlation_id,
+    network_dns_events.client_addr AS client_addr,
+    network_dns_events.response_rcode::bigint AS response_rcode,
+    network_dns_events.response_outcome AS response_outcome,
+    network_dns_events.response_error AS response_error
 ";
 
 /// A weak association is accepted only when the device is actually assigned
@@ -120,10 +129,10 @@ pub async fn insert_event(
             query_type, protocol, allow, reason_code, policy_revision, applied_rule,
             upstream, cache_state, flags_rd, flags_cd, flags_ra, flags_ad,
             filter_blocked, filter_source_id, filter_source_kind, denied_alias_target,
-            correlation_id
+            correlation_id, client_addr, response_rcode, response_outcome, response_error
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-            $15, $16, $17, $18, $19, $20, $21, $22, $23
+            $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
         )
         ON CONFLICT (household_id, event_id) DO NOTHING
         ",
@@ -151,6 +160,10 @@ pub async fn insert_event(
     .bind(&event.filter_source_kind)
     .bind(&event.denied_alias_target)
     .bind(&event.correlation_id)
+    .bind(&event.client_addr)
+    .bind(event.response_rcode)
+    .bind(&event.response_outcome)
+    .bind(&event.response_error)
     .execute(conn)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -192,7 +205,13 @@ pub async fn prune_household_events(
     cutoff: DateTime<Utc>,
     max_per_household: i64,
 ) -> sqlx::Result<u64> {
-    super::network_alert_retention::shorten_dns(conn,household_id,Utc::now(),(Utc::now()-cutoff).num_days()).await?;
+    super::network_alert_retention::shorten_dns(
+        conn,
+        household_id,
+        Utc::now(),
+        (Utc::now() - cutoff).num_days(),
+    )
+    .await?;
     let res = sqlx::query(
         r"
         DELETE FROM network_dns_events
@@ -250,7 +269,7 @@ pub async fn prune_all_events(
     cutoff: DateTime<Utc>,
     max_per_household: i64,
 ) -> sqlx::Result<u64> {
-    super::network_alert_retention::sweep(pool,"dns_events",cutoff,max_per_household,1000).await
+    super::network_alert_retention::sweep(pool, "dns_events", cutoff, max_per_household, 1000).await
 }
 
 pub async fn prune_all_batches(
@@ -258,7 +277,8 @@ pub async fn prune_all_batches(
     cutoff: DateTime<Utc>,
     max_per_household: i64,
 ) -> sqlx::Result<u64> {
-    super::network_alert_retention::sweep(pool,"dns_batches",cutoff,5000,max_per_household).await
+    super::network_alert_retention::sweep(pool, "dns_batches", cutoff, 5000, max_per_household)
+        .await
 }
 
 // ─── Bounded reads ───────────────────────────────────────────────────────────
@@ -363,6 +383,9 @@ pub struct RetentionState {
     pub stored_count: i64,
     pub oldest: Option<DateTime<Utc>>,
     pub newest: Option<DateTime<Utc>>,
+    /// Latest server clock at which an authenticated batch was actually
+    /// ingested for this household. Server-owned, never worker-asserted.
+    pub last_ingest_at: Option<DateTime<Utc>>,
 }
 
 /// Actual retained coverage for the household (or one device), independent of
@@ -373,7 +396,7 @@ pub async fn retention_state(
     device_id: Option<Uuid>,
 ) -> sqlx::Result<RetentionState> {
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT COUNT(*)::bigint AS stored_count, MIN(observed_at) AS oldest, MAX(observed_at) AS newest FROM network_dns_events WHERE household_id = ",
+        "SELECT COUNT(*)::bigint AS stored_count, MIN(observed_at) AS oldest, MAX(observed_at) AS newest, MAX(received_at) AS last_ingest_at FROM network_dns_events WHERE household_id = ",
     );
     qb.push_bind(household_id);
     if let Some(device_id) = device_id {
@@ -409,7 +432,8 @@ pub async fn search_events_after(
 
 #[derive(Clone, Copy, Debug, FromRow)]
 pub struct AllowCount {
-    pub allow: bool,
+    /// NULL is an explicit withheld/unknown policy decision, never ALLOW.
+    pub allow: Option<bool>,
     pub count: i64,
 }
 

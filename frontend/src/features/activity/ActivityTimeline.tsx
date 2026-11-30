@@ -184,7 +184,7 @@ export function ActivityTimeline({
     const base = isFiltered
       ? `${filteredSorted.length} of ${sorted.length} sessions`
       : `${sorted.length} sessions`;
-    return `${base}${highlightTimestamp ? " · at alert time" : ""}`;
+    return `${base}${highlightTimestamp ? " / at alert time" : ""}`;
   }, [filteredSorted.length, sorted.length, isFiltered, highlightTimestamp]);
 
   if (loading && sessions.length === 0) {

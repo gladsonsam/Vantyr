@@ -2,10 +2,10 @@
 //!
 //! Everything is parsed and fully validated before a socket is bound. There
 //! is no host resolver at startup, no privileged bind by default and no way
-//! to mutate a validated value from outside this module. Client credentials
-//! are static bootstrap material: the file must be private (mode 0600 on
-//! Unix), and credentials are linked to a configured device — never inferred
-//! from a source address, and never linked to a person by this worker.
+//! to mutate a validated value from outside this module. The private configuration
+//! selects bootstrap credentials or central authority. Devices are bound by
+//! credentials, never inferred from a source address. Verified-person evidence
+//! remains a separate input from a device credential.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -141,6 +141,14 @@ pub struct BindConfig {
     pub port: u16,
     #[serde(default)]
     pub allow_non_loopback: bool,
+    /// Explicit container ingress only: central credentials, verified TLS and
+    /// public-only web egress without destination overrides are mandatory.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_wildcard: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Default for BindConfig {
@@ -149,6 +157,7 @@ impl Default for BindConfig {
             address: default_bind_address(),
             port: default_bind_port(),
             allow_non_loopback: false,
+            allow_wildcard: false,
         }
     }
 }
@@ -180,6 +189,7 @@ pub struct RuleSpec {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatchSpec {
+    Any,
     Exact { value: String },
     Suffix { value: String },
     HttpPathExact { host: String, path: String },
@@ -295,6 +305,25 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Central mode carries no bootstrap secrets and requires a live authority
+/// dependency at startup. Omitted values preserve existing bootstrap configs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuthentication {
+    #[default]
+    Bootstrap,
+    Central,
+}
+
+/// Socket eligibility only: authentication and parental policy still run first.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressMode {
+    #[default]
+    Pinned,
+    PublicWeb,
+}
+
 /// Complete, validated worker configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,6 +340,16 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub clients: Vec<ClientConfig>,
+    #[serde(default)]
+    pub client_auth: ClientAuthentication,
+    /// Encryption of the client-to-proxy connection, separate from inspection.
+    #[serde(default)]
+    pub transport_tls: Option<crate::ingress_tls::ListenerTlsConfig>,
+    #[serde(default)]
+    pub egress_mode: EgressMode,
+    /// Explicit home resolver. Omission preserves the system-resolver path.
+    #[serde(default)]
+    pub dns_server: Option<SocketAddr>,
     #[serde(default)]
     pub devices: Vec<DeviceConfig>,
     #[serde(default = "default_profiles")]
@@ -335,9 +374,54 @@ pub struct Config {
     /// stale policy. There is no dynamic pull, delivery or applied claim here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_policy: Option<Policy>,
+    /// Only a trusted embedding application can supply its already saved home
+    /// settings. This is not a second file/wire policy authority.
+    #[serde(skip)]
+    saved_policy: Option<Policy>,
 }
 
 impl Config {
+    /// Resolve through the selected home DNS without host-file or public
+    /// fallback. The maintained connector still validates every returned IP.
+    pub fn build_resolver(&self) -> Result<rama::dns::client::HickoryDnsResolver> {
+        self.validate()?;
+        let Some(endpoint) = self.dns_server else {
+            return rama::dns::client::HickoryDnsResolver::try_new_system()
+                .map_err(|_| anyhow::anyhow!("system resolver initialization failed"));
+        };
+        use rama::dns::client::hickory::{
+            default_resolver_opts,
+            resolver::config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig},
+        };
+        let mut udp = ConnectionConfig::udp();
+        udp.port = endpoint.port();
+        let mut tcp = ConnectionConfig::tcp();
+        tcp.port = endpoint.port();
+        let server = NameServerConfig::new(endpoint.ip(), true, vec![udp, tcp]);
+        let mut options = default_resolver_opts();
+        options.use_hosts_file = ResolveHosts::Never;
+        rama::dns::client::HickoryDnsResolver::builder()
+            .with_config(ResolverConfig::from_parts(None, Vec::new(), vec![server]))
+            .with_options(options)
+            .try_build()
+            .map_err(|_| anyhow::anyhow!("home DNS resolver initialization failed"))
+    }
+    /// Carry complete saved home settings without inventing a publication or
+    /// altering their lifetime. Existing published-policy input stays strict.
+    pub fn with_saved_policy(mut self, policy: Policy) -> Result<Self> {
+        if self.published_policy.is_some() {
+            bail!("saved settings cannot replace a published policy");
+        }
+        self.saved_policy = Some(policy);
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn carried_policy(&self) -> Option<&Policy> {
+        self.saved_policy
+            .as_ref()
+            .or(self.published_policy.as_ref())
+    }
     /// Read, size-bound and validate a private configuration file. On Unix a
     /// file carrying client tokens must not be group/world readable.
     pub fn load(path: &Path) -> Result<Self> {
@@ -397,15 +481,20 @@ impl Config {
         if self.timezone.is_empty() || self.timezone.len() > MAX_TIMEZONE_LEN {
             bail!("timezone must be 1..={MAX_TIMEZONE_LEN} characters");
         }
-        if !(1..=30 * 24 * 60 * 60).contains(&self.stale_after_secs) {
-            bail!("stale_after_secs is out of range");
+        if self.stale_after_secs > 30 * 24 * 60 * 60
+            || (self.stale_after_secs == 0 && self.published_policy.is_some())
+        {
+            bail!("published policies require a bounded lifetime; local configuration may persist");
         }
 
         // A carried policy is the single authority. It is validated as a whole
         // before any local rule is built, and the outer local fields may not
         // quietly describe a different policy (a second authority).
-        if let Some(policy) = &self.published_policy {
-            validate_carried_policy(policy)?;
+        if self.saved_policy.is_some() && self.published_policy.is_some() {
+            bail!("only one saved or published policy authority is allowed");
+        }
+        if let Some(policy) = self.carried_policy() {
+            validate_carried_policy(policy, self.saved_policy.is_some())?;
             if policy.household_id != household {
                 bail!("published_policy household_id differs from the config");
             }
@@ -449,12 +538,40 @@ impl Config {
             if !self.bind.allow_non_loopback {
                 bail!("non-loopback bind requires bind.allow_non_loopback = true");
             }
-            if bind_ip.is_unspecified() || is_public_address(bind_ip) {
-                bail!("an unspecified or public bind address is never allowed");
+            if bind_ip.is_unspecified() {
+                if !self.bind.allow_wildcard
+                    || self.client_auth != ClientAuthentication::Central
+                    || self.transport_tls.is_none()
+                    || self.egress_mode != EgressMode::PublicWeb
+                    || !self.destinations.is_empty()
+                {
+                    bail!("container wildcard ingress requires explicit opt-in, central TLS and public-only web egress");
+                }
+            } else if is_public_address(bind_ip) {
+                bail!("a public bind address is never allowed");
             }
         }
 
         self.validate_limits()?;
+        if self.dns_server.is_some_and(|endpoint| {
+            endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast()
+        }) {
+            bail!("home DNS must be a concrete unicast IP and nonzero port");
+        }
+        if self.egress_mode == EgressMode::PublicWeb
+            && self.client_auth != ClientAuthentication::Central
+        {
+            bail!("public web access requires centrally managed client authentication");
+        }
+        if let Some(tls) = &self.transport_tls {
+            tls.validate()?;
+        }
+        if self.client_auth == ClientAuthentication::Central
+            && !bind_ip.is_loopback()
+            && self.transport_tls.is_none()
+        {
+            bail!("centrally managed clients require TLS on a non-loopback listener");
+        }
 
         if self.profiles.is_empty() || self.profiles.len() > MAX_PROFILES {
             bail!("profiles must contain 1..={MAX_PROFILES} entries");
@@ -468,6 +585,7 @@ impl Config {
             }
             for rule in rules {
                 match &rule.matcher {
+                    MatchSpec::Any => {}
                     MatchSpec::Exact { value } | MatchSpec::Suffix { value } => {
                         if value.is_empty() || value.len() > MAX_NAME_LEN {
                             bail!("rule value must be 1..={MAX_NAME_LEN} characters");
@@ -518,8 +636,16 @@ impl Config {
             }
         }
 
-        if self.clients.is_empty() || self.clients.len() > MAX_CLIENTS {
-            bail!("clients must contain 1..={MAX_CLIENTS} entries");
+        match self.client_auth {
+            ClientAuthentication::Bootstrap
+                if self.clients.is_empty() || self.clients.len() > MAX_CLIENTS =>
+            {
+                bail!("clients must contain 1..={MAX_CLIENTS} entries");
+            }
+            ClientAuthentication::Central if !self.clients.is_empty() => {
+                bail!("central authentication must not carry bootstrap clients");
+            }
+            _ => {}
         }
         let mut client_ids = BTreeSet::new();
         let mut inspection_client_ids = BTreeSet::new();
@@ -614,7 +740,7 @@ impl Config {
         self.inspection
             .validate_with_devices(&inspection_client_ids, &device_ids, &approved)?;
 
-        if let Some(policy) = &self.published_policy {
+        if let Some(policy) = self.carried_policy() {
             enforce_serialized_budget(policy, MAX_CONFIG_BYTES)?;
             enforce_serialized_budget(
                 &ConfigBudget {
@@ -638,15 +764,14 @@ impl Config {
     /// in the carried policy when one is present. A managed map bypasses only
     /// this membership check, never the bounded name syntax.
     fn effective_device_profile_assignments(&self) -> Option<&DeviceProfileAssignments> {
-        self.published_policy
-            .as_ref()
+        self.carried_policy()
             .map_or(self.device_profile_assignments.as_ref(), |policy| {
                 policy.device_profile_assignments.as_ref()
             })
     }
 
     fn known_profile(&self, name: &str) -> bool {
-        match &self.published_policy {
+        match self.carried_policy() {
             Some(policy) => policy.device_profiles.contains_key(name),
             None => self.profiles.contains_key(name),
         }
@@ -688,7 +813,7 @@ impl Config {
     /// `published_at`, so a restart or reload can never make a stale policy look
     /// freshly published. There is no dynamic pull, delivery or applied claim.
     pub fn policy_at(&self, now: DateTime<Utc>) -> Policy {
-        if let Some(policy) = &self.published_policy {
+        if let Some(policy) = self.carried_policy() {
             return policy.clone();
         }
         let device_profiles = self
@@ -700,6 +825,7 @@ impl Config {
                     .enumerate()
                     .map(|(index, rule)| {
                         let matcher = match &rule.matcher {
+                            MatchSpec::Any => RuleMatcher::Any,
                             MatchSpec::Exact { value } => {
                                 RuleMatcher::HostExact(value.to_ascii_lowercase())
                             }
@@ -991,6 +1117,18 @@ impl Serialize for ConfigBudget<'_> {
         map.serialize_entry("bind", &c.bind)?;
         map.serialize_entry("limits", &c.limits)?;
         map.serialize_entry("clients", &ClientsBudget(&c.clients))?;
+        if c.client_auth != ClientAuthentication::Bootstrap {
+            map.serialize_entry("client_auth", &c.client_auth)?;
+        }
+        if let Some(tls) = &c.transport_tls {
+            map.serialize_entry("transport_tls", tls)?;
+        }
+        if c.egress_mode != EgressMode::Pinned {
+            map.serialize_entry("egress_mode", &c.egress_mode)?;
+        }
+        if let Some(endpoint) = c.dns_server {
+            map.serialize_entry("dns_server", &endpoint)?;
+        }
         map.serialize_entry("devices", &c.devices)?;
         map.serialize_entry("profiles", &c.profiles)?;
         map.serialize_entry("default_device_profile", &c.default_device_profile)?;
@@ -1003,6 +1141,9 @@ impl Serialize for ConfigBudget<'_> {
             if let Some(policy) = &c.published_policy {
                 map.serialize_entry("published_policy", policy)?;
             }
+            if let Some(policy) = &c.saved_policy {
+                map.serialize_entry("saved_policy", policy)?;
+            }
         }
         map.end()
     }
@@ -1013,7 +1154,7 @@ impl Serialize for ConfigBudget<'_> {
 /// person rule, exception or approver is never an identity or authority claim.
 /// The shared HTTP helpers are used directly, so canonical bytes are required
 /// and export secret-marker restrictions are deliberately NOT applied here.
-fn validate_carried_policy(policy: &Policy) -> Result<()> {
+fn validate_carried_policy(policy: &Policy, saved_home: bool) -> Result<()> {
     if policy.household_id.is_nil() {
         bail!("published_policy household_id is the nil UUID");
     }
@@ -1033,7 +1174,8 @@ fn validate_carried_policy(policy: &Policy) -> Result<()> {
     {
         bail!("published_policy timezone is out of bounds");
     }
-    if policy.stale_after_secs == 0 || policy.stale_after_secs > 30 * 24 * 60 * 60 {
+    if (!saved_home && policy.stale_after_secs == 0) || policy.stale_after_secs > 30 * 24 * 60 * 60
+    {
         bail!("published_policy stale_after_secs is out of range");
     }
 
@@ -1219,6 +1361,38 @@ fn validate_carried_exception(
 mod tests {
     use super::*;
 
+    #[test]
+    fn home_web_saved_local_rules_keep_working_without_publication_renewal() {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["stale_after_secs"] = serde_json::json!(0);
+        value["profiles"]["restricted"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "effect":"allow", "match":{"type":"exact", "value":"allowed.example"}
+            }));
+        let config = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let now = Utc::now();
+        let policy = config.policy(now);
+        let device = config.device_for(&config.clients[0]);
+        let decision = family_policy::evaluate(
+            &policy,
+            &family_policy::EvaluationContext {
+                now: now + chrono::Duration::days(60),
+                device: &device,
+                session: None,
+                assignments: &[],
+                connections: &[],
+                action: family_policy::Action::HttpRequest {
+                    host: "allowed.example".into(),
+                    path: "/".into(),
+                },
+                heartbeat_ttl_secs: HEARTBEAT_TTL_SECS,
+            },
+        );
+        assert!(decision.allow);
+    }
+
     const VALID: &str = r#"{
         "household_id": "11111111-2222-3333-4444-555555555555",
         "policy_revision": 4,
@@ -1326,6 +1500,37 @@ mod tests {
                 "\"port\": 15354, \"allow_non_loopback\": true",
             );
         assert!(Config::parse(public.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn home_container_bind_requires_central_tls_and_public_only_egress() {
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["bind"] = serde_json::json!({"address":"0.0.0.0","port":15354,
+            "allow_non_loopback":true,"allow_wildcard":true});
+        value["client_auth"] = serde_json::json!("central");
+        value["clients"] = serde_json::json!([]);
+        value["destinations"] = serde_json::json!([]);
+        value["egress_mode"] = serde_json::json!("public_web");
+        value["transport_tls"] = serde_json::json!({"certificate_file":"/private/leaf.pem","private_key_file":"/private/key.pem"});
+        assert!(Config::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
+        for key in ["allow_non_loopback", "allow_wildcard"] {
+            let mut invalid = value.clone();
+            invalid["bind"][key] = serde_json::json!(false);
+            assert!(Config::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+        for (key, replacement) in [
+            ("transport_tls", serde_json::Value::Null),
+            ("client_auth", serde_json::json!("bootstrap")),
+            ("egress_mode", serde_json::json!("pinned")),
+            (
+                "destinations",
+                serde_json::from_str::<serde_json::Value>(VALID).unwrap()["destinations"].clone(),
+            ),
+        ] {
+            let mut invalid = value.clone();
+            invalid[key] = replacement;
+            assert!(Config::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
     }
 
     #[test]

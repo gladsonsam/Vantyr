@@ -3,7 +3,11 @@
 //! `PUT /v1/sites/{siteId}/networks/{networkId}` with a validated
 //! [`NetworkUpdate`] body. No caller-supplied URL or HTTP method is exposed.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use reqwest::redirect::Policy;
@@ -118,25 +122,16 @@ impl fmt::Debug for HttpTransport {
 
 impl HttpTransport {
     pub fn new(config: &ControllerConfig) -> Result<Self, Error> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(config.request_timeout())
-            .redirect(Policy::none())
-            // Each executor mutation is one attempt, including protocol-level
-            // transport failures. Reconciliation follows an uncertain result.
-            .retry(reqwest::retry::never())
-            // Never inherit HTTP(S)_PROXY from the process environment: the
-            // operator's configured authority is the only permitted peer.
-            .no_proxy();
-        if let Some(pem) = config.trusted_ca_pem() {
-            let cert = reqwest::Certificate::from_pem(pem.as_bytes())
-                .map_err(|_| Error::InvalidConfig("trusted CA PEM is invalid".into()))?;
-            // Merges the operator's CA with platform roots and keeps hostname
-            // and chain verification enabled. No danger flags are used.
-            builder = builder.tls_certs_merge([cert]);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| Error::InvalidConfig("HTTP client could not be built".into()))?;
+        let url = Url::parse(config.base_url())
+            .map_err(|_| Error::InvalidConfig("controller URL is invalid".into()))?;
+        let client = verified_client_builder(
+            &url,
+            config.trusted_ca_pem(),
+            config.connect_ip(),
+            config.request_timeout(),
+        )?
+        .build()
+        .map_err(|_| Error::InvalidConfig("HTTP client could not be built".into()))?;
         Ok(Self {
             client,
             base_url: config.base_url().to_owned(),
@@ -146,6 +141,62 @@ impl HttpTransport {
             site_allowlist: config.site_allowlist().to_vec(),
             max_page_size: config.max_page_size(),
         })
+    }
+
+    pub(crate) fn guest_controller(&self) -> &str {
+        &self.base_url
+    }
+
+    fn guest_url(&self, site: &str, client: &str, action: bool) -> Result<Url, Error> {
+        validate_resource_id(site)?;
+        validate_resource_id(client)?;
+        if !self.site_is_allowed(site) {
+            return Err(Error::SiteNotAllowed(site.to_owned()));
+        }
+        Url::parse(&format!(
+            "{}/v1/sites/{site}/clients/{client}{}",
+            self.base_url,
+            if action { "/actions" } else { "" }
+        ))
+        .map_err(|_| Error::InvalidConfig("guest request URL is invalid".into()))
+    }
+
+    async fn guest_response(&self, request: reqwest::RequestBuilder) -> Result<RawResponse, Error> {
+        let mut response = request
+            .header("x-api-key", self.api_key.expose())
+            .timeout(self.request_timeout)
+            .send()
+            .await
+            .map_err(|_| Error::Transport("guest access"))?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::Transport("guest access"))?
+        {
+            if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
+                return Err(Error::LimitExceeded("guest access"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(RawResponse { status, body })
+    }
+
+    pub(crate) async fn guest_read(&self, site: &str, client: &str) -> Result<RawResponse, Error> {
+        let url = self.guest_url(site, client, false)?;
+        self.guest_response(self.client.get(url)).await
+    }
+
+    pub(crate) async fn guest_action(
+        &self,
+        site: &str,
+        client: &str,
+        action: crate::guest::GuestChange,
+    ) -> Result<RawResponse, Error> {
+        let body = action.body()?;
+        let url = self.guest_url(site, client, true)?;
+        self.guest_response(self.client.post(url).json(&body)).await
     }
 
     fn url_for(&self, endpoint: &Endpoint<'_>) -> Result<Url, Error> {
@@ -162,6 +213,38 @@ impl HttpTransport {
     fn site_is_allowed(&self, site: &str) -> bool {
         self.site_allowlist.iter().any(|allowed| allowed == site)
     }
+}
+
+/// Shared maintained TLS/HTTP setup. Session login adds its own private cookie
+/// jar; it never shares cookies with an API-key client or follows redirects.
+pub(crate) fn verified_client_builder(
+    url: &Url,
+    ca: Option<&str>,
+    connect_ip: Option<IpAddr>,
+    timeout: Duration,
+) -> Result<reqwest::ClientBuilder, Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy();
+    if let Some(pem) = ca {
+        let certificates = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+            .map_err(|_| Error::InvalidConfig("trusted CA PEM is invalid".into()))?;
+        if certificates.is_empty() {
+            return Err(Error::InvalidConfig("trusted CA PEM is empty".into()));
+        }
+        builder = builder.tls_certs_merge(certificates);
+    }
+    if let Some(ip) = connect_ip {
+        crate::config::validate_connect_ip(url, ip)?;
+        builder = builder.resolve(
+            url.host_str()
+                .ok_or_else(|| Error::InvalidConfig("controller host is missing".into()))?,
+            SocketAddr::new(ip, url.port_or_known_default().unwrap_or(443)),
+        );
+    }
+    Ok(builder)
 }
 
 fn interpret_write_status(status: u16) -> Result<(), Error> {

@@ -6,12 +6,13 @@
 //! mocked extractors, no mocked authority and no DTO-only claims.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::middleware::from_fn_with_state;
+use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -147,7 +148,17 @@ async fn oidc_session_for(pool: &PgPool, user_id: Uuid) -> (String, String) {
 }
 
 async fn spawn_router(pool: PgPool) -> (String, JoinHandle<()>) {
-    let state = crate::test_support::app_state(pool);
+    spawn_router_with_tls_terminator(pool, false).await
+}
+
+async fn spawn_router_with_tls_terminator(pool: PgPool, trusted: bool) -> (String, JoinHandle<()>) {
+    let mut state = crate::test_support::app_state(pool);
+    if trusted {
+        // This fixture simulates a trusted HTTPS terminator. It is HTTP
+        // authority evidence, not a claim of TLS on the fixture's wire.
+        Arc::get_mut(&mut state).unwrap().settings.trusted_proxies =
+            Arc::new(crate::http::trusted_proxy::TrustedProxies::parse_list("127.0.0.1/32").0);
+    }
     let api = Router::new()
         .merge(super::routes())
         .merge(crate::platform::routes());
@@ -155,6 +166,7 @@ async fn spawn_router(pool: PgPool) -> (String, JoinHandle<()>) {
         .nest("/api", api)
         .route_layer(from_fn_with_state(state.clone(), crate::auth::require_auth))
         .merge(super::proxy_worker_routes())
+        .merge(super::device_routes())
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1558,4 +1570,193 @@ async fn enrollment_generation_drift_denies_issue_consume_and_sync(pool: PgPool)
         .await;
     assert_eq!(status, 200, "sync failed: {body}");
     assert!(body["credentials"].as_array().unwrap().is_empty());
+}
+
+/// Real HTTP/PG authority with a simulated trusted TLS terminator. Parent
+/// sessions are local, and this device has no person sign-in or assignment.
+#[sqlx::test]
+async fn home_device_parent_authority_renewal_rotation_and_removal(pool: PgPool) {
+    let (base, task) = spawn_router_with_tls_terminator(pool.clone(), true).await;
+    let parent = insert_user(&pool, "home-parent", "admin").await;
+    let (token, csrf) = session_for(&pool, parent, "home-parent").await;
+    let mut http = Http::new(&base, token, csrf);
+    let (status, home) = http
+        .post("/api/network/bootstrap", json!({"name":"Home"}))
+        .await;
+    assert_eq!(status, 200, "{home}");
+    let hid = Uuid::parse_str(home["household_id"].as_str().unwrap()).unwrap();
+    let (status, device) = http
+        .post(
+            &format!("/api/network/households/{hid}/devices"),
+            json!({"canonical_key":"aabbcc001122","label":"Phone","device_type":"phone"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{device}");
+    let did = Uuid::parse_str(device["id"].as_str().unwrap()).unwrap();
+    let path = format!("/api/network/households/{hid}/devices/{did}/web-protection");
+    assert_eq!(http.post_without_csrf(&path, json!({})).await.0, 403);
+    assert_eq!(
+        http.post(&path, json!({"person_id":Uuid::new_v4()}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        http.post(
+            &format!(
+                "/api/network/households/{}/devices/{did}/web-protection",
+                Uuid::new_v4()
+            ),
+            json!({})
+        )
+        .await
+        .0,
+        403
+    );
+    let viewer = insert_user(&pool, "device-user", "viewer").await;
+    let (t, c) = session_for(&pool, viewer, "viewer").await;
+    assert_eq!(Http::new(&base, t, c).post(&path, json!({})).await.0, 403);
+    let (status, issued) = http.post(&path, json!({})).await;
+    assert_eq!(status, 200, "{issued}");
+    assert_eq!(issued["identity"], "device_only");
+    assert_eq!(issued["coverage"], "unverified");
+    let id = Uuid::parse_str(issued["device"]["credential_id"].as_str().unwrap()).unwrap();
+    let secret = issued["secret"].as_str().unwrap();
+    let bearer = gateway_auth::format_bearer(id, secret);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM network_verified_sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let (status, router) = http
+        .post(
+            &format!("/api/network/households/{hid}/devices"),
+            json!({"canonical_key":"aabbcc998877","label":"Router","device_type":"router"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{router}");
+    let router_id = router["id"].as_str().unwrap();
+    assert_eq!(
+        http.post(
+            &format!("/api/network/households/{hid}/devices/{router_id}/web-protection"),
+            json!({})
+        )
+        .await
+        .0,
+        400
+    );
+    let (status, listing) = http
+        .get(&format!(
+            "/api/network/households/{hid}/web-protection/devices"
+        ))
+        .await;
+    assert_eq!(status, 200);
+    assert!(!listing.to_string().contains(secret));
+    assert!(!listing.to_string().contains("secret_hash"));
+    let renew = format!("{base}/device/network/web-protection/renew");
+    let call = |token: Option<&str>, forwarded: bool| {
+        let mut req = http
+            .client
+            .post(&renew)
+            .json(&json!({}))
+            .timeout(Duration::from_secs(10));
+        if let Some(token) = token {
+            req = req.header("authorization", token);
+        }
+        if forwarded {
+            req = req.header("x-forwarded-proto", "https");
+        }
+        req
+    };
+    assert_eq!(Http::send(call(Some(&bearer), false)).await.0, 426);
+    assert_eq!(Http::send(call(None, true)).await.0, 401);
+    let (status, noop) = Http::send(call(Some(&bearer), true)).await;
+    assert_eq!(status, 200, "{noop}");
+    assert_eq!(noop["renewed"], false);
+    sqlx::query("UPDATE network_home_proxy_devices SET expires_at=clock_timestamp()+INTERVAL '1 day' WHERE credential_id=$1").bind(id).execute(&pool).await.unwrap();
+    // A parent logout ends its dashboard session, not saved device settings.
+    sqlx::query("DELETE FROM dashboard_sessions WHERE user_id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, renewed) = Http::send(call(Some(&bearer), true)).await;
+    assert_eq!(status, 200, "{renewed}");
+    assert_eq!(renewed["renewed"], true);
+    assert_eq!(renewed["credential_id"], id.to_string());
+    let expires = DateTime::parse_from_rfc3339(renewed["expires_at"].as_str().unwrap()).unwrap();
+    assert!(expires > Utc::now() + ChronoDuration::days(29));
+    // Header spoofing from an untrusted peer never becomes TLS provenance.
+    let (untrusted, untrusted_task) = spawn_router(pool.clone()).await;
+    assert_eq!(
+        Http::send(
+            http.client
+                .post(format!("{untrusted}/device/network/web-protection/renew"))
+                .header("authorization", &bearer)
+                .header("x-forwarded-proto", "https")
+                .json(&json!({}))
+        )
+        .await
+        .0,
+        426
+    );
+    untrusted_task.abort();
+    let (token, csrf) = session_for(&pool, parent, "parent-reconnected").await;
+    http = Http::new(&base, token, csrf);
+    let (status, rotated) = http.post(&path, json!({})).await;
+    assert_eq!(status, 200, "{rotated}");
+    assert_eq!(rotated["device"]["generation"], 2);
+    let new_id = Uuid::parse_str(rotated["device"]["credential_id"].as_str().unwrap()).unwrap();
+    assert_ne!(new_id, id);
+    let new_bearer = gateway_auth::format_bearer(new_id, rotated["secret"].as_str().unwrap());
+    assert_eq!(
+        Http::send(
+            http.client
+                .post(&renew)
+                .header("authorization", &bearer)
+                .header("x-forwarded-proto", "https")
+                .json(&json!({}))
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(http.delete(&path).await.0, 200);
+    assert_eq!(
+        Http::send(
+            http.client
+                .post(&renew)
+                .header("authorization", new_bearer)
+                .header("x-forwarded-proto", "https")
+                .json(&json!({}))
+        )
+        .await
+        .0,
+        401
+    );
+    // Reaching the inspection bound must reject a new setup without taking
+    // existing devices down; rotating an existing device remains possible.
+    let maximum = family_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS as i32;
+    sqlx::query("WITH devices AS (INSERT INTO network_devices(household_id,canonical_key,label,device_type) SELECT $1,lpad(to_hex(n),12,'0'),'Capacity phone','phone' FROM generate_series(1,$2::int) n RETURNING id) INSERT INTO network_home_proxy_devices(household_id,device_id,credential_id,generation,secret_hash,issued_at,expires_at,authorized_by) SELECT $1,id,gen_random_uuid(),1,$3,clock_timestamp(),clock_timestamp()+INTERVAL '1 day',$4 FROM devices")
+        .bind(hid).bind(maximum).bind("0".repeat(64)).bind(parent).execute(&pool).await.unwrap();
+    assert_eq!(http.post(&path, json!({})).await.0, 409);
+    let existing: Uuid = sqlx::query_scalar("SELECT device_id FROM network_home_proxy_devices WHERE household_id=$1 ORDER BY device_id LIMIT 1")
+        .bind(hid).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        http.post(
+            &format!("/api/network/households/{hid}/devices/{existing}/web-protection"),
+            json!({})
+        )
+        .await
+        .0,
+        200
+    );
+    let retained: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_home_proxy_devices WHERE household_id=$1")
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retained, i64::from(maximum));
+    task.abort();
 }

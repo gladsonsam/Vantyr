@@ -1,13 +1,27 @@
 # Vantyr Network — BYOD onboarding roadmap
 
-Status: required product milestone; the end-to-end flow is not implemented yet.
-No network deployment or device trust-store changes are authorized by this plan.
+> Scope update, 2026-11-30: the default product is normal Wi-Fi + DNS + UniFi
+> inventory/traffic visibility. See [the accepted roadmap](network-agentless-roadmap.md).
+> Earlier portal, RADIUS, trust and inspection milestones below are historical
+> or optional advanced work, not prerequisites for the new default flow.
+
+Status: active parent-home milestone. Parent account, DNS setup/renewal and
+UniFi connection/review foundations are deployed; mobile web protection and
+trust installation are not complete. Source plans alone never authorize router
+traffic changes or device/host trust installation.
+
+Latest parent-first direction: [family portal and network/Wi-Fi setup](network-parent-portal.md).
+The existing/new network and Wi-Fi, one family account and guided certificate
+portal are explicit outstanding requirements; current DNS setup alone is not
+completion of that flow.
 
 ## Responsibilities
 
 - UniFi owns Wi-Fi admission, routing, firewall enforcement and router DHCP.
 - The configured identity service owns accounts and credential verification.
-  Vantyr reuses its existing OIDC integration rather than adding a password database.
+  Parent administration reuses existing dashboard accounts, including local
+  parent login. Existing OIDC-backed current-person proof stays separate from
+  explicitly parent-authorized device configuration.
 - Vantyr owns filtering policy, device enrollment, scoped gateway/client credentials,
   proxy provisioning, inspection certificate lifecycle and connection verification.
 - The device owner approves configuration and certificate trust when required by
@@ -23,14 +37,71 @@ itself establish trust in the inspection authority or configure a web proxy.
 2. Configure the network once to advertise the intended DNS endpoint; DHCP stays
    on the router. Proxy routing and any bypass-prevention rules remain explicit
    administrator-controlled steps, not automatic network changes.
-3. Connect the identity provider and map authorized groups to Vantyr permissions.
+3. Keep verified-person OIDC setup optional for the home administrator/device
+   flow. It remains required wherever an existing feature claims verified
+   current-person identity; parent login is not that evidence.
 4. Initialize a unique inspection authority with encrypted private-key custody.
    Generate certificates with maintained PKI libraries; export only public trust
    material through client-facing enrollment interfaces.
 5. Choose inspection scope and temporary compatibility exceptions, then run a
    one-client verification before broader deployment.
 
-## Device-owner flow
+## Parent-home mobile flow — maintained client deployed, phone acceptance pending
+
+1. In the app, choose the device and its family settings.
+2. Open one private setup link/QR on that device. Device-only credentials,
+   routing/trust material and renewal belong inside the setup flow.
+3. Review and approve the actual OS configuration/trust changes. DNS, proxy
+   transport and inspection authority are separate checks behind one product UI.
+4. Verify actual DNS and supported inspected web traffic before showing its
+   coverage. Show compatibility gaps accurately and retain an easy removal path.
+5. Renew credentials/leaves automatically. Root trust changes require the
+   platform's approval; retirement alone does not remove installed trust.
+
+The existing worker credential store already supports a device binding without
+verified-person evidence. The existing person-purpose server issuance path
+requires a live OIDC-backed person/session. Migration0102 and the
+home-device API now provide parent-authorized device credentials and renewal
+independently. The private QR/link, phone guide and authenticated remote-profile
+delivery are now integrated in source. Real server/HTTPS checks cover private
+handoff, renewal and removed-device rejection; phone installation, actual mobile
+transport/trust remain unfinished. The Home Wi-Fi and maintained-client guide are deployed; see current continuation evidence. Keep persistent household/device authorization separate from
+person sign-in; a parent's logout should not expire saved home settings. Do not
+fabricate a person, repurpose a gateway token as a client credential, or weaken
+existing person-purpose validation.
+
+The user confirmed Apple and Android devices are available, and subsequently
+said a separate iPad test is unnecessary for the first pass. Share the Apple
+setup where supported; retain Android separately. This Linux host has Android
+emulators; iOS build/render evidence is not implied. Core service work is
+independent of the device-specific installation and actual traffic checks.
+
+The shared domain-list engine now also enforces proxy HTTP/CONNECT and inner
+inspected requests, with list/service provenance. The app-owned Home service
+now composes accepted saved settings, lists and current device credentials;
+settings replacement and removal have real local traffic evidence. A generated,
+verified-TLS outbound passed a real local interoperability check with the
+official sing-box1.14.6 core; that does not prove its phone app or TUN setup.
+The user chose the maintained Apple/Android sing-box clients for the connection layer
+([remote-profile contract](https://sing-box.sagernet.org/clients/general/));
+Vantyr generates private settings and guides the required OS approvals. No new native client or device
+trust has been installed. Keep configuration delivery and renewal private and
+separate from the browser/OS trust and inspected-traffic checks.
+
+Use maintained transport/PKI engines and verify the selected platform path:
+
+- Apple's [HTTP CONNECT proxy configuration](https://developer.apple.com/documentation/network/proxyconfiguration/init%28httpconnectproxy%3Atlsoptions%3A%29)
+  accepts TLS options; absent options mean cleartext proxy transport. Set and
+  verify secure transport explicitly. Its TCP scope does not prove UDP coverage.
+- Apple's [Wi-Fi payload](https://developer.apple.com/documentation/devicemanagement/wifi)
+  describes proxy/PAC and credential configuration. Saved payload fields are not
+  evidence of installed trust, authentication or actual encrypted proxy traffic.
+- Android's [network security configuration](https://developer.android.com/privacy-and-security/security-config)
+  makes user-CA trust app-dependent for modern apps. Installing a CA cannot be
+  claimed as whole-device inspection. Resolve coverage with actual supported
+  clients and platform evidence; retain the requested device scope.
+
+## Verified-person BYOD flow — existing, separate purpose
 
 1. Open an enrollment URL or QR code and sign in with an existing account.
 2. Register the device without treating its owner as its verified current user.
@@ -43,7 +114,7 @@ itself establish trust in the inspection authority or configure a web proxy.
 The target is a short guided BYOD experience, including unmanaged personal
 computers. Platform-specific installation steps must be tested and reported
 accurately; there is no universal browser permission that configures every app.
-Mobile companion applications remain deferred.
+Modern mobile setup is current work, not a deferred extension.
 
 ## Implementation sequence and acceptance evidence
 

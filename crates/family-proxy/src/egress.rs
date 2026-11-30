@@ -185,24 +185,27 @@ pub(crate) struct Approval {
     pin: Option<SocketAddr>,
 }
 
-/// The explicit destination allowlist. This is the single source of truth for
-/// both ordinary HTTP forwarding and CONNECT tunnels.
+/// Destination eligibility for ordinary HTTP and CONNECT. Pinned mode is the
+/// default; explicit public-web mode adds only global sockets on ports80/443.
 #[derive(Clone, Debug, Default)]
 pub struct EgressPolicy {
     approvals: BTreeMap<String, Approval>,
+    public_web: bool,
 }
 
 impl EgressPolicy {
-    /// Build the allowlist from validated configuration only. No implicit
-    /// approvals exist: an empty list denies every destination.
+    /// Build from validated configuration. In default pinned mode an empty
+    /// list denies every destination. Public-web mode retains address checks.
     pub fn from_config(config: &Config) -> Self {
-        Self::new(config.destinations.iter().map(|destination| {
+        let mut policy = Self::new(config.destinations.iter().map(|destination| {
             let pin = destination
                 .pin
                 .as_ref()
                 .map(|pin| std::net::SocketAddr::from_str(pin).expect("destination pin validated"));
             (destination.host.clone(), destination.port, pin)
-        }))
+        }));
+        policy.public_web = config.egress_mode == crate::config::EgressMode::PublicWeb;
+        policy
     }
 
     pub fn new(destinations: impl IntoIterator<Item = (String, u16, Option<SocketAddr>)>) -> Self {
@@ -218,13 +221,34 @@ impl EgressPolicy {
                 (canonical_host(&host), Approval { port, pin })
             })
             .collect();
-        Self { approvals }
+        Self {
+            approvals,
+            public_web: false,
+        }
     }
 
     pub(crate) fn approval(&self, host: &str, port: u16) -> Option<&Approval> {
-        self.approvals
-            .get(&canonical_host(host))
-            .filter(|approval| approval.port == port)
+        if let Some(approval) = self.approvals.get(&canonical_host(host)) {
+            // An explicit narrow destination may never fall through to a
+            // broader port or escape its pin through public-web mode.
+            return (approval.port == port).then_some(approval);
+        }
+        if self.public_web {
+            const HTTP: Approval = Approval {
+                port: 80,
+                pin: None,
+            };
+            const HTTPS: Approval = Approval {
+                port: 443,
+                pin: None,
+            };
+            return match port {
+                80 => Some(&HTTP),
+                443 => Some(&HTTPS),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// Validate an actual socket candidate against an approval. Called for
@@ -237,8 +261,8 @@ impl EgressPolicy {
     }
 
     /// Resolve a literal destination to the one socket that may be dialled.
-    /// Literals require an explicit pin; a private literal is never inferred
-    /// to be an approved service.
+    /// Public literals still require socket eligibility and classification;
+    /// private literals only pass through an explicit narrow pin.
     fn literal_candidate(&self, approval: &Approval, ip: IpAddr, port: u16) -> Option<SocketAddr> {
         let candidate = SocketAddr::new(normalize_ip(ip), port);
         self.allows_candidate(approval, candidate)
@@ -395,7 +419,7 @@ where
         }
         if let Ok(ip) = host.try_as_ip() {
             // Literal path: Rama would pass this straight through, so the
-            // check has to happen here. Only an explicit pin permits a literal.
+            // check has to happen here, including public-web mode.
             return self
                 .policy
                 .literal_candidate(approval, ip, port)
@@ -441,6 +465,65 @@ mod tests {
     use rama::futures::stream;
     use rama::net::address::{Domain, Host};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn home_web_public_access_keeps_private_address_port_and_pin_boundaries() {
+        let pin = SocketAddr::from(([127, 0, 0, 1], 18443));
+        let mut policy = EgressPolicy::new([("operator.test".into(), 18443, Some(pin))]);
+        assert!(policy.approval("new.test", 443).is_none());
+        policy.public_web = true;
+        assert!(policy.approval("new.test", 8443).is_none());
+        assert!(policy.approval("operator.test", 443).is_none());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let connector = EgressConnector::new(
+            policy,
+            FakeResolver {
+                calls: calls.clone(),
+                v4: vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(93, 184, 216, 34)],
+                v6: vec!["::ffff:169.254.169.254".parse().unwrap()],
+            },
+            Duration::from_secs(1),
+        );
+        for ip in [
+            "127.0.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::ffff:10.0.0.1",
+            "fc00::1",
+        ] {
+            assert!(connector
+                .validated_candidates(&Host::Address(ip.parse().unwrap()), 443)
+                .await
+                .is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let public = "93.184.216.34".parse().unwrap();
+        assert_eq!(
+            connector
+                .validated_candidates(&Host::Address(public), 80)
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(public, 80)]
+        );
+        assert_eq!(
+            connector
+                .validated_candidates(&Host::Name(Domain::try_from("new.test").unwrap()), 443)
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(public, 443)]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            connector
+                .validated_candidates(
+                    &Host::Name(Domain::try_from("operator.test").unwrap()),
+                    18443
+                )
+                .await
+                .unwrap(),
+            vec![pin]
+        );
+    }
 
     /// Resolver used to exercise the non-pinned path. It answers once with a
     /// mixture of private, special and global addresses and counts lookups so

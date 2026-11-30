@@ -15,6 +15,7 @@ import { ScreenshotDialog } from "@/components/common/ScreenshotDialog";
 import { fmtDateTime } from "@/lib/utils";
 import type { AlertRule } from "@/api/types";
 import type { AlertRuleHistoryRow } from "../hooks/useAlertRuleHistory";
+import { useAgentHref } from "@/features/devices/hooks/useAgentHref";
 import { ruleTitle } from "../lib/alertRuleSummary";
 
 /** Trigger history of one alert rule, with a screenshot preview for events that captured one. */
@@ -38,6 +39,7 @@ export function AlertRuleHistoryDialog({
   onClose: () => void;
 }) {
   const [previewEventId, setPreviewEventId] = useState<number | null>(null);
+  const agentHref = useAgentHref();
 
   return (
     <>
@@ -50,7 +52,7 @@ export function AlertRuleHistoryDialog({
         <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-[min(48rem,calc(100%-2rem))]">
           <DialogHeader>
             <DialogTitle className="break-words">
-              History · {rule ? ruleTitle(rule) : ""}
+              History / {rule ? ruleTitle(rule) : ""}
             </DialogTitle>
             <DialogDescription>
               {historySummary(events.length, error !== null || loading, truncated)}
@@ -74,14 +76,25 @@ export function AlertRuleHistoryDialog({
           ) : events.length > 0 ? (
             <ul
               aria-label="Alerts raised by this rule"
-              className="max-h-[min(55dvh,30rem)] overflow-y-auto overscroll-contain rounded-xl bg-muted/50"
+              className="max-h-[min(55dvh,30rem)] overflow-y-auto overscroll-contain rounded-xl border border-border/60 bg-muted/20"
             >
               {events.map((row) => (
-                <HistoryRow key={row.id} row={row} onScreenshot={setPreviewEventId} />
+                <HistoryRow
+                  key={row.id}
+                  row={row}
+                  activityHref={
+                    row.agent_id
+                      ? agentHref(row.agent_id, {
+                          search: `?tab=activity&at=${encodeURIComponent(row.created_at)}`,
+                        })
+                      : null
+                  }
+                  onScreenshot={setPreviewEventId}
+                />
               ))}
             </ul>
           ) : error ? null : (
-            <p className="rounded-xl bg-muted/50 px-4 py-8 text-center text-sm text-muted-foreground">
+            <p className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
               No alerts yet. When this rule matches, the time, agent and matched text are recorded
               here.
             </p>
@@ -106,14 +119,17 @@ function historySummary(count: number, unknown: boolean, truncated: boolean): st
 
 function HistoryRow({
   row,
+  activityHref,
   onScreenshot,
 }: {
   row: AlertRuleHistoryRow;
+  /** The device's Agent tab at this alert, once the device is known. */
+  activityHref: string | null;
   onScreenshot: (eventId: number) => void;
 }) {
   const when = fmtDateTime(row.created_at);
   return (
-    <li className="flex flex-col gap-2 border-b border-foreground/[0.06] p-3 last:border-b-0 sm:flex-row sm:items-start sm:gap-4">
+    <li className="flex flex-col gap-2 border-b border-border/60 p-3 last:border-b-0 sm:flex-row sm:items-start sm:gap-4">
       <div className="min-w-0 sm:w-44 sm:shrink-0">
         <p className="font-sans text-xs tabular-nums">{when}</p>
         <p className="truncate text-sm font-medium">{row.agent_name || "Unknown agent"}</p>
@@ -139,7 +155,7 @@ function HistoryRow({
             No screenshot
           </span>
         ) : null}
-        {row.agent_id && (
+        {activityHref && (
           <Button
             variant="ghost"
             size="sm"
@@ -147,7 +163,7 @@ function HistoryRow({
             render={
               <Link
                 aria-label={`Open ${row.agent_name || "agent"} activity at ${when}`}
-                to={`/agents/${row.agent_id}?tab=activity&at=${encodeURIComponent(row.created_at)}`}
+                to={activityHref}
               />
             }
           >

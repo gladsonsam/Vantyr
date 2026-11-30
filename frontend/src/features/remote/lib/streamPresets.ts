@@ -120,6 +120,6 @@ export function saveStreamPreset(preset: StreamPreset) {
 export function monitorLabel(m: MonitorInfo, i: number): string {
   const base = m.name?.trim() || `Display ${i + 1}`;
   const res = m.width && m.height ? ` (${m.width}×${m.height})` : "";
-  const primary = m.primary ? " • Primary" : "";
+  const primary = m.primary ? " / Primary" : "";
   return `${base}${res}${primary}`;
 }

@@ -254,7 +254,7 @@ async fn final_event(queue: &EventQueue, name: &str) -> DnsEventDto {
             if let Some(event) = queue
                 .drain(64)
                 .into_iter()
-                .find(|event| event.name == name.trim_end_matches('.'))
+                .find(|event| event.name.as_deref() == Some(name.trim_end_matches('.')))
             {
                 return event;
             }
@@ -1005,7 +1005,7 @@ async fn household_blocks_and_list_exceptions_do_not_grant_rewrites() {
         .await,
     );
     let alias = final_event(&events, "canonical-alias.filter.example.").await;
-    assert!(!alias.allow);
+    assert_eq!(alias.allow, Some(false));
     assert_eq!(
         alias.denied_alias_target.as_deref(),
         Some("denied-target.filter.example")
@@ -1153,7 +1153,7 @@ async fn list_dnsrewrite_answers_pass_bogus_and_ipv6_shaping() {
 
     assert_denied(&query(&server, false, "bogus.filter.example.", mapped()).await);
     let bogus = final_event(&events, "bogus.filter.example.").await;
-    assert!(!bogus.allow);
+    assert_eq!(bogus.allow, Some(false));
     assert_eq!(bogus.reason_code, "bogus_answer_ip");
     assert!(!bogus.filter_blocked, "a shaped answer is not a list block");
 
@@ -1297,7 +1297,7 @@ async fn list_dnsrewrite_suppression_authoritative_on_udp_tcp_and_qtypes() {
             }
         }
         let event = final_event(&events, host).await;
-        assert!(event.allow, "policy already allowed {host}");
+        assert_eq!(event.allow, Some(true), "policy already allowed {host}");
         assert!(
             !event.filter_blocked,
             "configured suppression is not a block"
@@ -1316,7 +1316,9 @@ async fn list_dnsrewrite_suppression_authoritative_on_udp_tcp_and_qtypes() {
     let denial = drained
         .iter()
         .find(|event| {
-            event.name == "listed.filter.example" && !event.allow && !event.filter_blocked
+            event.name.as_deref() == Some("listed.filter.example")
+                && event.allow == Some(false)
+                && !event.filter_blocked
         })
         .expect("household deny event");
     assert_eq!(denial.reason_code, "device_profile_deny");
@@ -1389,7 +1391,7 @@ async fn suppression_suffix_exception_and_household_denials_stay_authoritative()
     ] {
         let event = drained
             .iter()
-            .find(|event| event.name == name && !event.allow)
+            .find(|event| event.name.as_deref() == Some(name) && event.allow == Some(false))
             .unwrap_or_else(|| panic!("no denial event for {name}"));
         assert_ne!(
             event.reason_code, "dnsrewrite_nxdomain",

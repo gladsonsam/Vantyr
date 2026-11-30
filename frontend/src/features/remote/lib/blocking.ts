@@ -27,13 +27,13 @@ export function blockSourceLabel(source: string | null): string | null {
   return null;
 }
 
-/** "No rules", "1 rule · on", "3 rules · 2 on". */
+/** "No rules", "1 rule / on", "3 rules / 2 on". */
 export function rulesSummary(rules: readonly AppBlockRule[]): string {
   if (rules.length === 0) return "No rules";
   const on = rules.filter((r) => r.enabled).length;
   const noun = rules.length === 1 ? "rule" : "rules";
-  if (on === rules.length) return `${rules.length} ${noun} · all on`;
-  return `${rules.length} ${noun} · ${on === 0 ? "all off" : `${on} on`}`;
+  if (on === rules.length) return `${rules.length} ${noun} / all on`;
+  return `${rules.length} ${noun} / ${on === 0 ? "all off" : `${on} on`}`;
 }
 
 /** What deleting a rule changes, including where else it stops applying. */

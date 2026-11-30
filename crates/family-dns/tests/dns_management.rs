@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,16 +17,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{serve::Listener, Json, Router};
 use chrono::{DateTime, Utc};
-use family_dns::config::YouTubeSafeSearch;
+use family_dns::config::{YouTubeSafeSearch, MAX_NAME_LEN};
 use family_dns::{
     config_digest, CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions,
-    ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig, ManagementOptions,
-    ManagementWorker, RuntimeSettingsDto, SafeSearchSettingsDto, SafeSearchYouTubeDto,
-    ServiceCatalogDto, ServiceDomainDto, ServiceDto, SourceMetadataDto, SubscriptionRuntime,
-    SubscriptionSettings, SubscriptionSourceDto, WorkerReadResponse, WorkerStatusBody,
+    EventQueue, ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig,
+    ManagementOptions, ManagementWorker, RuntimeSettingsDto, SafeSearchSettingsDto,
+    SafeSearchYouTubeDto, ServiceCatalogDto, ServiceDomainDto, ServiceDto, SourceMetadataDto,
+    SubscriptionRuntime, SubscriptionSettings, SubscriptionSourceDto, WorkerReadResponse,
+    WorkerStatusBody, MAX_BOGUS_NXDOMAIN_IPS,
 };
-use hickory_server::proto::op::ResponseCode;
-use hickory_server::proto::rr::RecordType;
+use hickory_server::proto::op::{
+    Edns, Message, MessageType, Metadata, OpCode, Query, ResponseCode,
+};
+use hickory_server::proto::rr::rdata::{A as AData, AAAA as AaaaData};
+use hickory_server::proto::rr::{Name as DnsName, RData, Record, RecordType};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::client::conn::http1::handshake;
@@ -36,7 +41,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use serde_json::{json, Value};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 use vantyr_network_subscriptions::config::SourceMetadata;
@@ -157,6 +163,11 @@ struct ControlState {
     reject_digest: bool,
     reject_schema: bool,
     bad_command: bool,
+    /// Raw, not-yet-decoded desired `config` value injected into the read
+    /// response. When set, the typed envelope is serialised and this value is
+    /// substituted so the worker must reject it through the real closed HTTP
+    /// DTO path. Default `None` keeps every existing case byte-identical.
+    raw_config: Option<Value>,
     status_count: AtomicU64,
 }
 
@@ -198,6 +209,7 @@ async fn read_handler(
     let config = state.config.clone();
     let digest = state.digest.clone();
     let pending = state.pending.clone();
+    let raw_config = state.raw_config.clone();
     let response = WorkerReadResponse {
         household_id: Uuid::parse_str(HOUSEHOLD).unwrap(),
         gateway_id: Uuid::parse_str(GATEWAY).unwrap(),
@@ -217,6 +229,11 @@ async fn read_handler(
             .collect(),
         server_time: Utc::now(),
     };
+    if let Some(raw) = raw_config {
+        let mut envelope = serde_json::to_value(&response).unwrap();
+        envelope["config"] = raw;
+        return Json(envelope).into_response();
+    }
     Json(response).into_response()
 }
 
@@ -421,6 +438,7 @@ fn set_desired(control: &Control, version: u64, config: &ManagementConfig) {
     let mut state = control.0.lock().unwrap();
     state.version = version;
     state.config = Some(config.clone());
+    state.raw_config = None;
     state.digest = config_digest(config);
     state.reject_digest = false;
     state.reject_schema = false;
@@ -3327,4 +3345,1156 @@ fn omitted_block_page_html_keeps_the_pinned_fixture_bytes_and_digest() {
         "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
     );
     assert_eq!(serde_json::to_value(response).unwrap(), expected);
+}
+
+// ─── Managed CIDR preservation (actual HTTPS delivery + durable DNS) ────────
+//
+// Every listener below is an ephemeral loopback UDP/TCP pair owned by the test,
+// every response is encoded/decoded with maintained Hickory message APIs, and
+// every spawned task is aborted on drop. No host resolver, firewall, privileged
+// port, external network, EventClient/EventWorker/HTTP event reporter or manual
+// Config clone is used to substitute real management delivery or a real reload.
+
+/// Local operator config with a real counted upstream and raw bogus-answer
+/// CIDRs. Only wires the upstream and the operator strings; the management
+/// overlay is delivered later by the real worker over the trust CA.
+fn cidr_config(upstream: SocketAddr, revision: u64, raw: &[&str], published: &str) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(&dns_config(0, revision)).unwrap();
+    value["upstreams"] = json!([upstream.to_string()]);
+    value["cache"] = json!({ "bogus_nxdomain_ips": raw });
+    value["policy_published_at"] = json!(published);
+    serde_json::to_vec(&value).unwrap()
+}
+
+const MAX_UPSTREAM_QUERIES: usize = 128;
+const MAX_UPSTREAM_CONNECTIONS: usize = 32;
+
+fn upstream_answer(
+    request: &Message,
+    specs: &Mutex<BTreeMap<String, Vec<IpAddr>>>,
+) -> Option<Message> {
+    let question = request.queries.first()?;
+    let name = question.name().to_string().to_ascii_lowercase();
+    let mut response = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+    response.metadata = Metadata::response_from_request(&request.metadata);
+    response.metadata.response_code = ResponseCode::NoError;
+    response.queries = request.queries.clone();
+    let mut edns = Edns::new();
+    edns.set_version(0);
+    response.set_edns(edns);
+    if let Some(ips) = specs.lock().unwrap().get(&name) {
+        for ip in ips {
+            let data = match (question.query_type(), ip) {
+                (RecordType::A, IpAddr::V4(v4)) => RData::A(AData(*v4)),
+                (RecordType::AAAA, IpAddr::V6(v6)) => RData::AAAA(AaaaData(*v6)),
+                _ => continue,
+            };
+            response
+                .answers
+                .push(Record::from_rdata(question.name().clone(), 60, data));
+        }
+    }
+    Some(response)
+}
+
+fn record_upstream_query(state: &Mutex<BTreeMap<String, usize>>, request: &Message) {
+    let Some(question) = request.queries.first() else {
+        return;
+    };
+    let name = question.name().to_string().to_ascii_lowercase();
+    let mut map = state.lock().unwrap();
+    assert!(
+        map.len() < MAX_UPSTREAM_QUERIES,
+        "owned upstream query map overflow"
+    );
+    *map.entry(name).or_insert(0) += 1;
+}
+
+/// Bounded, counted, RAII loopback origin. The counter is private to this
+/// fixture, never a process-global or library counter.
+struct CountedUpstream {
+    addr: SocketAddr,
+    queries: Arc<Mutex<BTreeMap<String, usize>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for CountedUpstream {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl CountedUpstream {
+    fn count(&self, name: &str) -> usize {
+        *self
+            .queries
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .unwrap_or(&0)
+    }
+}
+
+async fn counted_upstream(specs: BTreeMap<String, Vec<IpAddr>>) -> CountedUpstream {
+    let mut pair = None;
+    for _ in 0..32 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        match TcpListener::bind(addr).await {
+            Ok(tcp) => {
+                pair = Some((udp, tcp, addr));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("owned counted upstream TCP bind failed: {error}"),
+        }
+    }
+    let (udp, tcp, addr) = pair.expect("no free loopback UDP/TCP pair after 32 attempts");
+    let queries = Arc::new(Mutex::new(BTreeMap::new()));
+    let specs = Arc::new(Mutex::new(specs));
+
+    let udp_queries = Arc::clone(&queries);
+    let udp_specs = Arc::clone(&specs);
+    let udp_task = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 4096];
+        loop {
+            let (len, peer) = match udp.recv_from(&mut buffer).await {
+                Ok(value) => value,
+                Err(_) => break,
+            };
+            let Ok(request) = Message::from_vec(&buffer[..len]) else {
+                continue;
+            };
+            record_upstream_query(&udp_queries, &request);
+            if let Some(response) = upstream_answer(&request, &udp_specs) {
+                if let Ok(bytes) = response.to_vec() {
+                    let _ = udp.send_to(&bytes, peer).await;
+                }
+            }
+        }
+    });
+
+    let tcp_queries = Arc::clone(&queries);
+    let tcp_specs = Arc::clone(&specs);
+    let tcp_task = tokio::spawn(async move {
+        // Dropping this task drops its JoinSet, aborting every connection task.
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            while connections.try_join_next().is_some() {}
+            let Ok((mut stream, _)) = tcp.accept().await else {
+                break;
+            };
+            if connections.len() >= MAX_UPSTREAM_CONNECTIONS {
+                drop(stream);
+                continue;
+            }
+            let queries = Arc::clone(&tcp_queries);
+            let specs = Arc::clone(&tcp_specs);
+            connections.spawn(async move {
+                loop {
+                    let mut prefix = [0u8; 2];
+                    match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        stream.read_exact(&mut prefix),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => break,
+                    }
+                    let length = u16::from_be_bytes(prefix) as usize;
+                    if length > 4096 {
+                        break;
+                    }
+                    let mut buffer = vec![0u8; length];
+                    match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        stream.read_exact(&mut buffer),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => break,
+                    }
+                    let Ok(request) = Message::from_vec(&buffer) else {
+                        break;
+                    };
+                    record_upstream_query(&queries, &request);
+                    let Some(response) = upstream_answer(&request, &specs) else {
+                        break;
+                    };
+                    let Ok(bytes) = response.to_vec() else {
+                        break;
+                    };
+                    let sent = tokio::time::timeout(Duration::from_secs(6), async {
+                        stream
+                            .write_all(&(bytes.len() as u16).to_be_bytes())
+                            .await?;
+                        stream.write_all(&bytes).await
+                    })
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    CountedUpstream {
+        addr,
+        queries,
+        tasks: vec![udp_task, tcp_task],
+    }
+}
+
+/// A client query carrying a real OPT record so both DO values are exercised.
+fn cidr_client_message(id: u16, name: &str, qtype: RecordType, do_bit: bool) -> Message {
+    let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.metadata.checking_disabled = true;
+    message.add_query(Query::query(DnsName::from_str(name).unwrap(), qtype));
+    let mut edns = Edns::new();
+    edns.set_version(0);
+    edns.set_dnssec_ok(do_bit);
+    edns.set_max_payload(1232);
+    message.set_edns(edns);
+    message
+}
+
+async fn cidr_wire_query(server: SocketAddr, request: &Message, tcp: bool) -> Message {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let bytes = request.to_vec().unwrap();
+        if !tcp {
+            let client = UdpSocket::bind(SocketAddr::new(mapped(), 0)).await.unwrap();
+            client.send_to(&bytes, server).await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(6), client.recv_from(&mut buffer))
+                    .await
+                    .expect("UDP query timed out")
+                    .unwrap();
+            Message::from_vec(&buffer[..len]).unwrap()
+        } else {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::new(mapped(), 0)).unwrap();
+            let mut stream = socket.connect(server).await.unwrap();
+            stream
+                .write_all(&(bytes.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            let mut prefix = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(6), stream.read_exact(&mut prefix))
+                .await
+                .expect("TCP header timed out")
+                .unwrap();
+            let length = u16::from_be_bytes(prefix) as usize;
+            assert!(
+                length <= 4096,
+                "owned fixture response exceeded its bounded buffer"
+            );
+            let mut body = vec![0u8; length];
+            tokio::time::timeout(Duration::from_secs(6), stream.read_exact(&mut body))
+                .await
+                .expect("TCP body timed out")
+                .unwrap();
+            Message::from_vec(&body).unwrap()
+        }
+    })
+    .await
+    .expect("whole wire exchange timed out")
+}
+
+async fn cidr_bounded_support_query(
+    server: SocketAddr,
+    name: &str,
+    qtype: RecordType,
+    tcp: bool,
+) -> Message {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        if tcp {
+            support::tcp_query(mapped(), server, name, qtype).await
+        } else {
+            support::udp_query(mapped(), server, name, qtype).await
+        }
+    })
+    .await
+    .expect("whole support DNS exchange timed out")
+}
+
+/// Final, post-shaping decision only. This is an owned local EventQueue: no
+/// EventClient, EventWorker, HTTP reporter or stopped reporting composition.
+async fn final_bogus_event(events: &EventQueue, name: &str) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let metrics = events.metrics();
+            assert_eq!(metrics.lost_queue, 0, "owned final event queue overflowed");
+            assert_eq!(metrics.invalid, 0, "owned final event was invalid");
+            if let Some(event) = events
+                .drain(256)
+                .into_iter()
+                .rev()
+                .find(|event| event.name.as_deref() == Some(name.trim_end_matches('.')))
+            {
+                assert_eq!(
+                    event.allow,
+                    Some(false),
+                    "final bogus-answer event must record a denial"
+                );
+                assert_eq!(event.reason_code, "bogus_answer_ip");
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owned final bogus-answer event did not arrive");
+}
+
+async fn assert_cidr_wire(
+    server: &DnsServer,
+    events: Option<&EventQueue>,
+    cases: &[(&str, RecordType, bool, IpAddr)],
+) {
+    for (name, qtype, inside, expected) in cases {
+        for tcp in [false, true] {
+            for do_bit in [false, true] {
+                let request = cidr_client_message(0x7000, name, *qtype, do_bit);
+                let response = cidr_wire_query(server.bind_addr(), &request, tcp).await;
+                assert_eq!(response.metadata.id, request.metadata.id);
+                assert_eq!(response.queries, request.queries);
+                assert_eq!(
+                    response.metadata.recursion_desired,
+                    request.metadata.recursion_desired
+                );
+                assert_eq!(
+                    response.metadata.checking_disabled,
+                    request.metadata.checking_disabled
+                );
+                let edns = response.edns.as_ref().expect("client OPT lost");
+                assert_eq!(edns.version(), 0);
+                assert_eq!(edns.flags().z, 0);
+                assert_eq!(edns.flags().dnssec_ok, do_bit);
+                assert!(edns.options().as_ref().is_empty());
+                if *inside {
+                    assert!(
+                        response.answers.is_empty()
+                            && response.authorities.is_empty()
+                            && response.additionals.is_empty(),
+                        "CIDR denial leaked response data"
+                    );
+                    assert_code(&response, ResponseCode::NXDomain);
+                    assert_flags(&response);
+                } else {
+                    assert_code(&response, ResponseCode::NoError);
+                    assert_flags(&response);
+                    assert_eq!(
+                        support::addresses(&response),
+                        vec![*expected],
+                        "{name} lost its genuine answer"
+                    );
+                }
+            }
+        }
+        if *inside {
+            if let Some(events) = events {
+                final_bogus_event(events, name).await;
+            }
+        }
+    }
+}
+
+fn managed_cache(cache: CacheSettingsDto) -> ManagementConfig {
+    ManagementConfig {
+        sources: Vec::new(),
+        catalog: None,
+        selected_services: Vec::new(),
+        runtime: RuntimeSettingsDto {
+            cache,
+            ..Default::default()
+        },
+    }
+}
+
+fn managed_cache_entries(entries: u64) -> CacheSettingsDto {
+    CacheSettingsDto {
+        enabled: true,
+        max_entries: entries,
+        positive_min_ttl_secs: Some(45),
+        positive_max_ttl_secs: Some(45),
+        ..Default::default()
+    }
+}
+
+fn set_raw_desired(control: &Control, version: u64, digest: &str, raw: Value) {
+    let mut state = control.0.lock().unwrap();
+    state.version = version;
+    state.digest = digest.to_owned();
+    state.raw_config = Some(raw);
+    state.reject_digest = false;
+    state.reject_schema = false;
+    state.reject_auth = false;
+    state.bad_command = false;
+}
+
+struct CidrHarness {
+    server: Arc<DnsServer>,
+    worker: Arc<ManagementWorker>,
+}
+
+impl CidrHarness {
+    async fn sync(&self) {
+        self.worker.sync_once(&self.server).await;
+    }
+    async fn stop(self) {
+        self.worker.shutdown().await;
+        self.server.stop_shared().await;
+    }
+}
+
+async fn cidr_harness(
+    st: &Fixture,
+    local_bytes: &[u8],
+    list_ca: &str,
+    mgmt: &str,
+    ca: &str,
+    events: Option<Arc<EventQueue>>,
+) -> CidrHarness {
+    fs::write(&st.config, local_bytes).unwrap();
+    write_worker_files(st, mgmt, ca);
+    let runtime = build_runtime(st, list_ca, 60_000);
+    let server = match events {
+        Some(queue) => {
+            DnsServer::start_durable_with_events(durable_options(st), Some(runtime.clone()), queue)
+                .await
+                .unwrap()
+        }
+        None => {
+            DnsServer::start_durable_with_subscriptions(durable_options(st), Some(runtime.clone()))
+                .await
+                .unwrap()
+        }
+    };
+    let options = ManagementOptions::load(&st.options).unwrap();
+    let client = Arc::new(ManagementClient::new(&options).unwrap());
+    let worker = Arc::new(ManagementWorker::new(options, client, Some(runtime)));
+    CidrHarness { server, worker }
+}
+
+#[tokio::test]
+async fn managed_cache_apply_preserves_local_cidr_strings_and_wire_selector() {
+    let st = fixture("cidr-managed-apply");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let events = Arc::new(EventQueue::new(256));
+    let upstream = counted_upstream(BTreeMap::from([
+        (
+            "v4-in.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))],
+        ),
+        (
+            "v4-out.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127))],
+        ),
+        (
+            "v4-exact.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))],
+        ),
+        (
+            "v4-hostbits.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 201))],
+        ),
+        (
+            "v6-in.cidr.test.".to_owned(),
+            vec![IpAddr::V6("2001:db8:1::5".parse().unwrap())],
+        ),
+        (
+            "v6-out.cidr.test.".to_owned(),
+            vec![IpAddr::V6("2001:db8:2::5".parse().unwrap())],
+        ),
+    ]))
+    .await;
+    let published = policy_stamp();
+    let raw = [
+        "192.0.2.30",
+        "192.0.2.129/25",
+        "192.0.2.128/25",
+        "2001:db8:1::/48",
+    ];
+    let raw_vec: Vec<String> = raw.iter().map(|value| (*value).to_owned()).collect();
+    let local = cidr_config(upstream.addr, 7, &raw, published);
+    let h = cidr_harness(&st, &local, &ca, &mgmt, &ca, Some(events.clone())).await;
+    let cases: [(&str, RecordType, bool, IpAddr); 6] = [
+        (
+            "v4-in.cidr.test.",
+            RecordType::A,
+            true,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200)),
+        ),
+        (
+            "v4-out.cidr.test.",
+            RecordType::A,
+            false,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127)),
+        ),
+        (
+            "v4-exact.cidr.test.",
+            RecordType::A,
+            true,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30)),
+        ),
+        (
+            "v4-hostbits.cidr.test.",
+            RecordType::A,
+            true,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 201)),
+        ),
+        (
+            "v6-in.cidr.test.",
+            RecordType::AAAA,
+            true,
+            "2001:db8:1::5".parse().unwrap(),
+        ),
+        (
+            "v6-out.cidr.test.",
+            RecordType::AAAA,
+            false,
+            "2001:db8:2::5".parse().unwrap(),
+        ),
+    ];
+
+    // Before any management apply, the local raw strings drive the selector.
+    assert_eq!(h.server.local_config().cache.bogus_nxdomain_ips, raw_vec);
+    assert_cidr_wire(&h.server, Some(&events), &cases).await;
+
+    // Real HTTPS delivery of a different supported cache setting set.
+    let desired = managed_cache(managed_cache_entries(128));
+    set_desired(&control, 7, &desired);
+    h.sync().await;
+    let state = h.server.management_state().unwrap();
+    assert_eq!(state.config_version, 7);
+    assert_eq!(state.digest, config_digest(&desired));
+    assert_eq!(state.config.runtime.cache, desired.runtime.cache);
+    assert_eq!(h.server.local_config().cache.max_entries, 128);
+    assert_eq!(
+        h.server.local_config().cache.positive_min_ttl_secs,
+        Some(45)
+    );
+    assert!(!h.server.local_config().cache.disable_ipv6);
+    assert_eq!(h.server.local_config().cache.bogus_nxdomain_ips, raw_vec);
+    let on_disk: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["policy"]["config"]["cache"]["bogus_nxdomain_ips"],
+        json!(raw)
+    );
+    let published_at = published.parse::<chrono::DateTime<Utc>>().unwrap();
+    assert_eq!(h.server.status().policy_published_at, published_at);
+    assert_eq!(h.server.status().policy_revision, 7);
+    assert_eq!(h.server.published_at(), published_at);
+
+    // After the apply the same raw CIDRs still shape both transports under both
+    // DO values; typed A/AAAA names are queried with their own qtype so one
+    // family's choice cannot mask another's.
+    assert_cidr_wire(&h.server, Some(&events), &cases).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn managed_cache_clear_and_reset_keep_local_cidr_filtering() {
+    let st = fixture("cidr-cache-clear");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let upstream = counted_upstream(BTreeMap::from([
+        (
+            "clear-in.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))],
+        ),
+        (
+            "clear-out.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127))],
+        ),
+    ]))
+    .await;
+    let published = policy_stamp();
+    let raw = ["192.0.2.128/25"];
+    let local = cidr_config(upstream.addr, 7, &raw, published);
+    let h = cidr_harness(&st, &local, &ca, &mgmt, &ca, None).await;
+    let desired = managed_cache(managed_cache_entries(64));
+    set_desired(&control, 7, &desired);
+    h.sync().await;
+    let applied = h.server.management_state().unwrap();
+    let generation = h.server.status().bundle_generation;
+    let cases: [(&str, RecordType, bool, IpAddr); 2] = [
+        (
+            "clear-in.cidr.test.",
+            RecordType::A,
+            true,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200)),
+        ),
+        (
+            "clear-out.cidr.test.",
+            RecordType::A,
+            false,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127)),
+        ),
+    ];
+    assert_cidr_wire(&h.server, None, &cases).await;
+
+    // A genuine answer is cached: the second identical query is a cache hit.
+    let req = cidr_client_message(0x7100, "clear-out.cidr.test.", RecordType::A, false);
+    let _ = cidr_wire_query(h.server.bind_addr(), &req, false).await;
+    assert_eq!(upstream.count("clear-out.cidr.test."), 1);
+    let _ = cidr_wire_query(h.server.bind_addr(), &req, true).await;
+    assert_eq!(
+        upstream.count("clear-out.cidr.test."),
+        1,
+        "warm query must reuse the cached origin answer"
+    );
+
+    // One delivered clear, executed once against the live cache and acked
+    // truthfully. It persists no receipt and bumps no generation.
+    control.0.lock().unwrap().pending_clear = vec![json!({
+        "clear_seq": 1,
+        "config_version": 7,
+        "expires_at": "2027-01-01T00:00:00Z"
+    })];
+    h.sync().await;
+    let report = reports(&control).last().unwrap().clone();
+    assert_eq!(report.clear_ack.len(), 1);
+    assert_eq!(report.clear_ack[0].clear_seq, 1);
+    assert_eq!(report.clear_ack[0].config_version, 7);
+    assert!(
+        report.clear_ack[0].cleared_at <= Utc::now() + chrono::Duration::minutes(1),
+        "clear ack carried a future cleared_at"
+    );
+    assert_eq!(h.server.status().bundle_generation, generation);
+    assert_eq!(
+        h.server.management_state().unwrap().applied_at,
+        applied.applied_at
+    );
+    assert_eq!(h.server.management_state().unwrap(), applied);
+    assert_eq!(
+        h.server.local_config().cache.bogus_nxdomain_ips,
+        vec![raw[0].to_owned()]
+    );
+
+    // The next origin query is a genuine re-fetch; no entries count is claimed.
+    let req = cidr_client_message(0x7101, "clear-out.cidr.test.", RecordType::A, true);
+    let after_clear = cidr_wire_query(h.server.bind_addr(), &req, false).await;
+    assert_code(&after_clear, ResponseCode::NoError);
+    assert_eq!(upstream.count("clear-out.cidr.test."), 2);
+    assert_cidr_wire(&h.server, None, &cases).await;
+
+    // Empty/default managed cache settings leave the operator rules intact.
+    let reset = managed_cache(CacheSettingsDto::default());
+    set_desired(&control, 8, &reset);
+    h.sync().await;
+    let after = h.server.management_state().unwrap();
+    assert_eq!(after.config_version, 8);
+    assert_eq!(after.config.runtime.cache, CacheSettingsDto::default());
+    assert_eq!(
+        h.server.local_config().cache.bogus_nxdomain_ips,
+        vec![raw[0].to_owned()]
+    );
+    let on_disk: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["policy"]["config"]["cache"]["bogus_nxdomain_ips"],
+        json!(raw)
+    );
+    assert_eq!(h.server.status().bundle_generation, generation + 1);
+    assert_eq!(
+        h.server.published_at(),
+        published.parse::<chrono::DateTime<Utc>>().unwrap()
+    );
+    assert_cidr_wire(&h.server, None, &cases).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn local_cidr_reload_while_managed_then_restart_keeps_whole_bundle() {
+    let st = fixture("cidr-reload-restart");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let upstream = counted_upstream(BTreeMap::from([
+        (
+            "old-in.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))],
+        ),
+        (
+            "new-in.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))],
+        ),
+        (
+            "stable-out.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127))],
+        ),
+    ]))
+    .await;
+    let published = policy_stamp();
+    let published_at = published.parse::<chrono::DateTime<Utc>>().unwrap();
+    let old_raw = ["192.0.2.128/25"];
+    let new_raw = ["198.51.100.0/24"];
+    let local = cidr_config(upstream.addr, 7, &old_raw, published);
+    let h = cidr_harness(&st, &local, &ca, &mgmt, &ca, None).await;
+    let desired = managed_cache(managed_cache_entries(128));
+    set_desired(&control, 7, &desired);
+    h.sync().await;
+    let management = h.server.management_state().unwrap();
+    assert!(support::addresses(
+        &cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "old-in.cidr.test.",
+            RecordType::A,
+            false
+        )
+        .await
+    )
+    .is_empty());
+    assert_eq!(
+        cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "old-in.cidr.test.",
+            RecordType::A,
+            false
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_code(
+        &cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "new-in.cidr.test.",
+            RecordType::A,
+            false,
+        )
+        .await,
+        ResponseCode::NoError,
+    );
+
+    // A genuine local file reload, not a manual Config clone: it changes the
+    // raw CIDR while the applied managed cache fields stay authoritative.
+    let reloaded = cidr_config(upstream.addr, 8, &new_raw, published);
+    fs::write(&st.config, &reloaded).unwrap();
+    h.server.reload(&reloaded, Utc::now()).unwrap();
+    assert_eq!(
+        h.server.local_config().cache.bogus_nxdomain_ips,
+        vec![new_raw[0].to_owned()]
+    );
+    assert_eq!(h.server.local_config().cache.max_entries, 128);
+    assert_eq!(h.server.management_state().unwrap(), management);
+    for tcp in [false, true] {
+        let old = if tcp {
+            cidr_bounded_support_query(
+                h.server.bind_addr(),
+                "old-in.cidr.test.",
+                RecordType::A,
+                true,
+            )
+            .await
+        } else {
+            cidr_bounded_support_query(
+                h.server.bind_addr(),
+                "old-in.cidr.test.",
+                RecordType::A,
+                false,
+            )
+            .await
+        };
+        assert_code(&old, ResponseCode::NoError);
+        let fresh = if tcp {
+            cidr_bounded_support_query(
+                h.server.bind_addr(),
+                "new-in.cidr.test.",
+                RecordType::A,
+                true,
+            )
+            .await
+        } else {
+            cidr_bounded_support_query(
+                h.server.bind_addr(),
+                "new-in.cidr.test.",
+                RecordType::A,
+                false,
+            )
+            .await
+        };
+        assert_eq!(fresh.response_code, ResponseCode::NXDomain);
+    }
+    let reloaded_status = h.server.status();
+    let disk = fs::read(&st.state).unwrap();
+    h.stop().await;
+
+    // Control plane disappears; the external config file changes entirely. The
+    // offline restart binds the persisted whole bundle, not the file.
+    drop(_mgmt_guard);
+    fs::write(&st.config, cidr_config(upstream.addr, 99, &[], published)).unwrap();
+    let restarted = DnsServer::start_durable(durable_options(&st))
+        .await
+        .unwrap();
+    assert_eq!(restarted.status(), reloaded_status);
+    assert_eq!(restarted.management_state().unwrap(), management);
+    assert_eq!(fs::read(&st.state).unwrap(), disk);
+    assert_eq!(
+        restarted.local_config().cache.bogus_nxdomain_ips,
+        vec![new_raw[0].to_owned()]
+    );
+    assert_eq!(restarted.local_config().cache.max_entries, 128);
+    assert_eq!(restarted.published_at(), published_at);
+    assert_code(
+        &cidr_bounded_support_query(
+            restarted.bind_addr(),
+            "old-in.cidr.test.",
+            RecordType::A,
+            false,
+        )
+        .await,
+        ResponseCode::NoError,
+    );
+    assert_eq!(
+        cidr_bounded_support_query(
+            restarted.bind_addr(),
+            "new-in.cidr.test.",
+            RecordType::A,
+            true
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_local_cidr_while_managed_keeps_runtime_and_disk_exact() {
+    let st = fixture("cidr-invalid-lkg");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let upstream = counted_upstream(BTreeMap::from([
+        (
+            "lkg-in.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))],
+        ),
+        (
+            "lkg-out.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127))],
+        ),
+        (
+            "lkg-new.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))],
+        ),
+    ]))
+    .await;
+    let published = policy_stamp();
+    let published_at = published.parse::<chrono::DateTime<Utc>>().unwrap();
+    let raw = ["192.0.2.128/25"];
+    let local = cidr_config(upstream.addr, 7, &raw, published);
+    let h = cidr_harness(&st, &local, &ca, &mgmt, &ca, None).await;
+    let desired = managed_cache(managed_cache_entries(128));
+    set_desired(&control, 7, &desired);
+    h.sync().await;
+
+    let state_bytes = fs::read(&st.state).unwrap();
+    let config_bytes = fs::read(&st.config).unwrap();
+    let disk: Value = serde_json::from_slice(&state_bytes).unwrap();
+    let status = h.server.status();
+    let local_config = h.server.local_config();
+    let management = h.server.management_state().unwrap();
+    let file_count = fs::read_dir(&st.dir).unwrap().count();
+
+    let overlong = format!("192.0.2.1/24{}", "x".repeat(MAX_NAME_LEN));
+    let too_many: Vec<String> = (0..=MAX_BOGUS_NXDOMAIN_IPS)
+        .map(|index| format!("192.0.2.{}/24", 1 + index % 200))
+        .collect();
+    let bad_sets: Vec<Value> = vec![
+        json!(["192.0.2.200/33"]),
+        json!(["2001:db8::1/129"]),
+        json!(["example.com/24"]),
+        json!([overlong]),
+        json!(too_many),
+    ];
+    for (index, bad) in bad_sets.into_iter().enumerate() {
+        let mut candidate: Value = serde_json::from_slice(&config_bytes).unwrap();
+        candidate["policy_revision"] = json!(8 + index as u64);
+        candidate["cache"]["bogus_nxdomain_ips"] = bad;
+        let bytes = serde_json::to_vec(&candidate).unwrap();
+        assert!(Config::parse(&bytes).is_err(), "candidate {index} parsed");
+        let error = h.server.reload(&bytes, Utc::now()).unwrap_err();
+        assert!(
+            matches!(error, family_dns::ReloadError::InvalidConfig(_)),
+            "candidate {index}: {error}"
+        );
+        assert_eq!(
+            fs::read(&st.state).unwrap(),
+            state_bytes,
+            "candidate {index} changed LKG bytes/checksum"
+        );
+        assert_eq!(
+            fs::read(&st.config).unwrap(),
+            config_bytes,
+            "candidate {index} changed config file"
+        );
+        assert_eq!(
+            h.server.status(),
+            status,
+            "candidate {index} changed runtime status"
+        );
+        assert_eq!(
+            serde_json::to_value(h.server.local_config()).unwrap(),
+            serde_json::to_value(&local_config).unwrap(),
+            "candidate {index} changed the running config"
+        );
+        assert_eq!(h.server.management_state().unwrap(), management);
+        assert_eq!(h.server.published_at(), published_at);
+        assert_eq!(
+            cidr_bounded_support_query(
+                h.server.bind_addr(),
+                "lkg-in.cidr.test.",
+                RecordType::A,
+                false
+            )
+            .await
+            .response_code,
+            ResponseCode::NXDomain
+        );
+        assert_code(
+            &cidr_bounded_support_query(
+                h.server.bind_addr(),
+                "lkg-out.cidr.test.",
+                RecordType::A,
+                true,
+            )
+            .await,
+            ResponseCode::NoError,
+        );
+        assert_eq!(
+            fs::read_dir(&st.dir).unwrap().count(),
+            file_count,
+            "candidate {index} leaked a file"
+        );
+        let after: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+        assert_eq!(
+            after, disk,
+            "candidate {index} changed persisted config/policy"
+        );
+    }
+
+    // The managed server stays available: a valid newer local candidate applies
+    // as a whole and moves the live selector.
+    let mut valid: Value = serde_json::from_slice(&config_bytes).unwrap();
+    valid["policy_revision"] = json!(64);
+    valid["cache"]["bogus_nxdomain_ips"] = json!(["198.51.100.0/24"]);
+    let bytes = serde_json::to_vec(&valid).unwrap();
+    h.server.reload(&bytes, Utc::now()).unwrap();
+    assert_eq!(
+        h.server.local_config().cache.bogus_nxdomain_ips,
+        vec!["198.51.100.0/24".to_owned()]
+    );
+    assert_eq!(h.server.local_config().cache.max_entries, 128);
+    assert_eq!(h.server.management_state().unwrap(), management);
+    assert_eq!(h.server.published_at(), published_at);
+    assert_eq!(h.server.status().policy_revision, 64);
+    assert_code(
+        &cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "lkg-in.cidr.test.",
+            RecordType::A,
+            false,
+        )
+        .await,
+        ResponseCode::NoError,
+    );
+    assert_eq!(
+        cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "lkg-new.cidr.test.",
+            RecordType::A,
+            true
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_managed_cache_cannot_author_cidrs_or_mutate_lkg() {
+    let st = fixture("cidr-malformed-wire");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let upstream = counted_upstream(BTreeMap::from([(
+        "wire-in.cidr.test.".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))],
+    )]))
+    .await;
+    let published = policy_stamp();
+    let raw = ["192.0.2.128/25"];
+    let local = cidr_config(upstream.addr, 7, &raw, published);
+    let h = cidr_harness(&st, &local, &ca, &mgmt, &ca, None).await;
+    let valid = managed_cache(managed_cache_entries(64));
+    set_desired(&control, 7, &valid);
+    h.sync().await;
+    let applied = h.server.management_state().unwrap();
+    let status = h.server.status();
+    let state_bytes = fs::read(&st.state).unwrap();
+    let config_bytes = fs::read(&st.config).unwrap();
+    let disk: Value = serde_json::from_slice(&state_bytes).unwrap();
+
+    // A real raw HTTPS desired body whose cache object attempts the local-only
+    // bogus field. The closed `CacheSettingsDto` (deny_unknown_fields) rejects
+    // it on the worker; no locally rebuilt valid DTO is substituted.
+    let mut malformed = serde_json::to_value(&valid).unwrap();
+    malformed["runtime"]["cache"]["bogus_nxdomain_ips"] = json!(["198.51.100.0/24"]);
+    set_raw_desired(&control, 8, &config_digest(&valid), malformed);
+    h.sync().await;
+    assert_eq!(h.server.management_state().unwrap(), applied);
+    assert_eq!(h.server.status(), status);
+    assert_eq!(fs::read(&st.state).unwrap(), state_bytes);
+    assert_eq!(fs::read(&st.config).unwrap(), config_bytes);
+    let after: Value = serde_json::from_slice(&fs::read(&st.state).unwrap()).unwrap();
+    assert_eq!(after, disk);
+    assert_eq!(
+        h.server.local_config().cache.bogus_nxdomain_ips,
+        vec![raw[0].to_owned()]
+    );
+    assert_eq!(
+        cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "wire-in.cidr.test.",
+            RecordType::A,
+            false
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn failed_managed_cache_candidate_keeps_local_cidr_state_and_age() {
+    let st = fixture("cidr-failed-candidate");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let upstream = counted_upstream(BTreeMap::from([
+        (
+            "age-in.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))],
+        ),
+        (
+            "age-out.cidr.test.".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 127))],
+        ),
+    ]))
+    .await;
+    let published = policy_stamp();
+    let published_at = published.parse::<chrono::DateTime<Utc>>().unwrap();
+    let raw = ["192.0.2.128/25"];
+    let local = cidr_config(upstream.addr, 7, &raw, published);
+    let h = cidr_harness(&st, &local, &ca, &mgmt, &ca, None).await;
+    let v7 = managed_cache(managed_cache_entries(64));
+    set_desired(&control, 7, &v7);
+    h.sync().await;
+    let applied = h.server.management_state().unwrap();
+    let status = h.server.status();
+    let state_bytes = fs::read(&st.state).unwrap();
+    let raw_vec = h.server.local_config().cache.bogus_nxdomain_ips.clone();
+
+    // Deliver a NEW version with an actual wrong digest through read_handler.
+    // The historical reject_digest flag is not read by that handler.
+    set_desired(&control, 8, &v7);
+    assert_ne!(config_digest(&v7), "0".repeat(64));
+    control.0.lock().unwrap().digest = "0".repeat(64);
+    h.sync().await;
+    assert_eq!(h.server.management_state().unwrap(), applied);
+    assert_eq!(h.server.status(), status);
+    assert_eq!(fs::read(&st.state).unwrap(), state_bytes);
+    assert_eq!(h.server.local_config().cache.bogus_nxdomain_ips, raw_vec);
+    assert_eq!(
+        cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "age-in.cidr.test.",
+            RecordType::A,
+            false
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_code(
+        &cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "age-out.cidr.test.",
+            RecordType::A,
+            true,
+        )
+        .await,
+        ResponseCode::NoError,
+    );
+
+    // An invalid managed runtime setting at a newer version also fails before
+    // any durable write.
+    let mut bad = managed_cache(managed_cache_entries(64));
+    bad.runtime.cache.max_entries = family_dns::MAX_CACHE_ENTRIES + 1;
+    set_desired(&control, 8, &bad);
+    h.sync().await;
+    assert_eq!(h.server.management_state().unwrap(), applied);
+    assert_eq!(h.server.status(), status);
+    assert_eq!(fs::read(&st.state).unwrap(), state_bytes);
+    assert_eq!(h.server.local_config().cache.bogus_nxdomain_ips, raw_vec);
+    assert_eq!(
+        cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "age-in.cidr.test.",
+            RecordType::A,
+            false
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_code(
+        &cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "age-out.cidr.test.",
+            RecordType::A,
+            true,
+        )
+        .await,
+        ResponseCode::NoError,
+    );
+
+    // A valid higher version succeeds without freshening the policy age.
+    let good = managed_cache(managed_cache_entries(256));
+    set_desired(&control, 9, &good);
+    h.sync().await;
+    let after = h.server.management_state().unwrap();
+    assert_eq!(after.config_version, 9);
+    assert_eq!(after.digest, config_digest(&good));
+    assert_eq!(after.config.runtime.cache.max_entries, 256);
+    assert_eq!(h.server.local_config().cache.max_entries, 256);
+    assert_eq!(h.server.local_config().cache.bogus_nxdomain_ips, raw_vec);
+    assert_eq!(h.server.status().policy_published_at, published_at);
+    assert_eq!(h.server.status().policy_revision, status.policy_revision);
+    assert_eq!(h.server.published_at(), published_at);
+    assert_eq!(
+        cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "age-in.cidr.test.",
+            RecordType::A,
+            false
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_code(
+        &cidr_bounded_support_query(
+            h.server.bind_addr(),
+            "age-out.cidr.test.",
+            RecordType::A,
+            true,
+        )
+        .await,
+        ResponseCode::NoError,
+    );
+    h.stop().await;
 }

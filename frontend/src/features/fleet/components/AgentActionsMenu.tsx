@@ -74,7 +74,7 @@ export function AgentActionsMenu({
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          <DropdownMenuLabel>{canOperate ? "Power" : "Power · view only"}</DropdownMenuLabel>
+          <DropdownMenuLabel>{canOperate ? "Power" : "Power / view only"}</DropdownMenuLabel>
           {row.online ? (
             <>
               <DropdownMenuItem disabled={!canOperate} onClick={() => onPower(row, "lock")}>

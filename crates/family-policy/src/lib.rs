@@ -492,6 +492,31 @@ mod tests {
     }
 
     #[test]
+    fn explicit_local_configuration_does_not_expire_after_a_day() {
+        let now = ts("2026-11-26T10:00:00Z");
+        let f = fixture(now);
+        let mut p = policy(&f, now - chrono::Duration::days(365), vec![], vec![]);
+        p.default_effect = Effect::Allow;
+        let ctx = EvaluationContext {
+            now,
+            device: &f.pc,
+            session: None,
+            assignments: &[],
+            connections: &[],
+            action: Action::DnsResolve {
+                name: "example.org".into(),
+            },
+            heartbeat_ttl_secs: 90,
+        };
+        assert!(!evaluate(&p, &ctx).allow, "positive lifetime still expires");
+        p.stale_after_secs = 0;
+        assert!(
+            evaluate(&p, &ctx).allow,
+            "explicit local choices persist until changed"
+        );
+    }
+
+    #[test]
     fn offline_connections_report_offline_instead_of_protected() {
         let now = ts("2026-11-26T10:00:00Z");
         let f = fixture(now);

@@ -6,6 +6,7 @@ use openidconnect::IssuerUrl;
 
 pub mod handlers;
 pub mod http_client;
+pub(crate) mod verified;
 
 /// Parsed from the `OIDC_*` environment variables by `config::ServerConfig::from_env`.
 #[derive(Clone, Debug)]

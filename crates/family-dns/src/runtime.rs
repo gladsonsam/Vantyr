@@ -30,7 +30,8 @@ use ipnet::IpNet;
 use vantyr_network_filter::FilterSnapshot;
 
 use crate::config::{
-    forwards_to_self, normalize_ip, CacheConfig, Config, DenyConfig, DohListenerConfig,
+    forwards_to_self_or_denied, forwards_to_wildcard_local, is_wildcard_bind, normalize_ip,
+    wildcard_local_addresses, CacheConfig, Config, DenyConfig, DohListenerConfig,
     DoqListenerConfig, DotListenerConfig, RecordSpec, RouteTarget, SinkholePageListenerConfig,
     UpstreamSelectionConfig, UpstreamStrategy,
 };
@@ -510,6 +511,7 @@ pub(crate) fn same_transport(a: &Config, b: &Config) -> bool {
     a.bind.address == b.bind.address
         && a.bind.port == b.bind.port
         && a.bind.allow_non_loopback == b.bind.allow_non_loopback
+        && a.bind.allow_wildcard == b.bind.allow_wildcard
         && same_dot_listener(a.dot_listener.as_ref(), b.dot_listener.as_ref())
         && same_doh_listener(a.doh_listener.as_ref(), b.doh_listener.as_ref())
         && same_doq_listener(a.doq_listener.as_ref(), b.doq_listener.as_ref())
@@ -601,29 +603,39 @@ fn encrypted_upstream_addr(spec: &crate::config::EncryptedUpstreamSpec) -> Resul
     Ok(SocketAddr::new(normalize_ip(ip), spec.port()))
 }
 
-fn reject_self_loop(candidate: &SocketAddr, bound: &SocketAddr, what: &str) -> Result<()> {
-    if forwards_to_self(candidate, bound) {
+fn reject_self_loop(
+    candidate: &SocketAddr,
+    bound: &SocketAddr,
+    denied: &[SocketAddr],
+    what: &str,
+) -> Result<()> {
+    if forwards_to_self_or_denied(candidate, bound, denied) {
         anyhow::bail!("{what} points back at the bound listener {bound}");
     }
     Ok(())
 }
 
 /// Same actual-address guard for any selected group, primary or fallback.
-fn reject_target_self_loop(target: &RouteTarget, bound: SocketAddr, what: &str) -> Result<()> {
+fn reject_target_self_loop(
+    target: &RouteTarget,
+    bound: SocketAddr,
+    denied: &[SocketAddr],
+    what: &str,
+) -> Result<()> {
     match target {
         RouteTarget::Default {} => {}
         RouteTarget::Plain { upstreams } => {
             for raw in upstreams {
                 let addr = SocketAddr::from_str(raw).expect("upstream validated");
                 let candidate = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
-                reject_self_loop(&candidate, &bound, what)?;
+                reject_self_loop(&candidate, &bound, denied, what)?;
             }
         }
         RouteTarget::Encrypted { upstreams } => {
             for spec in upstreams {
                 let candidate = encrypted_upstream_addr(spec)?;
                 let label = format!("{} encrypted upstream in {what}", spec.scheme());
-                reject_self_loop(&candidate, &bound, &label)?;
+                reject_self_loop(&candidate, &bound, denied, &label)?;
             }
         }
     }
@@ -636,36 +648,55 @@ fn reject_target_self_loop(target: &RouteTarget, bound: SocketAddr, what: &str) 
 /// explicit fallback upstream is checked. This is also called by reload's
 /// `check_candidate`, so a live-address loop cannot be published by reload.
 pub(crate) fn reject_upstream_self_loop(config: &Config, bound: SocketAddr) -> Result<()> {
+    // Same validated list config-time validation used; no second parser and no
+    // inferred address. Every destination below goes through the shared guard.
+    let denied = config.self_loop_denylist();
     for upstream in config.upstreams() {
-        reject_self_loop(&upstream, &bound, "upstream")?;
+        reject_self_loop(&upstream, &bound, &denied, "upstream")?;
     }
     for spec in &config.encrypted_upstreams {
         let candidate = encrypted_upstream_addr(spec)?;
         let what = format!("{} encrypted upstream", spec.scheme());
-        reject_self_loop(&candidate, &bound, &what)?;
+        reject_self_loop(&candidate, &bound, &denied, &what)?;
     }
     if let Some(fallback) = config.upstream_fallback.as_ref() {
-        reject_target_self_loop(fallback, bound, "root fallback")?;
+        reject_target_self_loop(fallback, bound, &denied, "root fallback")?;
     }
     for route in &config.upstream_routes {
         let what = format!("upstream route '{}'", route.suffix);
-        reject_target_self_loop(&route.target, bound, &what)?;
+        reject_target_self_loop(&route.target, bound, &denied, &what)?;
         if let Some(fallback) = route.fallback.as_ref() {
             let fallback_what = format!("{what} fallback");
-            reject_target_self_loop(fallback, bound, &fallback_what)?;
+            reject_target_self_loop(fallback, bound, &denied, &fallback_what)?;
         }
     }
     if let Some(private) = &config.private_reverse {
         if let Some(target) = crate::private_reverse_runtime::forwarding_target(&private.target) {
-            reject_target_self_loop(&target, bound, "private reverse target")?;
+            reject_target_self_loop(&target, bound, &denied, "private reverse target")?;
         }
         for (origin, target) in &private.zones {
             if let Some(target) = crate::private_reverse_runtime::forwarding_target(target) {
                 reject_target_self_loop(
                     &target,
                     bound,
+                    &denied,
                     &format!("private reverse zone '{origin}'"),
                 )?;
+            }
+        }
+    }
+    // A wildcard bind has no concrete local address in `bound`, so the literal
+    // checks above cannot see a self-forward aimed at one of this host's own
+    // interfaces on the same ACTUAL port. Enumerate maintained local interfaces
+    // here (post-bind, and again for every reload candidate). A discovery error
+    // is fatal: startup/reload must never fall back to the literal-only check.
+    if is_wildcard_bind(bound.ip()) {
+        let locals = wildcard_local_addresses()?;
+        for (label, destination) in config.forward_destinations()? {
+            if forwards_to_wildcard_local(&destination, &bound, &locals) {
+                anyhow::bail!(
+                    "{label} {destination} points back at a local interface on the bound wildcard listener {bound}"
+                );
             }
         }
     }
@@ -759,13 +790,20 @@ mod tests {
 
         let snapshot = build(config.clone()).unwrap();
         assert_eq!(snapshot.bogus_ranges.len(), 2);
-        assert!(snapshot.bogus_ranges[0].contains(&"192.0.2.3".parse::<std::net::IpAddr>().unwrap()));
-        assert!(snapshot.bogus_ranges[1].contains(&"2001:db8::1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(
+            snapshot.bogus_ranges[0].contains(&"192.0.2.3".parse::<std::net::IpAddr>().unwrap())
+        );
+        assert!(
+            snapshot.bogus_ranges[1].contains(&"2001:db8::1".parse::<std::net::IpAddr>().unwrap())
+        );
 
         // Even a programmatic candidate that bypasses Config::validate fails at
         // this one fallible constructor, before any snapshot can be published.
         let mut invalid = config;
-        invalid.cache.bogus_nxdomain_ips.push("192.0.2.0/33".to_owned());
+        invalid
+            .cache
+            .bogus_nxdomain_ips
+            .push("192.0.2.0/33".to_owned());
         let error = match build(invalid) {
             Ok(_) => panic!("invalid bogus rule was published in a snapshot"),
             Err(error) => error.to_string(),
@@ -1038,5 +1076,70 @@ mod tests {
 
         let safe: SocketAddr = "127.0.0.1:15354".parse().unwrap();
         assert!(reject_upstream_self_loop(&route_only, safe).is_ok());
+    }
+
+    #[test]
+    fn self_loop_guard_covers_operator_listed_endpoints_on_every_destination_path() {
+        let base: serde_json::Value = serde_json::from_str(
+            r#"{
+                "household_id": "11111111-2222-3333-4444-555555555555",
+                "policy_revision": 1,
+                "bind": {"address": "127.0.0.1", "port": 0},
+                "additional_self_endpoints": ["10.77.0.53:53", "[::1]:53"],
+                "upstreams": ["127.0.0.1:5400"],
+                "profiles": {"restricted": []},
+                "default_device_profile": "restricted"
+            }"#,
+        )
+        .unwrap();
+        let bound: SocketAddr = "127.0.0.1:15353".parse().unwrap();
+        let safe: Config = serde_json::from_slice(&serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(reject_upstream_self_loop(&safe, bound).is_ok());
+
+        // Every destination path, including both address families. The IPv4
+        // entry stands for a Docker host publish with a different port; the
+        // IPv6 entry is matched exactly in a private reverse zone override.
+        let destinations = [
+            serde_json::json!({"upstreams": ["10.77.0.53:53"]}),
+            serde_json::json!({"upstreams": [], "encrypted_upstreams": [
+                {"scheme": "dot", "bootstrap": "10.77.0.53", "port": 53, "server_name": "dns.example.test"}
+            ]}),
+            serde_json::json!({"upstream_fallback": {"mode": "plain", "upstreams": ["10.77.0.53:53"]}}),
+            serde_json::json!({"upstream_routes": [{
+                "suffix": "r.example.", "target": {"mode": "plain", "upstreams": ["10.77.0.53:53"]}
+            }]}),
+            serde_json::json!({"upstream_routes": [{
+                "suffix": "r.example.",
+                "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                "fallback": {"mode": "plain", "upstreams": ["10.77.0.53:53"]}
+            }]}),
+            serde_json::json!({"private_reverse": {
+                "target": {"mode": "plain", "upstreams": ["10.77.0.53:53"]}
+            }}),
+            serde_json::json!({"private_reverse": {"zones": {
+                "10.in-addr.arpa.": {"mode": "plain", "upstreams": ["[::1]:53"]}
+            }}}),
+        ];
+        for extra in destinations {
+            let mut value = base.clone();
+            for (key, content) in extra.as_object().unwrap() {
+                value[key.as_str()] = content.clone();
+            }
+            let config: Config =
+                serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(reject_upstream_self_loop(&config, bound).is_err());
+        }
+
+        // Config-time validation shares the same list and predicate.
+        let mut listed = base.clone();
+        listed["upstreams"] = serde_json::json!(["10.77.0.53:53"]);
+        assert!(Config::parse(&serde_json::to_vec(&listed).unwrap()).is_err());
+
+        // No blanket same-port rejection for an address that was never listed.
+        let mut unlisted = base.clone();
+        unlisted["upstreams"] = serde_json::json!(["192.0.2.1:15353"]);
+        let config: Config =
+            serde_json::from_slice(&serde_json::to_vec(&unlisted).unwrap()).unwrap();
+        assert!(reject_upstream_self_loop(&config, bound).is_ok());
     }
 }

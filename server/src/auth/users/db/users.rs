@@ -60,12 +60,10 @@ pub async fn live_policy_publisher_on_conn(
             "Live policy publisher requires a transaction".into(),
         ));
     }
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM dashboard_users WHERE id = $1 FOR KEY SHARE",
-    )
-    .bind(actor)
-    .fetch_optional(&mut *conn)
-    .await
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM dashboard_users WHERE id = $1 FOR KEY SHARE")
+        .bind(actor)
+        .fetch_optional(&mut *conn)
+        .await
 }
 
 /// Returns `(username, display_icon)` when the row exists.

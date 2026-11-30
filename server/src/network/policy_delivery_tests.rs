@@ -101,7 +101,9 @@ pub(super) struct Http {
 
 impl Http {
     /// Only the nonsecret origin is exposed to the external contract runner.
-    pub(super) fn contract_base_url(&self) -> &str { &self.base }
+    pub(super) fn contract_base_url(&self) -> &str {
+        &self.base
+    }
 
     /// Write Http-owned cookies directly into an already private fixture file.
     /// No raw-cookie accessor or setup endpoint is provided.
@@ -112,7 +114,10 @@ impl Http {
     ) {
         let mut cookies = serde_json::Map::new();
         for (name, http) in actors {
-            cookies.insert((*name).to_owned(), Value::String(format!("session={}", http.token)));
+            cookies.insert(
+                (*name).to_owned(),
+                Value::String(format!("session={}", http.token)),
+            );
         }
         fixture["cookies"] = Value::Object(cookies);
         serde_json::to_writer(file, &fixture).expect("write private contract fixture");
@@ -121,8 +126,11 @@ impl Http {
     /// End precisely this dashboard origin using the maintained session API.
     pub(super) async fn contract_end_dashboard_origin(&self, pool: &PgPool) {
         crate::auth::users::db::sessions::dashboard_session_delete(
-            pool, &crate::auth::secrets::sha256_hex_bytes(self.token.as_bytes()),
-        ).await.expect("end exact contract dashboard origin");
+            pool,
+            &crate::auth::secrets::sha256_hex_bytes(self.token.as_bytes()),
+        )
+        .await
+        .expect("end exact contract dashboard origin");
     }
     pub(super) fn new(base: &str, token: String, csrf: String) -> Self {
         Self {

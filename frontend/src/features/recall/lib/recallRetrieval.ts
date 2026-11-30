@@ -57,8 +57,66 @@ export type Bookmark = {
   note: string;
   frameId: number;
 };
+function preferenceScope(userId: string, agentId: string): string {
+  return JSON.stringify([new URL(buildApiUrl("/"), location.origin).href, userId, agentId]);
+}
 export function preferenceKey(userId: string, agentId: string): string {
-  return `vantyr-recall-v1:${JSON.stringify([new URL(buildApiUrl("/"), location.origin).href, userId, agentId])}`;
+  return `vantyr.recall:${preferenceScope(userId, agentId)}`;
+}
+
+/** Sections stored under one scope key (`<scope key>:<section>`). */
+const PREFERENCE_SECTIONS = ["searches", "bookmarks"] as const;
+const RENAMED_PREFIX = "vantyr-recall-v1:";
+/** Scopes whose move has been attempted in this page session, whatever the outcome. */
+const settledScopes = new Set<string>();
+const settledListeners = new Set<() => void>();
+export function subscribeRecallMigration(listener: () => void): () => void {
+  settledListeners.add(listener);
+  return () => {
+    settledListeners.delete(listener);
+  };
+}
+export function isRecallMigrationSettled(userId: string, agentId: string): boolean {
+  return settledScopes.has(preferenceScope(userId, agentId));
+}
+
+/**
+ * One-time copy of this scope's saved searches and bookmarks (including bookmark notes) from the
+ * previous `vantyr-recall-v1:` key to the current `vantyr.recall:` key. `useRecallPreferenceKey` runs it
+ * from an effect and only then hands the current key to readers, which never look at the previous key.
+ *
+ * This is a copy, not a move: the previous entries are never removed, so they remain as recovery data
+ * (localStorage has no atomic compare-and-delete, and deleting could drop a newer write from another tab).
+ * Per section: nothing under the previous key means nothing to do; if the current key already holds a
+ * value it is never overwritten (current data wins and the previous entry is left as is); otherwise the
+ * previous value is copied. A failed read-back or a storage exception changes nothing further and does
+ * not delete anything, including a destination another tab may have written.
+ *
+ * The attempt is "settled" however it ends, so a blocked or full storage never withholds the key and
+ * disables Recall; an unfinished scope is simply retried on the next page load. Entries under other
+ * scopes are left for when those scopes are opened.
+ *
+ * Cross-tab limits: two tabs opening the same scope can both copy the same previous value; the second
+ * finds a current value and does nothing. A tab still running an older build can write the previous key
+ * after the copy; that data stays under the previous key as a recovery copy and is not read again.
+ * Bookmarks or searches saved in another tab between this copy's check and write are not guarded by any
+ * lock; a concurrent write to the current key can be overwritten by the copy in that narrow window.
+ */
+export function migrateRecallPreferences(userId: string, agentId: string): void {
+  const scope = preferenceScope(userId, agentId);
+  if (settledScopes.has(scope)) return;
+  try {
+    for (const section of PREFERENCE_SECTIONS) {
+      const previous = localStorage.getItem(`${RENAMED_PREFIX}${scope}:${section}`);
+      if (previous === null) continue;
+      const to = `vantyr.recall:${scope}:${section}`;
+      if (localStorage.getItem(to) === null) localStorage.setItem(to, previous);
+    }
+  } catch {
+    // Storage is blocked or full: nothing was removed and the next page load retries.
+  }
+  settledScopes.add(scope);
+  for (const listener of settledListeners) listener();
 }
 export function readItems<T>(key: string): T[] {
   try {

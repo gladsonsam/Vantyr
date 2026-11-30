@@ -126,7 +126,7 @@ pub async fn dashboard_session_get_user_with_id(
     token_sha256_hex: &str,
 ) -> Result<Option<DashboardSessionUser>> {
     Ok(sqlx::query_as::<_, DashboardSessionUser>(
-        "SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.display_name, u.display_icon, s.csrf_token FROM dashboard_sessions s JOIN dashboard_users u ON u.id = s.user_id WHERE s.token_sha256_hex = $1 AND s.expires_at > NOW()",
+        "SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.display_name, u.display_icon, s.csrf_token FROM dashboard_sessions s JOIN dashboard_users u ON u.id = s.user_id WHERE s.token_sha256_hex = $1 AND s.expires_at > NOW() AND u.login_enabled",
     )
     .bind(token_sha256_hex)
     .fetch_optional(pool)
@@ -165,10 +165,13 @@ pub async fn dashboard_sessions_delete_for_user(pool: &PgPool, user_id: Uuid) ->
 }
 
 pub async fn dashboard_session_touch(pool: &PgPool, token_sha256_hex: &str) -> Result<()> {
-    sqlx::query!(
-        "UPDATE dashboard_sessions SET last_seen_at = NOW() WHERE token_sha256_hex = $1",
-        token_sha256_hex
+    // Display/activity metadata only. Authentication, expiry and revocation
+    // are checked separately on every request. Polling several dashboard
+    // panels must not serialize a WAL write on the same session each time.
+    sqlx::query(
+        "UPDATE dashboard_sessions SET last_seen_at = NOW() WHERE token_sha256_hex = $1 AND last_seen_at < NOW() - INTERVAL '30 seconds'",
     )
+    .bind(token_sha256_hex)
     .execute(pool)
     .await?;
     Ok(())
@@ -178,30 +181,18 @@ pub async fn dashboard_session_get_user(
     pool: &PgPool,
     token_sha256_hex: &str,
 ) -> Result<Option<(Uuid, String, String, String, Option<String>, String)>> {
-    // Returns (user_id, username, role, display_name, display_icon, csrf_token) when session exists and is not expired.
-    let row = sqlx::query!(
-        r"
-        SELECT u.id AS user_id, u.username, u.role, u.display_name, u.display_icon, s.csrf_token
-        FROM dashboard_sessions s
-        JOIN dashboard_users u ON u.id = s.user_id
-        WHERE s.token_sha256_hex = $1
-          AND s.expires_at > NOW()
-        ",
-        token_sha256_hex
-    )
-    .fetch_optional(pool)
-    .await?;
-
-    Ok(row.map(|r| {
-        (
-            r.user_id,
-            r.username,
-            r.role,
-            r.display_name,
-            r.display_icon,
-            r.csrf_token,
-        )
-    }))
+    Ok(dashboard_session_get_user_with_id(pool, token_sha256_hex)
+        .await?
+        .map(|row| {
+            (
+                row.user_id,
+                row.username,
+                row.role,
+                row.display_name,
+                row.display_icon,
+                row.csrf_token,
+            )
+        }))
 }
 
 #[cfg(test)]

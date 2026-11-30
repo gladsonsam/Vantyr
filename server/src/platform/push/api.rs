@@ -59,11 +59,12 @@ pub async fn subscribe(
         ));
     }
     let endpoint = body.endpoint.trim();
-    if endpoint.is_empty() || body.keys.p256dh.trim().is_empty() || body.keys.auth.trim().is_empty()
-    {
-        return Err(ApiError::bad_request(
-            "Missing endpoint or subscription keys.",
-        ));
+    if !crate::notify::network_push::valid_subscription(
+        endpoint,
+        body.keys.p256dh.trim(),
+        body.keys.auth.trim(),
+    ) {
+        return Err(ApiError::bad_request("Invalid browser push subscription"));
     }
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
@@ -92,6 +93,24 @@ pub async fn subscribe(
 #[derive(Deserialize)]
 pub struct UnsubscribeBody {
     pub endpoint: String,
+}
+
+/// Read the current user's enrollment without exposing or looking up any other
+/// account's ownership. Local PushManager state alone is not account consent.
+pub async fn subscription_status(
+    State(s): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<UnsubscribeBody>,
+) -> ApiResult<Json<Value>> {
+    if body.endpoint.len() > 4096 {
+        return Err(ApiError::bad_request("Invalid subscription"));
+    }
+    let row:Option<(bool,bool)>=sqlx::query_as("SELECT agent_notifications_opt_in,network_notifications_opt_in FROM web_push_subscriptions WHERE user_id=$1 AND endpoint=$2")
+        .bind(user.user_id).bind(body.endpoint).fetch_optional(&s.db).await?;
+    let (agent_registered, network_registered) = row.unwrap_or((false, false));
+    Ok(Json(
+        serde_json::json!({"registered":agent_registered||network_registered,"agent_registered":agent_registered,"network_registered":network_registered}),
+    ))
 }
 
 /// `POST /api/push/unsubscribe` — remove the given endpoint for the signed-in user.

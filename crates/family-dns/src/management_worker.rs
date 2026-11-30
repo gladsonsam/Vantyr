@@ -47,6 +47,7 @@ pub struct ManagementWorker {
     /// In-memory cache-clear ack. Deliberately NOT persisted: persisting a
     /// receipt would bump the bundle generation, which a clear must never do.
     clear_ack: Mutex<Option<ClearAckDto>>,
+    last_renewal: Mutex<Option<std::time::Instant>>,
 }
 
 impl ManagementWorker {
@@ -63,6 +64,7 @@ impl ManagementWorker {
             task: Mutex::new(None),
             error: Mutex::new(None),
             clear_ack: Mutex::new(None),
+            last_renewal: Mutex::new(None),
         }
     }
 
@@ -104,6 +106,34 @@ impl ManagementWorker {
 
     /// One bounded read -> compile -> persist -> publish -> report cycle.
     pub async fn sync_once(&self, server: &DnsServer) {
+        if self.options.credential_renewal_enabled() {
+            let due = {
+                let mut last = self.last_renewal.lock().unwrap();
+                if last.is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(60)) {
+                    false
+                } else {
+                    *last = Some(std::time::Instant::now());
+                    true
+                }
+            };
+            if due {
+                if let Err(reason) = self.client.renew_credential().await {
+                    tracing::warn!(%reason, "DNS service credential renewal failed");
+                }
+            }
+        }
+        // A recovered cycle must not keep an earlier transient failure alive.
+        // Durable applied-state and subscription-runtime degradations are
+        // reported independently and retain their existing priority.
+        *self.error.lock().unwrap() = None;
+        // Endpoint verification has separate authority and an independent
+        // operator opt-in. Ordinary list management must not attempt these
+        // calls with a narrow management credential or retain their 403 as
+        // an apparent list-activation failure.
+        if self.options.endpoint_verification_enabled() {
+            self.sync_endpoint_verification(server).await;
+        }
+
         let response = match self.client.read().await {
             Ok(response) => response,
             Err(error) => {
@@ -433,6 +463,22 @@ impl ManagementWorker {
         *self.error.lock().unwrap() = Some(redact(detail));
     }
 
+    /// Report this process's ACTUAL bound listeners and pull at most eight
+    /// one-delivery challenges into the single in-memory registry. Both calls
+    /// reuse the existing authenticated client; neither changes OS/controller
+    /// configuration, claims reachability, or persists a secret.
+    async fn sync_endpoint_verification(&self, server: &DnsServer) {
+        if let Err(error) = server.report_endpoints(&self.client, Utc::now()).await {
+            self.record_error(server, &format!("endpoint report: {error}"))
+                .await;
+            return;
+        }
+        if let Err(error) = server.install_challenges(&self.client).await {
+            self.record_error(server, &format!("challenge pull: {error}"))
+                .await;
+        }
+    }
+
     async fn report_status(
         &self,
         server: &DnsServer,
@@ -557,12 +603,18 @@ impl ManagementWorker {
             filter_generation: status.filter_generation,
             filter_identity: status.filter_identity.clone(),
             applied_at: state.applied_at,
+            // An applied-state degradation (for example a failed active cache
+            // locator write/removal) is the truth about the running listener
+            // and outranks a transient worker observation such as a failed
+            // endpoint report. Otherwise that observation shadows the real
+            // locator failure in every status report. Durable state and the
+            // policy publication time are untouched by this choice.
             last_error: state
                 .last_error
                 .as_ref()
                 .map(|value| redact(value))
-                .or_else(|| self.error.lock().unwrap().clone())
-                .or_else(|| runtime_error.as_deref().map(redact)),
+                .or_else(|| runtime_error.as_deref().map(redact))
+                .or_else(|| self.error.lock().unwrap().clone()),
         });
         let body = WorkerStatusBody {
             audience: crate::controller::CONTROLLER_AUDIENCE.to_owned(),

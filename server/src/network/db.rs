@@ -239,10 +239,10 @@ pub async fn list_persons(
 ) -> sqlx::Result<Vec<Person>> {
     sqlx::query_as::<_, Person>(
         r"
-        SELECT id, household_id, display_name, is_default_profile, note, created_at
-        FROM network_persons
-        WHERE household_id = $1
-        ORDER BY created_at, id
+        SELECT p.id, p.household_id, COALESCE(NULLIF(u.display_name,''),p.display_name) AS display_name, p.is_default_profile, p.note, p.created_at
+        FROM network_persons p LEFT JOIN dashboard_users u ON u.id=p.account_user_id
+        WHERE p.household_id = $1
+        ORDER BY p.created_at, p.id
         LIMIT $2 OFFSET $3
         ",
     )
@@ -334,7 +334,7 @@ pub async fn list_devices(
         r"
         SELECT id, household_id, canonical_key, label, device_type, shared, created_at, updated_at
         FROM network_devices
-        WHERE household_id = $1
+        WHERE household_id = $1 AND removed_at IS NULL
         ORDER BY label, id
         LIMIT $2 OFFSET $3
         ",

@@ -63,7 +63,7 @@ function codeDetails(t: EnrollmentToken, now: number): string {
     `created ${fmtFromNow(new Date(t.created_at), now)}`,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(" / ");
 }
 
 /** The pairing codes already made: status, uses, and revoke for one or all. */
@@ -159,7 +159,10 @@ export function PairingCodeList({
   };
 
   return (
-    <section aria-labelledby="pairing-codes-heading" className="rounded-lg bg-muted/50 px-3.5 py-3">
+    <section
+      aria-labelledby="pairing-codes-heading"
+      className="rounded-xl border border-border/70 bg-card/10 px-4 py-3"
+    >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3
           id="pairing-codes-heading"
@@ -313,7 +316,7 @@ function CodeRow({
             <span className={`inline-flex items-center gap-1 font-medium ${status.tone}`}>
               <status.Icon className="size-3.5" aria-hidden="true" /> {status.label}
             </span>
-            {" · "}
+            {" / "}
             {codeDetails(t, now)}
           </p>
         </div>
@@ -364,7 +367,7 @@ function CodeRow({
                   <span className="text-sm break-words">
                     {r.agent_name}{" "}
                     <span className="text-xs text-muted-foreground">
-                      · {new Date(r.used_at).toLocaleString()}
+                      / {new Date(r.used_at).toLocaleString()}
                     </span>
                   </span>
                   {r.agent_id ? (

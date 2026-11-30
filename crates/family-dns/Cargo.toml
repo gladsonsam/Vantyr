@@ -59,6 +59,11 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # Maintained range type for operator-configured CIDR source ranges. Already
 # pinned in the shared workspace lock by the DNS stack; no new version.
 ipnet            = "=2.12.2"
+# Maintained local-interface enumeration for the wildcard-listener self-forward
+# guard. The exact 0.15.0 package is already resolved in the shared workspace
+# lock by the server's mDNS adapter, so this adds only this crate's dependency
+# edge: no new version, checksum or transitive stack.
+if-addrs         = "=0.15.0"
 # Maintained token-bucket rate limiter for operator-local per-subnet admission.
 # Its sole dependency, thiserror 2, is already in the shared lockfile.
 ratelimit        = "=2.0.0"

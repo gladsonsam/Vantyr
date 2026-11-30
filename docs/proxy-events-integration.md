@@ -2,9 +2,11 @@
 
 This contract stores bounded worker observations. It does not establish that
 every device request used the proxy, that a reported person was independently
-verified by the server, or that a response body completed. The worker uploader
-is a separate required integration; accepting a batch alone does not connect
-the current volatile worker buffer to parent history.
+verified by the server, or that a response body completed. The standalone worker
+uploader remains a separate integration. The app-owned Home runtime has a bounded
+source implementation that sends stable capture IDs through this same service;
+its full traffic-to-history gate is still pending. Accepting a batch alone is
+not evidence of that connection.
 
 ## Routes and authorization
 
@@ -37,11 +39,19 @@ Each event contains:
 | --- | --- |
 | `event_id`, `observed_at`, `device_id` | Stable event UUID, UTC occurrence time and current household device association |
 | `reported_person_id`, `identity_assurance`, `context_id` | Optional reported person and worker-local correlation; assurance is `worker_device` or `worker_session` |
-| `visibility` | `plain_http` or `inspected_https`, consistent with origin scheme |
+| `visibility` | `plain_http`, `inspected_https`, or `connect`, consistent with origin scheme |
 | `method`, `origin`, `path` | Supported HTTP method, scheme/host/port origin and encoded path only |
 | `allowed`, `reason_code` | Worker policy decision and supported fixed decision identifier |
 | `response_status` | Optional response-head status, 100–599; not body completion |
 | `policy_revision` | Reported nonnegative bounded revision |
+| `filter_source` | Optional selected-list identifier, kind and revision; list provenance is separate from page categorization |
+
+Connection-only observations use method `CONNECT`, an explicit-port
+`connect://host:port` origin and an empty path. They can match a domain alert,
+but cannot establish a page URL or satisfy a path rule. A parent-authorized
+Home device may report while its device capability is current, before the
+parent assigns it to a person. Existing assigned-device reporting remains
+supported. Neither association establishes who was using the device.
 
 `worker_device` requires absent person/context; `worker_session` requires both.
 The person must belong to the household, but this does not validate a session

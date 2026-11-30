@@ -27,6 +27,11 @@ default and requires explicit client scope, a unique CA and client trust.
 Opaque CONNECT keeps client-validated TLS. HTTP/2 and WebSocket are unsupported.
 No host resolver, DHCP, firewall, router or CA setting is changed.
 
+transport_tls configures the encrypted client-to-proxy hop independently of
+inspection. Server-backed authentication on a LAN listener requires TLS.
+public_web egress permits public sockets on ports 80/443 after authentication
+and policy; private addresses remain blocked. Pinned mode remains the default.
+
 --server-auth is opt-in and reads:
   VANTYR_PROXY_INTROSPECTION_URL   https base URL of the server authority
   VANTYR_PROXY_WORKER_TOKEN        gateway Bearer with introspect_proxy scope
@@ -127,9 +132,23 @@ async fn run() -> Result<()> {
     // All validation, including config permissions, completes before any
     // socket is bound.
     let config = Config::load(&path)?;
+    if server_auth
+        && !family_proxy::config::normalize_ip(config.bind_addr().ip()).is_loopback()
+        && config.transport_tls.is_none()
+    {
+        bail!("server-backed authentication requires TLS on a non-loopback listener");
+    }
+    let scheme = if config.transport_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     if check_only {
+        if let Some(tls) = &config.transport_tls {
+            tls.check_materials()?;
+        }
         println!(
-            "Vantyr Proxy: configuration valid (policy revision {}, {} client(s), {} destination(s))",
+            "Vantyr Proxy: configuration valid (policy revision {}, {} bootstrap client(s), {} pinned destination(s))",
             config.policy_revision,
             config.clients.len(),
             config.destinations.len()
@@ -143,7 +162,7 @@ async fn run() -> Result<()> {
 
     if !server_auth {
         let server = ProxyServer::start(config).await?;
-        eprintln!("Vantyr Proxy: listening on http {}", server.bind_addr());
+        eprintln!("Vantyr Proxy: listening on {scheme} {}", server.bind_addr());
         let signal = shutdown.wait().await;
         eprintln!("Vantyr Proxy: shutting down");
         server.stop().await;
@@ -177,8 +196,7 @@ async fn run() -> Result<()> {
         authority.fresh_gate(),
     )?;
 
-    let resolver = rama::dns::client::HickoryDnsResolver::try_new_system()
-        .map_err(|error| anyhow!("resolver init failed: {error}"))?;
+    let resolver = config.build_resolver()?;
 
     // Periodic authoritative refresh. A failed sync leaves the previous cache
     // in place; the shared freshness gate denies requests once it goes stale.
@@ -213,7 +231,7 @@ async fn run() -> Result<()> {
     };
 
     eprintln!(
-        "Vantyr Proxy: listening on http {} (server-backed auth)",
+        "Vantyr Proxy: listening on {scheme} {} (server-backed auth)",
         server.bind_addr()
     );
     let signal = shutdown.wait().await;

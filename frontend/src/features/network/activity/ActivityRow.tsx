@@ -1,0 +1,160 @@
+import { Fragment, useId, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import type { NetworkEvent } from "@/features/network/runtime/types";
+import { cn, fmtDateTimePrecise } from "@/lib/utils";
+import {
+  decisionLabel,
+  dnsReasonText,
+  eventDecision,
+  rcodeLabel,
+  RESPONSE_OUTCOME_LABEL,
+} from "./evidenceLib";
+
+/** Compact query row; response facts remain separate from the policy decision. */
+export function ActivityRow({ event }: { event: NetworkEvent }) {
+  const [open, setOpen] = useState(false);
+  const detailId = useId();
+  const decision = eventDecision(event);
+  const dns = event.dns;
+  const address = dns?.clientAddress ?? event.clientAddress;
+  const hostname = dns?.clientHostname;
+  const client =
+    hostname || (event.deviceId ? event.deviceLabel : null) || address || "Unknown client";
+  const date = new Date(event.at);
+  const time = Number.isNaN(date.getTime())
+    ? "Not recorded"
+    : date.toLocaleTimeString([], { hour12: false });
+  const customDomain =
+    dns?.filterBlocked &&
+    dns.filterSourceKind === "service" &&
+    dns.filterSourceId === "custom-domains";
+  const reason = customDomain
+    ? "Custom blocked domain"
+    : (dns?.blockListTitle ??
+      (dns?.filterBlocked
+        ? `Block list: ${dns.filterSourceId ?? "unknown"}`
+        : dnsReasonText(event.reason).replace(/_/g, " ")));
+  const category = customDomain
+    ? "Custom rule"
+    : dns?.blockCategory
+      ? (
+          {
+            mixed: "Mixed list",
+            adult: "Adult content",
+            gambling: "Gambling",
+            security: "Security",
+          } as Record<string, string>
+        )[dns.blockCategory]
+      : undefined;
+  const currentCategory = dns?.currentCategory;
+  const currentCategoryLabel = currentCategory?.key.replace(/[_-]+/g, " ");
+  const response = dns?.responseRcode !== undefined ? rcodeLabel(dns.responseRcode) : "—";
+  return (
+    <Fragment>
+      <tr
+        className={cn(
+          "border-b border-border/60 transition-colors hover:bg-muted/35",
+          decision === "deny" && "bg-destructive/5",
+        )}
+      >
+        <td
+          className="px-3 py-2.5 align-top text-xs whitespace-nowrap text-muted-foreground tabular-nums"
+          title={fmtDateTimePrecise(event.at)}
+        >
+          {time}
+        </td>
+        <td className="min-w-36 max-w-64 px-3 py-2.5 align-top">
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 rounded-sm text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-expanded={open}
+            aria-controls={detailId}
+            onClick={() => setOpen(!open)}
+          >
+            <span className="min-w-0 truncate" title={event.subject}>
+              {event.subject || "Not recorded"}
+            </span>
+            <ChevronDown
+              aria-hidden
+              className={cn(
+                "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                open && "rotate-180",
+              )}
+            />
+          </button>
+          {currentCategoryLabel ? (
+            <span
+              className="text-xs capitalize text-muted-foreground"
+              title="Current website category"
+            >
+              {currentCategoryLabel}
+            </span>
+          ) : null}
+        </td>
+        <td className="min-w-28 max-w-48 px-3 py-2.5 align-top">
+          <div className="truncate text-sm" title={address ?? client}>
+            {client}
+          </div>
+        </td>
+        <td className="min-w-28 max-w-48 px-3 py-2.5 align-top">
+          <span
+            className={cn(
+              "inline-flex items-center gap-1.5 text-xs font-medium",
+              decision === "deny"
+                ? "text-destructive"
+                : decision === "allow"
+                  ? "text-success"
+                  : "text-muted-foreground",
+            )}
+          >
+            <span aria-hidden className="size-1.5 rounded-full bg-current" />
+            {decisionLabel(decision)}
+          </span>
+          {decision === "deny" && dns?.filterBlocked ? (
+            <div className="mt-0.5 truncate text-xs text-muted-foreground" title={reason}>
+              {reason}
+            </div>
+          ) : null}
+        </td>
+      </tr>
+      {open ? (
+        <tr id={detailId} className="border-b border-border bg-muted/20">
+          <td colSpan={4} className="px-5 py-4">
+            <dl className="grid gap-x-8 gap-y-4 text-xs sm:grid-cols-2 xl:grid-cols-4">
+              {[
+                ["Query type", dns?.queryType || "Not recorded"],
+                ["Protocol", dns?.protocol.toUpperCase() ?? "Not recorded"],
+                ...(address && client !== address ? [["Client address", address]] : []),
+                ["Policy reason", dnsReasonText(event.reason).replace(/_/g, " ")],
+                ["DNS response code", response],
+                ...(dns?.responseOutcome
+                  ? [["Reply", RESPONSE_OUTCOME_LABEL[dns.responseOutcome]]]
+                  : []),
+                ...(dns?.responseError ? [["Response error", dns.responseError]] : []),
+                ...(dns?.appliedRule ? [["Matched rule", dns.appliedRule]] : []),
+                ...(dns?.filterSourceId
+                  ? [["Filter list", dns.blockListTitle ?? dns.filterSourceId]]
+                  : []),
+                ...(category ? [["List purpose", category]] : []),
+                ...(currentCategory
+                  ? [
+                      ["Category source", currentCategory.classifierId],
+                      ["Catalog revision", String(currentCategory.revision)],
+                    ]
+                  : []),
+                ...(event.revision !== null ? [["Policy revision", String(event.revision)]] : []),
+                ["Recorded at", fmtDateTimePrecise(event.at)],
+                ...(dns?.receivedAt ? [["Received", fmtDateTimePrecise(dns.receivedAt)]] : []),
+              ].map(([label, value]) => (
+                <div key={label}>
+                  <dt className="mb-1 text-muted-foreground">{label}</dt>
+                  <dd className="break-words">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </td>
+        </tr>
+      ) : null}
+    </Fragment>
+  );
+}

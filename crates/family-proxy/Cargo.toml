@@ -18,6 +18,7 @@ test-support = ["dep:rustls", "dep:time"]
 rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["std"] }
 time = { version = "=0.3.47", optional = true }
 family-policy      = { path = "../family-policy" }
+vantyr-network-filter = { path = "../network-filter" }
 vantyr-network-pki = { path = "../network-pki" }
 anyhow        = "=1.0.105"
 serde         = { version = "=1.0.229", features = ["derive"] }
@@ -26,6 +27,7 @@ tokio         = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thr
 tracing       = "=0.1.44"
 uuid          = { version = "=1.29.3", features = ["v4"] }
 chrono        = { version = "=0.4.45", features = ["clock"] }
+ipnet = "=2.12.2"
 
 # One maintained HTTP engine. Rama 0.4 gives us the HTTP/1 parser, the eager
 # CONNECT upgrade (egress before 200), a resolver-aware TCP connector, and a

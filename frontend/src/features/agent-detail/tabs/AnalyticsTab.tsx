@@ -312,7 +312,7 @@ function CategoryShare({
             slice.key ? "click to show its sites" : null,
           ]
             .filter(Boolean)
-            .join(" · ");
+            .join(" / ");
           return (
             <button
               key={slice.key || slice.label}
@@ -334,7 +334,7 @@ function CategoryShare({
               />
               <span className="font-medium">{slice.label}</span>
               <span className="tabular-nums text-xs text-muted-foreground">
-                {msToHuman(slice.timeMs)} · {formatShare(slice.share)}
+                {msToHuman(slice.timeMs)} / {formatShare(slice.share)}
               </span>
             </button>
           );
@@ -500,7 +500,7 @@ function SiteRow({
           </div>
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground sm:hidden">
             {category}
-            <span aria-hidden>·</span>
+
             <span title={fmtDateTime(row.last_ts)}>{lastSeen(row.last_ts)}</span>
           </span>
         </div>

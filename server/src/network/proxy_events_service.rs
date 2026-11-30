@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::proxy_events_db::{self as events_db, Filter};
 use super::proxy_events_dto::{self as dto, EventBatchBody, EventQueryParams, StatsQueryParams};
 
-use super::{authz, db, dns_events_db, gateway_auth, gateway_db, gateway_service};
+use super::{authz, db, gateway_auth, gateway_db, gateway_service};
 use crate::error::{ApiError, ApiResult};
 
 /// Bounded idle-household sweep. Reads and writes enforce privacy immediately;
@@ -19,7 +19,9 @@ use crate::error::{ApiError, ApiResult};
 /// The latest saved household setting may shorten, but never extend, a row's
 /// original expiry. This uses no worker-controlled retention value.
 pub async fn prune_proxy_events(pool: &PgPool) -> anyhow::Result<u64> {
-    super::network_alert_retention::sweep(pool,"proxy",Utc::now(),5000,1000).await.map_err(Into::into)
+    super::network_alert_retention::sweep(pool, "proxy", Utc::now(), 5000, 1000)
+        .await
+        .map_err(Into::into)
 }
 
 fn unauthorized() -> ApiError {
@@ -54,10 +56,19 @@ pub async fn ingest(
     }
     let (events, digest) = dto::validate_batch(&body, now)?;
     let mut tx = pool.begin().await?;
-    let Some(alert_ctx)=super::network_alert_intake::lock_prefix(&mut tx,body.household_id,body.gateway_id,bearer,"proxy",gateway_auth::COMMAND_REPORT_PROXY_EVENTS).await? else {
+    let Some(alert_ctx) = super::network_alert_intake::lock_prefix(
+        &mut tx,
+        body.household_id,
+        body.gateway_id,
+        bearer,
+        "proxy",
+        gateway_auth::COMMAND_REPORT_PROXY_EVENTS,
+    )
+    .await?
+    else {
         return Err(unauthorized());
     };
-    let now=Utc::now();
+    let now = Utc::now();
     let worker = gateway_service::authorize_worker_on_conn(
         &mut tx,
         bearer,
@@ -90,7 +101,7 @@ pub async fn ingest(
         0
     } else {
         let mut inserted = 0;
-        let mut novel=Vec::new();
+        let mut novel = Vec::new();
         for (event, raw) in events.iter().zip(&body.events) {
             if event.observed_at <= now - chrono::Duration::seconds(secs) {
                 return Err(ApiError::bad_request("event exceeds household retention"));
@@ -101,13 +112,27 @@ pub async fn ingest(
             let event_digest = dto::event_digest(raw)?;
             let binding = format!("{}:{event_digest}", body.worker_instance_id);
             let event_digest = crate::auth::secrets::sha256_hex_bytes(binding.as_bytes());
-            let key=super::network_alert_dto::NetworkSourceKey::Proxy {household_id:worker.household_id,gateway_id:worker.gateway_id,event_id:event.event_id};
-            let Some(token)=super::network_alert_intake::reserve(&mut tx,key,&event_digest,event.observed_at,now).await? else {continue;};
-            if !dns_events_db::device_in_household(&mut tx, worker.household_id, event.device_id)
+            let key = super::network_alert_dto::NetworkSourceKey::Proxy {
+                household_id: worker.household_id,
+                gateway_id: worker.gateway_id,
+                event_id: event.event_id,
+            };
+            let Some(token) = super::network_alert_intake::reserve(
+                &mut tx,
+                key,
+                &event_digest,
+                event.observed_at,
+                now,
+            )
+            .await?
+            else {
+                continue;
+            };
+            if !events_db::device_in_household(&mut tx, worker.household_id, event.device_id, now)
                 .await?
             {
                 return Err(ApiError::bad_request(
-                    "device is not assigned in this household",
+                    "device is not assigned or protected in this household",
                 ));
             }
             if let Some(person) = event.reported_person_id {
@@ -142,7 +167,9 @@ pub async fn ingest(
         )
         .await?;
         events_db::prune(&mut tx, worker.household_id, now, secs).await?;
-        for token in novel {super::network_alert_intake::evaluate_proxy(&mut tx,&alert_ctx,token,now).await?;}
+        for token in novel {
+            super::network_alert_intake::evaluate_proxy(&mut tx, &alert_ctx, token, now).await?;
+        }
         inserted
     };
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;

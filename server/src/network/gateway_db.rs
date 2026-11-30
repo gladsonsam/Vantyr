@@ -141,7 +141,7 @@ pub async fn revoke_gateway_conn(
     .bind(gateway_id)
     .execute(&mut *conn)
     .await?;
-    super::network_alert_db::cancel_gateway_jobs(conn,household_id,gateway_id).await?;
+    super::network_alert_db::cancel_gateway_jobs(conn, household_id, gateway_id).await?;
     Ok(true)
 }
 

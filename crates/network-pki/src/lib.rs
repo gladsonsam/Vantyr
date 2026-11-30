@@ -26,7 +26,10 @@ pub mod signer;
 pub mod vault;
 
 pub use error::{PkiError, Result};
-pub use fsutil::{MAX_METADATA_BYTES, MAX_SECRET_BYTES, MAX_VAULT_BYTES};
+pub use fsutil::{
+    read_bounded_private, read_bounded_public, write_new_atomic, MAX_METADATA_BYTES,
+    MAX_SECRET_BYTES, MAX_VAULT_BYTES,
+};
 pub use metadata::{CaMetadata, PURPOSE_ID};
 pub use signer::{CaSigner, IssuedLeaf, LeafRequest};
 pub use vault::{

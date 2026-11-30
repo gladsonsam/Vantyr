@@ -25,6 +25,7 @@ pub(crate) struct InspectPolicy {
     authorization: InspectedAuthorization,
     identity: InspectedIdentity,
     policy: Arc<Policy>,
+    filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
     device: Device,
     credential_id: Uuid,
     observations: ProxyObservations,
@@ -51,6 +52,7 @@ impl InspectPolicy {
         auth: Arc<AuthState>,
         client: &AuthenticatedClient,
         policy: Arc<Policy>,
+        filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
         mut device: Device,
         observations: ProxyObservations,
         heartbeat_ttl_secs: u64,
@@ -65,6 +67,7 @@ impl InspectPolicy {
             authorization,
             identity,
             policy,
+            filter,
             device,
             credential_id: client.id,
             observations,
@@ -93,7 +96,7 @@ impl InspectPolicy {
         // input. The original forwarded request URI is left unchanged.
         let path = map_rule_path(request.uri().path_or_root().as_ref())
             .map_err(|_| InnerPolicyError::InvalidPath)?;
-        let decision = evaluate(
+        let mut decision = evaluate(
             &self.policy,
             &EvaluationContext {
                 now,
@@ -111,6 +114,7 @@ impl InspectPolicy {
                 heartbeat_ttl_secs: self.heartbeat_ttl_secs,
             },
         );
+        let filter_source = crate::blocking::apply(self.filter.as_deref(), host, &mut decision);
         let method = match request.method().as_str() {
             "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => {
                 request.method().as_str()
@@ -118,6 +122,7 @@ impl InspectPolicy {
             _ => "OTHER",
         };
         let event = HttpObservation {
+            event_id: uuid::Uuid::new_v4(),
             at: now,
             household_id: self.policy.household_id,
             device_id: self.device.id,
@@ -129,6 +134,7 @@ impl InspectPolicy {
             path,
             allowed: decision.allow,
             reason_code: decision.reason_code.clone(),
+            filter_source,
             response_status: None,
             policy_revision: self.policy.revision,
         };

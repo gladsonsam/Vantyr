@@ -74,7 +74,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const handleAgentRemoved = useCallback(
     (id: string) => {
       removeAgent(id);
-      if (location.pathname === `/agents/${id}` || location.pathname.startsWith(`/agents/${id}/`)) {
+      if (
+        location.pathname === `/devices/agent:${id}` ||
+        location.pathname.startsWith(`/devices/agent:${id}/`)
+      ) {
         navigate("/", { replace: true });
       }
       // Nothing will show this agent again; drop its cached server state.
@@ -249,7 +252,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           const agentLabel = (aid && agents[aid]?.name) || event.agent_name || aid || "Agent";
           const ruleLabel = event.rule_name || `Rule #${event.rule_id ?? "?"}`;
           const snippet = event.snippet ? ` — ${event.snippet}` : "";
-          warning("Alert rule matched", `${ruleLabel} · ${agentLabel}${snippet}`);
+          warning("Alert rule matched", `${ruleLabel} / ${agentLabel}${snippet}`);
           break;
         }
       }

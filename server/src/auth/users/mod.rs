@@ -29,8 +29,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/identities/{id}/unlink", post(api::identity_unlink))
 }
 
-/// Ensure a dashboard admin exists at startup. Returns whether the dashboard may run without
-/// users (debug builds with `ALLOW_INSECURE_DASHBOARD_OPEN` only).
+/// Bootstrap an explicitly configured admin, otherwise require first-run setup.
+/// Returns whether protected APIs may run without users (explicit debug-only
+/// `ALLOW_INSECURE_DASHBOARD_OPEN`); normal first-run setup never enables that.
 pub async fn bootstrap_dashboard_users(
     pool: &sqlx::PgPool,
     cfg: &ServerConfig,
@@ -60,9 +61,7 @@ pub async fn bootstrap_dashboard_users(
                 if allow_insecure_dashboard_open {
                     info!("No dashboard users exist yet; dashboard is open (ALLOW_INSECURE_DASHBOARD_OPEN=true).");
                 } else {
-                    return Err(anyhow::anyhow!(
-                        "No dashboard users exist. Set ADMIN_PASSWORD to bootstrap the default admin."
-                    ));
+                    info!("No dashboard account exists; first-run account setup is required. Protected APIs remain locked.");
                 }
             }
         }

@@ -2,8 +2,9 @@
 //!
 //! Default OFF. No listener is opened and no secret is accepted on the
 //! command line. The operator supplies an owner-private options file plus a
-//! scoped bearer credential with the two management commands only. All worker
-//! requests use verified HTTPS with no proxy and no redirects. Status reports
+//! scoped bearer credential with the two management commands. Endpoint reporting
+//! and verification are a separate explicit opt-in with separate scopes. All
+//! worker requests use verified HTTPS with no proxy and no redirects. Status reports
 //! are observations, not applied/enforced/verified claims.
 
 use std::collections::BTreeMap;
@@ -12,19 +13,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::service_credential::ServiceCredential;
 use chrono::{DateTime, Utc};
 use reqwest::header::AUTHORIZATION;
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Certificate, Client, StatusCode};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
 use crate::controller::{read_private_file, CONTROLLER_AUDIENCE};
+use crate::endpoint::{
+    validate_endpoints, EndpointError, EndpointReportBody, EndpointReportReceipt, ENDPOINT_KIND,
+    ENDPOINT_REPORT_COMMAND, ENDPOINT_REPORT_PATH, MAX_OBSERVATION_AGE, MAX_OBSERVATION_FUTURE,
+};
 use crate::management_dto::{
     canonical_bytes, digest, is_digest, RefreshAckDto, RuntimeSettingsDto, WorkerReadBody,
     WorkerReadResponse, WorkerStatusBody, MAX_CACHE_ENTRIES, MAX_IP_LEN, MAX_TTL_SECS,
+};
+use crate::verification::{
+    validate_delivery_shape, ChallengeReadBody, ChallengeReadResponse, MAX_CHALLENGES,
+    MAX_SERVER_TIME_AGE, MAX_SERVER_TIME_FUTURE, VERIFICATION_KIND, VERIFICATION_READ_COMMAND,
+    VERIFICATION_READ_PATH,
 };
 
 /// Applied management state persisted in the ONE durable bundle. The desired
@@ -200,7 +211,6 @@ pub const COMMAND_READ: &str = "read_dns_management";
 pub const COMMAND_STATUS: &str = "report_dns_status";
 const KIND: &str = "dns";
 const MAX_OPTIONS_BYTES: usize = 16 * 1024;
-const MAX_BEARER_BYTES: usize = 128;
 const MIN_POLL_SECS: u64 = 5;
 const MAX_POLL_SECS: u64 = 3600;
 const MIN_RESPONSE_BYTES: usize = 1024;
@@ -210,6 +220,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 #[serde(deny_unknown_fields)]
 struct OptionsFile {
     origin: String,
+    #[serde(default)]
+    unix_socket_file: Option<PathBuf>,
     #[serde(default)]
     ca_pem_path: Option<String>,
     credential_file: String,
@@ -221,6 +233,10 @@ struct OptionsFile {
     request_timeout_secs: u64,
     #[serde(default = "default_response")]
     max_response_bytes: usize,
+    #[serde(default)]
+    endpoint_verification: bool,
+    #[serde(default)]
+    renew_credential: bool,
 }
 
 fn default_poll() -> u64 {
@@ -237,6 +253,7 @@ fn default_response() -> usize {
 #[derive(Clone, Debug)]
 pub struct ManagementOptions {
     origin: String,
+    unix_socket_file: Option<PathBuf>,
     ca_pem_path: Option<PathBuf>,
     credential_path: PathBuf,
     pub household_id: Uuid,
@@ -244,6 +261,8 @@ pub struct ManagementOptions {
     poll: Duration,
     timeout: Duration,
     max_response_bytes: usize,
+    endpoint_verification: bool,
+    renew_credential: bool,
 }
 
 impl ManagementOptions {
@@ -254,7 +273,7 @@ impl ManagementOptions {
             .map_err(|_| ManagementError::InvalidConfig("options are not valid JSON".into()))?;
         let url = Url::parse(&raw.origin)
             .map_err(|_| ManagementError::InvalidConfig("origin is not an absolute URL".into()))?;
-        if url.scheme() != "https"
+        if !crate::service_transport::origin_allowed(&url, raw.unix_socket_file.as_deref())
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -289,8 +308,16 @@ impl ManagementOptions {
                 "max_response_bytes out of range".into(),
             ));
         }
+        if raw.unix_socket_file.is_some()
+            && (raw.ca_pem_path.is_some() || raw.endpoint_verification)
+        {
+            return Err(ManagementError::InvalidConfig(
+                "local service mode does not use TLS certificates or endpoint verification".into(),
+            ));
+        }
         Ok(Self {
-            origin: format!("https://{authority}"),
+            origin: format!("{}://{authority}", url.scheme()),
+            unix_socket_file: raw.unix_socket_file,
             ca_pem_path: raw.ca_pem_path.map(PathBuf::from),
             credential_path: PathBuf::from(raw.credential_file),
             household_id,
@@ -298,7 +325,17 @@ impl ManagementOptions {
             poll: Duration::from_secs(raw.poll_interval_secs),
             timeout: Duration::from_secs(raw.request_timeout_secs),
             max_response_bytes: raw.max_response_bytes,
+            endpoint_verification: raw.endpoint_verification,
+            renew_credential: raw.renew_credential,
         })
+    }
+
+    pub fn credential_renewal_enabled(&self) -> bool {
+        self.renew_credential
+    }
+
+    pub fn endpoint_verification_enabled(&self) -> bool {
+        self.endpoint_verification
     }
 
     pub fn poll(&self) -> Duration {
@@ -351,49 +388,14 @@ impl fmt::Display for ManagementError {
 }
 impl std::error::Error for ManagementError {}
 
-#[derive(Clone)]
-struct Bearer(SecretString);
-impl fmt::Debug for Bearer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Bearer([REDACTED])")
-    }
-}
-impl Bearer {
-    fn load(path: &Path) -> Result<Self, ManagementError> {
-        let bytes = read_private_file(path, MAX_BEARER_BYTES + 1)
-            .map_err(|_| ManagementError::CredentialUnavailable)?;
-        let value = std::str::from_utf8(&bytes)
-            .map_err(|_| ManagementError::CredentialUnavailable)?
-            .trim();
-        let raw = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "))
-            .unwrap_or(value);
-        let (id, secret) = raw
-            .split_once('.')
-            .ok_or(ManagementError::CredentialUnavailable)?;
-        if value.is_empty()
-            || value.len() > MAX_BEARER_BYTES
-            || id.len() != 36
-            || Uuid::parse_str(id).is_err()
-            || secret.is_empty()
-            || secret.len() > 43
-            || !secret
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(ManagementError::CredentialUnavailable);
-        }
-        Ok(Self(SecretString::from(format!("Bearer {id}.{secret}"))))
-    }
-}
-
 /// Bounded management client. One instance per worker.
 pub struct ManagementClient {
     http: Client,
     read_url: Url,
     status_url: Url,
-    credential: Bearer,
+    endpoint_report_url: Url,
+    verification_read_url: Url,
+    credential: ServiceCredential,
     household_id: Uuid,
     gateway_id: Uuid,
     max_response_bytes: usize,
@@ -404,6 +406,11 @@ impl fmt::Debug for ManagementClient {
         f.debug_struct("ManagementClient")
             .field("read_url", &self.read_url.as_str())
             .field("status_url", &self.status_url.as_str())
+            .field("endpoint_report_url", &self.endpoint_report_url.as_str())
+            .field(
+                "verification_read_url",
+                &self.verification_read_url.as_str(),
+            )
             .field("credential", &self.credential)
             .field("household_id", &self.household_id)
             .field("gateway_id", &self.gateway_id)
@@ -413,12 +420,21 @@ impl fmt::Debug for ManagementClient {
 
 impl ManagementClient {
     pub fn new(options: &ManagementOptions) -> Result<Self, ManagementError> {
-        let credential = Bearer::load(&options.credential_path)?;
+        let credential = ServiceCredential::load(&options.credential_path)
+            .map_err(|_| ManagementError::CredentialUnavailable)?;
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(RedirectPolicy::none())
             .connect_timeout(options.timeout)
             .timeout(options.timeout);
+        builder = crate::service_transport::configure(
+            builder,
+            &Url::parse(&options.origin)
+                .map_err(|_| ManagementError::InvalidConfig("origin invalid".into()))?,
+            options.unix_socket_file.as_deref(),
+            &options.credential_path,
+        )
+        .map_err(|reason| ManagementError::InvalidConfig(reason.into()))?;
         if let Some(path) = &options.ca_pem_path {
             let pem = read_private_file(path, MAX_OPTIONS_BYTES)
                 .map_err(|_| ManagementError::InvalidConfig("CA PEM unreadable".into()))?;
@@ -433,10 +449,20 @@ impl ManagementClient {
             .map_err(|_| ManagementError::InvalidConfig("read URL invalid".into()))?;
         let status_url = Url::parse(&format!("{}{}", options.origin, STATUS_PATH))
             .map_err(|_| ManagementError::InvalidConfig("status URL invalid".into()))?;
+        let endpoint_report_url =
+            Url::parse(&format!("{}{}", options.origin, ENDPOINT_REPORT_PATH)).map_err(|_| {
+                ManagementError::InvalidConfig("endpoint report URL invalid".into())
+            })?;
+        let verification_read_url =
+            Url::parse(&format!("{}{}", options.origin, VERIFICATION_READ_PATH)).map_err(|_| {
+                ManagementError::InvalidConfig("verification read URL invalid".into())
+            })?;
         Ok(Self {
             http,
             read_url,
             status_url,
+            endpoint_report_url,
+            verification_read_url,
             credential,
             household_id: options.household_id,
             gateway_id: options.gateway_id,
@@ -448,15 +474,38 @@ impl ManagementClient {
         self.gateway_id
     }
 
+    pub fn household_id(&self) -> Uuid {
+        self.household_id
+    }
+
+    pub(crate) async fn renew_credential(&self) -> Result<(), crate::renewal::RenewalError> {
+        let credential = self
+            .credential
+            .header()
+            .map_err(|_| crate::renewal::RenewalError::CredentialUnavailable)?;
+        crate::renewal::renew(
+            &self.http,
+            &self.read_url,
+            credential.expose_secret(),
+            self.household_id,
+            self.gateway_id,
+        )
+        .await
+    }
+
     async fn post<B: serde::Serialize>(
         &self,
         url: &Url,
         body: &B,
     ) -> Result<Vec<u8>, ManagementError> {
+        let credential = self
+            .credential
+            .header()
+            .map_err(|_| ManagementError::CredentialUnavailable)?;
         let response = self
             .http
             .post(url.clone())
-            .header(AUTHORIZATION, self.credential.0.expose_secret())
+            .header(AUTHORIZATION, credential.expose_secret())
             .json(body)
             .send()
             .await
@@ -554,6 +603,97 @@ impl ManagementClient {
             serde_json::from_slice(&self.post(&self.status_url, body).await?)
                 .map_err(|_| ManagementError::Malformed("status"))?;
         Ok(())
+    }
+
+    /// Post one ACTUAL endpoint observation through this same verified,
+    /// no-proxy, scoped-credential client. This is an observation only; it does
+    /// not change OS/controller configuration or claim reachability.
+    pub async fn report_endpoints(
+        &self,
+        body: &EndpointReportBody,
+    ) -> Result<EndpointReportReceipt, ManagementError> {
+        if body.household_id != self.household_id
+            || body.gateway_id != self.gateway_id
+            || body.kind != ENDPOINT_KIND
+            || body.audience != CONTROLLER_AUDIENCE
+            || body.command != ENDPOINT_REPORT_COMMAND
+            || body.boot_id.is_nil()
+        {
+            return Err(ManagementError::InvalidConfig(
+                "endpoint report has wrong identity".into(),
+            ));
+        }
+        if body.policy_revision == 0 || !is_digest(&body.policy_sha256) {
+            return Err(ManagementError::Integrity(
+                "endpoint report policy digest is malformed".into(),
+            ));
+        }
+        let now = Utc::now();
+        if now - body.observed_at > chrono::TimeDelta::seconds(MAX_OBSERVATION_AGE.as_secs() as i64)
+            || body.observed_at - now
+                > chrono::TimeDelta::seconds(MAX_OBSERVATION_FUTURE.as_secs() as i64)
+        {
+            return Err(ManagementError::InvalidConfig(
+                "endpoint report observation time is out of range".into(),
+            ));
+        }
+        validate_endpoints(&body.endpoints)
+            .map_err(|error| ManagementError::Integrity(error.to_string()))?;
+        let bytes = self.post(&self.endpoint_report_url, body).await?;
+        let receipt: EndpointReportReceipt = serde_json::from_slice(&bytes)
+            .map_err(|_| ManagementError::Malformed("endpoint report"))?;
+        receipt
+            .check(Utc::now())
+            .map_err(|error: EndpointError| ManagementError::Integrity(error.to_string()))?;
+        Ok(receipt)
+    }
+
+    /// Authenticated read of at most eight exact-nonce challenges. The proof
+    /// arrives once in the response; it is never logged and its `Debug` is
+    /// redacted. Local report/policy/clock binding is rechecked by the caller
+    /// before any proof is installed into the in-memory registry.
+    pub async fn read_challenges(
+        &self,
+        body: &ChallengeReadBody,
+    ) -> Result<ChallengeReadResponse, ManagementError> {
+        if body.household_id != self.household_id
+            || body.gateway_id != self.gateway_id
+            || body.kind != VERIFICATION_KIND
+            || body.audience != CONTROLLER_AUDIENCE
+            || body.command != VERIFICATION_READ_COMMAND
+            || body.boot_id.is_nil()
+            || body.report_id.is_nil()
+        {
+            return Err(ManagementError::InvalidConfig(
+                "challenge read has wrong identity".into(),
+            ));
+        }
+        let bytes = self.post(&self.verification_read_url, body).await?;
+        let response: ChallengeReadResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| ManagementError::Malformed("verification read"))?;
+        if response.challenges.len() > MAX_CHALLENGES {
+            return Err(ManagementError::LimitExceeded);
+        }
+        let now = Utc::now();
+        if now - response.server_time
+            > chrono::TimeDelta::seconds(MAX_SERVER_TIME_AGE.as_secs() as i64)
+            || response.server_time - now
+                > chrono::TimeDelta::seconds(MAX_SERVER_TIME_FUTURE.as_secs() as i64)
+        {
+            return Err(ManagementError::Integrity(
+                "challenge read clock is stale".into(),
+            ));
+        }
+        for challenge in &response.challenges {
+            validate_delivery_shape(challenge)
+                .map_err(|error| ManagementError::Integrity(error.to_string()))?;
+            if challenge.boot_id != body.boot_id || challenge.report_id != body.report_id {
+                return Err(ManagementError::Integrity(
+                    "challenge names another boot or report".into(),
+                ));
+            }
+        }
+        Ok(response)
     }
 }
 

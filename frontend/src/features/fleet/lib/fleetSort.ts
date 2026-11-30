@@ -5,7 +5,7 @@ export type FleetSort = {
   direction: "asc" | "desc";
 };
 export const DEFAULT_FLEET_SORT: FleetSort = { key: "connectivity", direction: "asc" };
-const STORAGE_KEY = "vantyr.fleet-sort.v1";
+const STORAGE_KEY = "vantyr.fleet-sort";
 const CHANGE_EVENT = "vantyr:fleet-sort";
 const naturalName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 

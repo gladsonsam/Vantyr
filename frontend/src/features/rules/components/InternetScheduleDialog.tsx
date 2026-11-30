@@ -51,7 +51,7 @@ export function InternetScheduleDialog({
       <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="break-words">
-            Schedule · {rule ? internetRuleTitle(rule) : ""}
+            Schedule / {rule ? internetRuleTitle(rule) : ""}
           </DialogTitle>
           <DialogDescription>When this rule blocks internet access.</DialogDescription>
         </DialogHeader>

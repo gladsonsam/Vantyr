@@ -67,7 +67,10 @@ async fn spawn_router(pool: PgPool) -> (String, ServerGuard) {
         )
         .await;
     });
-    (format!("http://127.0.0.1:{}", addr.port()), ServerGuard(handle))
+    (
+        format!("http://127.0.0.1:{}", addr.port()),
+        ServerGuard(handle),
+    )
 }
 
 #[derive(Clone)]
@@ -169,13 +172,12 @@ async fn oidc_session(pool: &PgPool, actor: Uuid, label: &str) -> (String, Strin
     )
     .await
     .unwrap();
-    let id: i64 = sqlx::query_scalar(
-        "SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1",
-    )
-    .bind(&hash)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1")
+            .bind(&hash)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     (token, csrf, id)
 }
 
@@ -365,8 +367,18 @@ struct RuntimeDesiredSeed {
 }
 
 async fn seed_runtime_desired(pool: &PgPool, seed: RuntimeDesiredSeed) {
-    let RuntimeDesiredSeed { hid, gid, revision, generation, enabled, policy_revision,
-        policy_sha256, updated_at, valid_until, updated_by } = seed;
+    let RuntimeDesiredSeed {
+        hid,
+        gid,
+        revision,
+        generation,
+        enabled,
+        policy_revision,
+        policy_sha256,
+        updated_at,
+        valid_until,
+        updated_by,
+    } = seed;
     sqlx::query(
         "INSERT INTO network_proxy_runtime_desired
          (household_id, gateway_id, revision, generation, enabled,
@@ -541,14 +553,18 @@ fn approval_body(f: &Fixture, origin: Uuid, expected_revision: u64, rule_id: &st
 // ─── Inventory / prune reference proof ───────────────────────────────────────
 
 #[sqlx::test]
-async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(
-    pool: PgPool,
-) {
+async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(pool: PgPool) {
     let f = fixture(&pool, "pin-blocks-delete").await;
     let gid = create_gateway(&f.http, f.hid, "runtime worker").await;
 
     // rev1 references a real device and person; rev2 (head) does not.
-    let rev1 = publish_next(&f.http, &f.pool, f.hid, referencing_body(f.person, f.device)).await;
+    let rev1 = publish_next(
+        &f.http,
+        &f.pool,
+        f.hid,
+        referencing_body(f.person, f.device),
+    )
+    .await;
     assert_eq!(rev1, 1);
     let rev2 = publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
     assert_eq!(rev2, 2);
@@ -560,10 +576,16 @@ async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(
     let device_path = format!("/api/network/households/{}/devices/{}", f.hid, f.device);
     let person_path = format!("/api/network/households/{}/persons/{}", f.hid, f.person);
     let (status, body) = f.http.delete(&device_path).await;
-    assert_eq!(status, 409, "runtime-only pin must block device delete: {body}");
+    assert_eq!(
+        status, 409,
+        "runtime-only pin must block device delete: {body}"
+    );
     assert!(row_exists(&f.pool, "network_devices", f.device).await);
     let (status, body) = f.http.delete(&person_path).await;
-    assert_eq!(status, 409, "runtime-only pin must block person delete: {body}");
+    assert_eq!(
+        status, 409,
+        "runtime-only pin must block person delete: {body}"
+    );
     assert!(row_exists(&f.pool, "network_persons", f.person).await);
 
     // Publish past the history cap: the runtime-pinned old row survives while
@@ -589,7 +611,13 @@ async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(
 async fn disabled_runtime_pin_with_null_policy_revision_frees_inventory(pool: PgPool) {
     let f = fixture(&pool, "disabled-pin-frees").await;
     let gid = create_gateway(&f.http, f.hid, "disabled runtime worker").await;
-    let rev1 = publish_next(&f.http, &f.pool, f.hid, referencing_body(f.person, f.device)).await;
+    let rev1 = publish_next(
+        &f.http,
+        &f.pool,
+        f.hid,
+        referencing_body(f.person, f.device),
+    )
+    .await;
     publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
 
     // Disabled row stores NULL pin from the start: no runtime reference exists.
@@ -611,12 +639,18 @@ async fn disabled_runtime_pin_with_null_policy_revision_frees_inventory(pool: Pg
     .await;
     let (status, body) = f
         .http
-        .delete(&format!("/api/network/households/{}/devices/{}", f.hid, f.device))
+        .delete(&format!(
+            "/api/network/households/{}/devices/{}",
+            f.hid, f.device
+        ))
         .await;
     assert_eq!(status, 200, "NULL pin must free device: {body}");
     let (status, body) = f
         .http
-        .delete(&format!("/api/network/households/{}/persons/{}", f.hid, f.person))
+        .delete(&format!(
+            "/api/network/households/{}/persons/{}",
+            f.hid, f.person
+        ))
         .await;
     assert_eq!(status, 200, "NULL pin must free person: {body}");
 
@@ -633,7 +667,13 @@ async fn disabled_runtime_pin_with_null_policy_revision_frees_inventory(pool: Pg
 async fn expired_runtime_intent_still_references_pinned_policy(pool: PgPool) {
     let f = fixture(&pool, "expired-intent-pin").await;
     let gid = create_gateway(&f.http, f.hid, "expired runtime worker").await;
-    let rev1 = publish_next(&f.http, &f.pool, f.hid, referencing_body(f.person, f.device)).await;
+    let rev1 = publish_next(
+        &f.http,
+        &f.pool,
+        f.hid,
+        referencing_body(f.person, f.device),
+    )
+    .await;
     publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
 
     let sha = stored_digest(&f.pool, f.hid, rev1 as i64).await;
@@ -668,7 +708,10 @@ async fn expired_runtime_intent_still_references_pinned_policy(pool: PgPool) {
     // stays blocked until this storage fixture clears policy_revision.
     let (status, body) = f
         .http
-        .delete(&format!("/api/network/households/{}/devices/{}", f.hid, f.device))
+        .delete(&format!(
+            "/api/network/households/{}/devices/{}",
+            f.hid, f.device
+        ))
         .await;
     assert_eq!(status, 409, "expired pin still references: {body}");
     assert!(row_exists(&f.pool, "network_devices", f.device).await);
@@ -676,7 +719,10 @@ async fn expired_runtime_intent_still_references_pinned_policy(pool: PgPool) {
     clear_runtime_pin(&f.pool, f.hid, gid).await;
     let (status, body) = f
         .http
-        .delete(&format!("/api/network/households/{}/devices/{}", f.hid, f.device))
+        .delete(&format!(
+            "/api/network/households/{}/devices/{}",
+            f.hid, f.device
+        ))
         .await;
     assert_eq!(status, 200, "explicit disable releases the pin: {body}");
 }
@@ -685,7 +731,13 @@ async fn expired_runtime_intent_still_references_pinned_policy(pool: PgPool) {
 async fn generic_managed_disable_reports_runtime_pinned_gateway(pool: PgPool) {
     let f = fixture(&pool, "disable-reports-runtime").await;
     let gid = create_gateway(&f.http, f.hid, "managed runtime worker").await;
-    let rev1 = publish_next(&f.http, &f.pool, f.hid, referencing_body(f.person, f.device)).await;
+    let rev1 = publish_next(
+        &f.http,
+        &f.pool,
+        f.hid,
+        referencing_body(f.person, f.device),
+    )
+    .await;
     let rev2 = publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
     pin_runtime_revision(&f.pool, f.hid, gid, rev1 as i64).await;
 
@@ -712,8 +764,14 @@ async fn generic_managed_disable_reports_runtime_pinned_gateway(pool: PgPool) {
         "disable must truthfully report the runtime-pinned gateway: {body}"
     );
     let text = serde_json::to_string(&body).unwrap();
-    assert!(!text.contains("\"applied\""), "no application claim: {text}");
-    assert!(!text.contains("\"enforced\""), "no enforcement claim: {text}");
+    assert!(
+        !text.contains("\"applied\""),
+        "no application claim: {text}"
+    );
+    assert!(
+        !text.contains("\"enforced\""),
+        "no enforcement claim: {text}"
+    );
     // The runtime pin itself is untouched by a generic managed disable.
     assert!(revision_exists(&f.pool, f.hid, rev1 as i64).await);
 }
@@ -725,8 +783,20 @@ async fn runtime_pin_is_household_and_revision_scoped(pool: PgPool) {
     let gid_a = create_gateway(&a.http, a.hid, "A worker").await;
     let gid_b = create_gateway(&b.http, b.hid, "B worker").await;
 
-    publish_next(&a.http, &a.pool, a.hid, referencing_body(a.person, a.device)).await;
-    publish_next(&b.http, &b.pool, b.hid, referencing_body(b.person, b.device)).await;
+    publish_next(
+        &a.http,
+        &a.pool,
+        a.hid,
+        referencing_body(a.person, a.device),
+    )
+    .await;
+    publish_next(
+        &b.http,
+        &b.pool,
+        b.hid,
+        referencing_body(b.person, b.device),
+    )
+    .await;
 
     // Same numeric revision 1 in BOTH households. A's row is pinned only in B.
     pin_runtime_revision(&b.pool, b.hid, gid_b, 1).await;
@@ -749,7 +819,13 @@ async fn runtime_pin_is_household_and_revision_scoped(pool: PgPool) {
 async fn corrupt_runtime_pinned_policy_body_fails_closed(pool: PgPool) {
     let f = fixture(&pool, "corrupt-pin").await;
     let gid = create_gateway(&f.http, f.hid, "corrupt worker").await;
-    let rev1 = publish_next(&f.http, &f.pool, f.hid, referencing_body(f.person, f.device)).await;
+    let rev1 = publish_next(
+        &f.http,
+        &f.pool,
+        f.hid,
+        referencing_body(f.person, f.device),
+    )
+    .await;
     publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
     pin_runtime_revision(&f.pool, f.hid, gid, rev1 as i64).await;
 
@@ -758,11 +834,19 @@ async fn corrupt_runtime_pinned_policy_body_fails_closed(pool: PgPool) {
     let protected_before: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='network_policies'::regclass
          AND tgname='network_policies_no_update' AND tgenabled='O')",
-    ).fetch_one(&f.pool).await.unwrap();
-    assert!(protected_before, "fixture requires immutable policy protection");
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        protected_before,
+        "fixture requires immutable policy protection"
+    );
     let mut corruption = f.pool.begin().await.unwrap();
     sqlx::query("ALTER TABLE network_policies DISABLE TRIGGER network_policies_no_update")
-        .execute(&mut *corruption).await.unwrap();
+        .execute(&mut *corruption)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE network_policies SET body = $3
          WHERE household_id = $1 AND revision = $2",
@@ -774,17 +858,28 @@ async fn corrupt_runtime_pinned_policy_body_fails_closed(pool: PgPool) {
     .await
     .unwrap();
     sqlx::query("ALTER TABLE network_policies ENABLE TRIGGER network_policies_no_update")
-        .execute(&mut *corruption).await.unwrap();
+        .execute(&mut *corruption)
+        .await
+        .unwrap();
     corruption.commit().await.unwrap();
     let trigger_restored: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='network_policies'::regclass
          AND tgname='network_policies_no_update' AND tgenabled='O')",
-    ).fetch_one(&f.pool).await.unwrap();
-    assert!(trigger_restored, "fixture must restore immutable policy protection");
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        trigger_restored,
+        "fixture must restore immutable policy protection"
+    );
 
     let (status, body) = f
         .http
-        .delete(&format!("/api/network/households/{}/devices/{}", f.hid, f.device))
+        .delete(&format!(
+            "/api/network/households/{}/devices/{}",
+            f.hid, f.device
+        ))
         .await;
     assert_eq!(status, 409, "corrupt pin must fail closed: {body}");
     assert!(row_exists(&f.pool, "network_devices", f.device).await);
@@ -828,9 +923,7 @@ async fn runtime_reference_cap_refuses_overcap_before_mutation(pool: PgPool) {
 // ─── Live origin collection / no resurrection ────────────────────────────────
 
 #[sqlx::test]
-async fn dead_runtime_only_approval_origin_allows_reduction_without_resurrection(
-    pool: PgPool,
-) {
+async fn dead_runtime_only_approval_origin_allows_reduction_without_resurrection(pool: PgPool) {
     let f = fixture(&pool, "runtime-origin").await;
     let gid = create_gateway(&f.http, f.hid, "origin worker").await;
 
@@ -877,7 +970,10 @@ async fn dead_runtime_only_approval_origin_allows_reduction_without_resurrection
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert!(still_has_exception, "old policy still holds the approved exception");
+    assert!(
+        still_has_exception,
+        "old policy still holds the approved exception"
+    );
 
     // End the exact verified session: the old origin is dead. Reduction
     // (a plain publish) may collect and decode it without requiring it live.
@@ -888,20 +984,25 @@ async fn dead_runtime_only_approval_origin_allows_reduction_without_resurrection
             .0
     );
     crate::auth::users::db::sessions::dashboard_session_delete(
-        &f.pool, &crate::auth::secrets::sha256_hex_bytes(f.http.token.as_bytes()),
-    ).await.unwrap();
+        &f.pool,
+        &crate::auth::secrets::sha256_hex_bytes(f.http.token.as_bytes()),
+    )
+    .await
+    .unwrap();
     let (token, csrf) = local_session(&f.pool, f.actor, "reduction-local-admin").await;
     let reduction_http = f.http.with_session(token, csrf);
     let mut reduction = plain_body();
-    reduction["expected_revision"] =
-        json!(head_revision(&f.pool, f.hid).await as u64);
+    reduction["expected_revision"] = json!(head_revision(&f.pool, f.hid).await as u64);
     let (status, published) = reduction_http
         .post(
             &format!("/api/network/households/{}/policies", f.hid),
             reduction,
         )
         .await;
-    assert_eq!(status, 200, "dead old origin must not block reduction: {published}");
+    assert_eq!(
+        status, 200,
+        "dead old origin must not block reduction: {published}"
+    );
 
     // No origin resurrection: the ledger stays revoked, no new verified
     // session is minted for the dead receipt, and the old revision is intact.
@@ -925,16 +1026,17 @@ async fn dead_runtime_only_approval_origin_allows_reduction_without_resurrection
     .unwrap();
     assert!(!live, "ended origin must not come back");
     assert!(revision_exists(&f.pool, f.hid, rev2).await);
-    assert_eq!(stored_body(&f.pool, f.hid, rev2).await, original,
-        "revocation/reduction must preserve immutable historical bytes");
+    assert_eq!(
+        stored_body(&f.pool, f.hid, rev2).await,
+        original,
+        "revocation/reduction must preserve immutable historical bytes"
+    );
 }
 
 // ─── Account updated_by-only discovery ───────────────────────────────────────
 
 #[sqlx::test]
-async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(
-    pool: PgPool,
-) {
+async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(pool: PgPool) {
     // Uses the existing lifecycle service directly: accepted account closure
     // already discovers `network_proxy_runtime_desired.updated_by` as
     // RuntimeAttribution and locks it by exact HID/GID/updated_by. No new auth
@@ -978,7 +1080,10 @@ async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(cleared.is_none(), "runtime attribution must be retargeted to NULL");
+    assert!(
+        cleared.is_none(),
+        "runtime attribution must be retargeted to NULL"
+    );
 
     // A separate later account lifecycle call discovers the replacement
     // attribution too. This is not a concurrent whole-transaction retry proof.
@@ -1008,7 +1113,6 @@ async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(
     drop(server);
 }
 
-
 /// Private precursor policy proof, not worker/epoch/credential authorization.
 #[sqlx::test]
 async fn runtime_policy_precursor_binds_transaction_reference_and_deadline(pool: PgPool) {
@@ -1016,28 +1120,50 @@ async fn runtime_policy_precursor_binds_transaction_reference_and_deadline(pool:
     let revision = publish_next(&f.http, &f.pool, f.hid, plain_body()).await as i64;
     let digest = stored_digest(&f.pool, f.hid, revision).await;
     let stored: Value = serde_json::from_slice(&stored_body(&pool, f.hid, revision).await).unwrap();
-    let stored_published_at: DateTime<Utc> = serde_json::from_value(stored["published_at"].clone()).unwrap();
+    let stored_published_at: DateTime<Utc> =
+        serde_json::from_value(stored["published_at"].clone()).unwrap();
     let mut tx = pool.begin().await.unwrap();
     db::lock_household(&mut tx, f.hid).await.unwrap();
-    assert!(super::policy_service::prepare_runtime_policy_on_conn(
-        &mut tx, f.hid, revision, &"f".repeat(64),
-    ).await.is_err(), "wrong digest cannot prepare a reference");
-    let prepared = super::policy_service::prepare_runtime_policy_on_conn(
-        &mut tx, f.hid, revision, &digest,
-    ).await.unwrap();
-    let locked = prepared.lock_origins_on_conn(&mut tx, Utc::now()).await.unwrap();
+    assert!(
+        super::policy_service::prepare_runtime_policy_on_conn(
+            &mut tx,
+            f.hid,
+            revision,
+            &"f".repeat(64),
+        )
+        .await
+        .is_err(),
+        "wrong digest cannot prepare a reference"
+    );
+    let prepared =
+        super::policy_service::prepare_runtime_policy_on_conn(&mut tx, f.hid, revision, &digest)
+            .await
+            .unwrap();
+    let locked = prepared
+        .lock_origins_on_conn(&mut tx, Utc::now())
+        .await
+        .unwrap();
     let mut other = pool.begin().await.unwrap();
-    assert!(locked.validate_delivery_on_conn(
-        &mut other, Utc::now(), Utc::now() + ChronoDuration::seconds(20),
-    ).await.is_err(), "a different transaction cannot borrow origin locks");
+    assert!(
+        locked
+            .validate_delivery_on_conn(
+                &mut other,
+                Utc::now(),
+                Utc::now() + ChronoDuration::seconds(20),
+            )
+            .await
+            .is_err(),
+        "a different transaction cannot borrow origin locks"
+    );
     other.rollback().await.unwrap();
     assert!(locked.validate_delivery_on_conn(
         &mut tx, Utc::now(), Utc::now() - ChronoDuration::seconds(1),
     ).await.is_err(), "expired cap cannot produce authority");
     let server_cap = Utc::now() + ChronoDuration::seconds(20);
-    let proof = locked.validate_delivery_on_conn(
-        &mut tx, Utc::now(), server_cap,
-    ).await.unwrap();
+    let proof = locked
+        .validate_delivery_on_conn(&mut tx, Utc::now(), server_cap)
+        .await
+        .unwrap();
     let (policy, computed, original_time, deadline) = proof.into_parts();
     assert_eq!(policy.household_id, f.hid);
     assert_eq!(policy.revision, revision as u64);
@@ -1046,7 +1172,10 @@ async fn runtime_policy_precursor_binds_transaction_reference_and_deadline(pool:
     assert_eq!(original_time, stored_published_at);
     assert!(policy.exceptions.is_empty());
     assert!(server_cap < original_time + ChronoDuration::seconds(policy.stale_after_secs as i64));
-    assert_eq!(deadline, server_cap, "the independent server cap must be preserved exactly");
+    assert_eq!(
+        deadline, server_cap,
+        "the independent server cap must be preserved exactly"
+    );
     tx.rollback().await.unwrap();
 }
 
@@ -1058,15 +1187,23 @@ async fn runtime_policy_precursor_deadline_uses_original_publication_staleness(p
     let revision = publish_next(&f.http, &pool, f.hid, body).await as i64;
     let digest = stored_digest(&pool, f.hid, revision).await;
     let stored: Value = serde_json::from_slice(&stored_body(&pool, f.hid, revision).await).unwrap();
-    let stored_published_at: DateTime<Utc> = serde_json::from_value(stored["published_at"].clone()).unwrap();
+    let stored_published_at: DateTime<Utc> =
+        serde_json::from_value(stored["published_at"].clone()).unwrap();
     let mut tx = pool.begin().await.unwrap();
     db::lock_household(&mut tx, f.hid).await.unwrap();
-    let prepared = super::policy_service::prepare_runtime_policy_on_conn(
-        &mut tx, f.hid, revision, &digest,
-    ).await.unwrap();
-    let locked = prepared.lock_origins_on_conn(&mut tx, Utc::now()).await.unwrap();
+    let prepared =
+        super::policy_service::prepare_runtime_policy_on_conn(&mut tx, f.hid, revision, &digest)
+            .await
+            .unwrap();
+    let locked = prepared
+        .lock_origins_on_conn(&mut tx, Utc::now())
+        .await
+        .unwrap();
     let server_cap = Utc::now() + ChronoDuration::hours(2);
-    let proof = locked.validate_delivery_on_conn(&mut tx, Utc::now(), server_cap).await.unwrap();
+    let proof = locked
+        .validate_delivery_on_conn(&mut tx, Utc::now(), server_cap)
+        .await
+        .unwrap();
     let (policy, computed, original_time, deadline) = proof.into_parts();
     assert_eq!(computed, digest);
     assert_eq!(original_time, policy.published_at);
@@ -1075,7 +1212,10 @@ async fn runtime_policy_precursor_deadline_uses_original_publication_staleness(p
     assert!(policy.exceptions.is_empty());
     let original_horizon = original_time + ChronoDuration::seconds(60);
     assert!(original_horizon < server_cap);
-    assert_eq!(deadline, original_horizon, "delivery must not freshen the publication horizon");
+    assert_eq!(
+        deadline, original_horizon,
+        "delivery must not freshen the publication horizon"
+    );
     tx.rollback().await.unwrap();
 }
 
@@ -1085,22 +1225,34 @@ async fn runtime_policy_precursor_deadline_uses_exception_expiry(pool: PgPool) {
     publish_next(&f.http, &pool, f.hid, plain_body()).await;
     let mut body = approval_body(&f, f.origin_session_id, 1, "runtime-deadline-allow");
     body["duration_secs"] = json!(60);
-    let (status, approved) = f.http.post(
-        &format!("/api/network/households/{}/policies/approvals", f.hid), body,
-    ).await;
+    let (status, approved) = f
+        .http
+        .post(
+            &format!("/api/network/households/{}/policies/approvals", f.hid),
+            body,
+        )
+        .await;
     assert_eq!(status, 200, "real approval failed: {approved}");
     let revision = approved["revision"].as_i64().unwrap();
     let digest = stored_digest(&pool, f.hid, revision).await;
     let stored: Value = serde_json::from_slice(&stored_body(&pool, f.hid, revision).await).unwrap();
-    let stored_published_at: DateTime<Utc> = serde_json::from_value(stored["published_at"].clone()).unwrap();
+    let stored_published_at: DateTime<Utc> =
+        serde_json::from_value(stored["published_at"].clone()).unwrap();
     let mut tx = pool.begin().await.unwrap();
     db::lock_household(&mut tx, f.hid).await.unwrap();
-    let prepared = super::policy_service::prepare_runtime_policy_on_conn(
-        &mut tx, f.hid, revision, &digest,
-    ).await.unwrap();
-    let locked = prepared.lock_origins_on_conn(&mut tx, Utc::now()).await.unwrap();
+    let prepared =
+        super::policy_service::prepare_runtime_policy_on_conn(&mut tx, f.hid, revision, &digest)
+            .await
+            .unwrap();
+    let locked = prepared
+        .lock_origins_on_conn(&mut tx, Utc::now())
+        .await
+        .unwrap();
     let server_cap = Utc::now() + ChronoDuration::hours(2);
-    let proof = locked.validate_delivery_on_conn(&mut tx, Utc::now(), server_cap).await.unwrap();
+    let proof = locked
+        .validate_delivery_on_conn(&mut tx, Utc::now(), server_cap)
+        .await
+        .unwrap();
     let (policy, computed, original_time, deadline) = proof.into_parts();
     assert_eq!(computed, digest);
     assert_eq!(original_time, policy.published_at);
@@ -1108,7 +1260,12 @@ async fn runtime_policy_precursor_deadline_uses_exception_expiry(pool: PgPool) {
     assert_eq!(policy.exceptions.len(), 1);
     let exception_expiry = policy.exceptions[0].expires_at;
     assert!(exception_expiry < server_cap);
-    assert!(exception_expiry < original_time + ChronoDuration::seconds(policy.stale_after_secs as i64));
-    assert_eq!(deadline, exception_expiry, "a live exception must bound authority exactly");
+    assert!(
+        exception_expiry < original_time + ChronoDuration::seconds(policy.stale_after_secs as i64)
+    );
+    assert_eq!(
+        deadline, exception_expiry,
+        "a live exception must bound authority exactly"
+    );
     tx.rollback().await.unwrap();
 }

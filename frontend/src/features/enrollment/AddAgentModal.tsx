@@ -248,7 +248,7 @@ function PairingCodeResult({
           <span className="mt-1 block text-xs text-muted-foreground">
             {enrollResult.uses === 1 ? "1 use" : `${enrollResult.uses} uses`}
             {enrollResult.expires_at
-              ? ` · expires ${new Date(enrollResult.expires_at).toLocaleString()}`
+              ? ` / expires ${new Date(enrollResult.expires_at).toLocaleString()}`
               : ""}
           </span>
         </div>

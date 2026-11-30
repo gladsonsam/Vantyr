@@ -1,0 +1,5 @@
+# Network authentication cannot silently assign a VLAN or authorization role.
+# An authenticated opaque Class may be correlated later; it is not itself an
+# OIDC person grant or permission to enroll an inspection credential.
+DEFAULT
+    Class =* ANY

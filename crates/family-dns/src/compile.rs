@@ -199,6 +199,9 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         event_retention_secs: Some(policy.event_retention_secs),
         // Preserved from the local, explicitly configured worker config.
         bind: base.bind.clone(),
+        // Operator-local explicit self endpoints are transport/destination
+        // settings too: a controller pull must never drop the denylist.
+        additional_self_endpoints: base.additional_self_endpoints.clone(),
         // The encrypted listeners are transport identity owned by the operator,
         // never something a controller policy pull may add, drop or rewrite.
         dot_listener: base.dot_listener.clone(),
@@ -416,6 +419,7 @@ mod tests {
                 address: "127.0.0.1".to_owned(),
                 port: 15_354,
                 allow_non_loopback: false,
+                allow_wildcard: false,
             },
             cert_path: "/tmp/vantyr-dot-test.pem".to_owned(),
             key_path: "/tmp/vantyr-dot-test.key".to_owned(),
@@ -433,6 +437,7 @@ mod tests {
                 address: "127.0.0.1".to_owned(),
                 port: 15_355,
                 allow_non_loopback: false,
+                allow_wildcard: false,
             },
             allow_privileged_port: false,
         });

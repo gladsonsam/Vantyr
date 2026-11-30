@@ -90,7 +90,10 @@ async fn retrieved_protected_policy_survives_proxy_config_parse_validate_and_pol
     config.validate().unwrap();
     let much_later = Utc::now() + Duration::days(30);
     let carried = config.policy_at(much_later);
-    assert_eq!(carried, policy, "policy_at must return the whole carried policy");
+    assert_eq!(
+        carried, policy,
+        "policy_at must return the whole carried policy"
+    );
     assert_eq!(
         config.policy(much_later),
         carried,

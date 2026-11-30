@@ -57,6 +57,41 @@ fn local_config() -> serde_json::Value {
     })
 }
 
+#[test]
+fn home_saved_settings_keep_complete_policy_without_changing_published_contract() {
+    let mut policy = full_policy_json();
+    policy["stale_after_secs"] = serde_json::json!(0);
+    let mut local = local_config();
+    local["stale_after_secs"] = serde_json::json!(0);
+    assert!(
+        parse(&with_policy(local.clone(), policy.clone())).is_err(),
+        "published policy cannot opt out of expiry"
+    );
+    let mut forged = local.clone();
+    forged["saved_policy"] = policy.clone();
+    assert!(
+        parse(&forged).is_err(),
+        "wire input cannot select the runtime-only purpose"
+    );
+    let typed: Policy = serde_json::from_value(policy.clone()).unwrap();
+    let saved = parse(&local)
+        .unwrap()
+        .with_saved_policy(typed.clone())
+        .unwrap();
+    saved.validate().unwrap();
+    assert_eq!(
+        serde_json::to_vec(&saved.policy_at(Utc::now() + Duration::days(90))).unwrap(),
+        serde_json::to_vec(&typed).unwrap()
+    );
+    assert!(
+        parse(&with_policy(local_config(), full_policy_json()))
+            .unwrap()
+            .with_saved_policy(serde_json::from_value(policy).unwrap())
+            .is_err(),
+        "a published authority cannot silently become local saved settings"
+    );
+}
+
 fn rule(id: &str, effect: &str, suffix: &str, reason: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id,

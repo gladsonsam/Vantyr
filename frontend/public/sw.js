@@ -46,13 +46,23 @@ self.addEventListener("fetch", (event) => {
   // Only handle same-origin requests; let the browser deal with cross-origin.
   if (url.origin !== self.location.origin) return;
 
+  // Private API/profile responses must never become the offline app shell,
+  // even when someone opens their address as a top-level navigation.
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/device/")) return;
+
   // SPA navigations: network-first, fall back to the cached shell when offline.
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(SHELL_URL, copy));
+          if (
+            res.ok &&
+            res.headers.get("Content-Type")?.includes("text/html") &&
+            !res.headers.get("Cache-Control")?.includes("no-store")
+          ) {
+            const copy = res.clone();
+            caches.open(SHELL_CACHE).then((cache) => cache.put(SHELL_URL, copy));
+          }
           return res;
         })
         .catch(() => caches.match(SHELL_URL).then((cached) => cached || caches.match(request))),
@@ -77,12 +87,67 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+async function networkNotification(hint) {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (
+    ![hint.household_id, hint.delivery_id, hint.target_id].every(
+      (id) => typeof id === "string" && uuid.test(id),
+    )
+  )
+    return;
+  const expires = Date.parse(hint.expires_at);
+  if (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 360000) return;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const path = `/api/network/households/${hint.household_id}/alert-deliveries/${hint.delivery_id}?target_id=${hint.target_id}`;
+    const response = await fetch(path, {
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    // A signed-out/switched user, withdrawn recipient, expired source or
+    // replaced browser receives no sensitive notification from a stale hint.
+    if (!response.ok || !response.headers.get("Content-Type")?.includes("application/json")) return;
+    const details = await response.json();
+    if (
+      expires <= Date.now() ||
+      typeof details.title !== "string" ||
+      !details.title ||
+      details.title.length > 160 ||
+      typeof details.body !== "string" ||
+      details.body.length > 512 ||
+      details.url !== `/network/alerts/${hint.household_id}`
+    )
+      return;
+    await self.registration.showNotification(details.title, {
+      body: details.body,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+      tag: `vantyr-network-${hint.target_id}`,
+      renotify: false,
+      data: { url: details.url },
+    });
+  } catch {
+    // Do not turn an unavailable/private detail read into a guessed message.
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 self.addEventListener("push", (event) => {
   let payload;
   try {
     payload = event.data ? event.data.json() : {};
   } catch {
     payload = { title: "Vantyr", body: event.data ? event.data.text() : "" };
+  }
+
+  if (payload.kind === "network_alert") {
+    event.waitUntil(networkNotification(payload));
+    return;
   }
 
   const title = payload.title || payload.rule_name || "Vantyr alert";

@@ -4,7 +4,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use axum::response::Redirect;
 use axum::{
     extract::{ConnectInfo, State},
@@ -258,119 +257,93 @@ pub async fn oidc_callback(
         return res;
     };
 
-    let provider_metadata = match oidc::discover_provider_metadata(cfg).await {
-        Ok(m) => m,
-        Err(e) => return crate::error::internal_error(e),
-    };
-    let client = openidconnect::core::CoreClient::from_provider_metadata(
-        provider_metadata,
-        openidconnect::ClientId::new(cfg.client_id.clone()),
-        Some(openidconnect::ClientSecret::new(cfg.client_secret.clone())),
-    )
-    .set_redirect_uri(
-        openidconnect::RedirectUrl::new(cfg.redirect_url.clone()).unwrap_or_else(|_| {
-            openidconnect::RedirectUrl::new("http://localhost".to_string())
-                .unwrap_or_else(|e| panic!("invalid fallback url: {e}"))
-        }),
-    );
-
-    let token_req = match client.exchange_code(openidconnect::AuthorizationCode::new(code)) {
-        Ok(r) => r,
-        Err(e) => {
-            return crate::error::internal_error(anyhow!("OIDC token request build failed: {e}"))
-        }
-    };
-    let token = match token_req
-        .request_async(&crate::auth::oidc::http_client::async_http_client)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => return crate::error::internal_error(anyhow!("OIDC token exchange failed: {e}")),
-    };
-
-    let id_token = match token.extra_fields().id_token() {
-        Some(t) => t,
-        None => return (StatusCode::UNAUTHORIZED, "Missing id_token").into_response(),
-    };
-
-    let nonce = openidconnect::Nonce::new(nonce_str);
-    let claims = match id_token.claims(&client.id_token_verifier(), &nonce) {
-        Ok(c) => c,
-        Err(e) => return crate::error::internal_error(anyhow!("ID token validation failed: {e}")),
-    };
-
-    let issuer = claims.issuer().url().to_string();
-    let subject = claims.subject().as_str().to_string();
-    let preferred_username = claims.preferred_username().map(|s| s.to_string());
-    let email = claims.email().map(|e| e.as_str().to_string());
-    let name = claims
-        .name()
-        .and_then(|n| n.get(None).map(|s| s.to_string()));
-
-    // Authentik: groups often appear as a custom claim `groups` (array of strings).
-    let mut groups: Vec<String> = Vec::new();
-    if let Ok(val) = serde_json::to_value(claims) {
-        if let Some(arr) = val.get("groups").and_then(|v| v.as_array()) {
-            for it in arr {
-                if let Some(s) = it.as_str() {
-                    groups.push(s.to_string());
-                }
-            }
-        }
-    }
+    let identity =
+        match super::verified::exchange(cfg, code, nonce_str, &cfg.redirect_url, None).await {
+            Ok(identity) => identity,
+            Err(error) => return crate::error::internal_error(error),
+        };
+    let super::verified::VerifiedLogin {
+        issuer,
+        subject,
+        preferred_username,
+        email,
+        name,
+        groups,
+    } = identity;
 
     let role = map_role_from_groups(cfg, &groups);
 
     // Find or create the local dashboard user row.
-    let user_id =
-        match db::identities::dashboard_identity_get_user_id(&state.db, &issuer, &subject).await {
-            Ok(Some(uid)) => uid,
-            Ok(None) => {
-                // Gate first-time provisioning behind the group allowlist (if configured).
-                if !oidc_provisioning_allowed(cfg, &groups) {
-                    audit_auth_event(
-                        &state,
-                        "oidc_provisioning_denied",
-                        "rejected",
-                        serde_json::json!({ "reason": "not_in_allowed_groups" }),
-                        ip_ref,
-                    )
-                    .await;
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({
-                            "error": "Your account is not authorized to access this dashboard."
-                        })),
-                    )
-                        .into_response();
+    let user_id = match db::identities::dashboard_identity_get_user_id(&state.db, &issuer, &subject)
+        .await
+    {
+        Ok(Some(uid)) => uid,
+        Ok(None) => {
+            match sqlx::query_scalar::<_,bool>("SELECT managed_signin FROM dashboard_people_settings WHERE singleton").fetch_one(&state.db).await {
+                    Ok(true) => return (StatusCode::FORBIDDEN,Json(serde_json::json!({"error":"Sign-in has not been enabled for this person. Ask a parent to enable it."}))).into_response(),
+                    Ok(false) => {},
+                    Err(e) => return crate::error::internal_error(e.into()),
                 }
-                // Create a local user record (password hash is required but unused for OIDC users).
-                // We generate a random password so local login is effectively disabled unless reset by an admin.
-                let uname = preferred_username
-                    .clone()
-                    .or(email.clone())
-                    .unwrap_or_else(|| format!("oidc-{}", &subject[..subject.len().min(12)]));
-                let random_pw = uuid::Uuid::new_v4().to_string();
-                match crate::auth::users::service::provision_oidc_user(
-                    &state.db,
-                    &issuer,
-                    &subject,
-                    &uname,
-                    &random_pw,
-                    &role,
-                    preferred_username.as_deref(),
-                    email.as_deref(),
-                    name.as_deref(),
+            // Gate first-time provisioning behind the group allowlist (if configured).
+            if !oidc_provisioning_allowed(cfg, &groups) {
+                audit_auth_event(
+                    &state,
+                    "oidc_provisioning_denied",
+                    "rejected",
+                    serde_json::json!({ "reason": "not_in_allowed_groups" }),
+                    ip_ref,
                 )
-                .await
-                {
-                    Ok(uid) => uid,
-                    Err(e) => return e.into_response(),
-                }
+                .await;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "Your account is not authorized to access this dashboard."
+                    })),
+                )
+                    .into_response();
             }
-            Err(e) => return crate::error::internal_error(e),
-        };
+            // Create a local user record (password hash is required but unused for OIDC users).
+            // We generate a random password so local login is effectively disabled unless reset by an admin.
+            let uname = preferred_username
+                .clone()
+                .or(email.clone())
+                .unwrap_or_else(|| format!("oidc-{}", &subject[..subject.len().min(12)]));
+            let random_pw = uuid::Uuid::new_v4().to_string();
+            match crate::auth::users::service::provision_oidc_user(
+                &state.db,
+                &issuer,
+                &subject,
+                &uname,
+                &random_pw,
+                &role,
+                preferred_username.as_deref(),
+                email.as_deref(),
+                name.as_deref(),
+            )
+            .await
+            {
+                Ok(uid) => uid,
+                Err(e) => return e.into_response(),
+            }
+        }
+        Err(e) => return crate::error::internal_error(e),
+    };
 
+    match sqlx::query_scalar::<_, bool>("SELECT login_enabled FROM dashboard_users WHERE id=$1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(true)) => {}
+        Ok(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error":"Sign-in is not enabled for this person."})),
+            )
+                .into_response()
+        }
+        Err(e) => return crate::error::internal_error(e.into()),
+    }
     // IMPORTANT: do not overwrite roles on every login.
     // Roles are assigned on first provision; afterwards admins can manage roles
     // in-app without OIDC groups forcing them back to viewer/operator.

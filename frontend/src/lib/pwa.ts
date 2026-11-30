@@ -48,6 +48,21 @@ export async function getExistingSubscription(): Promise<PushSubscription | null
   return reg.pushManager.getSubscription();
 }
 
+/** A local subscription is reusable only with this server's current public key. */
+export function subscriptionUsesKey(subscription: PushSubscription, publicKey: string): boolean {
+  const saved = subscription.options.applicationServerKey;
+  if (!saved) return false;
+  try {
+    const wanted = urlBase64ToUint8Array(publicKey);
+    const actual = new Uint8Array(saved);
+    return (
+      actual.length === wanted.length && actual.every((value, index) => value === wanted[index])
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Subscribe this browser to push using the server's VAPID public key. Assumes
  * notification permission has already been granted. Returns the new subscription.
@@ -57,7 +72,11 @@ export async function subscribeToPush(vapidPublicKey: string): Promise<PushSubsc
   if (!reg) throw new Error("Service worker is not available.");
   // Reuse an existing subscription if present (idempotent re-enable).
   const existing = await reg.pushManager.getSubscription();
-  if (existing) return existing;
+  if (existing) {
+    if (!subscriptionUsesKey(existing, vapidPublicKey))
+      throw new Error("Reconnect browser notifications with this server’s current identity.");
+    return existing;
+  }
   return reg.pushManager.subscribe({
     userVisibleOnly: true,
     applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),

@@ -11,11 +11,28 @@ use axum::{
 use crate::state::AppState;
 
 mod api;
+mod archive;
 mod custom;
 pub mod db;
 mod engine;
 mod overrides;
 mod recalc;
+
+pub(crate) use engine::start_update_job;
+
+pub(crate) const IMPORT_LOCK: i32 = 1447117633;
+pub(crate) const RECOMMENDED_SOURCE: &str =
+    "https://dsi.ut-capitole.fr/blacklists/download/blacklists.tar.gz";
+pub(crate) const LEGACY_SOURCE: &str =
+    "https://github.com/olbat/ut1-blacklists/archive/refs/heads/master.tar.gz";
+pub(crate) const LEGACY_DIRECT_SOURCE: &str =
+    "https://codeload.github.com/olbat/ut1-blacklists/tar.gz/refs/heads/master";
+pub(crate) fn is_builtin_source(source: &str) -> bool {
+    matches!(
+        source,
+        RECOMMENDED_SOURCE | LEGACY_SOURCE | LEGACY_DIRECT_SOURCE
+    )
+}
 
 pub use engine::{
     categorize_url_now, extract_hostname_from_url, looks_like_complete_navigation_url, spawn,

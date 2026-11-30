@@ -28,23 +28,55 @@
 
 use std::sync::Arc;
 
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 
 use crate::state::AppState;
 
 mod api;
 mod authz;
+mod controller_access;
+mod controller_api;
+mod controller_creation;
+pub(crate) mod controller_custody;
+pub(crate) mod controller_db;
+mod controller_dto;
+mod controller_enterprise;
+pub(crate) mod controller_enterprise_runtime;
+mod controller_enterprise_setup;
+mod controller_portal;
+mod controller_service;
+mod controller_setup;
+mod controller_setup_api;
+#[cfg(test)]
+mod controller_tests;
 mod db;
+mod device_links;
+mod device_people;
+mod device_visibility;
+mod dns_blocking_catalog;
+mod dns_client_names;
+mod dns_endpoint_api;
+mod dns_endpoint_db;
+mod dns_endpoint_dto;
+mod dns_endpoint_service;
 mod dns_events_api;
 mod dns_events_db;
 mod dns_events_dto;
+mod dns_events_reporter_api;
+mod dns_events_reporter_db;
+mod dns_events_reporter_dto;
+mod dns_events_reporter_service;
 mod dns_events_retention;
 mod dns_events_service;
 mod dns_management_api;
 mod dns_management_db;
 mod dns_management_dto;
 mod dns_management_service;
+mod dns_verification_api;
+mod dns_verification_db;
+mod dns_verification_dto;
+mod dns_verification_service;
 mod dto;
 mod enroll_api;
 mod enroll_auth;
@@ -52,34 +84,50 @@ mod enroll_db;
 mod enroll_dto;
 mod enroll_retention;
 mod enroll_service;
+mod family_device_setup;
+mod family_guest_entry;
+mod family_portal;
+mod family_wifi_access;
+mod family_wifi_access_db;
 mod gateway_api;
 mod gateway_auth;
 mod gateway_db;
 mod gateway_dto;
+mod gateway_renewal;
 mod gateway_retention;
 mod gateway_service;
+pub(crate) mod home_entry;
+pub(crate) mod local_appliance;
 mod mutation_api;
 mod mutation_db;
 mod mutation_dto;
 mod mutation_service;
-#[cfg(test)]
-mod network_alert_intake_tests;
-#[cfg(test)]
-mod network_alert_retention_tests;
+mod network_alert_api;
+mod network_alert_api_dto;
+mod network_alert_application;
 mod network_alert_catalog;
-mod network_alert_intake;
-mod network_alert_observation;
-mod network_alert_retention;
 mod network_alert_db;
 mod network_alert_dto;
+#[cfg(test)]
+mod network_alert_http_tests;
+mod network_alert_intake;
+#[cfg(test)]
+mod network_alert_intake_tests;
 #[cfg(test)]
 mod network_alert_lifecycle_tests;
 mod network_alert_match;
 #[cfg(test)]
 mod network_alert_match_tests;
+mod network_alert_observation;
+pub(crate) mod network_alert_push;
+mod network_alert_retention;
+#[cfg(test)]
+mod network_alert_retention_tests;
 mod network_alert_service;
 #[cfg(test)]
 mod network_alert_store_tests;
+mod parent_session;
+mod people_directory;
 mod policy_api;
 mod policy_approval_authority;
 mod policy_approval_payload;
@@ -92,6 +140,22 @@ mod policy_dto;
 mod policy_http_input;
 mod policy_service;
 mod policy_stored;
+pub(crate) mod router_observations;
+pub use family_guest_entry::is_bootstrap_path as is_guest_bootstrap_path;
+pub use family_portal::public_routes as family_routes;
+mod home_categories;
+mod home_network_scope;
+mod home_proxy;
+#[cfg(target_os = "linux")]
+mod home_proxy_activity;
+mod home_proxy_api;
+#[cfg(target_os = "linux")]
+mod home_proxy_pki;
+#[cfg(target_os = "linux")]
+pub(crate) mod home_proxy_runtime;
+#[cfg(target_os = "linux")]
+pub(crate) mod home_proxy_setup;
+mod home_proxy_state;
 mod proxy_api;
 mod proxy_auth;
 mod proxy_db;
@@ -107,6 +171,10 @@ mod read_dto;
 mod service;
 
 #[cfg(test)]
+mod dns_endpoint_tests;
+#[cfg(test)]
+mod dns_endpoint_verification_http_tests;
+#[cfg(test)]
 mod dns_events_tests;
 #[cfg(test)]
 mod dns_events_worker_e2e_tests;
@@ -114,6 +182,8 @@ mod dns_events_worker_e2e_tests;
 mod dns_management_e2e_tests;
 #[cfg(test)]
 mod dns_management_tests;
+#[cfg(test)]
+mod dns_verification_tests;
 #[cfg(test)]
 mod enroll_tests;
 #[cfg(test)]
@@ -130,6 +200,8 @@ mod mutation_tests;
 mod policy_tests;
 #[cfg(test)]
 mod proxy_e2e_tests;
+#[cfg(test)]
+pub(crate) use proxy_e2e_tests::run_on_thread as run_owned_proxy_case;
 #[cfg(test)]
 mod proxy_events_tests;
 #[cfg(test)]
@@ -148,13 +220,32 @@ pub use dns_events_retention::prune_dns_events;
 pub use enroll_retention::{prune_enrollment_attempts, prune_enrollment_records};
 pub use gateway_api::worker_routes;
 pub use gateway_retention::prune_gateway_reports;
+pub use home_proxy_api::device_routes;
 pub use proxy_api::worker_routes as proxy_worker_routes;
 pub use proxy_events_service::prune_proxy_events;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .merge(controller_api::routes())
+        .merge(router_observations::routes())
+        .merge(device_links::routes())
+        .merge(device_visibility::routes())
+        .merge(device_people::routes())
+        .merge(people_directory::routes())
+        .merge(controller_setup_api::routes())
+        .merge(controller_portal::routes())
+        .merge(controller_creation::routes())
+        .merge(controller_access::routes())
+        .merge(controller_enterprise::routes())
+        .merge(controller_enterprise_setup::routes())
+        .merge(controller_enterprise_runtime::parent_routes())
+        .merge(family_wifi_access::parent_routes())
         // One-time, admin-only bootstrap and household provisioning.
         .route("/network/bootstrap", post(api::bootstrap))
+        .route(
+            "/network/households/{hid}/setup/local",
+            get(local_appliance::status).post(local_appliance::setup),
+        )
         .route(
             "/network/households",
             get(api::households_list).post(api::household_create),
@@ -243,13 +334,53 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(enroll_routes())
         .merge(policy_routes())
         .merge(proxy_api::routes())
+        .merge(home_proxy_api::routes())
+        .merge(family_portal::parent_routes())
+        .merge(home_network_scope::routes())
+        .merge(home_categories::routes())
         .merge(dns_management_routes())
+        .merge(network_alert_routes())
+        .merge(dns_endpoint_routes())
+}
+
+/// Bounded DNS endpoint/verification admin routes. They inherit the dashboard
+/// session cookie + CSRF middleware from `app::api_routes()` and every handler
+/// rechecks the exact household admin grant; no worker Bearer is accepted here.
+/// Bodies are strict and capped. Reported/verified facets stay separate and no
+/// universal readiness badge is stored.
+fn dns_endpoint_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/network/households/{hid}/gateways/{gid}/dns/endpoints",
+            get(dns_endpoint_api::endpoints),
+        )
+        .route(
+            "/network/households/{hid}/gateways/{gid}/dns/advertised-intent",
+            put(dns_endpoint_api::put_intent),
+        )
+        .route(
+            "/network/households/{hid}/gateways/{gid}/dns/status",
+            get(dns_endpoint_api::status),
+        )
+        .route(
+            "/network/households/{hid}/gateways/{gid}/dns/verifications",
+            post(dns_verification_api::issue_challenge),
+        )
+        .route(
+            "/network/households/{hid}/gateways/{gid}/dns/verifications/{challenge_id}/complete",
+            post(dns_verification_api::complete_challenge),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
 }
 
 /// Bounded DNS management admin routes. No policy route is touched: a saved
 /// management config is desire only until a Stage B worker reports it.
 fn dns_management_routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/network/households/{hid}/dns/blocking/catalog",
+            get(dns_blocking_catalog::get_catalog),
+        )
         .route(
             "/network/households/{hid}/dns/management",
             get(dns_management_api::management_get).patch(dns_management_api::management_patch),
@@ -297,6 +428,10 @@ fn dns_events_routes() -> Router<Arc<AppState>> {
         .route(
             "/network/households/{hid}/dns/stats",
             get(dns_events_api::events_stats),
+        )
+        .route(
+            "/network/households/{hid}/dns/reporters",
+            get(dns_events_reporter_api::reporters_list),
         )
 }
 
@@ -452,3 +587,56 @@ mod policy_approval_http_tests;
 
 #[cfg(test)]
 mod frontend_policy_authoring_contract_tests;
+
+/// Household-scoped network alert admin/history routes. Inherits the real
+/// `/api` session + CSRF middleware from `app::api_routes()`. No agent route,
+/// no global broadcast, no provider fanout and no caller-supplied provenance.
+/// Crate-visible so root fixtures can mount the family in isolation.
+pub(crate) fn network_alert_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/network/households/{hid}/alert-self",
+            get(network_alert_api::self_binding),
+        )
+        .route(
+            "/network/households/{hid}/alert-browser",
+            post(network_alert_api::register_browser),
+        )
+        .route(
+            "/network/households/{hid}/alert-deliveries/{job_id}",
+            get(network_alert_api::delivery),
+        )
+        .route(
+            "/network/households/{hid}/alert-categories",
+            get(network_alert_api::categories),
+        )
+        .route(
+            "/network/households/{hid}/alert-rules",
+            get(network_alert_api::rules).post(network_alert_api::create),
+        )
+        .route(
+            "/network/households/{hid}/alert-rules/{rule_id}",
+            get(network_alert_api::rule)
+                .put(network_alert_api::update)
+                .delete(network_alert_api::delete),
+        )
+        .route(
+            "/network/households/{hid}/alert-history",
+            get(network_alert_api::history),
+        )
+        .route(
+            "/network/households/{hid}/alert-bindings",
+            get(network_alert_api::bindings).post(network_alert_api::create_binding),
+        )
+        .route(
+            "/network/households/{hid}/alert-bindings/{binding_id}/disable",
+            post(network_alert_api::disable_binding),
+        )
+        .route(
+            "/network/households/{hid}/alert-capabilities",
+            get(network_alert_api::capabilities),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            network_alert_dto::MAX_RULE_BODY_BYTES,
+        ))
+}

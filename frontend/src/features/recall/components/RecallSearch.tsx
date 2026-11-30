@@ -305,16 +305,9 @@ function useRecallSearchModel({
           url_host: snapshot.opts.url_host,
           context: snapshot.opts.context,
         });
-        if (
-          res.filters &&
-          JSON.stringify(parseRecallFilters(res.filters)) !== JSON.stringify(expected)
-        )
+        if (JSON.stringify(parseRecallFilters(res.filters)) !== JSON.stringify(expected))
           throw new Error(
             "The server returned different context filters. Clear filters and search again.",
-          );
-        if (contextFiltersActive(expected) && !res.filters)
-          throw new Error(
-            "This server does not support the selected context filters. Clear filters to use OCR search.",
           );
         const continuation = res.next_cursor ?? null;
         if (res.has_more && !continuation)
@@ -334,7 +327,7 @@ function useRecallSearchModel({
             : previous,
         );
         setCursor(continuation);
-        setComplete(continuation ? false : (res.complete ?? null));
+        setComplete(continuation ? false : res.complete);
       })
       .catch((e) => {
         if (valid()) setError(errorText(e));
@@ -582,14 +575,14 @@ function SearchHit({
           aspectRatio: "16 / 9",
           objectFit: "cover",
           borderRadius: 6,
-          border: "1px solid var(--ui-border)",
+          border: "1px solid var(--border)",
         }}
       />
       <span className="flex min-w-0 flex-col gap-[3px]">
         <span className="font-sans text-[11.5px] text-muted-foreground">
-          {shortDateIn(timezone, new Date(r.captured_at).getTime())} ·{" "}
+          {shortDateIn(timezone, new Date(r.captured_at).getTime())} /{" "}
           {timeIn(timezone, r.captured_at)}
-          {showDisplay && Number.isInteger(r.monitor) ? ` · Display ${r.monitor + 1}` : ""}
+          {showDisplay && Number.isInteger(r.monitor) ? ` / Display ${r.monitor + 1}` : ""}
         </span>
         <span className="text-[13px] [overflow-wrap:anywhere]">{renderSnippet(r.snippet)}</span>
         <RecallCaptureContext context={r.context} compact />
@@ -600,7 +593,7 @@ function SearchHit({
 
 function SearchPanel({ model, props }: SearchPanelProps) {
   return (
-    <div className="recall-search rounded-xl bg-card p-4">
+    <div className="recall-search rounded-xl border border-border/70 bg-card/10 p-4">
       <SearchQueryControls model={model} props={props} />
       <ActiveFilterChips model={model} />
       <SearchOptions model={model} props={props} />
@@ -747,11 +740,11 @@ function optionsSummary(model: SearchModel): string {
       : scope === "selected"
         ? "the loaded window"
         : "custom dates";
-  return `Screen text on ${where} · ${when} · ${effectiveSort === "newest" ? "newest first" : "best match first"}${active ? " · filtered" : ""}`;
+  return `Screen text on ${where} / ${when} / ${effectiveSort === "newest" ? "newest first" : "best match first"}${active ? " / filtered" : ""}`;
 }
 
 const selectClass =
-  "h-9 rounded-lg bg-muted/70 px-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
+  "h-9 rounded-lg border border-border/70 bg-transparent px-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
 
 /** Everything beyond the query box — one disclosure whose summary says what a search will cover. */
 function SearchOptions({ model, props }: SearchPanelProps) {
@@ -1029,7 +1022,7 @@ function savedDetail(item: SavedSearch, timezone: string | null): string {
   );
   parts.push(item.sort === "newest" ? "newest first" : "best match first");
   parts.push(item.monitor == null ? "all displays" : `display ${item.monitor + 1}`);
-  return parts.join(" · ");
+  return parts.join(" / ");
 }
 
 function SavedSearches({ model }: SearchPanelProps) {
@@ -1166,7 +1159,7 @@ function SearchResults({ model, props }: SearchPanelProps) {
               ) : (
                 <details key={`group:${agentId}:${group[0].id}`} className="recall-search-group">
                   <summary title="Expand to choose a capture">
-                    {group.length} similar captures · Display {group[0].monitor + 1} ·{" "}
+                    {group.length} similar captures / Display {group[0].monitor + 1} /{" "}
                     {shortDateIn(timezone, Date.parse(group[0].captured_at))}{" "}
                     {timeIn(timezone, group[0].captured_at)}
                   </summary>

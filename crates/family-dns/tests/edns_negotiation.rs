@@ -34,7 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use family_dns::{Config, DnsServer};
-use hickory_server::proto::op::{Edns, Message, MessageType, Metadata, OpCode, Query, ResponseCode};
+use hickory_server::proto::op::{
+    Edns, Message, MessageType, Metadata, OpCode, Query, ResponseCode,
+};
 use hickory_server::proto::rr::rdata::opt::EdnsOption;
 use hickory_server::proto::rr::rdata::A as AData;
 use hickory_server::proto::rr::{Name, RData, Record, RecordType};
@@ -167,7 +169,10 @@ async fn wire_query(
     let frame = request.to_vec().unwrap();
     let response = exchange(source, server, &frame, tcp, NORMAL_WAIT).await;
     if let Some((message, _)) = &response {
-        assert_eq!(message.queries, request.queries, "response changed the question");
+        assert_eq!(
+            message.queries, request.queries,
+            "response changed the question"
+        );
     }
     response
 }
@@ -187,10 +192,7 @@ fn assert_badvers_with_questions(
     questions: usize,
 ) {
     let (message, raw) = result;
-    assert!(
-        raw.len() >= 12,
-        "BADVERS frame shorter than a DNS header"
-    );
+    assert!(raw.len() >= 12, "BADVERS frame shorter than a DNS header");
     assert_eq!(
         u16::from(message.response_code),
         16,
@@ -202,7 +204,11 @@ fn assert_badvers_with_questions(
     assert_flags(&message);
     assert_eq!(message.message_type, MessageType::Response);
     assert!(!message.authentic_data, "BADVERS fabricated AD assurance");
-    assert_eq!(u16::from_be_bytes([raw[10], raw[11]]), 1, "BADVERS needs exactly one OPT");
+    assert_eq!(
+        u16::from_be_bytes([raw[10], raw[11]]),
+        1,
+        "BADVERS needs exactly one OPT"
+    );
     assert_eq!(message.queries.len(), questions, "BADVERS lost questions");
     assert!(message.answers.is_empty(), "BADVERS carried answer records");
     assert!(
@@ -215,7 +221,10 @@ fn assert_badvers_with_questions(
     );
     // A successfully decoded message holds at most one OPT: the maintained
     // decoder rejects a second one with DuplicateEdns.
-    let edns = message.edns.as_ref().expect("BADVERS response lost its OPT");
+    let edns = message
+        .edns
+        .as_ref()
+        .expect("BADVERS response lost its OPT");
     assert_eq!(edns.rcode_high(), 1, "OPT extended RCODE high byte");
     assert_eq!(edns.version(), 0, "response must advertise EDNS version 0");
     assert_eq!(edns.flags().z, 0, "reserved Z bits were echoed");
@@ -317,10 +326,7 @@ impl CountedUpstream {
                 if request.queries.is_empty() {
                     continue;
                 }
-                udp_names
-                    .lock()
-                    .unwrap()
-                    .push(query_name(&request));
+                udp_names.lock().unwrap().push(query_name(&request));
                 if let Ok(bytes) = answer_request(&request).to_vec() {
                     let _ = udp.send_to(&bytes, peer).await;
                 }
@@ -354,7 +360,8 @@ impl CountedUpstream {
                         let _ = stream.write_all(&(bytes.len() as u16).to_be_bytes()).await;
                         let _ = stream.write_all(&bytes).await;
                     }
-                }).await;
+                })
+                .await;
             }
         });
 
@@ -391,7 +398,12 @@ fn query_name(request: &Message) -> String {
 }
 
 fn answer_request(request: &Message) -> Message {
-    let owner = request.queries.first().expect("forwarded query has a question").name().clone();
+    let owner = request
+        .queries
+        .first()
+        .expect("forwarded query has a question")
+        .name()
+        .clone();
     let address = match query_name(request).as_str() {
         "app.upstream.test." => Some(Ipv4Addr::new(192, 0, 2, 30)),
         "second.upstream.test." => Some(Ipv4Addr::new(192, 0, 2, 31)),
@@ -407,11 +419,9 @@ fn answer_request(request: &Message) -> Message {
     };
     let mut response = Message::new(metadata.id, MessageType::Response, OpCode::Query);
     if let Some(ip) = address {
-        response.answers.push(Record::from_rdata(
-            owner,
-            30,
-            RData::A(AData::from(ip)),
-        ));
+        response
+            .answers
+            .push(Record::from_rdata(owner, 30, RData::A(AData::from(ip))));
     }
     let mut edns = Edns::new();
     edns.options_mut()
@@ -431,7 +441,6 @@ impl Drop for OwnedList {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-
 
 fn merge(target: &mut Value, patch: Value) {
     match (target, patch) {
@@ -505,10 +514,21 @@ async fn check_version0<F>(
         .await
         .expect("no BADVERS before the version0 branch control");
     assert_badvers(result, edns.do_bit, edns.payload);
-    assert_eq!(upstream.count(), before, "unsupported version reached the upstream");
-    let (message, _) = wire_query(mapped_source(), server, name, qtype, Some(edns.clone()), tcp)
-        .await
-        .expect("no version0 response");
+    assert_eq!(
+        upstream.count(),
+        before,
+        "unsupported version reached the upstream"
+    );
+    let (message, _) = wire_query(
+        mapped_source(),
+        server,
+        name,
+        qtype,
+        Some(edns.clone()),
+        tcp,
+    )
+    .await
+    .expect("no version0 response");
     assert_code(&message, expected);
     assert_normalized_edns(&message, edns.do_bit, edns.payload);
     inspect(&message);
@@ -666,8 +686,20 @@ fn query_name_counts(names: &[String], name: &str) -> usize {
 async fn unsupported_version_badvers_precedes_denials_and_exact_rewrites() {
     let source = mapped_source();
     let cases: Vec<(Value, &str, RecordType, ResponseCode, Option<IpAddr>)> = vec![
-        (json!({}), "blocked.lab.example.", RecordType::A, ResponseCode::NXDomain, None),
-        (json!({"deny": {"mode": "refused"}}), "blocked.lab.example.", RecordType::A, ResponseCode::Refused, None),
+        (
+            json!({}),
+            "blocked.lab.example.",
+            RecordType::A,
+            ResponseCode::NXDomain,
+            None,
+        ),
+        (
+            json!({"deny": {"mode": "refused"}}),
+            "blocked.lab.example.",
+            RecordType::A,
+            ResponseCode::Refused,
+            None,
+        ),
         (
             json!({"deny": {"mode": "sinkhole", "ipv4": "192.0.2.0", "ttl": 30}}),
             "blocked.lab.example.",
@@ -726,7 +758,10 @@ async fn unsupported_version_badvers_precedes_denials_and_exact_rewrites() {
                 if let Some(ip) = address {
                     assert!(addresses(&answer).contains(&ip), "synthetic answer missing");
                 } else {
-                    assert!(answer.answers.is_empty(), "unexpected synthetic answer data");
+                    assert!(
+                        answer.answers.is_empty(),
+                        "unexpected synthetic answer data"
+                    );
                 }
                 assert_eq!(upstream.count(), before, "synthetic branch forwarded");
             }
@@ -757,10 +792,26 @@ async fn unsupported_version_badvers_precedes_list_rewrite_and_suppression() {
     let worker = start_worker(upstream.addr, patch).await;
     let addr = worker.bind_addr();
     let cases = [
-        ("rewrite.negotiation.test.", RecordType::A, ResponseCode::NoError),
-        ("nx.negotiation.test.", RecordType::A, ResponseCode::NXDomain),
-        ("refused.negotiation.test.", RecordType::A, ResponseCode::Refused),
-        ("nodata.negotiation.test.", RecordType::A, ResponseCode::NoError),
+        (
+            "rewrite.negotiation.test.",
+            RecordType::A,
+            ResponseCode::NoError,
+        ),
+        (
+            "nx.negotiation.test.",
+            RecordType::A,
+            ResponseCode::NXDomain,
+        ),
+        (
+            "refused.negotiation.test.",
+            RecordType::A,
+            ResponseCode::Refused,
+        ),
+        (
+            "nodata.negotiation.test.",
+            RecordType::A,
+            ResponseCode::NoError,
+        ),
     ];
 
     for tcp in [false, true] {
@@ -839,7 +890,10 @@ async fn unsupported_version_badvers_precedes_safesearch_success_and_failure() {
             "SafeSearch control did not reach the counted upstream"
         );
         assert!(
-            upstream.observed().iter().any(|name| name == "forcesafesearch.google.com."),
+            upstream
+                .observed()
+                .iter()
+                .any(|name| name == "forcesafesearch.google.com."),
             "canonical target was not looked up"
         );
 
@@ -856,7 +910,11 @@ async fn unsupported_version_badvers_precedes_safesearch_success_and_failure() {
         .await
         .expect("no BADVERS reply on the SafeSearch success path");
         assert_badvers(result, false, 400);
-        assert_eq!(upstream.count(), before, "SafeSearch lookup escaped negotiation");
+        assert_eq!(
+            upstream.count(),
+            before,
+            "SafeSearch lookup escaped negotiation"
+        );
 
         // SafeSearch failure: the Bing target has no glue at this upstream.
         let before = upstream.count();
@@ -871,7 +929,10 @@ async fn unsupported_version_badvers_precedes_safesearch_success_and_failure() {
         .await
         .expect("no version0 SafeSearch failure answer");
         assert_code(&failed, ResponseCode::ServFail);
-        assert!(upstream.count() > before, "SafeSearch failure control never reached upstream");
+        assert!(
+            upstream.count() > before,
+            "SafeSearch failure control never reached upstream"
+        );
         assert!(addresses(&failed).is_empty());
         assert_normalized_edns(&failed, false, 4096);
 
@@ -887,7 +948,11 @@ async fn unsupported_version_badvers_precedes_safesearch_success_and_failure() {
         .await
         .expect("no BADVERS reply on the SafeSearch failure path");
         assert_badvers(result, true, 1232);
-        assert_eq!(upstream.count(), before, "SafeSearch failure lookup escaped negotiation");
+        assert_eq!(
+            upstream.count(),
+            before,
+            "SafeSearch failure lookup escaped negotiation"
+        );
     }
     worker.stop().await;
 }
@@ -1034,11 +1099,8 @@ async fn version0_normalizes_edns_on_catalog_alias_shaping_and_safesearch_paths(
             worker.stop().await;
 
             // IPv6 stripping on an otherwise successful catalog answer.
-            let worker = start_worker(
-                upstream.addr,
-                json!({"cache": {"disable_ipv6": true}}),
-            )
-            .await;
+            let worker =
+                start_worker(upstream.addr, json!({"cache": {"disable_ipv6": true}})).await;
             check_version0(
                 &upstream,
                 worker.bind_addr(),
@@ -1109,16 +1171,9 @@ async fn no_client_opt_keeps_no_response_opt_on_udp_and_tcp() {
             ("www.lab.example.", ResponseCode::NoError),
             ("blocked.lab.example.", ResponseCode::NXDomain),
         ] {
-            let (message, _) = wire_query(
-                mapped_source(),
-                addr,
-                name,
-                RecordType::A,
-                None,
-                tcp,
-            )
-            .await
-            .expect("no response to a no-OPT query");
+            let (message, _) = wire_query(mapped_source(), addr, name, RecordType::A, None, tcp)
+                .await
+                .expect("no response to a no-OPT query");
             assert_code(&message, expected);
             assert_flags(&message);
             assert!(
@@ -1193,7 +1248,11 @@ async fn short_header_is_dropped_and_malformed_question_gets_formerr() {
         let before = upstream.count();
         let dropped = exchange(mapped_source(), addr, &[0u8; 8], tcp, DROP_WAIT).await;
         assert!(dropped.is_none(), "a short header produced a response");
-        assert_eq!(upstream.count(), before, "short header reached the upstream");
+        assert_eq!(
+            upstream.count(),
+            before,
+            "short header reached the upstream"
+        );
 
         // A valid header with an unreadable QNAME fails message parsing after
         // the header was retained, so the maintained server sends FORMERR.
@@ -1211,7 +1270,11 @@ async fn short_header_is_dropped_and_malformed_question_gets_formerr() {
             message.edns.is_none(),
             "parser FORMERR retained a response OPT"
         );
-        assert_eq!(upstream.count(), before, "malformed question reached the upstream");
+        assert_eq!(
+            upstream.count(),
+            before,
+            "malformed question reached the upstream"
+        );
     }
     worker.stop().await;
 }
@@ -1251,9 +1314,21 @@ async fn multi_question_and_unsupported_opcode_obey_version_precedence() {
         // expected BADVERS). Version negotiation must beat both the wrong
         // query-count FORMERR and the unsupported-opcode NotImp dispatch.
         for (frame, expected_code, do_bit, questions, badvers) in [
-            (two.to_vec().unwrap(), Some(ResponseCode::FormErr), false, 2, false),
+            (
+                two.to_vec().unwrap(),
+                Some(ResponseCode::FormErr),
+                false,
+                2,
+                false,
+            ),
             (two_bad.to_vec().unwrap(), None, false, 2, true),
-            (status.to_vec().unwrap(), Some(ResponseCode::NotImp), true, 1, false),
+            (
+                status.to_vec().unwrap(),
+                Some(ResponseCode::NotImp),
+                true,
+                1,
+                false,
+            ),
             (status_bad.to_vec().unwrap(), None, true, 1, true),
         ] {
             let before = upstream.count();
@@ -1280,42 +1355,80 @@ async fn multi_question_and_unsupported_opcode_obey_version_precedence() {
 #[tokio::test]
 async fn private_reverse_negotiation_and_both_do_normalization_have_no_public_egress() {
     let upstream = CountedUpstream::start().await;
-    let mut value: Value = serde_json::from_str(&worker_config(upstream.addr, json!({
-        "private_reverse": {"enabled": true, "target": {"mode": "empty"}}
-    }))).unwrap();
-    value["profiles"]["adult"].as_array_mut().unwrap().push(json!({
-        "effect": "allow", "match": {"type": "suffix", "value": "arpa"},
-        "reason": "reach private reverse catalog rather than policy denial"
-    }));
+    let mut value: Value = serde_json::from_str(&worker_config(
+        upstream.addr,
+        json!({
+            "private_reverse": {"enabled": true, "target": {"mode": "empty"}}
+        }),
+    ))
+    .unwrap();
+    value["profiles"]["adult"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "effect": "allow", "match": {"type": "suffix", "value": "arpa"},
+            "reason": "reach private reverse catalog rather than policy denial"
+        }));
     let worker = DnsServer::start(Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap())
-        .await.unwrap();
+        .await
+        .unwrap();
     for tcp in [false, true] {
         // Prove the counted public listener is connected to this worker.
         let before = upstream.count();
         let (positive, _) = wire_query(
-            mapped_source(), worker.bind_addr(),
-            if tcp { "second.upstream.test." } else { "app.upstream.test." },
-            RecordType::A, Some(WireEdns::new(0, false, 1232)), tcp,
-        ).await.expect("no public forwarding control");
+            mapped_source(),
+            worker.bind_addr(),
+            if tcp {
+                "second.upstream.test."
+            } else {
+                "app.upstream.test."
+            },
+            RecordType::A,
+            Some(WireEdns::new(0, false, 1232)),
+            tcp,
+        )
+        .await
+        .expect("no public forwarding control");
         assert_code(&positive, ResponseCode::NoError);
         assert!(upstream.count() > before);
         for do_bit in [false, true] {
             let before = upstream.count();
             let unsupported = wire_query(
-                mapped_source(), worker.bind_addr(), "1.0.10.in-addr.arpa.",
-                RecordType::PTR, Some(WireEdns::new(255, do_bit, 1232)), tcp,
-            ).await.expect("private reverse BADVERS missing");
+                mapped_source(),
+                worker.bind_addr(),
+                "1.0.10.in-addr.arpa.",
+                RecordType::PTR,
+                Some(WireEdns::new(255, do_bit, 1232)),
+                tcp,
+            )
+            .await
+            .expect("private reverse BADVERS missing");
             assert_badvers(unsupported, do_bit, 1232);
             let (negative, _) = wire_query(
-                mapped_source(), worker.bind_addr(), "1.0.10.in-addr.arpa.",
-                RecordType::PTR, Some(WireEdns::new(0, do_bit, 1232)), tcp,
-            ).await.expect("private reverse version0 control missing");
+                mapped_source(),
+                worker.bind_addr(),
+                "1.0.10.in-addr.arpa.",
+                RecordType::PTR,
+                Some(WireEdns::new(0, do_bit, 1232)),
+                tcp,
+            )
+            .await
+            .expect("private reverse version0 control missing");
             assert_code(&negative, ResponseCode::NXDomain);
             assert_normalized_edns(&negative, do_bit, 1232);
             assert!(negative.answers.is_empty());
-            assert!(negative.authorities.iter().any(|rr| rr.record_type() == RecordType::SOA),
-                "private catalog negative must retain SOA evidence");
-            assert_eq!(upstream.count(), before, "private reverse reached public upstream");
+            assert!(
+                negative
+                    .authorities
+                    .iter()
+                    .any(|rr| rr.record_type() == RecordType::SOA),
+                "private catalog negative must retain SOA evidence"
+            );
+            assert_eq!(
+                upstream.count(),
+                before,
+                "private reverse reached public upstream"
+            );
         }
     }
     worker.stop().await;
@@ -1324,19 +1437,29 @@ async fn private_reverse_negotiation_and_both_do_normalization_have_no_public_eg
 #[tokio::test]
 async fn full_admission_map_negotiates_before_refusing_both_do_values_on_udp_tcp() {
     let upstream = CountedUpstream::start().await;
-    let worker = start_worker(upstream.addr, json!({
-        "admission": {"enabled": true, "queries_per_second": 1, "burst": 1,
-            "max_keys": 1, "prefix_v4": 32},
-        "devices": [{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "label":"Mapped fixture",
-            "default_profile":"adult", "source_ips":["127.0.0.2","127.0.0.3"]}]
-    })).await;
+    let worker = start_worker(
+        upstream.addr,
+        json!({
+            "admission": {"enabled": true, "queries_per_second": 1, "burst": 1,
+                "max_keys": 1, "prefix_v4": 32},
+            "devices": [{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "label":"Mapped fixture",
+                "default_profile":"adult", "source_ips":["127.0.0.2","127.0.0.3"]}]
+        }),
+    )
+    .await;
     // One real version0 query fills the sole /32 slot and reaches the owned
     // upstream. The other source has the SAME allowed profile but a new key.
     let before = upstream.count();
     let (positive, _) = wire_query(
-        mapped_source(), worker.bind_addr(), "app.upstream.test.", RecordType::A,
-        Some(WireEdns::new(0, false, 1232)), false,
-    ).await.expect("initial admission/public-upstream control missing");
+        mapped_source(),
+        worker.bind_addr(),
+        "app.upstream.test.",
+        RecordType::A,
+        Some(WireEdns::new(0, false, 1232)),
+        false,
+    )
+    .await
+    .expect("initial admission/public-upstream control missing");
     assert_code(&positive, ResponseCode::NoError);
     assert!(upstream.count() > before);
     // This test concerns map capacity, independent of token refill. Keep the
@@ -1348,20 +1471,38 @@ async fn full_admission_map_negotiates_before_refusing_both_do_values_on_udp_tcp
                 let source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
                 let before = upstream.count();
                 let unsupported = wire_query(
-                    source, worker.bind_addr(), "second.upstream.test.", RecordType::A,
-                    Some(WireEdns::new(1, do_bit, 1232)), tcp,
-                ).await.expect("full-map BADVERS missing");
+                    source,
+                    worker.bind_addr(),
+                    "second.upstream.test.",
+                    RecordType::A,
+                    Some(WireEdns::new(1, do_bit, 1232)),
+                    tcp,
+                )
+                .await
+                .expect("full-map BADVERS missing");
                 assert_badvers(unsupported, do_bit, 1232);
                 let (refused, _) = wire_query(
-                    source, worker.bind_addr(), "second.upstream.test.", RecordType::A,
-                    Some(WireEdns::new(0, do_bit, 1232)), tcp,
-                ).await.expect("full-map version0 refusal missing");
+                    source,
+                    worker.bind_addr(),
+                    "second.upstream.test.",
+                    RecordType::A,
+                    Some(WireEdns::new(0, do_bit, 1232)),
+                    tcp,
+                )
+                .await
+                .expect("full-map version0 refusal missing");
                 assert_code(&refused, ResponseCode::Refused);
                 assert_normalized_edns(&refused, do_bit, 1232);
                 assert!(refused.answers.is_empty());
-                assert_eq!(upstream.count(), before, "full-map refusal reached upstream");
+                assert_eq!(
+                    upstream.count(),
+                    before,
+                    "full-map refusal reached upstream"
+                );
             }
         }
-    }).await.expect("map-full sequence exceeded its bounded pre-eviction window");
+    })
+    .await
+    .expect("map-full sequence exceeded its bounded pre-eviction window");
     worker.stop().await;
 }

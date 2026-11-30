@@ -39,32 +39,19 @@ pub async fn set_settings(
     auto_update: bool,
     source_url: &str,
 ) -> Result<()> {
-    sqlx::query!(
+    sqlx::query(
         r"
         UPDATE url_categorization_settings
         SET enabled = $1,
             auto_update = $2,
+            last_update_at = CASE WHEN source_url IS DISTINCT FROM $3 THEN NULL ELSE last_update_at END,
             source_url = $3
-        WHERE id = 1
-        ",
-        enabled,
-        auto_update,
-        source_url
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn record_update_ok(pool: &PgPool) -> Result<()> {
-    sqlx::query!(
-        r"
-        UPDATE url_categorization_settings
-        SET last_update_at = NOW(),
-            last_update_error = NULL
         WHERE id = 1
         "
     )
+    .bind(enabled)
+    .bind(auto_update)
+    .bind(source_url)
     .execute(pool)
     .await?;
     Ok(())
@@ -128,14 +115,6 @@ pub async fn job_reset(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
     Ok(())
-}
-
-pub async fn job_state(pool: &PgPool) -> Result<Option<String>> {
-    Ok(
-        sqlx::query_scalar!("SELECT state FROM url_categorization_job WHERE id = 1")
-            .fetch_optional(pool)
-            .await?,
-    )
 }
 
 /// Progress of the list download/import job, as shown by the admin UI.

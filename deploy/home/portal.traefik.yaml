@@ -1,0 +1,18 @@
+# Optional overlay for an existing working HTTPS Traefik installation.
+# Reuse its established Vantyr service; do not start another 80/443 listener.
+# An entrypoint-wide redirect must have priority=10000; default MaxInt wins
+# over this router. Review all other web-router priorities before changing it.
+services:
+  welcome:
+    # The established proxy already owns LAN80. Do not start a competing
+    # published listener when using this overlay with the Home package.
+    profiles: [standalone-entry]
+  server:
+    labels:
+      - 'traefik.http.routers.vantyr-guest-entry.rule=Host(`${DNS_LISTEN_ADDRESS:?Set the server LAN address}`) && Method(`GET`) && PathRegexp(`^/guest/s/[A-Za-z0-9_-]{1,128}/?$$`)'
+      - 'traefik.http.routers.vantyr-guest-entry.entrypoints=${VANTYR_PORTAL_ENTRYPOINT:-web}'
+      - 'traefik.http.routers.vantyr-guest-entry.service=${VANTYR_TRAEFIK_SERVICE:?Set the existing Vantyr HTTPS service name}'
+      - 'traefik.http.routers.vantyr-guest-entry.priority=20000'
+      - 'traefik.http.routers.vantyr-guest-entry.middlewares=vantyr-guest-local'
+      # Default RemoteAddr selection: do not trust a caller-supplied XFF here.
+      - 'traefik.http.middlewares.vantyr-guest-local.ipallowlist.sourcerange=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'

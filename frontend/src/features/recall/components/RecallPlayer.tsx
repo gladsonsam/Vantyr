@@ -198,7 +198,7 @@ export function RecallPlayer({
   const monitorId = String(monitor ?? monitors[0]?.monitor ?? 0);
 
   return (
-    <div className="overflow-hidden rounded-xl bg-card">
+    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
       <RecallPlayerStage
         agentId={agentId}
         current={current}
@@ -398,7 +398,7 @@ function PlayerControls({
           <Maximize />
         </Button>
         <HelpTip label="Keyboard shortcuts">
-          Space play/pause · ←/→ previous/next capture · J/L back/forward 1 minute · F fullscreen ·
+          Space play/pause / ←/→ previous/next capture / J/L back/forward 1 minute / F fullscreen /
           T select text
         </HelpTip>
       </div>
@@ -697,14 +697,14 @@ function PlaybackClock({
           className="font-sans tabular-nums"
         >
           <div>
-            Captured {shortDateIn(timezone, Date.parse(current!.captured_at))} ·{" "}
+            Captured {shortDateIn(timezone, Date.parse(current!.captured_at))} /{" "}
             {timeWithSecondsIn(timezone, Date.parse(current!.captured_at))}
           </div>
           <div>
             Playhead {timeWithSecondsIn(timezone, playheadMs)}
             {playheadMs - Date.parse(current!.captured_at) > MIN_HOLD_MS &&
-              ` · last capture ${formatDuration((playheadMs - Date.parse(current!.captured_at)) / 1000)} earlier`}
-            {playheadMs < Date.parse(current!.captured_at) && " · first capture is later"}
+              ` / last capture ${formatDuration((playheadMs - Date.parse(current!.captured_at)) / 1000)} earlier`}
+            {playheadMs < Date.parse(current!.captured_at) && " / first capture is later"}
           </div>
         </div>
       )}

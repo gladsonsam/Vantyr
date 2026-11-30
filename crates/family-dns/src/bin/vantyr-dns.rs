@@ -13,11 +13,14 @@ use family_dns::{
     EventQueue, EventWorker, ManagementClient, ManagementOptions, ManagementWorker, ReloadOutcome,
     SubscriptionRuntime, SubscriptionSettings, SyncCapability, MAX_FILTER_BUNDLE_BYTES,
 };
+use sha2::{Digest, Sha256};
 
 const USAGE: &str = "\
 Vantyr DNS — policy-connected filtering resolver
 
 Usage:
+  vantyr-dns --appliance <DIRECTORY>         wait for parent setup, then serve
+                                             with bundled reporting and management
   vantyr-dns --config <FILE>                 validate FILE, then serve in memory
   vantyr-dns --config <FILE> --state <FILE> --worker <ID>
                                              opt in to one durable config+policy bundle
@@ -38,6 +41,8 @@ Usage:
                                              (durable mode required; default OFF)
   vantyr-dns ... --dns-events <FILE>        opt in to worker DNS event reporting
                                               (private 0600 options + bearer; default OFF)
+  vantyr-dns ... --watch-service-options   restart after a committed connection update
+                                              (container restart policy required)
   vantyr-dns --help                          show this help
   vantyr-dns --version                       show the version
 
@@ -55,6 +60,8 @@ firewall or router setting is changed.";
 
 #[derive(Default)]
 struct Args {
+    appliance: Option<PathBuf>,
+    watch_service_options: bool,
     config: Option<PathBuf>,
     state: Option<PathBuf>,
     worker: Option<String>,
@@ -83,12 +90,14 @@ fn parse_args() -> Result<Args> {
             "--check-config" => args.check_only = true,
             "--state-status" => args.state_status = true,
             "--poll" => args.poll = true,
-            "--config" | "--state" | "--worker" | "--controller" | "--subscriptions"
-            | "--dns-management" | "--dns-events" => {
+            "--watch-service-options" => args.watch_service_options = true,
+            "--appliance" | "--config" | "--state" | "--worker" | "--controller"
+            | "--subscriptions" | "--dns-management" | "--dns-events" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| anyhow!("{arg} needs a value\n{USAGE}"))?;
                 match arg.as_str() {
+                    "--appliance" => args.appliance = Some(PathBuf::from(value)),
                     "--config" => args.config = Some(PathBuf::from(value)),
                     "--state" => args.state = Some(PathBuf::from(value)),
                     "--controller" => args.controller = Some(PathBuf::from(value)),
@@ -121,12 +130,74 @@ fn show_help_requested() -> bool {
         .any(|a| a == "--help" || a == "-h" || a == "--version")
 }
 
+fn service_options_digest(events: &Path, management: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(read_bounded(events)?);
+    digest.update(read_bounded(management)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 async fn run() -> Result<()> {
     if show_help_requested() {
         let _ = parse_args()?;
         return Ok(());
     }
-    let args = parse_args()?;
+    let mut args = parse_args()?;
+    if let Some(directory) = args.appliance.take() {
+        if args.config.is_some()
+            || args.state.is_some()
+            || args.worker.is_some()
+            || args.controller.is_some()
+            || args.subscriptions.is_some()
+            || args.dns_management.is_some()
+            || args.dns_events.is_some()
+            || args.check_only
+            || args.state_status
+            || args.poll
+        {
+            bail!("--appliance cannot be combined with manual service options");
+        }
+        if !directory.is_absolute() {
+            bail!("--appliance needs an absolute directory");
+        }
+        // No listener exists until the parent's setup transaction publishes all
+        // private service files. An app restart never resets durable DNS state.
+        tracing::info!("Waiting for home setup");
+        let ready = loop {
+            match read_bounded(&directory.join("ready.json")) {
+                Ok(bytes) => break bytes,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    tokio::select! {
+                        () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                        result = tokio::signal::ctrl_c() => { result?; return Ok(()); },
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ready {
+            household_id: uuid::Uuid,
+            gateway_id: uuid::Uuid,
+        }
+        let ready: Ready = serde_json::from_slice(&ready)?;
+        let config = directory.join("config.json");
+        if Config::load(&config)?.household_id != ready.household_id.to_string() {
+            bail!("Home setup identity does not match DNS configuration");
+        }
+        args.config = Some(config);
+        args.state = Some(directory.join("bundle.json"));
+        args.worker = Some(ready.gateway_id.to_string());
+        args.subscriptions = Some(directory.join("subscriptions.settings.json"));
+        args.dns_management = Some(directory.join("management.options.json"));
+        args.dns_events = Some(directory.join("events.options.json"));
+        args.watch_service_options = true;
+    }
 
     if args.state_status {
         let path = args
@@ -173,6 +244,14 @@ async fn run() -> Result<()> {
 
     if args.poll && args.controller.is_none() {
         bail!("--poll requires --controller\n{USAGE}");
+    }
+    if args.watch_service_options
+        && (!cfg!(unix)
+            || args.state.is_none()
+            || args.dns_management.is_none()
+            || args.dns_events.is_none())
+    {
+        bail!("--watch-service-options requires Unix, durable state and both DNS service option files");
     }
     if args.subscriptions.is_some()
         && (args.state.is_none() || args.worker.is_none() || args.config.is_none())
@@ -238,7 +317,9 @@ async fn run() -> Result<()> {
     let dns_events_state = match &args.dns_events {
         Some(path) => {
             let options = EventOptions::load(path)?;
-            let queue = Arc::new(EventQueue::new(options.queue_capacity()));
+            // v2 visibility is capture-side opt-in only; the wire and the
+            // credential are unchanged unless the owner enables it here.
+            let queue = Arc::new(EventQueue::with_options(&options));
             let client = Arc::new(EventClient::new(&options)?);
             Some((options, queue, client))
         }
@@ -247,6 +328,34 @@ async fn run() -> Result<()> {
 
     // The subscription startup path returns the ONE canonical Arc: the
     // integrator task must observe the same allocation for its whole life.
+    let watched = if args.watch_service_options {
+        let events = args.dns_events.as_ref().expect("checked service option");
+        let management_path = args
+            .dns_management
+            .as_ref()
+            .expect("checked service option");
+        let management_options = &management.as_ref().expect("loaded service option").0;
+        let event_options = &dns_events_state.as_ref().expect("loaded service option").0;
+        if (event_options.household_id, event_options.gateway_id)
+            != (
+                management_options.household_id,
+                management_options.gateway_id,
+            )
+        {
+            bail!("DNS service options must identify the same home and gateway");
+        }
+        Some((
+            service_options_digest(events, management_path)?,
+            management_options.household_id,
+            management_options.gateway_id,
+        ))
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("cannot install SIGTERM handler")?;
+    let service_started = std::time::Instant::now();
     let server: Arc<DnsServer> = match (&args.state, &args.worker) {
         (Some(state), Some(worker)) => {
             let durable = DurableOptions {
@@ -349,9 +458,39 @@ async fn run() -> Result<()> {
         let mut usr1 =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
                 .context("cannot install SIGUSR1 handler")?;
+        let mut connection_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        connection_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,
+                _ = terminate.recv() => break,
+                _ = connection_tick.tick(), if watched.is_some() => {
+                    // Let the container's restart policy finish monitoring its
+                    // initial successful start before requesting a restart.
+                    if service_started.elapsed() < std::time::Duration::from_secs(10) { continue; }
+                    let (original_digest, household, gateway) = watched.as_ref().expect("enabled connection watch");
+                    let events = args.dns_events.as_ref().expect("checked service option");
+                    let management_path = args.dns_management.as_ref().expect("checked service option");
+                    let marker = args.state.as_ref().and_then(|path| path.parent()).expect("durable state directory").join("connection.ready");
+                    let committed = (|| -> Result<bool> {
+                        let Ok(bytes) = read_bounded(&marker) else { return Ok(false) };
+                        let marker = std::str::from_utf8(&bytes)?.trim();
+                        if marker.len()!=64 || !marker.bytes().all(|byte| byte.is_ascii_hexdigit()) { bail!("invalid DNS connection commit marker"); }
+                        let current = service_options_digest(events, management_path)?;
+                        if marker != current || &current == original_digest { return Ok(false) }
+                        let next_management = ManagementOptions::load(management_path)?;
+                        let next_events = EventOptions::load(events)?;
+                        if (next_management.household_id,next_management.gateway_id) != (*household,*gateway) || (next_events.household_id,next_events.gateway_id) != (*household,*gateway) { bail!("DNS connection update cannot change its home or gateway"); }
+                        let _ = ManagementClient::new(&next_management)?;
+                        let _ = EventClient::new(&next_events)?;
+                        Ok(true)
+                    })();
+                    match committed {
+                        Ok(true) => { tracing::info!("DNS connection updated; restarting to load the committed service options"); break; },
+                        Ok(false) => {},
+                        Err(_) => tracing::warn!("DNS connection update rejected; current resolver remains active"),
+                    }
+                }
                 // SIGHUP stays the config-reload trigger; it never rotates certs.
                 _ = hup.recv() => {
                     match &args.config {

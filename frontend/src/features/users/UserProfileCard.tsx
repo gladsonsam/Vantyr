@@ -33,7 +33,7 @@ export function UserProfileCard({ me, onSave }: UserProfileCardProps) {
               {current.display_name.trim() || me.username}
             </div>
             <div className="truncate text-sm text-muted-foreground">
-              @{me.username} · {dashboardRoleLabel(me.role)}
+              @{me.username} / {dashboardRoleLabel(me.role)}
             </div>
           </div>
         </div>

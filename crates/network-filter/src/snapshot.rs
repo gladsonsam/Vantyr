@@ -238,6 +238,15 @@ pub struct FilterSnapshot {
 }
 
 impl FilterSnapshot {
+    /// Domain-list evaluation for a non-DNS consumer. The same maintained
+    /// parser and matcher are used; an invalid host is distinct from NoMatch.
+    /// This evaluates domain rules, not URL paths or full browser ABP rules.
+    pub fn evaluate_hostname(&self, host: &str) -> Option<FilterOutcome> {
+        Name::from_utf8(host)
+            .ok()
+            .map(|name| self.evaluate(&name, RecordType::A))
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

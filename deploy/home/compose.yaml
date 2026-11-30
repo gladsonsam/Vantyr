@@ -1,0 +1,133 @@
+# Fresh installations only. Existing installations retain their data volumes
+# and need a deliberate adoption, not a second empty database.
+name: vantyr-home
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vantyr
+      POSTGRES_USER: vantyr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a random hexadecimal database password}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U vantyr -d vantyr]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    image: ${VANTYR_IMAGE:-vantyr/home:local}
+    build:
+      context: ../..
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      DATABASE_URL: postgres://vantyr:${POSTGRES_PASSWORD}@db:5432/vantyr
+      VANTYR_LOCAL_CONTROL_DIR: /var/run/vantyr-dns
+      VANTYR_LOCAL_DNS_DIR: /var/lib/vantyr-dns
+      VANTYR_LOCAL_DNS_ADDRESS: ${DNS_LISTEN_ADDRESS:?Set this server's concrete LAN address}
+      VANTYR_CONTROLLER_KEY_DIR: /var/lib/vantyr-router
+      VANTYR_HOME_PROXY_DIR: /var/lib/vantyr-web/certificates
+      VANTYR_NOTIFICATION_KEY_DIR: /var/lib/vantyr-web/notifications
+      VANTYR_HOME_PROXY_BIND_ADDRESS: 0.0.0.0
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      SCREEN_HISTORY_DIR: /app/screen_history
+      # Localhost-only dashboard by default. Enable the HTTPS guard when
+      # connecting an HTTPS reverse proxy; remote worker HTTPS stays strict.
+      ENFORCE_HTTPS: ${ENFORCE_HTTPS:-false}
+      LOG_JSON: "true"
+      NO_COLOR: "1"
+    ports:
+      - "${DASHBOARD_ADDRESS:-127.0.0.1}:9000:9000"
+      - target: 15354
+        published: "15354"
+        host_ip: ${DNS_LISTEN_ADDRESS:?Set this server's concrete LAN address}
+        protocol: tcp
+    volumes:
+      - dns-control:/var/run/vantyr-dns
+      - dns-state:/var/lib/vantyr-dns
+      - screen-history:/app/screen_history
+      # Router keys belong only to the app, never the DNS worker.
+      - router-keys:/var/lib/vantyr-router
+      - web-keys:/var/lib/vantyr-web
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    depends_on:
+      db:
+        condition: service_healthy
+    logging: &logs
+      driver: json-file
+      options: {max-size: 5m, max-file: "3"}
+
+  # Only the Wi-Fi welcome redirect, with no database, key or state mounts.
+  # Existing-proxy deployments opt this service out in their overlay.
+  welcome:
+    image: ${VANTYR_IMAGE:-vantyr/home:local}
+    command: [--home-entry]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 1.0
+    pids_limit: 128
+    environment:
+      VANTYR_HOME_ENTRY_LISTEN: 0.0.0.0:15355
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      LOG_JSON: "true"
+      NO_COLOR: "1"
+    ports:
+      - target: 15355
+        published: "80"
+        host_ip: ${DNS_LISTEN_ADDRESS:?Set this server's concrete LAN address}
+        protocol: tcp
+    networks: [welcome]
+    healthcheck:
+      disable: true
+    logging: *logs
+
+  dns:
+    image: ${VANTYR_IMAGE:-vantyr/home:local}
+    entrypoint: [/app/vantyr-dns]
+    command: [--appliance, /var/lib/vantyr-dns]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      # DNS can connect/read its credential, but cannot change the app's
+      # installation intent or credentials. No proxy signing keys live here.
+      - dns-control:/var/run/vantyr-dns:ro
+      - dns-state:/var/lib/vantyr-dns
+    ports:
+      - target: 15353
+        published: "53"
+        host_ip: ${DNS_LISTEN_ADDRESS:?Set this server's concrete LAN address}
+        protocol: udp
+      - target: 15353
+        published: "53"
+        host_ip: ${DNS_LISTEN_ADDRESS:?Set this server's concrete LAN address}
+        protocol: tcp
+    # Do not inherit the image's dashboard HTTP health check. DNS reporting
+    # and query activity are observed independently in the app.
+    healthcheck:
+      disable: true
+    depends_on:
+      server:
+        condition: service_healthy
+    logging: *logs
+volumes:
+  database:
+  dns-control:
+  dns-state:
+  screen-history:
+  router-keys:
+  web-keys:
+networks:
+  welcome:

@@ -261,7 +261,8 @@ pub fn evaluate(policy: &Policy, ctx: &EvaluationContext<'_>) -> Decision {
 
     // 0. Stale snapshots keep denying but must not introduce new allows.
     let age = (ctx.now - policy.published_at).num_seconds().max(0) as u64;
-    if age > policy.stale_after_secs
+    if policy.stale_after_secs != 0
+        && age > policy.stale_after_secs
         && !policy
             .baseline
             .iter()

@@ -12,6 +12,7 @@ mod db;
 mod error;
 mod http;
 mod integration;
+mod local_control;
 mod network;
 mod notify;
 mod platform;
@@ -29,7 +30,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use config::{LogConfig, ServerConfig};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
 
 #[tokio::main]
@@ -58,12 +59,25 @@ async fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    let cfg = ServerConfig::from_env()?;
+    if std::env::args().nth(1).as_deref() == Some("--home-entry") {
+        anyhow::ensure!(
+            std::env::args().len() == 2,
+            "--home-entry accepts no other arguments"
+        );
+        return network::home_entry::run_from_env().await;
+    }
+
+    let mut cfg = ServerConfig::from_env()?;
     error::set_expose_internal_errors(cfg.expose_internal_errors);
 
     let screen_history_dir = cfg.screen_history_dir.clone();
     let (recall_keyring, _recall_lock) = recall::encryption::initialize(&screen_history_dir)?;
     info!(dir = %screen_history_dir.display(), encrypted = recall_keyring.is_some(), "Screen-history blob store");
+
+    if let Some(options) = cfg.automatic_vapid.take() {
+        cfg.vapid = Some(options.load_or_create()?);
+        info!("Browser notification identity loaded from private persistent storage");
+    }
 
     let pool = db::connect_and_migrate(&cfg).await?;
 
@@ -149,12 +163,41 @@ async fn main() -> anyhow::Result<()> {
         oidc: cfg.oidc.clone(),
         mdns: cfg.mdns.clone(),
     };
-    let state = Arc::new(state::AppState::new(
-        pool,
-        settings,
-        prom_metrics.clone(),
-        notify_hub,
-    ));
+    let mut app_state = state::AppState::new(pool, settings, prom_metrics.clone(), notify_hub);
+    if let Some(path) = cfg.personal_wifi_config.clone() {
+        match network::controller_enterprise_runtime::Service::open(path) {
+            Ok(service) => app_state.personal_wifi = Some(Arc::new(service)),
+            Err(_) => {
+                warn!("Personal Wi-Fi configuration unavailable; existing DNS remains unchanged")
+            }
+        }
+    }
+    if let Some(directory) = cfg.controller_key_dir.as_deref() {
+        // A lost key must disable router setup, rather than creating a key
+        // that cannot decrypt the existing saved connections. DNS stays up.
+        match network::controller_db::required_key_ids(&app_state.db).await {
+            Ok(required) if required.len() <= network::controller_db::MAX_REQUIRED_KEY_IDS => {
+                let (store, failure) =
+                    network::controller_custody::initialize(Some(directory), None, &required);
+                app_state.controller_credentials = store;
+                if let Some(code) = failure {
+                    warn!(code, "Router credential storage unavailable");
+                }
+            }
+            Ok(_) => warn!("Router credential storage key limit exceeded"),
+            Err(_) => warn!("Router credential storage references unavailable"),
+        }
+    }
+    #[cfg(unix)]
+    if let (Some(directory), Some(control)) = (&cfg.local_dns_dir, &cfg.local_control_dir) {
+        app_state.local_appliance = Some(Arc::new(network::local_appliance::LocalAppliance::open(
+            directory.clone(),
+            control,
+            cfg.local_dns_address,
+            cfg.local_dns_existing.clone(),
+        )?));
+    }
+    let state = Arc::new(app_state);
 
     platform::retention::spawn_prune_task(
         state.clone(),
@@ -213,19 +256,68 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let app = app::router(state, &cfg)?;
+    #[cfg(unix)]
+    let _local_control = match cfg.local_control_dir.as_deref() {
+        Some(directory) => Some(local_control::start(directory, state.clone()).await?),
+        None => None,
+    };
+    let app = app::router(state.clone(), &cfg)?;
 
     let addr = cfg.listen;
     info!("Listening on http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
-    axum::serve(
+    let network_push = if cfg!(feature = "network-alert-push") {
+        cfg.vapid
+            .as_ref()
+            .map(|keys| {
+                notify::network_push::Sender::new(state.db.clone(), keys).map(|sender| {
+                    network::network_alert_push::start(
+                        state.db.clone(),
+                        sender,
+                        state.notify_hub.network_delivery_flag(),
+                    )
+                })
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let home_proxy = network::home_proxy_runtime::start_optional(
+        Arc::downgrade(&state),
+        state.home_web_protection.clone(),
+        cfg.home_proxy.clone(),
+    );
+
+    let router_observations = if matches!(
+        std::env::var("VANTYR_ROUTER_OBSERVATIONS_ENABLED").as_deref(),
+        Ok("false")
+    ) {
+        None
+    } else {
+        Some(network::router_observations::start(Arc::downgrade(&state)))
+    };
+    let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .await;
+
+    if let Some(task) = router_observations {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(network_push) = network_push {
+        network_push.stop().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    home_proxy.stop().await;
+    served?;
 
     Ok(())
 }

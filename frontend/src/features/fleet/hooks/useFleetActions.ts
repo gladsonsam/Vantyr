@@ -40,7 +40,7 @@ export function useFleetActions() {
           errors
             .slice(0, 3)
             .map((s) => String(s).replace(/^Error: /, ""))
-            .join(" · ") + (errors.length > 3 ? " …" : ""),
+            .join(" / ") + (errors.length > 3 ? " …" : ""),
         );
       } else {
         warning(
@@ -48,7 +48,7 @@ export function useFleetActions() {
           errors
             .slice(0, 2)
             .map((s) => String(s).replace(/^Error: /, ""))
-            .join(" · "),
+            .join(" / "),
         );
       }
     },

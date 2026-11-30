@@ -47,14 +47,14 @@ export function filterUsers(users: DashboardUser[], query: string): DashboardUse
   });
 }
 
-/** "3 users · 1 admin · 1 operator · 1 viewer" — roles that nobody has are left out. */
+/** "3 users / 1 admin / 1 operator / 1 viewer" — roles that nobody has are left out. */
 export function directorySummary(users: DashboardUser[]): string {
   const parts = [`${users.length} ${users.length === 1 ? "user" : "users"}`];
   for (const { value } of [...ROLE_OPTIONS].reverse()) {
     const n = users.filter((u) => u.role === value).length;
     if (n > 0) parts.push(`${n} ${value}${n === 1 ? "" : "s"}`);
   }
-  return parts.join(" · ");
+  return parts.join(" / ");
 }
 
 /** The date an account was created, or null when the server's timestamp can't be read. */

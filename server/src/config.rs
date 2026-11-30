@@ -15,11 +15,21 @@ use std::time::Duration;
 /// VAPID keys for Web Push (browser push notifications). Public/private are
 /// base64url (URL-safe, no padding) as produced by any VAPID keygen; `subject`
 /// is the `sub` claim, a `mailto:` or `https:` contact per RFC 8292.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VapidConfig {
     pub public_key: String,
     pub private_key: String,
     pub subject: String,
+}
+
+impl std::fmt::Debug for VapidConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VapidConfig")
+            .field("public_key", &self.public_key)
+            .field("private_key", &"[redacted]")
+            .field("subject", &self.subject)
+            .finish()
+    }
 }
 
 /// Logging switches. Read before the tracing subscriber is installed (and so
@@ -47,6 +57,17 @@ impl LogConfig {
 /// Runtime configuration validated at startup.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Server-only private storage for router credentials; never mounted in DNS.
+    pub controller_key_dir: Option<std::path::PathBuf>,
+    pub personal_wifi_config: Option<std::path::PathBuf>,
+    /// Optional owner-only Unix transport for bundled services. Remote workers
+    /// continue using verified HTTPS and the same scoped authentication.
+    pub local_control_dir: Option<std::path::PathBuf>,
+    pub local_dns_dir: Option<std::path::PathBuf>,
+    pub local_dns_address: Option<std::net::IpAddr>,
+    pub local_dns_existing: Option<crate::network::local_appliance::ExistingDns>,
+    #[cfg(target_os = "linux")]
+    pub home_proxy: Option<crate::network::home_proxy_runtime::Options>,
     pub database_url: String,
     /// Parsed listen address (validated).
     pub listen: SocketAddr,
@@ -79,16 +100,17 @@ pub struct ServerConfig {
     /// Reverse proxies whose `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` we trust for
     /// security decisions. Empty (default) trusts nobody and keys on the direct TCP peer.
     pub trusted_proxies: TrustedProxies,
-    /// VAPID keys for Web Push. `None` disables the browser-push notifier. When the
-    /// public/private keys are unset a keypair is generated-and-logged at startup so
-    /// push works immediately, but it changes every restart — set the env keys to persist.
+    /// Explicit operator keys, or populated from private persistent storage
+    /// during main startup before the notifier and public-key endpoint exist.
     pub vapid: Option<VapidConfig>,
+    pub(crate) automatic_vapid: Option<crate::notify::keys::Options>,
     /// `ALLOW_INSECURE_DASHBOARD_OPEN` as requested. Only honoured in debug builds
     /// (see `bootstrap_dashboard_users` in `main.rs`).
     pub allow_insecure_dashboard_open: bool,
     /// Username for the default admin bootstrapped when no dashboard users exist.
     pub admin_username: String,
-    /// `ADMIN_PASSWORD`; required to bootstrap the first user.
+    /// Optional `ADMIN_PASSWORD` for unattended first-user bootstrap. When unset,
+    /// a fresh installation requires the browser first-run account setup.
     pub admin_password: Option<String>,
     /// Per-agent Wake-on-LAN throttle. Zero disables it.
     pub wol_min_interval: Duration,
@@ -298,46 +320,42 @@ impl ServerConfig {
             .transpose()?
             .unwrap_or(0);
 
-        // Web Push (VAPID). Keys are base64url; the subject is a `mailto:`/`https:`
-        // contact. If both keys are present we use them as-is. If neither is set we
-        // generate a keypair so push works out of the box — but it is ephemeral, so
-        // we log it loudly and tell the operator to persist it in the environment.
-        let vapid_subject = read_env_or_file("VAPID_SUBJECT")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        // Explicit keys remain authoritative. Otherwise main initializes a
+        // stable private child of the configured persistent application store.
+        let vapid_subject = read_env("VAPID_SUBJECT")
+            .map(|value| value.trim().to_owned())
+            .or_else(|| {
+                read_env("PUBLIC_BASE_URL")
+                    .map(|value| value.trim().to_owned())
+                    .filter(|url| url.starts_with("https://"))
+            })
             .unwrap_or_else(|| "mailto:admin@localhost".to_string());
-        let vapid = match (
-            read_env_or_file("VAPID_PUBLIC_KEY").map(|s| s.trim().to_string()),
-            read_env_or_file("VAPID_PRIVATE_KEY").map(|s| s.trim().to_string()),
-        ) {
-            (Some(pubk), Some(privk)) if !pubk.is_empty() && !privk.is_empty() => {
-                Some(VapidConfig {
-                    public_key: pubk,
-                    private_key: privk,
-                    subject: vapid_subject,
-                })
-            }
-            (None, None) => {
-                let (public_key, private_key) = generate_vapid_keypair();
-                tracing::warn!(
-                    "VAPID keys not set — generated an EPHEMERAL keypair for Web Push. Browser \
-                     subscriptions break on every restart. Persist these in your environment:\n  \
-                     VAPID_PUBLIC_KEY={public_key}\n  VAPID_PRIVATE_KEY={private_key}\n  \
-                     VAPID_SUBJECT={vapid_subject}"
-                );
-                Some(VapidConfig {
-                    public_key,
-                    private_key,
-                    subject: vapid_subject,
-                })
-            }
-            _ => {
-                anyhow::bail!(
-                    "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be set together (or both left \
-                     unset to auto-generate an ephemeral keypair)"
-                );
-            }
-        };
+        let (vapid, automatic_vapid) =
+            match (read_env("VAPID_PUBLIC_KEY"), read_env("VAPID_PRIVATE_KEY")) {
+                (Some(public_key), Some(private_key)) => {
+                    let config = VapidConfig {
+                        public_key: public_key.trim().into(),
+                        private_key: private_key.trim().into(),
+                        subject: vapid_subject,
+                    };
+                    crate::notify::keys::validate(&config)?;
+                    (Some(config), None)
+                }
+                (None, None) => {
+                    let options = read_env("VANTYR_NOTIFICATION_KEY_DIR").map(|directory| {
+                        crate::notify::keys::Options {
+                            directory: directory.into(),
+                            subject: vapid_subject,
+                        }
+                    });
+                    (None, if cfg!(unix) { options } else { None })
+                }
+                _ => {
+                    anyhow::bail!(
+                        "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured together"
+                    )
+                }
+            };
 
         let trusted_proxies = match read_env("TRUSTED_PROXY_CIDRS") {
             Some(s) => {
@@ -396,7 +414,96 @@ impl ServerConfig {
         let expose_internal_errors =
             env_var("EXPOSE_INTERNAL_ERRORS").is_some_and(|v| parse_strict_bool(&v));
 
+        let local_control_dir = read_env("VANTYR_LOCAL_CONTROL_DIR").map(std::path::PathBuf::from);
+        let controller_key_dir =
+            read_env("VANTYR_CONTROLLER_KEY_DIR").map(std::path::PathBuf::from);
+        let personal_wifi_config =
+            read_env("VANTYR_PERSONAL_WIFI_CONFIG").map(std::path::PathBuf::from);
+        let local_dns_dir = read_env("VANTYR_LOCAL_DNS_DIR").map(std::path::PathBuf::from);
+        let local_dns_address = read_env("VANTYR_LOCAL_DNS_ADDRESS")
+            .map(|value| value.parse::<std::net::IpAddr>())
+            .transpose()?;
+        let local_dns_existing = match (
+            read_env("VANTYR_LOCAL_DNS_ADOPT_GATEWAY"),
+            read_env("VANTYR_LOCAL_DNS_ADOPT_CREDENTIAL"),
+            read_env("VANTYR_LOCAL_DNS_ADOPT_CONFIG"),
+        ) {
+            (None, None, None) => None,
+            (Some(gateway), Some(credential), Some(config_file)) => {
+                Some(crate::network::local_appliance::ExistingDns {
+                    gateway_id: gateway.parse()?,
+                    credential_id: credential.parse()?,
+                    config_file: config_file.into(),
+                })
+            }
+            _ => anyhow::bail!(
+                "Existing DNS adoption requires its gateway, credential and config file together"
+            ),
+        };
+        anyhow::ensure!(
+            local_dns_existing.is_none() || local_dns_dir.is_some(),
+            "Existing DNS adoption requires the bundled DNS state directory"
+        );
+        anyhow::ensure!(
+            local_dns_dir.is_none()
+                || local_dns_address
+                    .is_some_and(|address| !address.is_unspecified() && !address.is_loopback()),
+            "Bundled DNS needs its concrete LAN address"
+        );
+        anyhow::ensure!(
+            local_dns_dir.is_none() || local_control_dir.is_some(),
+            "Bundled DNS needs a private local control directory"
+        );
+        anyhow::ensure!(
+            cfg!(unix) || local_control_dir.is_none(),
+            "Private appliance transport requires Unix"
+        );
+        let home_proxy_directory = read_env("VANTYR_HOME_PROXY_DIR");
+        anyhow::ensure!(
+            cfg!(target_os = "linux") || home_proxy_directory.is_none(),
+            "Bundled home web protection currently requires Linux"
+        );
+        #[cfg(target_os = "linux")]
+        let home_proxy = match home_proxy_directory {
+            None => None,
+            Some(directory) => {
+                let dns_directory = local_dns_dir
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Home web protection requires bundled DNS"))?;
+                let address = local_dns_address.ok_or_else(|| {
+                    anyhow::anyhow!("Home web protection requires the configured LAN address")
+                })?;
+                let port = read_env("VANTYR_HOME_PROXY_PORT")
+                    .map(|value| value.parse::<u16>())
+                    .transpose()?
+                    .unwrap_or(15354);
+                let options = crate::network::home_proxy_runtime::Options {
+                    directory: directory.into(),
+                    endpoint: SocketAddr::new(address, port),
+                    bind_address: read_env("VANTYR_HOME_PROXY_BIND_ADDRESS")
+                        .map(|value| value.parse::<std::net::IpAddr>())
+                        .transpose()?
+                        .unwrap_or(address),
+                    dns_server: read_env("VANTYR_HOME_PROXY_DNS_SERVER")
+                        .map(|value| value.parse::<SocketAddr>())
+                        .transpose()?
+                        .unwrap_or(SocketAddr::new(address, 53)),
+                    dns_worker: read_env("VANTYR_LOCAL_DNS_WORKER")
+                        .unwrap_or_else(|| "home-dns".into()),
+                };
+                options.validate(dns_directory)?;
+                Some(options)
+            }
+        };
         Ok(Self {
+            controller_key_dir,
+            personal_wifi_config,
+            local_control_dir,
+            local_dns_dir,
+            local_dns_address,
+            local_dns_existing,
+            #[cfg(target_os = "linux")]
+            home_proxy,
             database_url,
             listen,
             static_dir,
@@ -412,6 +519,7 @@ impl ServerConfig {
             api_rate_limit_per_second,
             trusted_proxies,
             vapid,
+            automatic_vapid,
             allow_insecure_dashboard_open,
             admin_username,
             admin_password,
@@ -518,19 +626,4 @@ fn oidc_from_env() -> Option<OidcConfig> {
             )
         }),
     })
-}
-
-/// Generate a fresh P-256 VAPID keypair, returned as `(public_key, private_key)`
-/// in base64url (URL-safe, no padding): the public key is the 65-byte uncompressed
-/// EC point, the private key is the 32-byte scalar — the encoding the Web Push /
-/// `applicationServerKey` APIs expect.
-fn generate_vapid_keypair() -> (String, String) {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine as _;
-    use p256::elliptic_curve::{sec1::ToSec1Point, Generate};
-
-    let secret = p256::SecretKey::generate_from_rng(&mut rand::rng());
-    let private_key = URL_SAFE_NO_PAD.encode(secret.to_bytes());
-    let public_key = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
-    (public_key, private_key)
 }

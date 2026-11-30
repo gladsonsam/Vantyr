@@ -1,5 +1,10 @@
 # DNS backend completion work queue
 
+> Scope update, 2026-11-30: the default product is normal Wi-Fi + DNS + UniFi
+> inventory/traffic visibility. See [the accepted roadmap](network-agentless-roadmap.md).
+> Earlier portal, RADIUS, trust and inspection milestones below are historical
+> or optional advanced work, not prerequisites for the new default flow.
+
 This queue supplements [the capability catalog](network-dns-capabilities.md).
 Its starting source is `3770e69c4a9201a30b5312cb4f246054fc0a2792`.
 Existing acceptance remains bounded by that catalog's exact evidence. The current batch has bounded runtime evidence below; this is not overall

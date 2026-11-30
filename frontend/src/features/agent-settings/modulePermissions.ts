@@ -80,6 +80,6 @@ export function moduleStateText(
   if (kind === "unavailable") return "Unavailable";
   if (kind === "off") return "Off";
   if (kind === "stopping") return "Stop requested";
-  if (!reportQuality.online) return "On · last report";
-  return reportQuality.authorizationCurrent ? "On" : "On · earlier report";
+  if (!reportQuality.online) return "On / last report";
+  return reportQuality.authorizationCurrent ? "On" : "On / earlier report";
 }

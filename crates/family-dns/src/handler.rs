@@ -29,7 +29,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -53,9 +54,11 @@ use vantyr_network_filter::{
 
 use crate::admission::{Admission, AdmissionDenial};
 use crate::config::{DenyConfig, RecordSpec};
+use crate::endpoint::Transport;
 use crate::events::{protocol_label, query_type_label, EventQueue, FinalDecision, FlagsDto};
 use crate::policy::DecisionView;
 use crate::runtime::{RuntimeSnapshot, SnapshotHandle};
+use crate::verification::{ChallengeRegistry, LiveIdentity};
 
 /// Bounded TTL for the synthetic CNAME. Upstream A/AAAA records keep their own
 /// TTLs from the maintained resolver.
@@ -72,6 +75,9 @@ const MAX_SAFE_SEARCH_ANSWERS: usize = 16;
 #[derive(Clone, Default)]
 struct CaptureHandler {
     encoded: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Set only when the maintained encoder itself fails, so the journal never
+    /// mistakes an encode failure for a response that was actually sent.
+    encode_failed: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -89,7 +95,16 @@ impl ResponseHandler for CaptureHandler {
     ) -> Result<ResponseInfo, NetError> {
         let mut bytes = Vec::with_capacity(512);
         let mut encoder = BinEncoder::new(&mut bytes);
-        let info = response.destructive_emit(&mut encoder)?;
+        let info = match response.destructive_emit(&mut encoder) {
+            Ok(info) => info,
+            Err(error) => {
+                self.encode_failed.store(true, Ordering::Relaxed);
+                // `destructive_emit` yields ProtoError; this seam is pinned to
+                // `Result<ResponseInfo, NetError>`. Use the maintained wrapper
+                // rather than inventing an error type.
+                return Err(NetError::Proto(error));
+            }
+        };
         *self
             .encoded
             .lock()
@@ -113,6 +128,9 @@ pub struct FilteringHandler {
     /// One admission gate for the listener lifetime, shared by every transport
     /// registered on this handler. Reloads cannot reset its bounded buckets.
     admission: Arc<Admission>,
+    /// Empty-by-default exact-nonce registry, shared with the DnsServer that
+    /// installs challenges through the authenticated management pull.
+    challenges: Arc<RwLock<ChallengeRegistry>>,
     // Unit tests may inject the SAME maintained Admission with its FakeClock.
     // This field and dispatch branch do not exist in production builds.
     #[cfg(test)]
@@ -124,11 +142,13 @@ impl FilteringHandler {
         current: SnapshotHandle,
         events: Option<Arc<EventQueue>>,
         admission: Arc<Admission>,
+        challenges: Arc<RwLock<ChallengeRegistry>>,
     ) -> Self {
         Self {
             current,
             events,
             admission,
+            challenges,
             #[cfg(test)]
             test_admission_check: None,
         }
@@ -140,6 +160,40 @@ impl FilteringHandler {
             return check(source);
         }
         self.admission.check(source)
+    }
+
+    /// Current full-policy coordinates from the one frozen snapshot. The
+    /// maintained digest is computed only for an exact registered name, never
+    /// on ordinary traffic, and never from a reduced policy.
+    fn live_identity(snapshot: &RuntimeSnapshot) -> LiveIdentity {
+        LiveIdentity {
+            policy_revision: snapshot.revision,
+            policy_published_at: snapshot.published_at,
+            policy_sha256: crate::policy_digest(&snapshot.policy)
+                .expect("full policy serializes canonically"),
+        }
+    }
+
+    /// Exact private TXT answer through the maintained builder and the same
+    /// `send_allowed` normalisation used by allowed answers. One character
+    /// string, zero TTL, no upstream, no cache and no log of name or proof.
+    async fn answer_challenge<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        handle: &mut R,
+        qname: &Name,
+        challenge: &crate::verification::ChallengeCandidate,
+    ) -> ResponseInfo {
+        let rdata =
+            RData::TXT(TXT::try_from(challenge.proof.clone()).expect("validated 64-hex proof"));
+        let message = Self::records_message(request, qname, std::iter::once((0, rdata)));
+        match self.send_allowed(request, handle, message).await {
+            Ok(info) => info,
+            Err(error) => {
+                warn!(%error, "failed to send challenge response");
+                error_response(request, ResponseCode::ServFail)
+            }
+        }
     }
 
     /// Common, evidence-free fields of one observation. Every terminal path
@@ -158,7 +212,9 @@ impl FilteringHandler {
             name: qname.to_string().to_ascii_lowercase(),
             query_type: query_type_label(qtype).unwrap_or("").to_owned(),
             protocol: protocol_label(protocol).to_owned(),
-            allow: false,
+            // No policy has run yet. A decision is recorded only when the
+            // evaluator actually produces one; until then this stays None.
+            allow: None,
             reason_code: String::new(),
             policy_revision: None,
             applied_rule: None,
@@ -172,7 +228,41 @@ impl FilteringHandler {
                 ra: request.metadata.recursion_available,
                 ad: request.metadata.authentic_data,
             },
+            // Observed transport peer only. It may be a NAT/router address; it
+            // is never a person id and is never reverse-resolved.
+            client_addr: Some(request.src().ip().to_string()),
+            response_rcode: None,
+            response_outcome: None,
+            response_error: None,
         }
+    }
+
+    /// A pre-policy observation whose question is deliberately withheld. The
+    /// identity triple is null on the wire; the bounded reason tells a reader
+    /// that the query was stopped before policy (or had no usable question).
+    fn withheld_decision(request: &Request, reason: &'static str) -> FinalDecision {
+        let mut decision = FinalDecision::withheld(reason, request.src().ip());
+        decision.protocol = protocol_label(request.protocol()).to_owned();
+        decision.flags = FlagsDto {
+            rd: request.metadata.recursion_desired,
+            cd: request.metadata.checking_disabled,
+            ra: request.metadata.recursion_available,
+            ad: request.metadata.authentic_data,
+        };
+        // Keep the observed question internally so the legacy v1 wire can stay
+        // exactly as it was. `into_event` still nulls the whole triple on v2.
+        if let Ok(info) = request.request_info() {
+            decision.name = info
+                .query
+                .original()
+                .name()
+                .to_string()
+                .to_ascii_lowercase();
+            decision.query_type = query_type_label(info.query.query_type())
+                .unwrap_or("")
+                .to_owned();
+        }
+        decision
     }
 
     /// Select operator-configured records for one exact owner and query type.
@@ -563,6 +653,7 @@ impl FilteringHandler {
         handle: &mut R,
         qname: &Name,
         qtype: RecordType,
+        decision: &mut Option<FinalDecision>,
     ) -> ResponseInfo {
         if let Some((v4, v6, ttl)) = snapshot.deny.sinkhole() {
             let mut answers: Vec<Record> = Vec::new();
@@ -618,9 +709,13 @@ impl FilteringHandler {
                     std::iter::empty::<&Record>(),
                 );
                 return match handle.send_response(response).await {
-                    Ok(info) => info,
+                    Ok(info) => {
+                        record_response(decision, &info, None);
+                        info
+                    }
                     Err(error) => {
                         warn!(%error, "failed to send denial");
+                        record_failure(decision, "send_failed", "send_failed");
                         error_response(request, ResponseCode::ServFail)
                     }
                 };
@@ -631,7 +726,7 @@ impl FilteringHandler {
             DenyConfig::Refused => ResponseCode::Refused,
             _ => ResponseCode::NXDomain,
         };
-        send_error(request, handle, code).await
+        send_error_observed(request, handle, code, decision, None).await
     }
 
     async fn send_allowed<R: ResponseHandler>(
@@ -640,15 +735,9 @@ impl FilteringHandler {
         handle: &mut R,
         message: Message,
     ) -> Result<ResponseInfo, NetError> {
-        let edns = response_edns(request);
-        let response = MessageResponseBuilder::new(&request.queries, edns.as_ref()).build(
-            message.metadata,
-            message.answers.iter(),
-            message.authorities.iter(),
-            std::iter::empty::<&Record>(),
-            message.additionals.iter(),
-        );
-        handle.send_response(response).await
+        // The maintained builder and the real send live in `send_allowed_raw`;
+        // duplicating the response here only created an unused binding.
+        send_allowed_raw(request, handle, message).await
     }
 }
 
@@ -668,11 +757,38 @@ struct EventGuard {
 
 impl Drop for EventGuard {
     fn drop(&mut self) {
-        let (Some(queue), Some(decision)) = (self.queue.as_ref(), self.decision.take()) else {
+        let Some(mut decision) = self.decision.take() else {
             return;
         };
+        note_coverage(&self.queue, &decision);
+        let Some(queue) = self.queue.as_ref() else {
+            return;
+        };
+        let extended = queue.extended_visibility();
+        // v1 has a closed shape: it cannot carry a null identity triple or
+        // any of the four additive fields. Those observations are still
+        // counted above, never fabricated into a fake domain or ALLOW.
+        // v1 keeps its original closed shape: a pre-policy observation was
+        // recorded as an ordinary deny with the observed question. v2 is the
+        // only wire that withholds the triple. Malformed/non-query rows have no
+        // name even internally and are counted invalid here, never fabricated.
+        if !extended && decision.is_withheld() {
+            decision.allow = Some(false);
+        }
+        if !extended && decision.reason_code == "safe_search_upstream_failure" {
+            // v1 had one decision field and could not express "policy allowed,
+            // answer SERVFAIL". Restore its legacy deny shape here only; v2
+            // keeps the truthful policy decision plus the actual error.
+            decision.allow = Some(false);
+        }
         match decision.into_event() {
-            Ok(event) => {
+            Ok(mut event) => {
+                if !extended {
+                    event.client_addr = None;
+                    event.response_rcode = None;
+                    event.response_outcome = None;
+                    event.response_error = None;
+                }
                 queue.push(event);
             }
             Err(_) => queue.note_invalid(),
@@ -694,26 +810,83 @@ impl RequestHandler for FilteringHandler {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         };
+        // Nonce detection runs BEFORE every early branch, including BADVERS,
+        // malformed handling and admission. A private verification query is
+        // excluded from the journal entirely (no name, no proof, no event);
+        // only this bounded counter records that it was withheld.
+        let controlled_before = request
+            .request_info()
+            .ok()
+            .map(|info| {
+                crate::verification::is_controlled_qname(
+                    &info
+                        .query
+                        .original()
+                        .name()
+                        .to_string()
+                        .to_ascii_lowercase(),
+                )
+            })
+            .unwrap_or(false);
+        if controlled_before {
+            if let Some(queue) = &self.events {
+                queue.note_nonce_excluded();
+            }
+        }
+
         // Negotiate before admission, policy or synthetic answers can bypass
         // the catalog's version check. Parser failures never reach this handler.
         if request.edns.as_ref().is_some_and(|edns| edns.version() > 0) {
-            return send_error(request, &mut response_handle, ResponseCode::BADVERS).await;
+            if controlled_before {
+                return send_error(request, &mut response_handle, ResponseCode::BADVERS).await;
+            }
+            // BADVERS is pre-policy: the question is withheld and no ALLOW is
+            // fabricated. The actual BADVERS response is still journaled.
+            let badvers = Self::withheld_decision(request, "badvers");
+            let mut guard = EventGuard {
+                queue: self.events.clone(),
+                decision: Some(badvers),
+            };
+            return send_error_observed(
+                request,
+                &mut response_handle,
+                ResponseCode::BADVERS,
+                &mut guard.decision,
+                None,
+            )
+            .await;
         }
         // Malformed / non-query messages go through the catalog's own error
-        // paths, so its wire behaviour stays authoritative.
+        // paths, so its wire behaviour stays authoritative. The observation
+        // carries only bounded metadata and the catalog's ACTUAL RCODE; no
+        // question name or policy decision is invented.
         let Ok(info) = request.request_info() else {
-            return snapshot
+            let decision = Self::withheld_decision(request, "malformed");
+            let mut guard = EventGuard {
+                queue: self.events.clone(),
+                decision: Some(decision),
+            };
+            let response_info = snapshot
                 .catalog
                 .handle_request::<R, T>(request, response_handle)
                 .await;
+            record_response(&mut guard.decision, &response_info, Some("not_processed"));
+            return response_info;
         };
         if info.metadata.message_type != MessageType::Query
             || info.metadata.op_code != OpCode::Query
         {
-            return snapshot
+            let decision = Self::withheld_decision(request, "non_query");
+            let mut guard = EventGuard {
+                queue: self.events.clone(),
+                decision: Some(decision),
+            };
+            let response_info = snapshot
                 .catalog
                 .handle_request::<R, T>(request, response_handle)
                 .await;
+            record_response(&mut guard.decision, &response_info, Some("not_processed"));
+            return response_info;
         }
 
         let source = request.src().ip();
@@ -724,12 +897,55 @@ impl RequestHandler for FilteringHandler {
         // filter conclusion is evaluated here, so the single observation for
         // this refusal carries none of that evidence.
         if let Some(denial) = self.check_admission(source) {
-            let mut refused = Self::base_decision(request, &qname, qtype, info.protocol);
-            refused.reason_code = denial.event_code().to_owned();
-            let _guard = EventGuard {
+            if controlled_before {
+                // Consume the same gate but never export a private nonce.
+                return send_error(request, &mut response_handle, ResponseCode::Refused).await;
+            }
+            let refused = Self::withheld_decision(request, denial.event_code());
+            let mut guard = EventGuard {
                 queue: self.events.clone(),
                 decision: Some(refused),
             };
+            return send_error_observed(
+                request,
+                &mut response_handle,
+                ResponseCode::Refused,
+                &mut guard.decision,
+                None,
+            )
+            .await;
+        }
+
+        // Exact private nonce branch. EDNS negotiation, parse errors, opcode
+        // checks and admission have already run. This is BEFORE policy, any
+        // rewrite and every upstream/cache path. A recognized name in the
+        // private nonce namespace that is unknown, registered on a different
+        // transport, expired or stale after a snapshot reload is REFUSED
+        // LOCALLY: it never reaches policy debugging, EventGuard export or an
+        // upstream. Only an exact, live, current-identity TXT question is
+        // answered with the one-time proof.
+        let needle = qname.to_string().to_ascii_lowercase();
+        if crate::verification::is_controlled_qname(&needle) {
+            let now = Utc::now();
+            let candidate = Transport::from_hickory(info.protocol).and_then(|transport| {
+                self.challenges
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .candidate(&needle, transport, now)
+            });
+            if let Some(candidate) = candidate {
+                if candidate.matches(&Self::live_identity(&snapshot), now) {
+                    if qtype == RecordType::TXT {
+                        return self
+                            .answer_challenge(request, &mut response_handle, &qname, &candidate)
+                            .await;
+                    }
+                    // A registered name with the wrong type gets an explicit
+                    // empty refusal. No proof, no upstream, no observation.
+                    return send_error(request, &mut response_handle, ResponseCode::Refused).await;
+                }
+            }
+            // Recognized but not answerable: local refusal only.
             return send_error(request, &mut response_handle, ResponseCode::Refused).await;
         }
 
@@ -756,7 +972,7 @@ impl RequestHandler for FilteringHandler {
         // person or a claimed enforcement receipt.
         let mut base = Self::base_decision(request, &qname, qtype, info.protocol);
         base.device_id = snapshot.config.device_for(source).0;
-        base.allow = decision.allow;
+        base.allow = Some(decision.allow);
         base.reason_code = decision.reason_code.clone();
         base.policy_revision = Some(decision.policy_revision);
         base.applied_rule = decision.applied_rule.clone();
@@ -768,8 +984,15 @@ impl RequestHandler for FilteringHandler {
             decision: Some(base),
         };
         if !decision.allow {
-            return Self::send_denied(&snapshot, request, &mut response_handle, &qname, qtype)
-                .await;
+            return Self::send_denied(
+                &snapshot,
+                request,
+                &mut response_handle,
+                &qname,
+                qtype,
+                &mut guard.decision,
+            )
+            .await;
         }
 
         // An exact rewrite is answered from the immutable snapshot itself. It
@@ -800,28 +1023,35 @@ impl RequestHandler for FilteringHandler {
         } else {
             None
         };
-        let (message, catalog_info) = if let Some(target) = safe_target.as_ref() {
+        let message = if let Some(target) = safe_target.as_ref() {
             // SafeSearch wins over a plain exact rewrite on the same selected
             // owner: an enabled opt-in must always produce resolved glue, not
             // the un-followed CNAME an exact rewrite alone would return.
             match Self::safe_search_message(&snapshot, request, &qname, target, qtype).await {
-                Ok(message) => (message, error_response(request, ResponseCode::NoError)),
+                Ok(message) => message,
                 Err(error) => {
                     warn!(%error, %qname, "SafeSearch answer could not be resolved");
                     if let Some(final_decision) = guard.decision.as_mut() {
-                        final_decision.allow = false;
+                        // The policy ACTUALLY allowed this query. The upstream
+                        // failure is an answer fact (SERVFAIL), not a policy
+                        // denial: keep `allow` truthful in v2. The guard below
+                        // restores the legacy v1 decision shape when needed.
                         final_decision.reason_code = "safe_search_upstream_failure".to_owned();
                     }
-                    return send_error(request, &mut response_handle, ResponseCode::ServFail).await;
+                    return send_error_observed(
+                        request,
+                        &mut response_handle,
+                        ResponseCode::ServFail,
+                        &mut guard.decision,
+                        None,
+                    )
+                    .await;
                 }
             }
         } else if let Some(records) = Self::rewrite_records(&snapshot, &qname, qtype) {
             // An operator owner wins over a list owner even when it has no
             // record for this query type: that is an intentional NODATA.
-            (
-                Self::rewritten_message(request, &qname, &records),
-                error_response(request, ResponseCode::NoError),
-            )
+            Self::rewritten_message(request, &qname, &records)
         } else if let Some(selection) = list_rewrite {
             match selection.records_for(qtype) {
                 DnsRewriteRecords::Matched(records) => {
@@ -844,20 +1074,14 @@ impl RequestHandler for FilteringHandler {
                             "list dnsrewrite record provenance"
                         );
                     }
-                    (
-                        Self::list_rewrite_message(request, &qname, &records),
-                        error_response(request, ResponseCode::NoError),
-                    )
+                    Self::list_rewrite_message(request, &qname, &records)
                 }
                 // The owner matched but has no record of this type. Return an
                 // explicit NoError empty answer set; never fall through to the
                 // catalog or upstream for an owner the list claimed.
                 DnsRewriteRecords::MatchedEmpty => {
                     debug!(%qname, owner = %selection.owner, "immutable list dnsrewrite NODATA");
-                    (
-                        Self::records_message(request, &qname, std::iter::empty::<(u32, RData)>()),
-                        error_response(request, ResponseCode::NoError),
-                    )
+                    Self::records_message(request, &qname, std::iter::empty::<(u32, RData)>())
                 }
                 // A configured suppression owns the whole response. It carries
                 // the configured header code and no records at all, so nothing
@@ -879,10 +1103,7 @@ impl RequestHandler for FilteringHandler {
                     if let Some(final_decision) = guard.decision.as_mut() {
                         final_decision.reason_code = Self::suppression_reason(code).to_owned();
                     }
-                    (
-                        Self::suppression_message(request, header),
-                        error_response(request, header),
-                    )
+                    Self::suppression_message(request, header)
                 }
             }
         } else {
@@ -892,13 +1113,20 @@ impl RequestHandler for FilteringHandler {
             // evidence already on the guard was really evaluated and stays.
             if self.admission.any_guard(source, qtype) {
                 if let Some(final_decision) = guard.decision.as_mut() {
-                    final_decision.allow = false;
+                    final_decision.allow = Some(false);
                     final_decision.reason_code = AdmissionDenial::AnyGuard.event_code().to_owned();
                 }
-                return send_error(request, &mut response_handle, ResponseCode::Refused).await;
+                return send_error_observed(
+                    request,
+                    &mut response_handle,
+                    ResponseCode::Refused,
+                    &mut guard.decision,
+                    None,
+                )
+                .await;
             }
             let capture = CaptureHandler::default();
-            let catalog_info = snapshot
+            let _catalog_info = snapshot
                 .catalog
                 .handle_request::<CaptureHandler, T>(request, capture.clone())
                 .await;
@@ -908,22 +1136,35 @@ impl RequestHandler for FilteringHandler {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
             else {
+                // The maintained encoder is the only source of truth here: no
+                // response was produced, so no RCODE may be claimed.
+                let (outcome, error) = if capture.encode_failed.load(Ordering::Relaxed) {
+                    ("encode_failed", "encode_failed")
+                } else {
+                    ("no_response", "no_response")
+                };
                 warn!("catalog produced no response for an allowed query");
-                return send_error(request, &mut response_handle, ResponseCode::ServFail).await;
+                let info = send_error(request, &mut response_handle, ResponseCode::ServFail).await;
+                record_failure(&mut guard.decision, outcome, error);
+                return info;
             };
-            let message = match Message::from_vec(&bytes) {
+            match Message::from_vec(&bytes) {
                 Ok(message) => message,
                 Err(error) => {
                     warn!(%error, "could not inspect catalog response");
-                    return send_error(request, &mut response_handle, ResponseCode::ServFail).await;
+                    let info =
+                        send_error(request, &mut response_handle, ResponseCode::ServFail).await;
+                    // Closed DTO/0099 pair: a no-response outcome carries the
+                    // matching static error code. No invented RCODE is claimed.
+                    record_failure(&mut guard.decision, "no_response", "no_response");
+                    return info;
                 }
-            };
-            (message, catalog_info)
+            }
         };
         if let Some(alias) = Self::denied_alias_target(&snapshot, &message, &qname, source, qtype) {
             debug!(%qname, target = %alias.target, "denied via alias chain");
             if let Some(final_decision) = guard.decision.as_mut() {
-                final_decision.allow = false;
+                final_decision.allow = Some(false);
                 final_decision.denied_alias_target = Some(alias.target);
                 final_decision.reason_code = alias.decision.reason_code;
                 final_decision.policy_revision = Some(alias.decision.policy_revision);
@@ -935,8 +1176,15 @@ impl RequestHandler for FilteringHandler {
                     final_decision.filter_source_kind = Some(kind);
                 }
             }
-            return Self::send_denied(&snapshot, request, &mut response_handle, &qname, qtype)
-                .await;
+            return Self::send_denied(
+                &snapshot,
+                request,
+                &mut response_handle,
+                &qname,
+                qtype,
+                &mut guard.decision,
+            )
+            .await;
         }
 
         // Response shaping runs on EVERY answer, cached or freshly resolved.
@@ -947,28 +1195,156 @@ impl RequestHandler for FilteringHandler {
         if let Some(evidence) = Self::bogus_nxdomain_target(&message, &snapshot.bogus_ranges) {
             debug!(%qname, %evidence, "bogus answer IP -> NXDOMAIN");
             if let Some(final_decision) = guard.decision.as_mut() {
-                final_decision.allow = false;
+                final_decision.allow = Some(false);
                 final_decision.reason_code = "bogus_answer_ip".to_owned();
             }
             // `error_msg` preserves the request's RD/CD metadata and emits an
             // empty answer/authority/additional set.
-            return send_error(request, &mut response_handle, ResponseCode::NXDomain).await;
+            return send_error_observed(
+                request,
+                &mut response_handle,
+                ResponseCode::NXDomain,
+                &mut guard.decision,
+                None,
+            )
+            .await;
         }
         let mut message = message;
         if cache_settings.disable_ipv6 {
             Self::strip_ipv6_records(&mut message);
         }
 
-        match self
-            .send_allowed(request, &mut response_handle, message)
-            .await
-        {
-            Ok(info) => info,
-            Err(error) => {
-                warn!(%error, "failed to send allowed response");
-                catalog_info
-            }
+        send_allowed_observed(request, &mut response_handle, message, &mut guard.decision).await
+    }
+}
+
+/// Record the ACTUAL maintained response. Policy fields are never touched:
+/// the chosen policy and the answer actually sent are separate facts. A policy
+/// allow can still end in SERVFAIL; that is `error`, not a fake `denied`.
+fn record_response(
+    decision: &mut Option<FinalDecision>,
+    info: &ResponseInfo,
+    outcome_override: Option<&'static str>,
+) {
+    let Some(decision) = decision.as_mut() else {
+        return;
+    };
+    let outcome = outcome_override.unwrap_or_else(|| {
+        match (decision.allow, info.response_code) {
+            (Some(true), ResponseCode::NoError) => "answered",
+            (Some(true), _) => "error",
+            // Pre-policy refusals (BADVERS/admission) were really answered with
+            // a refusal, but no policy decision was made.
+            (Some(false), _) | (None, _) => "denied",
         }
+    });
+    decision.response_rcode = Some(u16::from(info.response_code));
+    decision.response_outcome = Some(outcome.to_owned());
+}
+
+/// Record an actual failure. No RCODE is claimed when nothing was encoded or
+/// sent; only the static, bounded failure code is evidence.
+fn record_failure(
+    decision: &mut Option<FinalDecision>,
+    outcome: &'static str,
+    error: &'static str,
+) {
+    let Some(decision) = decision.as_mut() else {
+        return;
+    };
+    decision.record_failure(outcome, error);
+}
+
+/// The maintained response builder + real `ResponseHandler` seam. No wire
+/// bytes are authored here.
+async fn send_allowed_raw<R: ResponseHandler>(
+    request: &Request,
+    handle: &mut R,
+    message: Message,
+) -> Result<ResponseInfo, NetError> {
+    let edns = response_edns(request);
+    let response = MessageResponseBuilder::new(&request.queries, edns.as_ref()).build(
+        message.metadata,
+        message.answers.iter(),
+        message.authorities.iter(),
+        std::iter::empty::<&Record>(),
+        message.additionals.iter(),
+    );
+    handle.send_response(response).await
+}
+
+async fn send_allowed_observed<R: ResponseHandler>(
+    request: &Request,
+    handle: &mut R,
+    message: Message,
+    decision: &mut Option<FinalDecision>,
+) -> ResponseInfo {
+    match send_allowed_raw(request, handle, message).await {
+        Ok(info) => {
+            record_response(decision, &info, None);
+            info
+        }
+        Err(error) => {
+            warn!(%error, "failed to send allowed response");
+            record_failure(decision, "send_failed", "send_failed");
+            error_response(request, ResponseCode::ServFail)
+        }
+    }
+}
+
+async fn send_error_raw<R: ResponseHandler>(
+    request: &Request,
+    handle: &mut R,
+    code: ResponseCode,
+) -> Result<ResponseInfo, NetError> {
+    let edns = response_edns(request);
+    let response = MessageResponseBuilder::new(&request.queries, edns.as_ref())
+        .error_msg(&request.metadata, code);
+    handle.send_response(response).await
+}
+
+async fn send_error_observed<R: ResponseHandler>(
+    request: &Request,
+    handle: &mut R,
+    code: ResponseCode,
+    decision: &mut Option<FinalDecision>,
+    outcome_override: Option<&'static str>,
+) -> ResponseInfo {
+    match send_error_raw(request, handle, code).await {
+        Ok(info) => {
+            record_response(decision, &info, outcome_override);
+            info
+        }
+        Err(error) => {
+            warn!(%error, "failed to send error response");
+            record_failure(decision, "send_failed", "send_failed");
+            error_response(request, code)
+        }
+    }
+}
+
+/// Count a bounded coverage diagnostic for one observation. Never logs a
+/// domain, an address or any other query content.
+fn note_coverage(queue: &Option<Arc<EventQueue>>, decision: &FinalDecision) {
+    let Some(queue) = queue else {
+        return;
+    };
+    match decision.reason_code.as_str() {
+        "badvers" => queue.note_badvers(),
+        "malformed" => queue.note_malformed(),
+        "non_query" => queue.note_non_query(),
+        "admission_limited" | "admission_full" | "admission_any_guard" => {
+            queue.note_admission_denied()
+        }
+        _ => {}
+    }
+    if decision.response_error.is_some()
+        || matches!(
+            decision.response_outcome.as_deref(),
+            Some("send_failed" | "encode_failed" | "no_response")
+        )
+    {
+        queue.note_response_failure();
     }
 }
 
@@ -1041,20 +1417,34 @@ mod tests {
         let mut message = Message::new(0x4a21, MessageType::Query, OpCode::Query);
         message.metadata.recursion_desired = true;
         message.metadata.checking_disabled = true;
-        message.add_query(Query::query(Name::from_str("clock.test.").unwrap(), RecordType::A));
+        message.add_query(Query::query(
+            Name::from_str("clock.test.").unwrap(),
+            RecordType::A,
+        ));
         let mut edns = Edns::new();
         edns.set_version(version);
         edns.set_dnssec_ok(do_bit);
         edns.flags_mut().z = 0x7fff;
         edns.set_max_payload(1232);
-        edns.options_mut().insert(EdnsOption::Unknown(65_200, vec![1, 2]));
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(65_200, vec![1, 2]));
         message.set_edns(edns);
         let request = Request::from_bytes(
-            message.to_vec().unwrap(), "127.0.0.2:53000".parse().unwrap(), protocol,
-        ).unwrap();
+            message.to_vec().unwrap(),
+            "127.0.0.2:53000".parse().unwrap(),
+            protocol,
+        )
+        .unwrap();
         let capture = CaptureHandler::default();
-        handler.handle_request::<_, TokioTime>(&request, capture.clone()).await;
-        let encoded = capture.encoded.lock().unwrap().take().expect("handler produced no response");
+        handler
+            .handle_request::<_, TokioTime>(&request, capture.clone())
+            .await;
+        let encoded = capture
+            .encoded
+            .lock()
+            .unwrap()
+            .take()
+            .expect("handler produced no response");
         let response = Message::from_vec(&encoded).unwrap();
         assert_eq!(response.id, message.id);
         assert_eq!(response.queries, message.queries);
@@ -1095,27 +1485,45 @@ mod tests {
             for do_bit in [false, true] {
                 let observations = ObservationLog::default();
                 let snapshot = build_snapshot(
-                    config.clone(), config.policy_at(Utc::now()), observations.clone(),
-                    crate::filter::empty_filter(), None,
-                    BundleState { generation: 1, policy_highwater: 1, filter_generation: 0, filter_identity: String::new() },
+                    config.clone(),
+                    config.policy_at(Utc::now()),
+                    observations.clone(),
+                    crate::filter::empty_filter(),
                     None,
-                ).unwrap();
+                    BundleState {
+                        generation: 1,
+                        policy_highwater: 1,
+                        filter_generation: 0,
+                        filter_identity: String::new(),
+                    },
+                    None,
+                )
+                .unwrap();
                 let clock = FakeClock(Arc::new(AtomicU64::new(0)));
                 let admission = Arc::new(Admission::with_clock(&config.admission, clock.clone()));
                 let mut handler = FilteringHandler::with_events(
-                    Arc::new(RwLock::new(snapshot)), None,
+                    Arc::new(RwLock::new(snapshot)),
+                    None,
                     Arc::new(Admission::new(&config.admission)),
+                    Arc::new(RwLock::new(crate::verification::ChallengeRegistry::new())),
                 );
-                handler.test_admission_check = Some(Arc::new(move |source| admission.check(source)));
+                handler.test_admission_check =
+                    Some(Arc::new(move |source| admission.check(source)));
 
                 let unsupported = clocked_handler_response(&handler, protocol, 1, do_bit).await;
                 assert_eq!(u16::from(unsupported.response_code), 16);
                 assert!(unsupported.answers.is_empty());
                 assert_eq!(unsupported.edns.as_ref().unwrap().rcode_high(), 1);
-                assert!(observations.snapshot().is_empty(), "BADVERS evaluated policy");
+                assert!(
+                    observations.snapshot().is_empty(),
+                    "BADVERS evaluated policy"
+                );
                 let allowed = clocked_handler_response(&handler, protocol, 0, do_bit).await;
                 assert_eq!(allowed.response_code, ResponseCode::NoError);
-                assert!(!allowed.answers.is_empty(), "BADVERS consumed the initial token");
+                assert!(
+                    !allowed.answers.is_empty(),
+                    "BADVERS consumed the initial token"
+                );
 
                 let observed_before = observations.snapshot();
                 let unsupported = clocked_handler_response(&handler, protocol, 255, !do_bit).await;
@@ -1129,10 +1537,15 @@ mod tests {
                 }
                 // A frozen clock rules out scheduling-dependent refills. Show
                 // both sides of the SAME maintained one-second refill boundary.
-                clock.0.store(Duration::from_millis(999).as_nanos() as u64, Ordering::SeqCst);
+                clock.0.store(
+                    Duration::from_millis(999).as_nanos() as u64,
+                    Ordering::SeqCst,
+                );
                 let before_refill = clocked_handler_response(&handler, protocol, 0, do_bit).await;
                 assert_eq!(before_refill.response_code, ResponseCode::Refused);
-                clock.0.store(Duration::from_secs(1).as_nanos() as u64, Ordering::SeqCst);
+                clock
+                    .0
+                    .store(Duration::from_secs(1).as_nanos() as u64, Ordering::SeqCst);
                 let refilled = clocked_handler_response(&handler, protocol, 0, do_bit).await;
                 assert_eq!(refilled.response_code, ResponseCode::NoError);
                 assert!(!refilled.answers.is_empty());
@@ -1233,8 +1646,10 @@ mod tests {
                     1 => message.authorities.push(record),
                     _ => message.additionals.push(record),
                 }
-                assert!(FilteringHandler::bogus_nxdomain_target(&message, &ranges).is_some(),
-                    "record {data:?} in section {section} was not matched");
+                assert!(
+                    FilteringHandler::bogus_nxdomain_target(&message, &ranges).is_some(),
+                    "record {data:?} in section {section} was not matched"
+                );
             }
         }
 
@@ -1310,7 +1725,11 @@ mod tests {
         ));
         assert!(FilteringHandler::bogus_nxdomain_target(&v4_msg, &[v4]).is_some());
         assert!(
-            FilteringHandler::bogus_nxdomain_target(&v4_msg, &[IpNet::from_str("::ffff:198.51.100.0/120").unwrap()]).is_none(),
+            FilteringHandler::bogus_nxdomain_target(
+                &v4_msg,
+                &[IpNet::from_str("::ffff:198.51.100.0/120").unwrap()]
+            )
+            .is_none(),
             "IPv6 CIDR must not match native IPv4 data"
         );
 
@@ -1627,5 +2046,58 @@ mod tests {
         FilteringHandler::strip_ipv6_records(&mut message);
         let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
         assert_eq!(svcb.svc_params, params);
+    }
+
+    #[test]
+    fn safesearch_upstream_failure_preserves_legacy_v1_decision() {
+        // v1 has a single decision field: the historical SafeSearch failure
+        // row was a deny. v2 keeps the truthful policy allow plus the actual
+        // SERVFAIL outcome; this shim must not invent a policy change in v1.
+        let queue = Arc::new(EventQueue::new(4));
+        let decision = FinalDecision {
+            event_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            device_id: None,
+            name: "allow.test".to_owned(),
+            query_type: "A".to_owned(),
+            protocol: "udp".to_owned(),
+            allow: Some(true),
+            reason_code: "safe_search_upstream_failure".to_owned(),
+            policy_revision: Some(1),
+            applied_rule: None,
+            filter_blocked: false,
+            filter_source_id: None,
+            filter_source_kind: None,
+            denied_alias_target: None,
+            flags: FlagsDto::default(),
+            client_addr: None,
+            response_rcode: None,
+            response_outcome: None,
+            response_error: None,
+        };
+        let guard = EventGuard {
+            queue: Some(Arc::clone(&queue)),
+            decision: Some(decision),
+        };
+        drop(guard);
+        let events = queue.drain(4);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].allow, Some(false));
+        assert_eq!(events[0].reason_code, "safe_search_upstream_failure");
+        assert_eq!(events[0].response_outcome, None);
+        assert_eq!(events[0].response_rcode, None);
+    }
+
+    #[test]
+    fn defensive_catalog_failure_uses_matching_error_code() {
+        let mut decision = Some(FinalDecision::withheld(
+            "malformed",
+            "127.0.0.2".parse().unwrap(),
+        ));
+        record_failure(&mut decision, "no_response", "no_response");
+        let decision = decision.expect("record_failure keeps the decision");
+        assert_eq!(decision.response_outcome.as_deref(), Some("no_response"));
+        assert_eq!(decision.response_error.as_deref(), Some("no_response"));
+        assert_eq!(decision.response_rcode, None);
     }
 }

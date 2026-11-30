@@ -107,8 +107,22 @@ impl InspectionRuntime {
             .map_err(|error| anyhow::anyhow!("inspection CA unlock failed: {error}"))?;
         drop(secret);
 
+        Self::from_unlocked_signer(config, Arc::new(signer))
+    }
+
+    /// Trusted embedding applications may retain their already-unlocked,
+    /// privately owned vault signer across generation replacement. Scope and
+    /// configuration validation are identical to the on-disk constructor.
+    /// This is not a wire-config or client-trust bypass.
+    pub fn from_unlocked_signer(config: &Config, signer: Arc<CaSigner>) -> Result<Self> {
+        config.validate()?;
+        let inspection = &config.inspection;
+        if !inspection.enabled {
+            bail!("unlocked signer requires inspection to be enabled");
+        }
+        install_crypto_provider();
         Ok(Self {
-            signer: Some(Arc::new(signer)),
+            signer: Some(signer),
             enabled_client_ids: inspection
                 .enabled_client_ids
                 .iter()
@@ -141,48 +155,7 @@ impl InspectionRuntime {
     /// called by the binary, `start_with`, or any production path.
     #[doc(hidden)]
     pub fn from_signer_test_seam(signer: CaSigner, config: &Config) -> Result<Self> {
-        let inspection = &config.inspection;
-        if !inspection.enabled {
-            bail!("test seam requires inspection to be enabled");
-        }
-        let (client_ids, destinations) = cross_refs(config);
-        inspection.validate_with_devices(
-            &client_ids,
-            &config
-                .devices
-                .iter()
-                .map(|d| Uuid::from_str(&d.id).expect("validated device"))
-                .collect(),
-            &destinations,
-        )?;
-        install_crypto_provider();
-        Ok(Self {
-            signer: Some(Arc::new(signer)),
-            enabled_client_ids: inspection
-                .enabled_client_ids
-                .iter()
-                .map(|id| Uuid::from_str(id).expect("client id validated"))
-                .collect(),
-            enabled_device_ids: inspection
-                .enabled_device_ids
-                .iter()
-                .map(|id| Uuid::from_str(id).expect("device id validated"))
-                .collect(),
-            exceptions: inspection
-                .exceptions
-                .iter()
-                .map(|exception| CompiledException {
-                    host: canonical_host(&exception.host),
-                    port: exception.port,
-                    client_id: Uuid::from_str(&exception.client_id).expect("client id validated"),
-                    expires_at: DateTime::parse_from_rfc3339(&exception.expires_at)
-                        .expect("expires_at validated")
-                        .with_timezone(&Utc),
-                })
-                .collect(),
-            leaf_validity_secs: inspection.leaf_validity_secs,
-            handshake_timeout: Duration::from_secs(inspection.handshake_timeout_secs),
-        })
+        Self::from_unlocked_signer(config, Arc::new(signer))
     }
 
     /// Select the opaque path only for credentials that are not inspected, or

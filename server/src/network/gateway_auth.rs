@@ -37,7 +37,10 @@ pub const COMMAND_REPORT_DNS_EVENTS: &str = "report_dns_events";
 pub const COMMAND_INTROSPECT_PROXY: &str = "introspect_proxy";
 /// Explicit opt-in for bounded proxy observations, never an identity proof.
 pub const COMMAND_REPORT_PROXY_EVENTS: &str = "report_proxy_events";
-/// The complete command allowlist, mirrored by the migration 0088 CHECK.
+/// Explicit service delegation: renew only this still-live credential without
+/// changing its secret, identity or scopes. Never implicit for old credentials.
+pub const COMMAND_RENEW_CREDENTIAL: &str = "renew_worker_credential";
+/// The complete command allowlist, mirrored by migration 0100.
 pub const GATEWAY_COMMAND_ALLOWLIST: &[&str] = &[
     COMMAND_HEARTBEAT,
     COMMAND_READ_POLICY,
@@ -46,6 +49,7 @@ pub const GATEWAY_COMMAND_ALLOWLIST: &[&str] = &[
     COMMAND_REPORT_DNS_EVENTS,
     COMMAND_INTROSPECT_PROXY,
     COMMAND_REPORT_PROXY_EVENTS,
+    COMMAND_RENEW_CREDENTIAL,
 ];
 /// Matches the credential `cardinality(allowed_commands) BETWEEN 1 AND 8` CHECK.
 pub const MAX_COMMANDS: usize = 8;

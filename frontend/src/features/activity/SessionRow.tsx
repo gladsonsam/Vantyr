@@ -12,7 +12,7 @@ import {
 import { AppIcon } from "@/components/common/AppIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@vantyr/ui/components/tooltip";
 import { cn } from "@/lib/utils";
-import type { ActivityUrlStateV1 } from "./activityUrl";
+import type { ActivityUrlState } from "./activityUrl";
 import { appColor, IDLE_APP } from "./appColor";
 import { MergedActivityRowView } from "./MergedActivityRowView";
 import { type Session, formatDuration } from "./sessionAggregator";
@@ -32,7 +32,7 @@ interface SessionRowProps {
   onOpenScreenshot: (eventId: number) => void;
   onFilterApp: (exeName: string) => void;
   agentId?: string;
-  onActivityDeepLink?: (state: ActivityUrlStateV1) => void;
+  onActivityDeepLink?: (state: ActivityUrlState) => void;
   showUser?: boolean;
 }
 function MetaCount({
@@ -298,7 +298,7 @@ function TypedBatches({
   return (
     <div className="flex flex-col gap-2">
       <SectionLabel>
-        Typed · {session.keystrokes.length} {session.keystrokes.length === 1 ? "batch" : "batches"}
+        Typed / {session.keystrokes.length} {session.keystrokes.length === 1 ? "batch" : "batches"}
       </SectionLabel>
       <div className="flex flex-col gap-1.5">
         {visible.map((batch) => (
@@ -346,14 +346,14 @@ function SessionDetails({
               second: "2-digit",
             })
           : formatTimeRange(session.startTime, session.endTime)}
-        {sameName(session) ? "" : ` · ${session.appName}`}
+        {sameName(session) ? "" : ` / ${session.appName}`}
       </p>
       {session.hasKeystrokes && (
         <TypedBatches session={session} showAll={showAll} onToggle={onToggle} />
       )}
       {timeline.length > 0 && (
         <div className="flex flex-col gap-2">
-          <SectionLabel>Activity · {timeline.length}</SectionLabel>
+          <SectionLabel>Activity / {timeline.length}</SectionLabel>
           <div className="flex flex-col">
             {timeline.map((row) => (
               <MergedActivityRowView

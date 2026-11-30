@@ -1372,8 +1372,10 @@ pub async fn count_live_credentials_on_conn(
 ) -> sqlx::Result<i64> {
     sqlx::query_scalar::<_, i64>(
         r"
-        SELECT COUNT(*) FROM network_proxy_credentials
-        WHERE household_id = $1 AND revoked_at IS NULL AND expires_at > $2
+        SELECT (SELECT COUNT(*) FROM network_proxy_credentials
+                WHERE household_id=$1 AND revoked_at IS NULL AND expires_at>$2)
+             + (SELECT COUNT(*) FROM network_home_proxy_devices
+                WHERE household_id=$1 AND revoked_at IS NULL AND expires_at>$2)
         ",
     )
     .bind(household_id)

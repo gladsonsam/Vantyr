@@ -38,3 +38,26 @@ orchestration, device trust or whole-network coverage.
 ```
 cargo test -p vantyr-network-unifi --locked
 ```
+
+Guest access primitives use the documented client detail/actions routes through
+`HttpTransport`. `guest_client` returns a private controller/site/association
+snapshot. `change_guest` accepts explicit pending authorization or revocation,
+checks the current association before one write and reads back its access state.
+Uncertain results must not be retried automatically. These primitives do not
+validate a family login or bind a redirect to the selected Wi-Fi/network;
+application orchestration must supply that authority before calling them.
+The API-key primitives do not inherit a username/password session.
+`session_guest` supplies the distinct fixed session protocol through the existing
+verified login, cookie and CSRF client. It additionally checks the exact selected
+network/Wi-Fi and current wireless association before one guest action. Unknown
+authorization is rejected. Both remain application primitives: current family
+authority and a bound portal continuation are required before invoking them.
+
+`session_portal` previews and executes the existing-Wi-Fi portal portion through
+small owned-field patches. It checks shared-site impact, stages and verifies the
+portal before enabling guest policy, and restores Wi-Fi before the shared site.
+Ambiguous/partial writes remain uncertain for explicit guarded recovery. The
+trusted application must supply actual readiness evidence and fresh parent
+approval; no public setup route or network-creation support is implied by the
+primitive. Existing Wi-Fi credentials and unrelated settings stay out of plans
+and PUT payloads.

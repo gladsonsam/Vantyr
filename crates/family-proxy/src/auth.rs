@@ -388,6 +388,10 @@ impl AuthState {
         state
     }
 
+    pub(crate) fn has_central_authority(&self) -> bool {
+        self.authority_only && self.session_auth_enabled && self.authority.is_some()
+    }
+
     /// Authenticate a request with optional verified session evidence.
     ///
     /// Bootstrap credentials keep their existing behaviour. Otherwise a

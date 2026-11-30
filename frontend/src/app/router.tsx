@@ -1,14 +1,11 @@
 import { lazy, type ReactNode } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { DashboardLayout } from "./DashboardLayout";
 import { useSession } from "@/app/providers/useSession";
 import { usePageHeader, type PageHeader } from "@/app/shell/usePageHeader";
 
 const OverviewPage = lazy(() =>
   import("@/features/fleet/OverviewPage").then((m) => ({ default: m.OverviewPage })),
-);
-const AgentDetailRoute = lazy(() =>
-  import("@/features/agent-detail/AgentDetailRoute").then((m) => ({ default: m.AgentDetailRoute })),
 );
 const AccountSettingsPage = lazy(() =>
   import("@/features/settings/AccountSettingsPage").then((m) => ({
@@ -29,6 +26,156 @@ const RulesPage = lazy(() =>
 );
 const GroupsPage = lazy(() =>
   import("@/features/groups/GroupsPage").then((m) => ({ default: m.GroupsPage })),
+);
+const DeviceLayout = lazy(() =>
+  import("@/features/devices/DeviceLayout").then((m) => ({ default: m.DeviceLayout })),
+);
+const DeviceOverviewPage = lazy(() =>
+  import("@/features/devices/pages/DeviceOverviewPage").then((m) => ({
+    default: m.DeviceOverviewPage,
+  })),
+);
+const AgentToolsRoute = lazy(() =>
+  import("@/features/agent-detail/AgentToolsRoute").then((m) => ({ default: m.AgentToolsRoute })),
+);
+const DeviceDnsPage = lazy(() =>
+  import("@/features/devices/pages/DeviceDnsPage").then((m) => ({ default: m.DeviceDnsPage })),
+);
+const DeviceProxyPage = lazy(() =>
+  import("@/features/devices/pages/DeviceProxyPage").then((m) => ({ default: m.DeviceProxyPage })),
+);
+const NetworkLayout = lazy(() =>
+  import("@/features/network/NetworkLayout").then((m) => ({ default: m.NetworkLayout })),
+);
+const NetworkOverviewPage = lazy(() =>
+  import("@/features/network/overview/NetworkOverviewPage").then((m) => ({
+    default: m.NetworkOverviewPage,
+  })),
+);
+const NetworkDevicesPage = lazy(() =>
+  import("@/features/network/router/NetworkDevicesPage").then((m) => ({
+    default: m.NetworkDevicesPage,
+  })),
+);
+const NetworkRouterPage = lazy(() =>
+  import("@/features/network/router/NetworkRouterPage").then((m) => ({
+    default: m.NetworkRouterPage,
+  })),
+);
+const NetworkPoliciesPage = lazy(() =>
+  import("@/features/network/policies/NetworkPoliciesPage").then((m) => ({
+    default: m.NetworkPoliciesPage,
+  })),
+);
+const DnsManagementOutlet = lazy(() =>
+  import("@/features/network/dns/DnsLayout").then((m) => ({ default: m.DnsManagementOutlet })),
+);
+const DnsSettingsOutlet = lazy(() =>
+  import("@/features/network/dns/DnsLayout").then((m) => ({ default: m.DnsSettingsOutlet })),
+);
+const NetworkBlockingPage = lazy(() =>
+  import("@/features/network/blocking/NetworkBlockingPage").then((m) => ({
+    default: m.NetworkBlockingPage,
+  })),
+);
+const DnsStatusSubPage = lazy(() =>
+  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsStatusPage })),
+);
+
+const DnsServicesPage = lazy(() =>
+  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsServicesPage })),
+);
+const DnsSettingsPage = lazy(() =>
+  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsSettingsPage })),
+);
+const DnsBlockPage = lazy(() =>
+  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsBlockPage })),
+);
+const DnsOtherPage = lazy(() =>
+  import("@/features/network/dns/DnsOtherPage").then((m) => ({ default: m.DnsOtherPage })),
+);
+const ProxySettingsOutlet = lazy(() =>
+  import("@/features/network/proxy/ProxyLayout").then((m) => ({ default: m.ProxySettingsOutlet })),
+);
+const ProxyOverviewPage = lazy(() =>
+  import("@/features/network/proxy/ProxyPages").then((m) => ({ default: m.ProxyOverviewPage })),
+);
+const NetworkAlertsPage = lazy(() =>
+  import("@/features/network/alerts/NetworkAlertsPage").then((m) => ({
+    default: m.NetworkAlertsPage,
+  })),
+);
+const ScopedAlertsPage = lazy(() =>
+  import("@/features/network/alerts/NetworkAlertsPage").then((m) => ({
+    default: m.ScopedAlertsRoute,
+  })),
+);
+const HomeWebProtectionPage = lazy(() =>
+  import("@/features/network/proxy/HomeWebProtectionPage").then((m) => ({
+    default: m.HomeWebProtectionPage,
+  })),
+);
+const ProxySignInPage = lazy(() =>
+  import("@/features/network/proxy/ProxyPages").then((m) => ({ default: m.ProxySignInPage })),
+);
+const ProxyHistoryPage = lazy(() =>
+  import("@/features/network/proxy/ProxyHistoryRoutes").then((m) => ({
+    default: m.ProxyHistoryRoute,
+  })),
+);
+const ScopedProxyHistoryRoute = lazy(() =>
+  import("@/features/network/proxy/ProxyHistoryRoutes").then((m) => ({
+    default: m.ScopedProxyHistoryRoute,
+  })),
+);
+const ProxyInspectionPage = lazy(() =>
+  import("@/features/network/proxy/ProxyPages").then((m) => ({ default: m.ProxyInspectionPage })),
+);
+const NetworkGatewaysPage = lazy(() =>
+  import("@/features/network/gateways/NetworkGatewaysPage").then((m) => ({
+    default: m.NetworkGatewaysPage,
+  })),
+);
+const GatewayDetailPage = lazy(() =>
+  import("@/features/network/gateways/GatewayDetailPage").then((m) => ({
+    default: m.GatewayDetailPage,
+  })),
+);
+const NetworkActivityPage = lazy(() =>
+  import("@/features/network/activity/NetworkActivityPage").then((m) => ({
+    default: m.NetworkActivityPage,
+  })),
+);
+const NetworkAuditPage = lazy(() =>
+  import("@/features/network/audit/NetworkAuditPage").then((m) => ({
+    default: m.NetworkAuditPage,
+  })),
+);
+const NetworkHouseholdPage = lazy(() =>
+  import("@/features/network/household/NetworkHouseholdPage").then((m) => ({
+    default: m.NetworkHouseholdPage,
+  })),
+);
+const NetworkAccessPage = lazy(() =>
+  import("@/features/network/access-admin/NetworkAccessPage").then((m) => ({
+    default: m.NetworkAccessPage,
+  })),
+);
+const EnrollChooser = lazy(() =>
+  import("@/features/network/enroll/EnrollChooser").then((m) => ({ default: m.EnrollChooser })),
+);
+const EnrollPage = lazy(() =>
+  import("@/features/network/enroll/EnrollPage").then((m) => ({ default: m.EnrollPage })),
+);
+const DnsStatusPage = lazy(() =>
+  import("@/features/network/dns-status/DnsStatusPage").then((m) => ({
+    default: m.DnsStatusPage,
+  })),
+);
+const ScopedActivityPage = lazy(() =>
+  import("@/features/network/activity/NetworkActivityPage").then((m) => ({
+    default: m.ScopedActivityRoute,
+  })),
 );
 const UsersPage = lazy(() =>
   import("@/features/users/UsersPage").then((m) => ({ default: m.UsersPage })),
@@ -57,7 +204,6 @@ export function AppRoutes() {
     <Routes>
       <Route element={<DashboardLayout />}>
         <Route index element={<OverviewPage />} />
-        <Route path="/agents/:agentId" element={<AgentDetailRoute />} />
         <Route
           path="/account"
           element={
@@ -134,16 +280,72 @@ export function AppRoutes() {
         <Route
           path="/users"
           element={
-            <Page
-              title="Users"
-              description="Your profile, plus accounts, roles and sign-in links for administrators."
-            >
+            <Page title="People" description="">
               <UsersPage />
             </Page>
           }
         />
+        <Route path="/devices/:deviceKey" element={<DeviceLayout />}>
+          <Route index element={<DeviceOverviewPage />} />
+          <Route path="agent" element={<AgentToolsRoute />} />
+          <Route path="dns" element={<DeviceDnsPage />} />
+          <Route path="proxy" element={<DeviceProxyPage />} />
+        </Route>
+        {/* Self-service BYOD enrollment stays outside the administrator-gated Network layout. */}
+        <Route path="/network/enroll" element={<EnrollChooser />} />
+        <Route path="/network/enroll/:householdId" element={<EnrollPage />} />
+        {/* Events-only DNS status: also outside the administrator-gated layout. */}
+        <Route path="/network/dns-status/:householdId" element={<DnsStatusPage />} />
+        {/* Events-only Activity (DNS events and stats only): outside the administrator-gated layout. */}
+        <Route path="/network/activity/:householdId" element={<ScopedActivityPage />} />
+        <Route path="/network/alerts/:householdId" element={<ScopedAlertsPage />} />
+        {/* Events-only Web requests (proxy history and counts only): outside the administrator-gated layout. */}
+        <Route path="/network/proxy-requests/:householdId" element={<ScopedProxyHistoryRoute />} />
+        <Route path="/network" element={<NetworkLayout />}>
+          <Route index element={<NetworkOverviewPage />} />
+          <Route path="router" element={<NetworkRouterPage />} />
+          <Route path="clients" element={<NetworkDevicesPage />} />
+          <Route path="policies" element={<NetworkPoliciesPage />} />
+          <Route path="gateways" element={<NetworkGatewaysPage />} />
+          <Route path="gateways/:gatewayId" element={<GatewayDetailPage />} />
+          <Route path="household" element={<NetworkHouseholdPage />} />
+          <Route path="activity" element={<NetworkActivityPage />} />
+          <Route path="alerts" element={<NetworkAlertsPage />} />
+          <Route path="audit" element={<NetworkAuditPage />} />
+          <Route path="access" element={<NetworkAccessPage />} />
+          <Route element={<DnsManagementOutlet />}>
+            <Route path="blocking" element={<NetworkBlockingPage />} />
+            <Route path="dns" element={<DnsSettingsOutlet />}>
+              <Route index element={<DnsStatusSubPage />} />
+              <Route path="services" element={<DnsServicesPage />} />
+              <Route path="settings" element={<DnsSettingsPage />} />
+              <Route path="block-page" element={<DnsBlockPage />} />
+              <Route path="other" element={<DnsOtherPage />} />
+            </Route>
+          </Route>
+          <Route path="proxy" element={<ProxySettingsOutlet />}>
+            <Route index element={<HomeWebProtectionPage />} />
+            <Route path="listener" element={<ProxyOverviewPage />} />
+            <Route path="sign-in" element={<ProxySignInPage />} />
+            <Route path="requests" element={<ProxyHistoryPage />} />
+            <Route path="inspection" element={<ProxyInspectionPage />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/network" replace />} />
+        </Route>
+        <Route path="/dns/*" element={<LegacyNetworkRoute kind="dns" />} />
+        <Route path="/proxy/*" element={<LegacyNetworkRoute kind="proxy" />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>
   );
+}
+
+function LegacyNetworkRoute({ kind }: { kind: "dns" | "proxy" }) {
+  const tail = useParams()["*"] ?? "";
+  const location = useLocation();
+  const path =
+    kind === "dns" && tail === "lists"
+      ? "/network/blocking"
+      : `/network/${kind}${tail ? `/${tail}` : ""}`;
+  return <Navigate replace to={path + location.search + location.hash} />;
 }

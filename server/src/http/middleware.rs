@@ -73,6 +73,11 @@ pub async fn require_https(State(enforce): State<bool>, req: Request, next: Next
     }
 
     let path = req.uri().path();
+    if req.method() == axum::http::Method::GET && crate::network::is_guest_bootstrap_path(path) {
+        // The canonical handler only sanitizes a MAC hint and redirects to the
+        // configured HTTPS origin; it reads no identity and creates no session.
+        return next.run(req).await;
+    }
     if matches!(path, "/healthz" | "/readyz" | "/metrics") {
         return next.run(req).await;
     }

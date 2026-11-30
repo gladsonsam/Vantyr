@@ -1,0 +1,34 @@
+{
+  "household_id": "11111111-2222-3333-4444-555555555555",
+  "policy_revision": 1,
+  "timezone": "UTC",
+  "stale_after_secs": 86400,
+  "bind": {
+    "address": "0.0.0.0",
+    "port": 15353,
+    "allow_non_loopback": true,
+    "allow_wildcard": true
+  },
+  "additional_self_endpoints": ["10.77.0.53:53"],
+  "upstreams": ["REPLACE_WITH_OPERATOR_UPSTREAM_IP:PORT"],
+  "profiles": {
+    "parental_default": [
+      {
+        "effect": "allow",
+        "match": { "type": "any" },
+        "reason": "operator decision: normal browsing; any matching deny below wins"
+      },
+      {
+        "effect": "deny",
+        "match": { "type": "suffix", "value": "ads.example" },
+        "reason": "operator placeholder: advertising category"
+      },
+      {
+        "effect": "deny",
+        "match": { "type": "suffix", "value": "tracker.example" },
+        "reason": "operator placeholder: tracker category"
+      }
+    ]
+  },
+  "default_device_profile": "parental_default"
+}

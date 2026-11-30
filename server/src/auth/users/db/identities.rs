@@ -54,7 +54,7 @@ pub async fn dashboard_identity_upsert(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, sqlx::FromRow)]
 #[ts(export)]
 pub struct DashboardIdentityRow {
     pub id: i64,
@@ -63,7 +63,7 @@ pub struct DashboardIdentityRow {
     pub preferred_username: Option<String>,
     pub email: Option<String>,
     pub name: Option<String>,
-    pub last_login_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -71,16 +71,15 @@ pub async fn dashboard_identities_for_user(
     pool: &PgPool,
     user_id: Uuid,
 ) -> Result<Vec<DashboardIdentityRow>> {
-    Ok(sqlx::query_as!(
-        DashboardIdentityRow,
+    Ok(sqlx::query_as::<_, DashboardIdentityRow>(
         r"
         SELECT id, issuer, subject, preferred_username, email, name, last_login_at, created_at
         FROM dashboard_identities
         WHERE user_id = $1
-        ORDER BY last_login_at DESC
+        ORDER BY last_login_at DESC NULLS LAST
         ",
-        user_id
     )
+    .bind(user_id)
     .fetch_all(pool)
     .await?)
 }

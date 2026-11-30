@@ -19,7 +19,7 @@ const EMPTY: FleetPreferences = { favorites: [], views: [] };
 const CHANGE = "vantyr:fleet-preferences";
 const fallback = new Map<string, string>();
 export function fleetPreferenceScope(server: string, userId: string) {
-  return `vantyr.fleet-preferences.v1:${JSON.stringify([server, userId])}`;
+  return `vantyr.fleet-preferences:${JSON.stringify([server, userId])}`;
 }
 export function parseFleetPreferences(raw: string | null): FleetPreferences {
   try {

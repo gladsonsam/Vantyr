@@ -7,6 +7,7 @@ import { enrollmentKeys, enrollmentQueries } from "@/api/queries/enrollment";
 import type { PendingAgentClaim } from "@/features/enrollment/PendingApprovalsCard";
 import { AddAgentModal } from "@/features/enrollment/AddAgentModal";
 import { PageActions } from "@/app/shell/AppShell";
+import { RefreshButton } from "@/components/common/RefreshButton";
 import { FleetOverview } from "@/features/fleet/components/FleetOverview";
 import { PendingApprovalsCard } from "@/features/enrollment/PendingApprovalsCard";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
@@ -20,6 +21,8 @@ import { useAgents } from "@/app/providers/useAgents";
 import { useSession } from "@/app/providers/useSession";
 import { usePageHeader } from "@/app/shell/usePageHeader";
 import { useFleetActions } from "@/features/fleet/hooks/useFleetActions";
+import { deviceHrefForAgent } from "@/features/devices/lib/agentHref";
+import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
 
 const NO_CLAIMS: PendingAgentClaim[] = [];
 
@@ -29,8 +32,12 @@ export function OverviewPage() {
   const { agents, liveStatus, agentInfo, agentInfoReceivedAtMs, initialized, refresh } =
     useAgents();
   const fleetActions = useFleetActions();
+  const { rows: deviceRows } = useDeviceRows();
+  // Devices that connect without an agent share the grid with the agent devices.
+  const agentless = deviceRows.filter((row) => row.origin === "household" && row.agentId === null);
   const loadingAgents = !initialized;
   const [addAgentOpen, setAddAgentOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const queryClient = useQueryClient();
   const isAdmin = currentUser?.role === "admin";
@@ -71,22 +78,38 @@ export function OverviewPage() {
   };
 
   // The status tabs and the sidebar badge already carry the counts.
-  usePageHeader({ title: "Agents", description: "Every device reporting to this server." });
+  usePageHeader({
+    title: "Devices",
+    description: "Every device and the ways it connects to Vantyr.",
+  });
 
-  const openAgent = (agentId: string, tab: TabKey = "activity", scroll?: boolean) => {
-    const q = scroll ? "&scroll=activity" : "";
-    navigate(`/agents/${agentId}?tab=${tab}${q}`);
+  // Opening a device shows its Overview; the quick actions open a tool in its Agent tab.
+  const openAgent = (agentId: string, tab?: TabKey, scroll?: boolean) => {
+    const href = tab
+      ? deviceHrefForAgent(agentId, deviceRows, {
+          search: `?tab=${tab}${scroll ? "&scroll=activity" : ""}`,
+        })
+      : deviceHrefForAgent(agentId, deviceRows);
+    if (href) navigate(href);
   };
 
   return (
     <>
-      {isAdmin && (
-        <PageActions>
+      <PageActions>
+        {isAdmin && (
           <Button onClick={() => setAddAgentOpen(true)}>
             <Plus /> Enroll agent
           </Button>
-        </PageActions>
-      )}
+        )}
+        <RefreshButton
+          label="Refresh devices"
+          loading={refreshing}
+          onClick={() => {
+            setRefreshing(true);
+            void refresh().finally(() => setRefreshing(false));
+          }}
+        />
+      </PageActions>
       {isAdmin && claimsQuery.isError && (
         <Alert variant="destructive">
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
@@ -113,8 +136,9 @@ export function OverviewPage() {
         agentInfo={agentInfo}
         agentInfoReceivedAtMs={agentInfoReceivedAtMs}
         loadingAgents={loadingAgents}
+        otherDevices={agentless}
         onSelectAgent={openAgent}
-        onOpenScreen={(agentId) => navigate(`/agents/${agentId}?tab=live`)}
+        onOpenScreen={(agentId) => openAgent(agentId, "live")}
         onRefresh={refresh}
         onBatchWake={(ids) => void fleetActions.wake(ids)}
         onBulkScript={() => {}}

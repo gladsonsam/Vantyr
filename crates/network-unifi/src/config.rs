@@ -48,6 +48,41 @@ pub fn validate_resource_id(id: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn validated_url(value: &str, allow_hostname: bool) -> Result<Url, Error> {
+    let parsed = Url::parse(value)
+        .map_err(|_| Error::InvalidConfig("base URL is not a valid absolute URL".into()))?;
+    if parsed.scheme() != "https" || parsed.host().is_none() || parsed.port() == Some(0) {
+        return Err(Error::InvalidConfig(
+            "controller URL must use https and a valid authority".into(),
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(Error::InvalidConfig(
+            "controller URL cannot contain credentials, query or fragment".into(),
+        ));
+    }
+    if matches!(parsed.host(), Some(url::Host::Domain(_))) && !allow_hostname {
+        return Err(Error::InvalidConfig(
+            "controller hostname requires explicit approval".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn validate_connect_ip(url: &Url, ip: IpAddr) -> Result<(), Error> {
+    if !matches!(url.host(), Some(url::Host::Domain(_))) || ip.is_unspecified() || ip.is_multicast()
+    {
+        return Err(Error::InvalidConfig(
+            "explicit address needs a named, concrete controller endpoint".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct ControllerConfig {
     base_url: String,
@@ -60,6 +95,7 @@ pub struct ControllerConfig {
     max_page_size: u32,
     max_pages: u32,
     allow_hostname: bool,
+    connect_ip: Option<IpAddr>,
 }
 
 impl fmt::Debug for ControllerConfig {
@@ -196,6 +232,7 @@ impl ControllerConfig {
             max_page_size: 100,
             max_pages: 100,
             allow_hostname,
+            connect_ip: None,
         })
     }
 
@@ -204,6 +241,19 @@ impl ControllerConfig {
     pub fn with_trusted_ca_pem(mut self, pem: impl Into<String>) -> Self {
         self.trusted_ca_pem = Some(pem.into());
         self
+    }
+
+    /// Explicit address for this verified TLS hostname, never a DNS rewrite or
+    /// a hostname-verification exception. Useful for appliance certificates.
+    pub fn with_connect_ip(mut self, ip: IpAddr) -> Result<Self, Error> {
+        let url = validated_url(&self.base_url, self.allow_hostname)?;
+        validate_connect_ip(&url, ip)?;
+        self.connect_ip = Some(ip);
+        Ok(self)
+    }
+
+    pub fn connect_ip(&self) -> Option<IpAddr> {
+        self.connect_ip
     }
 
     pub fn with_limits(

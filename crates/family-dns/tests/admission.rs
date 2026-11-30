@@ -73,7 +73,7 @@ async fn qps_cap_is_shared_across_udp_tcp_and_whitelist_never_grants_policy() {
         .iter()
         .find(|event| event.reason_code == "admission_limited")
         .expect("admission refusal must emit its own final event");
-    assert!(!refused.allow);
+    assert_eq!(refused.allow, Some(false));
     assert!(refused.policy_revision.is_none());
     assert!(refused.device_id.is_none());
     assert!(refused.applied_rule.is_none());

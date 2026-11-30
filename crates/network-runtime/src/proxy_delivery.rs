@@ -32,13 +32,12 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use vantyr_network_policy::{
-    deserialize_unique_btree_map, ActionKind, DeviceId, DeviceProfileAssignments, Effect, Exception,
-    ExceptionScope, HouseholdId, PersonId, Policy, PolicyRevision, Rule, RuleMatcher, Schedule,
+    deserialize_unique_btree_map, ActionKind, DeviceId, DeviceProfileAssignments, Effect,
+    Exception, ExceptionScope, HouseholdId, PersonId, Policy, PolicyRevision, Rule, RuleMatcher,
+    Schedule,
 };
 
-use crate::proxy_control::{
-    self, ControlError, DesiredBody, PolicyRef, ReadRequest, RuntimeId,
-};
+use crate::proxy_control::{self, ControlError, DesiredBody, PolicyRef, ReadRequest, RuntimeId};
 
 /// Aggregate raw read-delivery cap. Enforced on the raw bytes BEFORE parsing.
 pub const MAX_DELIVERY_BYTES: usize = 96 * 1024;
@@ -108,7 +107,10 @@ struct WireRule {
 enum WireScope {
     Device(DeviceId),
     Person(PersonId),
-    DeviceAction { device_id: DeviceId, action: ActionKind },
+    DeviceAction {
+        device_id: DeviceId,
+        action: ActionKind,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,7 +457,11 @@ impl RuntimeReadDelivery {
         self.runtime
             .validate(context.request, context.scope, context.now)?;
         let desired = &self.runtime.desired;
-        match (&self.policy, desired.desired.enabled, desired.desired.policy_ref.as_ref()) {
+        match (
+            &self.policy,
+            desired.desired.enabled,
+            desired.desired.policy_ref.as_ref(),
+        ) {
             (None, false, None) => Ok(()),
             (Some(attachment), true, Some(policy_ref)) => {
                 self.validate_attachment(attachment, policy_ref, context)
@@ -473,8 +479,8 @@ impl RuntimeReadDelivery {
         context: DeliveryValidationContext<'_>,
     ) -> Result<(), ControlError> {
         // Programmatic callers use the same canonical policy budget as decode.
-        let canonical = serde_json::to_vec(&attachment.policy)
-            .map_err(|_| ControlError::InvalidBody)?;
+        let canonical =
+            serde_json::to_vec(&attachment.policy).map_err(|_| ControlError::InvalidBody)?;
         if canonical.len() > MAX_POLICY_BYTES {
             return Err(ControlError::BodyTooLarge);
         }
@@ -778,7 +784,8 @@ mod tests {
         people.insert(id.simple().to_string(), serde_json::json!([]));
         wire["person_rules"] = serde_json::Value::Object(people);
         let error = serde_json::from_value::<WirePolicy>(wire)
-            .err().expect("duplicate typed key must fail");
+            .err()
+            .expect("duplicate typed key must fail");
         assert!(error.to_string().contains("duplicate policy map key"));
     }
 
@@ -835,7 +842,10 @@ mod tests {
             valid_until: ts() + Duration::seconds(30),
         };
         assert!(ack.validate().is_ok());
-        assert_eq!(decode_mutation_ack(&serde_json::to_vec(&ack).unwrap()), Ok(ack.clone()));
+        assert_eq!(
+            decode_mutation_ack(&serde_json::to_vec(&ack).unwrap()),
+            Ok(ack.clone())
+        );
         let mut bad = ack;
         bad.outcome = MutationOutcome::Renewed;
         assert_eq!(bad.validate(), Err(ControlError::InvalidDesired));

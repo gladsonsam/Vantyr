@@ -19,6 +19,7 @@ import { ListPagination } from "@/components/common/ListPagination";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { ScreenshotDialog } from "@/components/common/ScreenshotDialog";
 import { fmtDateTime } from "@/lib/utils";
+import { useAgentHref } from "@/features/devices/hooks/useAgentHref";
 import { useGlobalEvents } from "./hooks/useGlobalEvents";
 import { FEED_LIMIT, type EventFilter, type UnifiedEvent } from "./lib/globalEvents";
 
@@ -76,7 +77,7 @@ export function EventsGlobalTab() {
         <p role="status" className="text-sm text-muted-foreground tabular-nums">
           {feed.firstLoad
             ? "Loading events…"
-            : `${feed.events.length} ${feed.events.length === 1 ? "event" : "events"}${feed.capped ? " · older events may not be shown" : ""}`}
+            : `${feed.events.length} ${feed.events.length === 1 ? "event" : "events"}${feed.capped ? " / older events may not be shown" : ""}`}
         </p>
         <div className="flex items-center gap-3">
           <label
@@ -168,6 +169,7 @@ function EventList({
   onPage: (page: number) => void;
   onScreenshot: (eventId: number) => void;
 }) {
+  const agentHref = useAgentHref();
   if (loading) return <Skeleton className="h-64 w-full rounded-xl" />;
   if (displayed.length === 0) {
     if (hidden) return null;
@@ -185,10 +187,17 @@ function EventList({
     );
   }
   return (
-    <div className="overflow-hidden rounded-xl bg-card">
+    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
       <ul aria-label="Events, newest first">
         {displayed.map((r) => (
-          <EventRow key={r.id} event={r} onScreenshot={onScreenshot} />
+          <EventRow
+            key={r.id}
+            event={r}
+            activityHref={agentHref(r.agent_id, {
+              search: `?tab=activity&at=${encodeURIComponent(r.time)}`,
+            })}
+            onScreenshot={onScreenshot}
+          />
         ))}
       </ul>
       <ListPagination page={page} pages={pages} onPageChange={onPage} />
@@ -198,15 +207,18 @@ function EventList({
 
 function EventRow({
   event: r,
+  activityHref,
   onScreenshot,
 }: {
   event: UnifiedEvent;
+  /** The device's Agent tab at this event, once the device is known. */
+  activityHref: string | null;
   onScreenshot: (eventId: number) => void;
 }) {
   const { label, Icon, className } = TYPE_META[r.type];
   const when = fmtDateTime(r.time);
   return (
-    <li className="flex flex-col gap-2 border-b border-foreground/[0.06] p-4 last:border-b-0 sm:flex-row sm:items-start sm:gap-4">
+    <li className="flex flex-col gap-2 border-b border-border/60 p-4 last:border-b-0 sm:flex-row sm:items-start sm:gap-4 hover:bg-muted/40">
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <span
@@ -221,7 +233,7 @@ function EventRow({
         </div>
         <p className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground">
           <span className="min-w-0 truncate">{r.agent_name || "Unknown agent"}</span>
-          <span aria-hidden>·</span>
+
           <time dateTime={r.time} className="font-sans tabular-nums">
             {when}
           </time>
@@ -247,20 +259,22 @@ function EventRow({
             No screenshot
           </span>
         ) : null}
-        <Button
-          variant="ghost"
-          size="sm"
-          className="pointer-coarse:h-9"
-          nativeButton={false}
-          render={
-            <Link
-              aria-label={`Open ${r.agent_name || "agent"} activity at ${when}`}
-              to={`/agents/${r.agent_id}?tab=activity&at=${encodeURIComponent(r.time)}`}
-            />
-          }
-        >
-          Activity <ArrowRight />
-        </Button>
+        {activityHref && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="pointer-coarse:h-9"
+            nativeButton={false}
+            render={
+              <Link
+                aria-label={`Open ${r.agent_name || "agent"} activity at ${when}`}
+                to={activityHref}
+              />
+            }
+          >
+            Activity <ArrowRight />
+          </Button>
+        )}
       </div>
     </li>
   );

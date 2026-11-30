@@ -394,7 +394,7 @@ async fn final_event(queue: &EventQueue, name: &str) -> DnsEventDto {
             if let Some(event) = queue
                 .drain(64)
                 .into_iter()
-                .find(|event| event.name == name.trim_end_matches('.'))
+                .find(|event| event.name.as_deref() == Some(name.trim_end_matches('.')))
             {
                 return event;
             }
@@ -577,9 +577,9 @@ async fn svcb_https_alias_targets_are_denied_after_one_upstream_answer() {
             "the allowed owner must be resolved once before its target is denied"
         );
         let event = final_event(&events, name).await;
-        assert!(!event.allow);
+        assert_eq!(event.allow, Some(false));
         assert_eq!(event.denied_alias_target.as_deref(), Some(target));
-        assert_eq!(event.query_type, qtype_label(qtype));
+        assert_eq!(event.query_type.as_deref(), Some(qtype_label(qtype)));
         if target == "blocked.filter.example" {
             assert!(event.filter_blocked);
             assert_eq!(event.filter_source_id.as_deref(), Some("hosts-local"));
@@ -744,7 +744,7 @@ async fn bogus_svcb_https_hints_in_any_section_force_empty_nxdomain() {
             assert_denied(&query(&server, tcp, name, qtype, mapped()).await);
         }
         let event = final_event(&events, name).await;
-        assert!(!event.allow);
+        assert_eq!(event.allow, Some(false));
         assert_eq!(event.reason_code, "bogus_answer_ip");
         assert!(!event.filter_blocked, "shaped answers are not list denials");
     }

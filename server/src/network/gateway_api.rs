@@ -323,7 +323,9 @@ pub async fn worker_heartbeat(
 pub fn worker_routes() -> axum::Router<Arc<AppState>> {
     let config = Arc::new(
         GovernorConfigBuilder::default()
-            .per_second(5)
+            // One token per 200ms: five requests/second, shared by this peer.
+            // Reporting and management each use multiple requests per cycle.
+            .per_millisecond(200)
             .burst_size(20)
             .key_extractor(PeerIpKeyExtractor)
             .finish()
@@ -334,6 +336,10 @@ pub fn worker_routes() -> axum::Router<Arc<AppState>> {
     // Governor layer is added last so it stays outermost and applies to BOTH.
     let legacy = axum::Router::new()
         .route("/worker/network/gateway/heartbeat", post(worker_heartbeat))
+        .route(
+            "/worker/network/gateway/renew",
+            post(super::gateway_renewal::renew),
+        )
         .merge(super::policy_api::worker_route())
         .layer(axum::extract::DefaultBodyLimit::max(4096));
     let dns_management = axum::Router::new()
@@ -358,6 +364,16 @@ pub fn worker_routes() -> axum::Router<Arc<AppState>> {
         .layer(axum::extract::DefaultBodyLimit::max(
             super::dns_events_dto::MAX_REQUEST_BYTES,
         ));
+    // Events-only reporter observation: the same scoped command and
+    // credential, with its own small body cap. No management/policy dependency.
+    let dns_reporter = axum::Router::new()
+        .route(
+            "/worker/network/dns/events/status",
+            post(super::dns_events_reporter_api::worker_status),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            super::dns_events_reporter_dto::MAX_REQUEST_BYTES,
+        ));
     let proxy_events = axum::Router::new()
         .route(
             "/worker/network/proxy/events",
@@ -366,10 +382,25 @@ pub fn worker_routes() -> axum::Router<Arc<AppState>> {
         .layer(axum::extract::DefaultBodyLimit::max(
             super::proxy_events_dto::MAX_REQUEST_BYTES,
         ));
+    // Actual endpoint reports and controlled-query challenge pulls reuse the
+    // existing explicit scoped worker commands; no new credential scope. This
+    // branch is cookie-free like the other worker routes and strictly bounded.
+    let dns_endpoints = axum::Router::new()
+        .route(
+            "/worker/network/dns/endpoints/report",
+            post(super::dns_endpoint_api::report_endpoints),
+        )
+        .route(
+            "/worker/network/dns/verification/read",
+            post(super::dns_verification_api::read_challenges),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024));
     axum::Router::new()
         .merge(legacy)
         .merge(dns_management)
         .merge(dns_events)
+        .merge(dns_reporter)
         .merge(proxy_events)
+        .merge(dns_endpoints)
         .layer(GovernorLayer::new(config))
 }

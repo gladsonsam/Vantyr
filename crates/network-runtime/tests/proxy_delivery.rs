@@ -20,13 +20,11 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use vantyr_network_policy::{
-    Effect, Policy, Rule, RuleMatcher, Schedule,
-};
+use vantyr_network_policy::{Effect, Policy, Rule, RuleMatcher, Schedule};
 use vantyr_network_runtime::proxy_control::{
     AuthenticatedScope, ControlError, DesiredBody, DesiredInspection, ListenerSlot, PolicyRef,
-    ReadRequest, ReadResponse, ReporterEpoch, StoredDesired, AUDIENCE, KIND, MAX_DESIRED_BYTES,
-    READ_COMMAND, RuntimeId,
+    ReadRequest, ReadResponse, ReporterEpoch, RuntimeId, StoredDesired, AUDIENCE, KIND,
+    MAX_DESIRED_BYTES, READ_COMMAND,
 };
 use vantyr_network_runtime::proxy_delivery::{
     decode_delivery, decode_mutation, decode_mutation_ack, DeliveryValidationContext,
@@ -254,7 +252,14 @@ fn enabled_delivery_requires_attachment_and_caller_computed_digest() {
     assert!(validate_with(&delivery, Some(&digest())).is_err());
 
     let mut delivery = enabled_delivery();
-    delivery.runtime.desired.desired.policy_ref.as_mut().unwrap().sha256 = "e".repeat(64);
+    delivery
+        .runtime
+        .desired
+        .desired
+        .policy_ref
+        .as_mut()
+        .unwrap()
+        .sha256 = "e".repeat(64);
     assert!(validate_with(&delivery, Some(&digest())).is_err());
 }
 
@@ -262,7 +267,10 @@ fn enabled_delivery_requires_attachment_and_caller_computed_digest() {
 fn delivery_preserves_original_publish_time_and_attachment_schema() {
     let original = policy().published_at;
     let delivery = enabled_delivery();
-    assert_eq!(delivery.policy.as_ref().unwrap().original_published_at, original);
+    assert_eq!(
+        delivery.policy.as_ref().unwrap().original_published_at,
+        original
+    );
     assert!(validate_with(&delivery, Some(&digest())).is_ok());
 
     // Rewriting the publish time, including to the delivery time, is refused.
@@ -298,11 +306,17 @@ fn disabled_delivery_forbids_any_attachment() {
 fn delivery_rejects_typed_policy_household_and_revision_mismatch() {
     let mut delivery = enabled_delivery();
     delivery.policy.as_mut().unwrap().policy.household_id = uid(99);
-    assert_eq!(validate_with(&delivery, Some(&digest())), Err(ControlError::ScopeMismatch));
+    assert_eq!(
+        validate_with(&delivery, Some(&digest())),
+        Err(ControlError::ScopeMismatch)
+    );
 
     let mut delivery = enabled_delivery();
     delivery.policy.as_mut().unwrap().policy.revision = 2;
-    assert_eq!(validate_with(&delivery, Some(&digest())), Err(ControlError::InvalidRevision));
+    assert_eq!(
+        validate_with(&delivery, Some(&digest())),
+        Err(ControlError::InvalidRevision)
+    );
 }
 
 #[test]
@@ -365,9 +379,15 @@ fn decode_delivery_enforces_independent_raw_and_canonical_bounds() {
     let mut delivery = enabled_delivery();
     delivery.policy.as_mut().unwrap().policy = large;
     let raw = delivery_bytes(&delivery);
-    assert!(raw.len() <= MAX_DELIVERY_BYTES, "raw cap must not be the trigger");
+    assert!(
+        raw.len() <= MAX_DELIVERY_BYTES,
+        "raw cap must not be the trigger"
+    );
     assert!(decode_delivery(&raw).is_err());
-    assert_eq!(validate_with(&delivery, Some(&digest())), Err(ControlError::BodyTooLarge));
+    assert_eq!(
+        validate_with(&delivery, Some(&digest())),
+        Err(ControlError::BodyTooLarge)
+    );
 }
 
 /// A delivery JSON carrying every nested strict-adapter shape so each nested
@@ -404,10 +424,15 @@ fn reject_unknown_at(path: &[&str]) {
     let mut value = rich_delivery_json();
     let pointer = format!("/{}", path.join("/"));
     let cursor = value.pointer_mut(&pointer).expect("known fixture path");
-    cursor.as_object_mut().expect("fixture object")
+    cursor
+        .as_object_mut()
+        .expect("fixture object")
         .insert("unexpected_authority_field".into(), json!(true));
     let bytes = serde_json::to_vec(&value).unwrap();
-    assert!(decode_delivery(&bytes).is_err(), "unknown field at {path:?} was accepted");
+    assert!(
+        decode_delivery(&bytes).is_err(),
+        "unknown field at {path:?} was accepted"
+    );
 }
 
 #[test]
@@ -418,8 +443,22 @@ fn decode_delivery_rejects_unknown_members_in_every_nested_policy_shape() {
 
     reject_unknown_at(&["policy", "policy"]); // Policy
     reject_unknown_at(&["policy", "policy", "device_profiles", "family", "0"]); // Rule
-    reject_unknown_at(&["policy", "policy", "device_profiles", "family", "0", "matcher"]); // Matcher
-    reject_unknown_at(&["policy", "policy", "device_profiles", "family", "0", "schedule"]); // Schedule
+    reject_unknown_at(&[
+        "policy",
+        "policy",
+        "device_profiles",
+        "family",
+        "0",
+        "matcher",
+    ]); // Matcher
+    reject_unknown_at(&[
+        "policy",
+        "policy",
+        "device_profiles",
+        "family",
+        "0",
+        "schedule",
+    ]); // Schedule
     reject_unknown_at(&["policy", "policy", "exceptions", "0"]); // Exception
     reject_unknown_at(&["policy", "policy", "exceptions", "0", "scope"]); // ExceptionScope
     reject_unknown_at(&["policy", "policy", "device_profile_assignments"]); // Assignments
@@ -441,7 +480,11 @@ fn decode_delivery_rejects_duplicate_maps_and_typed_uuid_aliases() {
     // A UUID and its uppercase spelling are the SAME typed person key.
     let id = Uuid::from_u128(0xabcde);
     let alias = id.to_string().to_uppercase();
-    assert_ne!(alias, id.to_string(), "fixture must use a distinct typed alias");
+    assert_ne!(
+        alias,
+        id.to_string(),
+        "fixture must use a distinct typed alias"
+    );
     let duplicate_person = raw.replace(
         "\"person_rules\":{}",
         &format!("\"person_rules\":{{\"{id}\":[],\"{alias}\":[]}}"),
@@ -505,7 +548,10 @@ fn set_mutation_rejects_nil_zero_and_contradictory_desired() {
 
     for revision in [0_i64, -1] {
         let mut bad = set_mutation();
-        if let RuntimeDesiredMutation::Set { expected_revision, .. } = &mut bad {
+        if let RuntimeDesiredMutation::Set {
+            expected_revision, ..
+        } = &mut bad
+        {
             *expected_revision = revision;
         }
         assert!(bad.validate(bounds()).is_err());
@@ -567,7 +613,8 @@ fn renew_mutation_rejects_zero_overmax_bad_digest_and_nil_generation() {
 
     let mut nil_generation = renew_mutation();
     if let RuntimeDesiredMutation::Renew {
-        expected_generation, ..
+        expected_generation,
+        ..
     } = &mut nil_generation
     {
         *expected_generation = RuntimeId::nil();
@@ -640,7 +687,11 @@ fn ack_validate_enforces_operation_outcome_pairs() {
         (MutationOperation::Renew, MutationOutcome::Unchanged, false),
     ] {
         let result = ack(operation, outcome).validate();
-        assert_eq!(result.is_ok(), valid, "unexpected operation/outcome pair acceptance");
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "unexpected operation/outcome pair acceptance"
+        );
     }
 }
 

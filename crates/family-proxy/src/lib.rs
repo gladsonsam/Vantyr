@@ -18,11 +18,14 @@
 //! all user-facing names are Vantyr Network / Vantyr Proxy.
 
 pub mod auth;
+pub mod blocking;
 pub mod bound;
 pub mod config;
+pub mod connection_profile;
 pub mod credentials;
 pub mod egress;
 mod generation;
+pub mod ingress_tls;
 pub mod inspection;
 pub mod observations;
 pub mod server;

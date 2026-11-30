@@ -191,7 +191,7 @@ function ReportLine({ status }: { status: DeviceModuleStatus }) {
   if (!when) return <p className="text-xs text-warning">No report from this device yet</p>;
   return (
     <p className={cn("text-xs", status.online ? "text-muted-foreground" : "text-warning")}>
-      {status.online ? `Online · reported ${when}` : `Offline · last report ${when}`}
+      {status.online ? `Online / reported ${when}` : `Offline / last report ${when}`}
     </p>
   );
 }
@@ -427,9 +427,9 @@ function StopRequests({
         <div key={request.command_id} className="flex flex-wrap items-center gap-2">
           <p className="flex-1 basis-55">
             <strong>{moduleLabel(request.module)}</strong>: {stopRequestLabel(request.status)}
-            {request.error ? ` · ${request.error}` : ""}
+            {request.error ? ` / ${request.error}` : ""}
             {["disabled", "duplicate"].includes(request.status)
-              ? ` · ${workerStopLabel(request)}`
+              ? ` / ${workerStopLabel(request)}`
               : ""}
             .
           </p>

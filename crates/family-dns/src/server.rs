@@ -29,20 +29,26 @@ use hickory_server::server::Server;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use vantyr_network_runtime::{LkgError, WriteHooks};
 
 use crate::admission::Admission;
 use crate::bundle::{Bundle, BundleStore, BundleValidator};
 use crate::compile::compile;
 use crate::config::{read_config_bounded, Config};
-use crate::controller::{ControllerError, SyncCapability};
+use crate::controller::{ControllerError, SyncCapability, CONTROLLER_AUDIENCE};
 use crate::dot::{CertResolverManager, PreparedTls};
+use crate::endpoint::{
+    build_actual_endpoints, report_labels, ActualEndpoint, EndpointError, EndpointReportBody,
+    EndpointReportReceipt, Transport,
+};
 use crate::events::EventQueue;
 use crate::filter::{
     compile_from_material, empty_filter, material_identity, no_remote, prepare as prepare_filter,
     FilterMaterial, MAX_FILTER_BUNDLE_BYTES,
 };
 use crate::handler::FilteringHandler;
+use crate::management::ManagementClient;
 use crate::observe::{DecisionObservation, ObservationLog};
 use crate::runtime::{
     build_snapshot, build_snapshot_with_hosts, reject_upstream_self_loop, same_admission,
@@ -50,6 +56,10 @@ use crate::runtime::{
 };
 use crate::sinkhole_page::SinkholePageListener;
 use crate::subscription::{AppliedStatus, SourceStatus, SubscriptionRuntime};
+use crate::verification::{
+    ChallengeReadBody, ChallengeRegistry, PolicyBinding, VerificationError, WorkerChallenge,
+    MAX_CHALLENGES, VERIFICATION_KIND, VERIFICATION_READ_COMMAND,
+};
 
 const TCP_TIMEOUT_SECS: u64 = 5;
 const TCP_MAX_BYTES: usize = 32 * 1024;
@@ -191,6 +201,19 @@ pub struct DnsServer {
     /// update). Held only off the query path: queries clone an Arc from
     /// `current` and never take this lock.
     update: Mutex<()>,
+    /// Fresh per boot. A restart cannot revive a challenge from an earlier
+    /// process, and every report names this exact identity.
+    boot_id: Uuid,
+    /// ACTUAL bound descriptors in fixed transport order. The block-page
+    /// socket is deliberately absent; wildcards and ephemeral ports are kept
+    /// exactly as the OS reported them.
+    actual_endpoints: Vec<ActualEndpoint>,
+    /// Empty-by-default, bounded canary registry shared with the one handler
+    /// behind every registered transport.
+    challenges: Arc<RwLock<ChallengeRegistry>>,
+    /// Identity of the last accepted endpoint receipt. Challenge pulls must
+    /// name this exact boot/report/policy coordinate.
+    report_binding: RwLock<Option<PolicyBinding>>,
 }
 
 impl DnsServer {
@@ -414,14 +437,8 @@ impl DnsServer {
         // Recompile from the persisted bytes, never from the source paths. A
         // source file/cache that changed or vanished while the worker was down
         // does not change the filter that was actually applied.
-        let effective_filter = match &bundle.management {
-            Some(management) => {
-                crate::management_worker::merge_config(&bundle.config, &management.config)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
-            }
-            None => bundle.config.filter.clone(),
-        };
-        let filter = compile_from_material(bundle.filter.as_ref(), &effective_filter)
+        let filter = bundle
+            .compile_filter()
             .map_err(|error| anyhow::anyhow!(error.to_string()))?
             .unwrap_or_else(empty_filter);
         let state = BundleState {
@@ -471,7 +488,15 @@ impl DnsServer {
         // One gate for the whole listener lifetime, owned by this handler and
         // therefore shared by UDP, TCP and every registered encrypted socket.
         let admission = Arc::new(Admission::new(&config.admission));
-        let handler = FilteringHandler::with_events(current.clone(), events, admission);
+        let boot_id = Uuid::new_v4();
+        let challenges = Arc::new(RwLock::new(ChallengeRegistry::new()));
+        let handler = FilteringHandler::with_events(
+            current.clone(),
+            events,
+            admission,
+            Arc::clone(&challenges),
+        );
+        let mut endpoint_entries: Vec<ActualEndpoint> = Vec::new();
         let mut server = Server::new(handler);
         let mut attempts = 0;
         let (udp, tcp, bound) = loop {
@@ -490,6 +515,21 @@ impl DnsServer {
                 Err(error) => return Err(error.into()),
             }
         };
+        // UDP and TCP share this one ACTUAL address. It is the OS-assigned
+        // value, so an ephemeral port is reported exactly and never guessed
+        // from configuration.
+        endpoint_entries.push(ActualEndpoint {
+            transport: Transport::Udp,
+            local_addr: bound,
+            server_name: None,
+            path: None,
+        });
+        endpoint_entries.push(ActualEndpoint {
+            transport: Transport::Tcp,
+            local_addr: bound,
+            server_name: None,
+            path: None,
+        });
         let mut bound_addrs = vec![bound];
         // Optional fixed block-page HTTP listener. Bind it ONCE here, before
         // Hickory spawns any listener task, and before the page accept task is
@@ -529,6 +569,12 @@ impl DnsServer {
                 Duration::from_secs(TCP_TIMEOUT_SECS),
                 cfg,
             )?;
+            endpoint_entries.push(ActualEndpoint {
+                transport: Transport::Dot,
+                local_addr: dot_bound,
+                server_name: None,
+                path: None,
+            });
         }
         // Optional DoH listener: ALPN "h2" only, one hostname and one path.
         // Hickory's maintained h2 handler takes the client source from the
@@ -546,6 +592,14 @@ impl DnsServer {
                 Some(spec.hostname.clone()),
                 spec.path.clone(),
             )?;
+            // Name and path come only from this already-validated DoH config;
+            // no certificate or private key byte is ever reported.
+            endpoint_entries.push(ActualEndpoint {
+                transport: Transport::Doh,
+                local_addr: doh_bound,
+                server_name: Some(spec.hostname.clone()),
+                path: Some(spec.path.clone()),
+            });
         }
         // Optional DoQ listener: UDP on its own port, TLS 1.3 with the single
         // `doq` ALPN. Hickory's maintained QUIC handler takes the client source
@@ -568,6 +622,12 @@ impl DnsServer {
             // bind (it may be an ephemeral port). This is the only address
             // `stop_and_wait` is allowed to verify.
             doq_bound_addr = Some(doq_bound);
+            endpoint_entries.push(ActualEndpoint {
+                transport: Transport::Doq,
+                local_addr: doq_bound,
+                server_name: None,
+                path: None,
+            });
         }
         // Only now, after every bind succeeded, publish the already-bound page
         // socket as a task. No earlier `?` can leave a page task behind: the
@@ -579,6 +639,10 @@ impl DnsServer {
                 Arc::clone(&current),
             )
         });
+        // Validate and canonicalise the ACTUAL descriptors before the serving
+        // task exists. A duplicate transport, an over-cap set or mismatched
+        // UDP/TCP bind aborts startup with no listener task left behind.
+        let actual_endpoints = build_actual_endpoints(endpoint_entries)?;
         let shutdown = server.shutdown_token().clone();
         let task = tokio::spawn(async move {
             if let Err(error) = server.block_until_done().await {
@@ -598,6 +662,10 @@ impl DnsServer {
             store,
             subscriptions,
             update: Mutex::new(()),
+            boot_id,
+            actual_endpoints,
+            challenges,
+            report_binding: RwLock::new(None),
         })
     }
 
@@ -756,7 +824,15 @@ impl DnsServer {
             }
         }
         if management.is_some() {
-            config.cache = active.config.cache.clone();
+            // Carry only fields owned by management. Operator-local hosts,
+            // IPv6 stripping and bogus-answer ranges come from the new file.
+            let applied = &active.config.cache;
+            config.cache.enabled = applied.enabled;
+            config.cache.max_entries = applied.max_entries;
+            config.cache.positive_min_ttl_secs = applied.positive_min_ttl_secs;
+            config.cache.positive_max_ttl_secs = applied.positive_max_ttl_secs;
+            config.cache.negative_min_ttl_secs = applied.negative_min_ttl_secs;
+            config.cache.negative_max_ttl_secs = applied.negative_max_ttl_secs;
             config.deny = active.config.deny.clone();
             if managed_safe_search {
                 config.safe_search = active.config.safe_search.clone();
@@ -1215,6 +1291,212 @@ impl DnsServer {
     /// Currently applied management state, if any. Independent of policy.
     pub fn management_state(&self) -> Option<crate::management::ManagementState> {
         self.active_snapshot().management.clone()
+    }
+
+    // ── Endpoint report and controlled verification composition ───────────
+    //
+    // Nothing in this block polls automatically, changes OS/controller
+    // configuration, or claims a badge, a person or universal coverage. A
+    // caller supplies the already-verified `ManagementClient`; the worker
+    // never opens a second network path on its own.
+
+    /// Identity of this boot. A restart cannot revive a previous report or
+    /// challenge because a fresh value is generated for every server.
+    pub fn boot_id(&self) -> Uuid {
+        self.boot_id
+    }
+
+    /// The ACTUAL bound descriptors in fixed transport order. Wildcard and
+    /// loopback binds and OS-assigned ephemeral ports are reported as-is; the
+    /// block-page socket is never among them.
+    pub fn actual_endpoints(&self) -> Vec<ActualEndpoint> {
+        self.actual_endpoints.clone()
+    }
+
+    /// SHA-256 of the canonical typed bytes of the CURRENT FULL policy. The
+    /// maintained digest helper is the only computation used; no reduced
+    /// policy is ever reconstructed for a report.
+    pub fn policy_digest(&self) -> String {
+        let active = self.active_snapshot();
+        crate::policy_digest(&active.policy).expect("full policy serializes canonically")
+    }
+
+    /// Build one complete endpoint observation from this exact snapshot and
+    /// boot. The household/gateway identities come from the same verified
+    /// credential options used for the POST, never from a bind descriptor.
+    /// Timestamps use the maintained serde microsecond encoding; the
+    /// audience/command/kind labels are the existing worker ones.
+    pub fn endpoint_report(
+        &self,
+        household_id: Uuid,
+        gateway_id: Uuid,
+        observed_at: DateTime<Utc>,
+    ) -> EndpointReportBody {
+        let active = self.active_snapshot();
+        let (audience, command, kind) = report_labels();
+        EndpointReportBody {
+            audience: audience.to_owned(),
+            command: command.to_owned(),
+            household_id,
+            gateway_id,
+            kind: kind.to_owned(),
+            boot_id: self.boot_id,
+            observed_at,
+            policy_revision: active.revision,
+            policy_published_at: active.published_at,
+            policy_sha256: crate::policy_digest(&active.policy)
+                .expect("full policy serializes canonically"),
+            endpoints: self.actual_endpoints.clone(),
+        }
+    }
+
+    /// Low-level validated receipt acceptance. The receipt is checked against
+    /// this server's own freshly built report and then becomes the only
+    /// binding a challenge pull may use. Production callers go through
+    /// [`Self::report_endpoints`], which obtains it over verified HTTPS.
+    pub fn accept_report_receipt(
+        &self,
+        receipt: EndpointReportReceipt,
+        now: DateTime<Utc>,
+    ) -> Result<(), EndpointError> {
+        receipt.check(now)?;
+        // Build the binding from the snapshot actually serving now, not from
+        // caller input; the verified POST already checked the wire labels.
+        let active = self.active_snapshot();
+        let binding = PolicyBinding {
+            boot_id: self.boot_id,
+            report_id: receipt.report_id,
+            policy_revision: active.revision,
+            policy_published_at: active.published_at,
+            policy_sha256: crate::policy_digest(&active.policy)
+                .expect("full policy serializes canonically"),
+            receipt_expires_at: receipt.expires_at,
+        };
+        let mut current = self
+            .report_binding
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|old| old.report_id != binding.report_id)
+        {
+            // A changed/expired report invalidates all older challenges.
+            self.challenges
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        *current = Some(binding);
+        Ok(())
+    }
+
+    /// Post one observation through the SAME verified, no-proxy, scoped
+    /// credential client used by management. No automatic polling is started.
+    pub async fn report_endpoints(
+        &self,
+        client: &ManagementClient,
+        observed_at: DateTime<Utc>,
+    ) -> Result<EndpointReportReceipt, VerificationError> {
+        let body = self.endpoint_report(client.household_id(), client.gateway_id(), observed_at);
+        let receipt = client
+            .report_endpoints(&body)
+            .await
+            .map_err(|error| VerificationError::Management(error.to_string()))?;
+        self.accept_report_receipt(receipt.clone(), Utc::now())?;
+        Ok(receipt)
+    }
+
+    /// Authenticated pull of at most eight challenges. The read body names the
+    /// live receipt, this boot and this household/gateway identity; the client
+    /// enforces the same identity on the response. The raw proof is delivered
+    /// once and held only in the in-memory registry.
+    pub async fn install_challenges(
+        &self,
+        client: &ManagementClient,
+    ) -> Result<usize, VerificationError> {
+        let binding = self
+            .report_binding
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(VerificationError::NoReceipt)?;
+        let now = Utc::now();
+        if binding.receipt_expires_at <= now {
+            return Err(VerificationError::Expired);
+        }
+        let body = ChallengeReadBody {
+            audience: CONTROLLER_AUDIENCE.to_owned(),
+            command: VERIFICATION_READ_COMMAND.to_owned(),
+            household_id: client.household_id(),
+            gateway_id: client.gateway_id(),
+            kind: VERIFICATION_KIND.to_owned(),
+            boot_id: self.boot_id,
+            report_id: binding.report_id,
+        };
+        let response = client
+            .read_challenges(&body)
+            .await
+            .map_err(|error| VerificationError::Management(error.to_string()))?;
+        if response.challenges.len() > MAX_CHALLENGES {
+            return Err(VerificationError::Limit);
+        }
+        let server_time = response.server_time;
+        let mut installed = 0;
+        for challenge in response.challenges {
+            let current = self
+                .report_binding
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .ok_or(VerificationError::NoReceipt)?;
+            if current != binding {
+                return Err(VerificationError::Conflict(
+                    "report identity changed during challenge pull".into(),
+                ));
+            }
+            let at = Utc::now();
+            if at >= current.receipt_expires_at {
+                return Err(VerificationError::Expired);
+            }
+            self.install_validated_challenge(challenge, at, server_time)?;
+            installed += 1;
+        }
+        Ok(installed)
+    }
+
+    /// Explicit low-level validated installation. This is the only entry that
+    /// accepts a raw proof, and it still requires a live report binding plus
+    /// full shape/binding/clock validation in the registry. No arbitrary
+    /// unchecked proof installation is exposed.
+    pub fn install_validated_challenge(
+        &self,
+        challenge: WorkerChallenge,
+        now: DateTime<Utc>,
+        server_time: DateTime<Utc>,
+    ) -> Result<(), VerificationError> {
+        let binding = self
+            .report_binding
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(VerificationError::NoReceipt)?;
+        if binding.receipt_expires_at <= now {
+            return Err(VerificationError::Expired);
+        }
+        let mut registry = self
+            .challenges
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.install(&binding, &challenge, now, server_time)
+    }
+
+    /// Number of installed challenges. No nonce, proof, qname or secret is
+    /// exposed through status.
+    pub fn challenge_count(&self) -> usize {
+        self.challenges
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     pub fn bind_addr(&self) -> SocketAddr {

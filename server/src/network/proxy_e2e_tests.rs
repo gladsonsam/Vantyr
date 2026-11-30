@@ -7,18 +7,18 @@
 //! DTO-only proof: every accept/deny is enforced against authoritative rows.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::middleware::from_fn_with_state;
-use base64::Engine as _;
+use axum::Router;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use chrono::{Duration as ChronoDuration, Utc};
 use family_proxy::server_authority::{HttpEvidenceVerifier, RemoteCredentialStore};
 use family_proxy::{Config, ProxyServer};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -97,20 +97,37 @@ async fn insert_user(pool: &PgPool, username: &str) -> Uuid {
     .unwrap()
 }
 
-async fn session(pool: &PgPool, user_id: Uuid) -> (String, String) {
+pub(super) async fn session(pool: &PgPool, user_id: Uuid, oidc: bool) -> (String, String) {
     let token = format!("e2e-tok-{}", Uuid::new_v4());
     let csrf = format!("e2e-csrf-{}", Uuid::new_v4());
     let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
-    crate::auth::users::db::sessions::dashboard_session_create(
-        pool,
-        &hash,
-        user_id,
-        Utc::now() + ChronoDuration::hours(1),
-        None,
-        &csrf,
-    )
-    .await
-    .unwrap();
+    if oidc {
+        // Trusted-origin fixture for the existing person path, not an OIDC
+        // callback test. Parent administration keeps its ordinary local login.
+        crate::auth::users::db::sessions::dashboard_oidc_session_create(
+            pool,
+            &hash,
+            user_id,
+            Utc::now() + ChronoDuration::hours(1),
+            None,
+            &csrf,
+            "https://proxy-e2e-idp.example.test",
+            "proxy-e2e-user",
+        )
+        .await
+        .unwrap();
+    } else {
+        crate::auth::users::db::sessions::dashboard_session_create(
+            pool,
+            &hash,
+            user_id,
+            Utc::now() + ChronoDuration::hours(1),
+            None,
+            &csrf,
+        )
+        .await
+        .unwrap();
+    }
     (token, csrf)
 }
 
@@ -243,7 +260,7 @@ async fn setup(pool: &PgPool) -> Fixture {
         .unwrap();
 
     let admin_id = insert_user(pool, "e2e-admin").await;
-    let (at, ac) = session(pool, admin_id).await;
+    let (at, ac) = session(pool, admin_id, false).await;
     let admin = Http::new(&base, at, ac);
     let (status, body) = admin
         .post("/api/network/bootstrap", json!({"name": "E2E"}))
@@ -258,7 +275,7 @@ async fn setup(pool: &PgPool) -> Fixture {
         .execute(pool)
         .await
         .unwrap();
-    let (ut, uc) = session(pool, user_id).await;
+    let (ut, uc) = session(pool, user_id, true).await;
     let user = Http::new(&base, ut, uc);
     assert_eq!(
         admin
@@ -314,12 +331,13 @@ async fn setup(pool: &PgPool) -> Fixture {
     );
 
     // OIDC-backed session via BYOD grant consume.
-    let (_, body) = user
+    let (status, body) = user
         .post(
             &format!("/api/network/households/{hid}/enroll/grants"),
             json!({"device_id": device_id, "purpose": "proxy_setup", "expires_in_secs": 600}),
         )
         .await;
+    assert_eq!(status, 200, "person setup grant: {body}");
     let grant_id = body["grant_id"].as_str().unwrap();
     let grant_secret = body["secret"].as_str().unwrap();
     assert_eq!(
@@ -506,7 +524,7 @@ async fn issue_evidence(f: &Fixture, id: Uuid, command: &str) -> String {
 /// Run each case on a dedicated multi-thread runtime so the worker's async
 /// authority client, the pooled HTTP tasks and the server all make progress in
 /// one place, independent of the test harness runtime.
-async fn run_on_thread<F>(pool: PgPool, case: F)
+pub(crate) async fn run_on_thread<F>(pool: PgPool, case: F)
 where
     F: FnOnce(PgPool) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
@@ -607,11 +625,9 @@ async fn case_http_connect(pool: PgPool) {
     assert_eq!(f.origin.hits.load(Ordering::SeqCst), 1);
     let seen = f.origin.seen.lock().unwrap().clone();
     assert!(!seen[0].to_ascii_lowercase().contains("proxy-authorization"));
-    assert!(
-        !seen[0]
-            .to_ascii_lowercase()
-            .contains("x-vantyr-session-evidence")
-    );
+    assert!(!seen[0]
+        .to_ascii_lowercase()
+        .contains("x-vantyr-session-evidence"));
 
     // Replayed evidence: the server consumed it; the worker denies before egress.
     let before = f.origin.hits.load(Ordering::SeqCst);
@@ -683,11 +699,9 @@ async fn case_http_connect(pool: PgPool) {
         "origin received the exact tunnel payload"
     );
     assert!(!seen[0].to_ascii_lowercase().contains("proxy-authorization"));
-    assert!(
-        !seen[0]
-            .to_ascii_lowercase()
-            .contains("x-vantyr-session-evidence")
-    );
+    assert!(!seen[0]
+        .to_ascii_lowercase()
+        .contains("x-vantyr-session-evidence"));
     drop(tunnel);
 
     // Revocation propagates on the next authoritative sync; no egress after it.
@@ -843,4 +857,222 @@ impl Http {
             response.json::<Value>().await.unwrap_or(Value::Null),
         )
     }
+}
+
+#[sqlx::test]
+async fn home_device_credential_real_proxy_default_and_revocation(pool: PgPool) {
+    let _guard = E2E_GUARD.lock().await;
+    run_on_thread(pool, |pool| Box::pin(case_home_device(pool))).await;
+}
+async fn case_home_device(pool: PgPool) {
+    let mut f = setup(&pool).await;
+    let (code, device) = f
+        .admin
+        .post(
+            &format!("/api/network/households/{}/devices", f.hid),
+            json!({"canonical_key":"aabbcc889900","label":"Phone","device_type":"phone"}),
+        )
+        .await;
+    assert_eq!(code, 200, "{device}");
+    f.device_id = Uuid::parse_str(device["id"].as_str().unwrap()).unwrap();
+    let verified: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_verified_sessions WHERE device_id=$1")
+            .bind(f.device_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(verified, 0);
+    let path = format!(
+        "/api/network/households/{}/devices/{}/web-protection",
+        f.hid, f.device_id
+    );
+    let (code, issued) = f.admin.post(&path, json!({})).await;
+    assert_eq!(code, 200, "{issued}");
+    let id = Uuid::parse_str(issued["device"]["credential_id"].as_str().unwrap()).unwrap();
+    let auth = auth_header(id, issued["secret"].as_str().unwrap());
+    // Even a real OIDC user cannot turn this device credential into person evidence.
+    assert_eq!(
+        f.user
+            .post(
+                &format!("/api/network/households/{}/proxy/evidence", f.hid),
+                json!({"credential_id":id,"command":"proxy_http"})
+            )
+            .await
+            .0,
+        409
+    );
+    let authority = RemoteCredentialStore::new_loopback_test_seam(
+        &f.base,
+        f.bearer.clone(),
+        f.hid,
+        f.gateway_id,
+        60,
+    )
+    .unwrap();
+    assert_eq!(authority.sync().await.unwrap(), 1);
+    let source_namespace = Uuid::new_v4();
+    let dns_config = family_dns::Config::parse(&serde_json::to_vec(&json!({
+        "household_id":source_namespace,"policy_revision":17,"timezone":"UTC",
+        "stale_after_secs":0,"bind":{"address":"127.0.0.1","port":0},
+        "upstreams":["127.0.0.1:9"],
+        "profiles":{"restricted":[
+            {"effect":"deny","match":{"type":"suffix","value":"blocked.test"},"reason":"Parent block"},
+            {"effect":"allow","match":{"type":"any"},"reason":"Home settings"}
+        ]},"default_device_profile":"restricted"
+    })).unwrap()).unwrap();
+    let source =
+        family_dns::bundle::Bundle::build(&dns_config, Utc::now() - ChronoDuration::days(60))
+            .unwrap();
+    let transport = super::home_proxy_state::Transport {
+        bind: family_proxy::BindConfig {
+            address: "127.0.0.1".into(),
+            port: 0,
+            allow_non_loopback: false,
+            allow_wildcard: false,
+        },
+        tls: None,
+        dns_server: "127.0.0.1:9".parse().unwrap(),
+    };
+    let prepared = super::home_proxy_state::prepare(&pool, f.hid, &source, &transport)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.source_generation, source.generation());
+    assert_eq!(prepared.filter_generation, source.filter_generation());
+    assert_eq!(prepared.source_config_version, None);
+    assert_eq!(prepared.source_household_id, source_namespace);
+    // A settings/list overlay advances independently of the parental policy
+    // revision and compiled material. It must still replace the generation.
+    let mut overlay: family_dns::management::ManagementState = serde_json::from_value(json!({
+        "config_version":1,"digest":"a".repeat(64),
+        "config":family_dns::management_dto::ManagementConfig::default(),"filter_identity":""
+    }))
+    .unwrap();
+    let first_overlay = source
+        .with_management(
+            source.generation() + 1,
+            source.filter_generation(),
+            overlay.clone(),
+        )
+        .unwrap();
+    let first_frame = super::home_proxy_state::prepare(&pool, f.hid, &first_overlay, &transport)
+        .await
+        .unwrap()
+        .unwrap();
+    overlay.config_version = 2;
+    overlay.digest = "b".repeat(64);
+    let next_overlay = source
+        .with_management(source.generation() + 2, source.filter_generation(), overlay)
+        .unwrap();
+    let next_frame = super::home_proxy_state::prepare(&pool, f.hid, &next_overlay, &transport)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_frame.config.policy_at(Utc::now()),
+        next_frame.config.policy_at(Utc::now())
+    );
+    assert_ne!(first_frame.fingerprint, next_frame.fingerprint);
+    let mut expected = source.policy.clone();
+    expected.household_id = f.hid;
+    assert_eq!(prepared.config.policy_at(Utc::now()), expected);
+    assert!(prepared.config.clients.is_empty());
+    assert_eq!(prepared.config.devices[0].id, f.device_id.to_string());
+    assert_eq!(
+        prepared.config.devices[0].kind,
+        vantyr_network_policy::DeviceKind::Phone
+    );
+    // The same namespace bridge must reject scoped settings rather than drop them.
+    let mut scoped = dns_config.clone();
+    scoped.devices.push(family_dns::config::DeviceConfig {
+        id: f.device_id.to_string(),
+        label: None,
+        kind: vantyr_network_policy::DeviceKind::Phone,
+        shared: false,
+        default_profile: "restricted".into(),
+        source_ips: vec![],
+        source_ranges: vec![],
+        safe_search: None,
+    });
+    let scoped = family_dns::bundle::Bundle::build(&scoped, source.published_at()).unwrap();
+    assert!(
+        super::home_proxy_state::prepare(&pool, f.hid, &scoped, &transport)
+            .await
+            .is_err()
+    );
+    let current = Arc::new(std::sync::Mutex::new(Some(prepared.authority)));
+    let current_source = current.clone();
+    let mut config = prepared.config;
+    config.destinations = worker_config(&f).destinations;
+    config.validate().unwrap();
+    assert!(
+        ProxyServer::start(config.clone()).await.is_err(),
+        "Central mode cannot start without an authority"
+    );
+    let resolver = config.build_resolver().unwrap();
+    let proxy = ProxyServer::start_with_session_auth_and_filter(
+        config,
+        resolver,
+        Arc::new(move || current_source.lock().unwrap().clone()),
+        Arc::new(family_proxy::session_evidence::NoEvidenceVerifier),
+        prepared.filter,
+    )
+    .await
+    .unwrap();
+    let target = format!("origin.test:{}", f.origin.addr.port());
+    let head = request(
+        proxy.bind_addr(),
+        &get_request(&auth, None, &target, "/phone"),
+    )
+    .await;
+    assert_eq!(status(&head), 200, "device default request: {head:?}");
+    assert_eq!(f.origin.hits.load(Ordering::SeqCst), 1);
+    let seen = f.origin.seen.lock().unwrap().clone();
+    assert!(!seen[0].to_ascii_lowercase().contains("proxy-authorization"));
+    let blocked = format!("blocked.test:{}", f.origin.addr.port());
+    assert_eq!(
+        status(&request(proxy.bind_addr(), &get_request(&auth, None, &blocked, "/")).await),
+        403
+    );
+    assert_eq!(f.origin.hits.load(Ordering::SeqCst), 1);
+    // Real CONNECT exchanges bytes, and does not need a person sign-in.
+    let (head, mut tunnel) = connect_tunnel(
+        proxy.bind_addr(),
+        &connect_request(&auth, None, "echo.test", f.echo.addr.port()),
+    )
+    .await;
+    assert_eq!(status(&head), 200);
+    tunnel.write_all(b"phone-connect\r\n\r\n").await.unwrap();
+    let mut echoed = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(4), tunnel.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"echo-reply");
+    drop(tunnel);
+    assert_eq!(f.admin.delete(&path).await.0, 200);
+    assert_eq!(authority.sync().await.unwrap(), 0);
+    assert!(
+        super::home_proxy_state::prepare(&pool, f.hid, &source, &transport)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    *current.lock().unwrap() = None;
+    let before = f.origin.hits.load(Ordering::SeqCst);
+    assert_eq!(
+        status(
+            &request(
+                proxy.bind_addr(),
+                &get_request(&auth, None, &target, "/revoked")
+            )
+            .await
+        ),
+        407
+    );
+    assert_eq!(f.origin.hits.load(Ordering::SeqCst), before);
+    proxy.stop().await;
+    f.origin.task.abort();
+    f.echo.task.abort();
+    f.stop_server().await;
 }

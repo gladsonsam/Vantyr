@@ -557,9 +557,10 @@ fn glue_owned_by(message: &Message, target: &str) -> bool {
 }
 
 fn has_address(message: &Message, expected: Ipv4Addr) -> bool {
-    message.answers.iter().any(|record| {
-        matches!(&record.data, RData::A(AData(ip)) if *ip == expected)
-    })
+    message
+        .answers
+        .iter()
+        .any(|record| matches!(&record.data, RData::A(AData(ip)) if *ip == expected))
 }
 
 async fn blocked(server: &DnsServer, name: &str, tcp: bool) -> bool {
@@ -929,8 +930,10 @@ async fn start_worker(
     upstream: SocketAddr,
 ) -> (Arc<DnsServer>, Arc<ManagementWorker>) {
     let config = dns_config(0, 2, published, Some(upstream));
-    start_worker_with_config(st, hid, gid, published, list_ca, mgmt_base, mgmt_ca, bearer, &config)
-        .await
+    start_worker_with_config(
+        st, hid, gid, published, list_ca, mgmt_base, mgmt_ca, bearer, &config,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2603,7 +2606,10 @@ async fn managed_safe_search_e2e(pool: PgPool) {
     let initial_state = server.management_state().unwrap();
     assert_eq!(initial_state.config.runtime.safe_search, None);
     assert_eq!(initial_state.captured_local_safe_search, None);
-    assert_eq!(serde_json::to_value(&server.local_config().safe_search).unwrap(), baseline);
+    assert_eq!(
+        serde_json::to_value(&server.local_config().safe_search).unwrap(),
+        baseline
+    );
 
     // ── Dedicated set operation: only runtime.safe_search changes ────────────
     let (code, body) = http
@@ -2617,9 +2623,18 @@ async fn managed_safe_search_e2e(pool: PgPool) {
     assert_ne!(digest_v2, digest_v1);
     assert_eq!(v2["config"]["sources"], v1["config"]["sources"]);
     assert_eq!(v2["config"]["catalog"], v1["config"]["catalog"]);
-    assert_eq!(v2["config"]["selected_services"], v1["config"]["selected_services"]);
-    assert_eq!(v2["config"]["runtime"]["cache"], v1["config"]["runtime"]["cache"]);
-    assert_eq!(v2["config"]["runtime"]["deny"], v1["config"]["runtime"]["deny"]);
+    assert_eq!(
+        v2["config"]["selected_services"],
+        v1["config"]["selected_services"]
+    );
+    assert_eq!(
+        v2["config"]["runtime"]["cache"],
+        v1["config"]["runtime"]["cache"]
+    );
+    assert_eq!(
+        v2["config"]["runtime"]["deny"],
+        v1["config"]["runtime"]["deny"]
+    );
     assert_eq!(v2["config"]["runtime"]["safe_search"], managed);
     let detail: Value = sqlx::query_scalar(
         "SELECT detail FROM network_audit \
@@ -2652,7 +2667,9 @@ async fn managed_safe_search_e2e(pool: PgPool) {
         baseline
     );
     let effective = server.local_config();
-    assert!(effective.safe_search.enabled && effective.safe_search.google && effective.safe_search.bing);
+    assert!(
+        effective.safe_search.enabled && effective.safe_search.google && effective.safe_search.bing
+    );
     let status_now = server.status();
     assert_eq!(status_now.policy_revision, 2);
     assert_eq!(status_now.policy_published_at, published);
@@ -2744,7 +2761,9 @@ async fn managed_safe_search_e2e(pool: PgPool) {
         json!({"op":"reset_safe_search","safe_search":{"enabled":true}}),
         json!({"op":"set_safe_search","safe_search":{"enabled":true,"youtube":"unrestricted"}}),
     ] {
-        let (code, _) = http.patch(&mgmt_path, patch_with(2, vec![bad.clone()])).await;
+        let (code, _) = http
+            .patch(&mgmt_path, patch_with(2, vec![bad.clone()]))
+            .await;
         assert_eq!(code, 400, "malformed SafeSearch op accepted: {bad}");
     }
     let no_csrf = http
@@ -2808,7 +2827,12 @@ async fn managed_safe_search_e2e(pool: PgPool) {
         managed,
         "restart read the rewritten external SafeSearch instead of the bundle"
     );
-    let after_restart = udp_query_from(inheriting_source(), recovered.bind_addr(), "www.google.com.").await;
+    let after_restart = udp_query_from(
+        inheriting_source(),
+        recovered.bind_addr(),
+        "www.google.com.",
+    )
+    .await;
     assert!(cname_targets(&after_restart).contains(&"forcesafesearch.google.com.".to_owned()));
     assert!(glue_owned_by(&after_restart, "forcesafesearch.google.com."));
 
@@ -2832,9 +2856,18 @@ async fn managed_safe_search_e2e(pool: PgPool) {
     let digest_v3 = v3["body_sha256"].as_str().unwrap().to_owned();
     assert_eq!(v3["config"]["sources"], v1["config"]["sources"]);
     assert_eq!(v3["config"]["catalog"], v1["config"]["catalog"]);
-    assert_eq!(v3["config"]["selected_services"], v1["config"]["selected_services"]);
-    assert_eq!(v3["config"]["runtime"]["cache"], v1["config"]["runtime"]["cache"]);
-    assert_eq!(v3["config"]["runtime"]["deny"], v1["config"]["runtime"]["deny"]);
+    assert_eq!(
+        v3["config"]["selected_services"],
+        v1["config"]["selected_services"]
+    );
+    assert_eq!(
+        v3["config"]["runtime"]["cache"],
+        v1["config"]["runtime"]["cache"]
+    );
+    assert_eq!(
+        v3["config"]["runtime"]["deny"],
+        v1["config"]["runtime"]["deny"]
+    );
     assert!(v3["config"]["runtime"].get("safe_search").is_none());
     let detail: Value = sqlx::query_scalar(
         "SELECT detail FROM network_audit \
@@ -2873,23 +2906,41 @@ async fn managed_safe_search_e2e(pool: PgPool) {
 
     // Real answers after reset: the inheriting device uses the restored global,
     // while the explicit device override remains authoritative.
-    let bing_after = udp_query_from(inheriting_source(), recovered.bind_addr(), "www.bing.com.").await;
+    let bing_after =
+        udp_query_from(inheriting_source(), recovered.bind_addr(), "www.bing.com.").await;
     assert_eq!(bing_after.response_code, ResponseCode::NoError);
-    assert!(cname_targets(&bing_after).is_empty(), "reset left Bing managed");
+    assert!(
+        cname_targets(&bing_after).is_empty(),
+        "reset left Bing managed"
+    );
     assert!(has_address(&bing_after, Ipv4Addr::new(192, 0, 2, 20)));
-    let google_after =
-        udp_query_from(inheriting_source(), recovered.bind_addr(), "www.google.com.").await;
+    let google_after = udp_query_from(
+        inheriting_source(),
+        recovered.bind_addr(),
+        "www.google.com.",
+    )
+    .await;
     assert!(cname_targets(&google_after).contains(&"forcesafesearch.google.com.".to_owned()));
     assert!(glue_owned_by(&google_after, "forcesafesearch.google.com."));
-    let youtube_after =
-        udp_query_from(inheriting_source(), recovered.bind_addr(), "www.youtube.com.").await;
+    let youtube_after = udp_query_from(
+        inheriting_source(),
+        recovered.bind_addr(),
+        "www.youtube.com.",
+    )
+    .await;
     assert!(cname_targets(&youtube_after).contains(&"restrictmoderate.youtube.com.".to_owned()));
-    assert!(glue_owned_by(&youtube_after, "restrictmoderate.youtube.com."));
+    assert!(glue_owned_by(
+        &youtube_after,
+        "restrictmoderate.youtube.com."
+    ));
     assert!(has_address(&youtube_after, Ipv4Addr::new(192, 0, 2, 150)));
     let override_youtube_after =
         udp_query_from(mapped_source(), recovered.bind_addr(), "www.youtube.com.").await;
     assert!(cname_targets(&override_youtube_after).is_empty());
-    assert!(has_address(&override_youtube_after, Ipv4Addr::new(192, 0, 2, 60)));
+    assert!(has_address(
+        &override_youtube_after,
+        Ipv4Addr::new(192, 0, 2, 60)
+    ));
 
     worker2.shutdown().await;
     recovered.stop_shared().await;
@@ -3479,26 +3530,18 @@ async fn managed_block_page_html_e2e(pool: PgPool) {
     // Real worker with its operator-local page listener on a loopback socket.
     let local = block_page_dns_config(0, 2, published);
     let (server, worker) = start_worker_with_config(
-        &st,
-        hid,
-        gid,
-        published,
-        &list_ca,
-        &mgmt_base,
-        &ca_pem,
-        &bearer,
-        &local,
+        &st, hid, gid, published, &list_ca, &mgmt_base, &ca_pem, &bearer, &local,
     )
     .await;
     worker.start(Arc::downgrade(&server));
-    let page_addr = server.sinkhole_page_bound_addr().expect("page listener bound");
+    let page_addr = server
+        .sinkhole_page_bound_addr()
+        .expect("page listener bound");
     let builtin = page_get(page_addr).await;
     assert_eq!(builtin.0, 403, "{}", builtin.2);
-    assert!(
-        builtin
-            .2
-            .contains("This request was blocked by the network policy.")
-    );
+    assert!(builtin
+        .2
+        .contains("This request was blocked by the network policy."));
 
     // A non-default cache/deny baseline that every narrow operation preserves.
     let mut ops = desired_ops(&format!("{list_base}/list"));
@@ -3539,10 +3582,7 @@ async fn managed_block_page_html_e2e(pool: PgPool) {
     let digest_v2 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
     let v2_config = body["desired"]["config"].clone();
     assert_eq!(v2_config["runtime"]["block_page_html"], json!(canonical));
-    assert_eq!(
-        v2_config["runtime"]["cache"],
-        v1_config["runtime"]["cache"]
-    );
+    assert_eq!(v2_config["runtime"]["cache"], v1_config["runtime"]["cache"]);
     assert_eq!(v2_config["runtime"]["deny"], v1_config["runtime"]["deny"]);
     // No new capability claim: worker stays opt-in and nothing is verified.
     assert_eq!(body["supported"]["worker_consumer"], "opt_in");

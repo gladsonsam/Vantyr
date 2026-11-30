@@ -1,5 +1,10 @@
 # Proxy backend requirements and evidence
 
+> Scope update, 2026-11-30: the default product is normal Wi-Fi + DNS + UniFi
+> inventory/traffic visibility. See [the accepted roadmap](network-agentless-roadmap.md).
+> Earlier portal, RADIUS, trust and inspection milestones below are historical
+> or optional advanced work, not prerequisites for the new default flow.
+
 Assessment date: 2026-11-27. Source baseline: `3770e69c`.
 
 This is a backend work register, not a deployment or completeness certificate.

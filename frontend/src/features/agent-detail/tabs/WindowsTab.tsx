@@ -12,6 +12,7 @@ import { agentQueries } from "@/api/queries/agents";
 import { prettyAppLabel } from "@/lib/appNames";
 import { AppIcon } from "@/components/common/AppIcon";
 import { applyActivityStateToSearchParams } from "@/features/activity/activityUrl";
+import { useAgentToolsPath } from "@/features/agent-detail/agentToolsPath";
 import { agentRecallHref } from "@/features/recall/lib/recallUrl";
 import type { AgentInfo, WindowEvent as WindowEventRow, WindowTopRow } from "@/api/types";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
@@ -202,18 +203,19 @@ export function WindowsTab({ agentId, agentInfo }: WindowsTabProps) {
     void topWindowsQuery.refetch();
   };
 
+  const toolsPath = useAgentToolsPath();
   const openInActivity = useCallback(
     (q: string) => {
-      const qs = applyActivityStateToSearchParams(new URLSearchParams(), { v: 1, q });
-      navigate(`/agents/${agentId}?${qs.toString()}`);
+      const qs = applyActivityStateToSearchParams(new URLSearchParams(), { q });
+      navigate(`${toolsPath}?${qs.toString()}`);
     },
-    [agentId, navigate],
+    [toolsPath, navigate],
   );
 
   // "What was actually on screen then?" — the question this table could never answer.
   const openInRecall = useCallback(
-    (iso: string) => navigate(agentRecallHref(agentId, iso)),
-    [agentId, navigate],
+    (iso: string) => navigate(agentRecallHref(iso, toolsPath)),
+    [toolsPath, navigate],
   );
 
   const columns = useMemo(
@@ -242,7 +244,7 @@ export function WindowsTab({ agentId, agentInfo }: WindowsTabProps) {
   const topChips = topItems.filter((t) => t.title.trim() || t.app).slice(0, TOP_CHIPS);
 
   return (
-    <div className="overflow-hidden rounded-xl bg-card">
+    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
       <MonitoringToolbar
         title="App windows"
         searchLabel="Search windows"
@@ -274,7 +276,7 @@ export function WindowsTab({ agentId, agentInfo }: WindowsTabProps) {
                 size="sm"
                 className="h-7 max-w-64 gap-1.5 pointer-coarse:h-9"
                 aria-pressed={active}
-                title={`${label} · focused ${t.focus_count} times. ${active ? "Show everything again" : "Only show this"}`}
+                title={`${label} / focused ${t.focus_count} times. ${active ? "Show everything again" : "Only show this"}`}
                 onClick={() => table.setGlobalFilter(active ? "" : query)}
               >
                 <AppIcon agentId={agentId} exeName={t.app} size={14} />

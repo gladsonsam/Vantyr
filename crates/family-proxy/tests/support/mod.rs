@@ -423,7 +423,7 @@ pub async fn send(stream: &mut TcpStream, request: &str) {
 }
 
 /// Read until a complete HTTP response head is present, or time out.
-pub async fn read_head(stream: &mut TcpStream) -> String {
+pub async fn read_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
     tokio::time::timeout(Duration::from_secs(4), async {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 2048];

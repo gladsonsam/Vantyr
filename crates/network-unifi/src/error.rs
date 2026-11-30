@@ -1,6 +1,6 @@
 //! Errors never carry the API key or a response body. Only endpoint labels,
-//! status classes and field paths appear here, so `Debug`/`Display` are safe to
-//! log.
+//! status classes, bounded protocol error codes and field paths appear here.
+//! Free-text controller messages, response bodies and credentials stay out.
 
 use thiserror::Error;
 
@@ -17,6 +17,13 @@ pub enum Error {
 
     #[error("operation {0} is unavailable on the controller")]
     Unavailable(&'static str),
+
+    #[error("controller rejected resource creation (HTTP {status}, {reason})")]
+    CreationRejected {
+        status: u16,
+        reason: &'static str,
+        diagnostic_code: Option<String>,
+    },
 
     #[error("controller authentication or authorization was denied")]
     AuthDenied,

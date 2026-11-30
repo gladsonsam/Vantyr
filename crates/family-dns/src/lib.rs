@@ -32,6 +32,7 @@ pub mod compile;
 pub mod config;
 pub mod controller;
 pub mod dot;
+pub mod endpoint;
 pub mod events;
 pub mod filter;
 pub mod filter_repair;
@@ -44,14 +45,18 @@ pub mod policy;
 pub(crate) mod private_reverse;
 pub mod private_reverse_recovery;
 pub(crate) mod private_reverse_runtime;
+mod renewal;
 pub mod runtime;
 pub(crate) mod safe_search;
 pub(crate) mod safe_search_catalog;
 pub mod server;
+mod service_credential;
+mod service_transport;
 pub(crate) mod sinkhole_page;
 pub mod subscription;
 pub mod upstream;
 mod upstream_scope;
+pub mod verification;
 
 pub use bundle::{Bundle, BundleStore, BundleValidator};
 pub use compile::{compile, CompileError};
@@ -69,10 +74,16 @@ pub use controller::{
     ControllerPoller, PolicyReadResponse, SyncCapability, CONTROLLER_AUDIENCE, CONTROLLER_COMMAND,
     CONTROLLER_KIND, CONTROLLER_POLICY_SCHEMA_VERSION, READ_PATH,
 };
+pub use endpoint::{
+    build_actual_endpoints, report_labels, validate_endpoints, ActualEndpoint, EndpointError,
+    EndpointReportBody, EndpointReportReceipt, Transport, ENDPOINT_KIND, ENDPOINT_REPORT_COMMAND,
+    ENDPOINT_REPORT_PATH, MAX_ACTUAL_ENDPOINTS, MAX_RECEIPT_LIFETIME, TRANSPORT_ORDER,
+};
 pub use events::{
     protocol_label, query_type_label, BatchAck, DnsEventDto, EventBatchBody, EventClient,
     EventError, EventMetrics, EventOptions, EventQueue, EventWorker, FinalDecision, FlagsDto,
-    InvalidEvent, EVENT_COMMAND, EVENT_KIND, EVENT_PATH, MAX_EVENTS_PER_BATCH,
+    InvalidEvent, ReporterStatusAck, ReporterStatusBody, EVENT_COMMAND, EVENT_KIND, EVENT_PATH,
+    EVENT_SCHEMA_VERSION, EVENT_STATUS_PATH, MAX_EVENTS_PER_BATCH,
 };
 pub use filter::{
     compile_from_material, empty_filter, material_identity, no_remote,
@@ -96,6 +107,13 @@ pub use server::{
 pub use subscription::{
     single_source_config, AppliedStatus, FormatValidator, RuntimeDiagnostics, SourceStatus,
     SubscriptionError, SubscriptionHandle, SubscriptionRuntime, DEFAULT_TICK,
+};
+pub use verification::{
+    controlled_txt_query, validate_delivery_shape, validate_worker_challenge, ChallengeCandidate,
+    ChallengeReadBody, ChallengeReadResponse, ChallengeRegistry, LiveIdentity, PolicyBinding,
+    VerificationError, WorkerChallenge, CHECK_ZONE, MAX_CHALLENGES, MAX_CHALLENGE_LIFETIME,
+    NONCE_LABEL_HEX_LEN, PROOF_HEX_LEN, VERIFICATION_KIND, VERIFICATION_READ_COMMAND,
+    VERIFICATION_READ_PATH,
 };
 // Re-exported so callers can use the same injectable pre/post-rename seam that
 // the worker itself uses for durability tests.

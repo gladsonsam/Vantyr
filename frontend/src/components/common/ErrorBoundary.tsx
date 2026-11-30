@@ -44,7 +44,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     // Surface to the console (and any future error-reporting sink). This is an
     // observability product, so a swallowed render crash is worse than noisy logs.
     console.error(
-      `[ErrorBoundary${this.props.label ? ` · ${this.props.label}` : ""}]`,
+      `[ErrorBoundary${this.props.label ? ` / ${this.props.label}` : ""}]`,
       error,
       info.componentStack,
     );

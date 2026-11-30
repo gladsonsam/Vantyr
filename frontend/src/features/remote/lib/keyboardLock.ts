@@ -37,7 +37,7 @@ export function keyboardLockSuperseded(error: unknown): boolean {
   return (error instanceof DOMException || error instanceof Error) && error.name === "AbortError";
 }
 
-export const DEFAULT_CONTROL_HINT = "Click the screen to type · Paste with Ctrl/⌘ V";
+export const DEFAULT_CONTROL_HINT = "Click the screen to type / Paste with Ctrl/⌘ V";
 
 /**
  * The one-line keyboard note under the session mode. While controlling in native fullscreen it

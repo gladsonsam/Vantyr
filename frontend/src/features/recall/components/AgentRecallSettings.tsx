@@ -171,7 +171,7 @@ function CaptureSummary({
   return (
     <div className="flex flex-col gap-1">
       <h3 className="text-base font-medium">
-        {effective.enabled ? "Saved: record this screen" : "Saved: do not record"} ·{" "}
+        {effective.enabled ? "Saved: record this screen" : "Saved: do not record"} /{" "}
         {layers.override ? "custom for this device" : "fleet defaults"}
       </h3>
       <p className={cn("flex items-start gap-2", className)}>

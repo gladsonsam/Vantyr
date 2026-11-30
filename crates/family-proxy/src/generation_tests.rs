@@ -1984,6 +1984,7 @@ async fn consuming_pending_stop_continues_process_cleanup_and_releases_slot() {
 
 fn retained_event(path: &str) -> crate::observations::HttpObservation {
     crate::observations::HttpObservation {
+        event_id: Uuid::new_v4(),
         at: Utc::now(),
         household_id: household(),
         device_id: device(),
@@ -1995,6 +1996,7 @@ fn retained_event(path: &str) -> crate::observations::HttpObservation {
         path: path.into(),
         allowed: true,
         reason_code: "rule_allow".into(),
+        filter_source: None,
         response_status: Some(200),
         policy_revision: 1,
     }

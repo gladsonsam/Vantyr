@@ -909,9 +909,11 @@ async fn rotation_doh_get_and_post_follow_the_new_ca() {
         assert_code(&response, ResponseCode::NoError);
         assert_flags(&response);
     }
-    assert!(doh_get(addr, "www.allowed.example.", &new.ca_pem, HOSTNAME, PATH)
-        .await
-        .is_err());
+    assert!(
+        doh_get(addr, "www.allowed.example.", &new.ca_pem, HOSTNAME, PATH)
+            .await
+            .is_err()
+    );
 
     st.write_material(&new);
     server
@@ -1020,9 +1022,15 @@ async fn rotation_invalid_listener_prevents_all_publication() {
         dot_query(dot_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME)
             .await
             .expect("old CA must verify DoT before rotation"),
-        doh_get(doh_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME, PATH)
-            .await
-            .expect("old CA must verify DoH before rotation"),
+        doh_get(
+            doh_addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            HOSTNAME,
+            PATH,
+        )
+        .await
+        .expect("old CA must verify DoH before rotation"),
     ] {
         assert_code(&response, ResponseCode::NoError);
         assert_flags(&response);
@@ -1048,9 +1056,15 @@ async fn rotation_invalid_listener_prevents_all_publication() {
         dot_query(dot_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME)
             .await
             .expect("DoT must keep the old identity"),
-        doh_get(doh_addr, "www.allowed.example.", &old.ca_pem, HOSTNAME, PATH)
-            .await
-            .expect("DoH must keep the old identity"),
+        doh_get(
+            doh_addr,
+            "www.allowed.example.",
+            &old.ca_pem,
+            HOSTNAME,
+            PATH,
+        )
+        .await
+        .expect("DoH must keep the old identity"),
     ] {
         assert_code(&response, ResponseCode::NoError);
         assert_flags(&response);
@@ -1062,9 +1076,15 @@ async fn rotation_invalid_listener_prevents_all_publication() {
         "new CA must not be published by a rejected rotation"
     );
     assert!(
-        doh_get(doh_addr, "www.allowed.example.", &new.ca_pem, HOSTNAME, PATH)
-            .await
-            .is_err(),
+        doh_get(
+            doh_addr,
+            "www.allowed.example.",
+            &new.ca_pem,
+            HOSTNAME,
+            PATH
+        )
+        .await
+        .is_err(),
         "new CA must not be published by a rejected rotation"
     );
     assert_eq!(fs::read(&st.state).unwrap(), before);

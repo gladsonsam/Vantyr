@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// One browser push subscription (only the fields the notifier needs to send).
-#[derive(Debug, Clone)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct WebPushSubscription {
     pub id: i64,
     pub endpoint: String,
@@ -29,7 +29,7 @@ pub async fn upsert_web_push_subscription(
     auth: &str,
     user_agent: Option<&str>,
 ) -> Result<()> {
-    sqlx::query!(
+    sqlx::query(
         r"
         INSERT INTO web_push_subscriptions (user_id, endpoint, p256dh, auth, user_agent)
         VALUES ($1, $2, $3, $4, $5)
@@ -38,14 +38,12 @@ pub async fn upsert_web_push_subscription(
             p256dh        = EXCLUDED.p256dh,
             auth          = EXCLUDED.auth,
             user_agent    = EXCLUDED.user_agent,
+            agent_notifications_opt_in = true,
+            network_notifications_opt_in = CASE WHEN web_push_subscriptions.user_id=EXCLUDED.user_id THEN web_push_subscriptions.network_notifications_opt_in ELSE false END,
             failure_count = 0
         ",
-        user_id,
-        endpoint,
-        p256dh,
-        auth,
-        user_agent,
     )
+    .bind(user_id).bind(endpoint).bind(p256dh).bind(auth).bind(user_agent)
     .execute(pool)
     .await?;
     Ok(())
@@ -71,19 +69,25 @@ pub async fn delete_web_push_subscription(
 /// Every subscription across all users — the notifier fans an alert out to all of
 /// them (alert notifications are server-global, matching the other providers).
 pub async fn all_web_push_subscriptions(pool: &PgPool) -> Result<Vec<WebPushSubscription>> {
-    Ok(sqlx::query_as!(
-        WebPushSubscription,
-        "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions"
+    Ok(sqlx::query_as(
+        "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions WHERE agent_notifications_opt_in"
     )
     .fetch_all(pool)
     .await?)
 }
 
 /// Remove a dead subscription the push service reported as gone (404/410).
-pub async fn prune_web_push_subscription(pool: &PgPool, id: i64) -> Result<()> {
-    sqlx::query!("DELETE FROM web_push_subscriptions WHERE id = $1", id)
-        .execute(pool)
-        .await?;
+pub async fn prune_web_push_subscription(pool: &PgPool, sub: &WebPushSubscription) -> Result<()> {
+    // A late provider response must not remove newly registered material.
+    sqlx::query(
+        "DELETE FROM web_push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4",
+    )
+    .bind(sub.id)
+    .bind(&sub.endpoint)
+    .bind(&sub.p256dh)
+    .bind(&sub.auth)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

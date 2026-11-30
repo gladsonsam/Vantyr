@@ -139,7 +139,7 @@ export function RecallNavigation({
   };
   return (
     <section
-      className="recall-navigation rounded-xl bg-card p-4"
+      className="recall-navigation rounded-xl border border-border/70 bg-card/10 p-4"
       aria-label="Recall navigation and local bookmarks"
     >
       <h3 className="flex items-center gap-1 text-sm font-medium">
@@ -273,7 +273,7 @@ export function RecallNavigation({
             <div className="flex flex-wrap items-center gap-2" key={b.id}>
               <Button variant="outline" size="lg" onClick={() => void open(b)}>
                 <BookmarkIcon />
-                {shortDateIn(timezone, Date.parse(b.at))} · {timeIn(timezone, b.at)} ·{" "}
+                {shortDateIn(timezone, Date.parse(b.at))} / {timeIn(timezone, b.at)} /{" "}
                 {b.monitor == null ? "All displays" : `Display ${b.monitor + 1}`}
               </Button>
               <Label className="min-w-0 flex-1 basis-48">

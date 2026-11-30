@@ -2168,9 +2168,7 @@ async fn dns_repair_0086_overflow_fails_atomically(pool: PgPool) {
 // ─── Managed block-page HTML (canonical writes, strict stored reads) ─────────
 
 #[sqlx::test]
-async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields(
-    pool: PgPool,
-) {
+async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let admin = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, admin, "admin").await;
@@ -2202,7 +2200,8 @@ async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields
         detail["operations"].clone()
     };
 
-    let raw = "<h1 onclick=\"bad()\">Blocked<script>alert(1)</script></h1><p class=\"x\">Contact us</p>";
+    let raw =
+        "<h1 onclick=\"bad()\">Blocked<script>alert(1)</script></h1><p class=\"x\">Contact us</p>";
     // Exact canonical bytes come from the shared policy, not a hardcoded guess.
     let canonical = vantyr_network_block_page::canonicalize(raw)
         .unwrap()
@@ -2289,10 +2288,7 @@ async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields
     let (code, body) = http
         .patch(
             &path,
-            patch_with(
-                1,
-                vec![json!({"op":"set_block_page_html","html":huge})],
-            ),
+            patch_with(1, vec![json!({"op":"set_block_page_html","html":huge})]),
         )
         .await;
     assert_eq!(code, 400, "{body}");
@@ -2320,10 +2316,7 @@ async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields
         v2_config["runtime"]["block_page_html"],
         json!(second_canonical)
     );
-    assert_eq!(
-        v2_config["runtime"]["cache"],
-        v1_config["runtime"]["cache"]
-    );
+    assert_eq!(v2_config["runtime"]["cache"], v1_config["runtime"]["cache"]);
     assert_eq!(v2_config["runtime"]["deny"], v1_config["runtime"]["deny"]);
     assert_eq!(v2_config["sources"], v1_config["sources"]);
     assert_eq!(last_ops().await, json!(["set_block_page_html"]));
@@ -2339,10 +2332,7 @@ async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields
     assert_eq!(body["desired"]["config_version"], 3);
     let v3_config = body["desired"]["config"].clone();
     assert!(v3_config["runtime"].get("block_page_html").is_none());
-    assert_eq!(
-        v3_config["runtime"]["cache"],
-        v2_config["runtime"]["cache"]
-    );
+    assert_eq!(v3_config["runtime"]["cache"], v2_config["runtime"]["cache"]);
     assert_eq!(v3_config["runtime"]["deny"], v2_config["runtime"]["deny"]);
     assert_eq!(v3_config["sources"], v2_config["sources"]);
     assert_eq!(last_ops().await, json!(["reset_block_page_html"]));
@@ -2351,7 +2341,10 @@ async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields
     let (code, body) = http
         .patch(
             &path,
-            patch_with(3, vec![json!({"op":"set_block_page_html","html":"<p>third</p>"})]),
+            patch_with(
+                3,
+                vec![json!({"op":"set_block_page_html","html":"<p>third</p>"})],
+            ),
         )
         .await;
     assert_eq!(code, 200, "{body}");
@@ -2393,7 +2386,10 @@ async fn block_page_html_patch_requires_admin_csrf_and_fresh_cas(pool: PgPool) {
     let (code, body) = http
         .patch(
             &path,
-            patch_with(0, vec![json!({"op":"set_block_page_html","html":"<p>ok</p>"})]),
+            patch_with(
+                0,
+                vec![json!({"op":"set_block_page_html","html":"<p>ok</p>"})],
+            ),
         )
         .await;
     assert_eq!(code, 200, "{body}");
@@ -2424,10 +2420,7 @@ async fn block_page_html_patch_requires_admin_csrf_and_fresh_cas(pool: PgPool) {
         .patch(format!("{}{}", base, path))
         .header("cookie", format!("session={}", http.token))
         .header("content-type", "application/json")
-        .json(&patch_with(
-            1,
-            vec![json!({"op":"reset_block_page_html"})],
-        ))
+        .json(&patch_with(1, vec![json!({"op":"reset_block_page_html"})]))
         .send()
         .await
         .unwrap();
@@ -2437,10 +2430,7 @@ async fn block_page_html_patch_requires_admin_csrf_and_fresh_cas(pool: PgPool) {
         .patch(format!("{}{}", base, path))
         .header("x-csrf-token", http.csrf.clone())
         .header("content-type", "application/json")
-        .json(&patch_with(
-            1,
-            vec![json!({"op":"reset_block_page_html"})],
-        ))
+        .json(&patch_with(1, vec![json!({"op":"reset_block_page_html"})]))
         .send()
         .await
         .unwrap();
@@ -2465,9 +2455,7 @@ async fn block_page_html_patch_requires_admin_csrf_and_fresh_cas(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_repair(
-    pool: PgPool,
-) {
+async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_repair(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let admin = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, admin, "admin").await;
@@ -2499,14 +2487,12 @@ async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_rep
     let mut tampered: Value = serde_json::from_slice(&before).unwrap();
     tampered["runtime"]["block_page_html"] = json!(raw);
     let bytes = serde_json::to_vec(&tampered).unwrap();
-    sqlx::query(
-        "UPDATE network_dns_management_config SET body = $2 WHERE household_id = $1",
-    )
-    .bind(hid)
-    .bind(&bytes)
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE network_dns_management_config SET body = $2 WHERE household_id = $1")
+        .bind(hid)
+        .bind(&bytes)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // Every read path rejects the bad value strictly; nothing rewrites it.
     assert_eq!(http.get(&path).await.0, 500);

@@ -95,7 +95,20 @@ pub async fn bootstrap(
         json!({ "household_id": household_id, "name": name, "timezone": timezone }),
     )
     .await;
-    Ok(Json(json!({ "household_id": household_id })))
+    let local_dns = if s.local_appliance.is_some() {
+        match super::local_appliance::provision(&s, &user, household_id).await {
+            Ok(_) => Some(true),
+            Err(_) => {
+                tracing::warn!("Home created; bundled DNS setup needs retry");
+                Some(false)
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({ "household_id": household_id, "local_dns_configured": local_dns }),
+    ))
 }
 
 pub async fn households_list(

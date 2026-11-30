@@ -12,14 +12,28 @@
 
 pub mod auth;
 pub mod capabilities;
+pub mod certificate;
 pub mod config;
 pub mod discovery;
 pub mod error;
 pub mod execution;
+pub mod guest;
 pub mod model;
 pub mod planner;
 pub mod proxy_discovery;
 pub mod remote_execution;
+pub mod session;
+pub mod session_enterprise;
+pub mod session_enterprise_execute;
+pub mod session_firewall;
+pub mod session_firewall_execute;
+pub mod session_guest;
+pub mod session_guest_access;
+pub mod session_portal;
+mod session_portal_preauth;
+pub mod session_provision;
+pub mod session_provision_execute;
+pub mod session_setup;
 pub mod transport;
 pub mod update;
 
@@ -45,3 +59,5 @@ pub use planner::{
 pub use remote_execution::{RemoteExecutor, RemoteResult, RemoteState};
 pub use transport::{Endpoint, HttpTransport, RawResponse, Transport, WriteTransport};
 pub use update::NetworkUpdate;
+
+pub mod session_visibility;

@@ -12,6 +12,12 @@ path = "src/main.rs"
 name = "migration_checksums"
 path = "src/bin/migration_checksums.rs"
 
+[features]
+default = ["network-alert-push"]
+# A schema-compatible recovery binary can disable only the new dispatcher with
+# --no-default-features. Never restore an older DB to roll this feature back.
+network-alert-push = []
+
 [dependencies]
 
 # ── Async runtime ─────────────────────────────────────────────────────────────
@@ -36,10 +42,21 @@ vantyr-protocol = { path = "../protocol", features = ["ts"] }
 
 # ── Pure typed family-network policy core (reused, not duplicated) ────────────
 vantyr-network-policy = { package = "family-policy", path = "../crates/family-policy" }
+# Home composition reuses accepted worker state, policy and list compilation.
+family-proxy = { path = "../crates/family-proxy" }
+family-dns = { path = "../crates/family-dns" }
+vantyr-network-filter = { path = "../crates/network-filter" }
+vantyr-network-subscriptions = { path = "../crates/network-subscriptions" }
+vantyr-network-runtime = { path = "../crates/network-runtime" }
+vantyr-network-pki = { path = "../crates/network-pki" }
+secrecy = "=0.10.3"
+time = "=0.3.47"
+qrcode = { version = "=0.14.1", default-features = false, features = ["svg"] }
 
 # ── Shared bounded block-page content policy (server write side only) ─────────
 vantyr-network-block-page = { path = "../crates/network-block-page" }
 vantyr-network-unifi = { path = "../crates/network-unifi" }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio"] }
 
 # ── Serialisation ─────────────────────────────────────────────────────────────
 serde      = { version = "1.0.229", features = ["derive"] }
@@ -80,6 +97,7 @@ base64 = "0.23.1"
 urlencoding = "2.1.3"
 tar = "0.4.46"
 flate2 = "1.1.11"
+tempfile = "=3.27.0"
 idna = "1.1.0"
 
 # ── Agent local UI password hashing (Argon2 + SHA-256 legacy) ────────────────
@@ -98,23 +116,21 @@ lettre = { version = "0.11.24", default-features = false, features = ["tokio1", 
 mdns-sd = "0.22.0"
 if-addrs = "0.15.0"
 chrono-tz = "0.10.4"
-# P-256 keygen for the VAPID fallback keypair (generated-and-logged when env keys are unset).
+# P-256 key generation and validation for the private persistent VAPID identity.
 p256 = "0.14.0"
 web-push-native = "0.5.0"
 
 [dev-dependencies]
-# Test-only: real proxy worker driven against the real server authority in the
-# proxy E2E test. Path-only edge; no version/checksum change (see design doc).
+httparse = "=1.10.1" # Existing locked HTTP parser for bounded real-wire fixtures.
+# Tests also exercise the explicit loopback authority seam; normal builds do not.
 family-proxy   = { path = "../crates/family-proxy", features = ["test-support"] }
 # Test-only: real-server / real-worker Stage B integration test. Every version
 # below is already pinned in the shared workspace Cargo.lock; no registry
 # version or checksum changes. Production server behaviour is untouched.
-family-dns     = { path = "../crates/family-dns" }
 hickory-server = "=0.26.4"
 rcgen          = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls         = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 tokio-rustls   = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
-vantyr-network-subscriptions = { path = "../crates/network-subscriptions" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

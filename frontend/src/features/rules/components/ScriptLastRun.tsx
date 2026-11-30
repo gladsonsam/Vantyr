@@ -13,7 +13,7 @@ export function ScriptLastRun({ run, failed }: { run: LastRun | undefined; faile
   return (
     <span>
       <span className={`font-medium ${RUN_TONE_CLASS[tone]}`}>{text}</span>
-      {" · "}
+      {" / "}
       <time dateTime={run.time} className="tabular-nums">
         {fmtDateTime(run.time)}
       </time>

@@ -16,7 +16,9 @@ mod api;
 mod discord;
 mod email;
 mod home_assistant;
+pub(crate) mod keys;
 mod message;
+pub(crate) mod network_push;
 mod ntfy;
 mod pushover;
 mod slack;
@@ -69,13 +71,17 @@ pub trait AlertNotifier: Send + Sync {
 /// Fan-out to all configured providers (non-blocking; errors are logged).
 pub struct NotifyHub {
     providers: Vec<Arc<dyn AlertNotifier>>,
+    network_delivery_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl NotifyHub {
     /// For tests or future programmatic registration (e.g. DB-backed providers).
     #[allow(dead_code)]
     pub fn new(providers: Vec<Arc<dyn AlertNotifier>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            network_delivery_running: Arc::default(),
+        }
     }
 
     /// Build the hub from the environment. `db` and `vapid` are needed only by the
@@ -106,10 +112,25 @@ impl NotifyHub {
 
         // Web Push isn't env-only: it needs the DB pool and the VAPID keys.
         if let Some(v) = vapid {
-            providers.push(Arc::new(web_push::WebPushNotifier::new(db.clone(), v)));
+            match web_push::WebPushNotifier::new(db.clone(), v) {
+                Ok(provider) => providers.push(Arc::new(provider)),
+                Err(_) => tracing::warn!("Browser notification setup unavailable"),
+            }
         }
 
-        Self { providers }
+        Self {
+            providers,
+            network_delivery_running: Arc::default(),
+        }
+    }
+
+    pub(crate) fn network_delivery_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.network_delivery_running.clone()
+    }
+
+    pub(crate) fn network_delivery_running(&self) -> bool {
+        self.network_delivery_running
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {

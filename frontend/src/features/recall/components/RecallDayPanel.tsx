@@ -170,7 +170,7 @@ function DayPanelHeader({ context, model }: PanelSectionProps) {
   const { summary, segments, timezone, loading } = context;
   const { dayLabel, empty, activeSecs, totals, byCategory, focusPct, filterValue } = model;
   return (
-    <section className="rounded-xl bg-card p-5">
+    <section className="rounded-xl border border-border/70 bg-card/10 p-5">
       <div className="min-w-0">
         <h2 className="text-lg font-semibold tracking-tight">
           {dayLabel}
@@ -187,7 +187,6 @@ function DayPanelHeader({ context, model }: PanelSectionProps) {
           <>
             <p className="mt-2 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
               {summary.source === "rule" ? "Rule-derived inference" : "Derived narrative"}
-              <span aria-hidden="true">·</span>
               Inferred from activity
               <HelpTip>
                 Highlights open near their source time. Claims have no frame citations.
@@ -207,13 +206,13 @@ function DayPanelHeader({ context, model }: PanelSectionProps) {
       ) : (
         !empty && (
           <p className="pt-3 font-sans text-xs text-muted-foreground">
-            {formatDuration(activeSecs)} active · {totals?.segment_count ?? segments.length}{" "}
+            {formatDuration(activeSecs)} active / {totals?.segment_count ?? segments.length}{" "}
             sessions
             {byCategory.rows[0]
-              ? ` · top ${catLabel(byCategory.rows[0].cat)} ${Math.round(byCategory.rows[0].pct)}%`
+              ? ` / top ${catLabel(byCategory.rows[0].cat)} ${Math.round(byCategory.rows[0].pct)}%`
               : ""}
-            {focusPct != null ? ` · focus ${focusPct}%` : ""}
-            {filterValue !== "all" ? ` · filtered: ${filterValue}` : ""}
+            {focusPct != null ? ` / focus ${focusPct}%` : ""}
+            {filterValue !== "all" ? ` / filtered: ${filterValue}` : ""}
           </p>
         )
       )}
@@ -224,7 +223,7 @@ function DayPanelContent({ context, model }: PanelSectionProps) {
   if (context.loading) return null;
   if (model.empty)
     return (
-      <section className="rounded-xl bg-card p-5">
+      <section className="rounded-xl border border-border/70 bg-card/10 p-5">
         <p className="text-sm text-muted-foreground">
           {context.dayError
             ? "Could not load the day summary and activity. Recording coverage is shown separately; choose another date or reload to retry."
@@ -250,7 +249,7 @@ function DayBreakdown({ model }: { model: DayPanelModel }) {
       {(byCategory.rows.length > 0 || topApps.length > 0) && (
         <div className="grid gap-6 md:grid-cols-2">
           {byCategory.rows.length > 0 && (
-            <section className="rounded-xl bg-card p-5">
+            <section className="rounded-xl border border-border/70 bg-card/10 p-5">
               <CardTitle
                 title="Where the time went"
                 sub={`${formatDuration(byCategory.total)} active`}
@@ -268,7 +267,7 @@ function DayBreakdown({ model }: { model: DayPanelModel }) {
                         {catLabel(r.cat)}
                       </span>
                       <span className="font-sans text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                        {formatDuration(r.secs)} · {Math.round(r.pct)}%
+                        {formatDuration(r.secs)} / {Math.round(r.pct)}%
                       </span>
                     </div>
                     <div className="h-2 overflow-hidden rounded-full bg-muted/70">
@@ -287,7 +286,7 @@ function DayBreakdown({ model }: { model: DayPanelModel }) {
           )}
 
           {topApps.length > 0 && (
-            <section className="rounded-xl bg-card p-5">
+            <section className="rounded-xl border border-border/70 bg-card/10 p-5">
               <CardTitle title="Top apps" sub="share of active time" />
               <div className="mt-3.5 flex flex-col gap-3">
                 {topApps.map((a) => (
@@ -300,12 +299,12 @@ function DayBreakdown({ model }: { model: DayPanelModel }) {
                         {a.app}
                       </span>
                       <span className="font-sans text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                        {formatDuration(a.seconds)} · {Math.round(a.pct)}%
+                        {formatDuration(a.seconds)} / {Math.round(a.pct)}%
                       </span>
                     </div>
                     <div
                       className="h-2 overflow-hidden rounded-full bg-muted/70"
-                      title={`${a.app} · ${formatDuration(a.seconds)} (${Math.round(a.pct)}% of active)`}
+                      title={`${a.app} / ${formatDuration(a.seconds)} (${Math.round(a.pct)}% of active)`}
                     >
                       <span
                         className="block h-full rounded-full bg-success opacity-90"
@@ -330,7 +329,7 @@ function DayHighlights({ context, model }: PanelSectionProps) {
     <>
       {" "}
       {highlights.length > 0 && (
-        <section className="rounded-xl bg-card p-5">
+        <section className="rounded-xl border border-border/70 bg-card/10 p-5">
           <CardTitle title="Highlights" sub="derived activity — open source time" />
           <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
             {highlights.slice(0, 6).map((h) => {
@@ -340,7 +339,7 @@ function DayHighlights({ context, model }: PanelSectionProps) {
                   key={`${h.start_ts}-${h.label}`}
                   onClick={() => onSeek(h.start_ts)}
                   title={`Replay from ${timeIn(timezone, h.start_ts)}`}
-                  className="flex min-h-11 cursor-pointer flex-col gap-2 rounded-lg bg-muted/50 p-3 pl-3.5 text-left hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  className="flex min-h-11 cursor-pointer flex-col gap-2 rounded-lg border border-border/70 p-3 pl-3.5 text-left hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   style={{ borderLeft: `3px solid ${catColor(h.category)}` }}
                 >
                   <span className="flex items-center gap-2">
@@ -353,7 +352,7 @@ function DayHighlights({ context, model }: PanelSectionProps) {
                   </span>
                   <span className="line-clamp-2 text-[13px] leading-snug">{h.label}</span>
                   <span className="text-xs text-muted-foreground">
-                    {catLabel(h.category)} · Open source time →
+                    {catLabel(h.category)} / Open source time →
                   </span>
                 </button>
               );
@@ -372,10 +371,10 @@ function DayTimeline({ context, model }: PanelSectionProps) {
     <>
       {" "}
       {sourceSegments.length > 0 && (
-        <section className="rounded-xl bg-card p-5">
+        <section className="rounded-xl border border-border/70 bg-card/10 p-5">
           <CardTitle
             title="Day timeline"
-            sub={`${sourceSegments.length} activity segments · choose any source time below`}
+            sub={`${sourceSegments.length} activity segments / choose any source time below`}
           />
           <label
             htmlFor={segmentChooserId}
@@ -406,8 +405,8 @@ function DayTimeline({ context, model }: PanelSectionProps) {
               <option value="">Choose an activity segment</option>
               {sourceSegments.map((seg) => (
                 <option key={seg.id} value={String(seg.id)}>
-                  {timeIn(timezone, seg.start_ts)} ·{" "}
-                  {formatDuration(durationMs(seg.start_ts, seg.end_ts) / 1000)} ·{" "}
+                  {timeIn(timezone, seg.start_ts)} /{" "}
+                  {formatDuration(durationMs(seg.start_ts, seg.end_ts) / 1000)} /{" "}
                   {seg.title || seg.summary || seg.app || catLabel(seg.category)}
                 </option>
               ))}
@@ -423,7 +422,7 @@ function DayTimeline({ context, model }: PanelSectionProps) {
               <span
                 key={seg.id}
                 aria-hidden="true"
-                title={`${timeIn(timezone, seg.start_ts)} → ${timeIn(timezone, seg.end_ts)} · ${catLabel(seg.category)} · ${formatDuration(durationMs(seg.start_ts, seg.end_ts) / 1000)}`}
+                title={`${timeIn(timezone, seg.start_ts)} → ${timeIn(timezone, seg.end_ts)} / ${catLabel(seg.category)} / ${formatDuration(durationMs(seg.start_ts, seg.end_ts) / 1000)}`}
                 className="h-full min-w-0 rounded"
                 style={{
                   flex: durationMs(seg.start_ts, seg.end_ts),
@@ -465,11 +464,11 @@ function DaySessions({ context, model }: PanelSectionProps) {
     <>
       {" "}
       {sessions.length > 0 && (
-        <section className="rounded-xl bg-card p-5">
+        <section className="rounded-xl border border-border/70 bg-card/10 p-5">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <CardTitle
               title="Sessions"
-              sub={`${visibleSessions.length} of ${sessions.length} · ${formatDuration(
+              sub={`${visibleSessions.length} of ${sessions.length} / ${formatDuration(
                 visibleSessions.reduce((s, x) => s + durationMs(x.start_ts, x.end_ts) / 1000, 0),
               )}`}
             />
@@ -479,7 +478,7 @@ function DaySessions({ context, model }: PanelSectionProps) {
                 <select
                   value={filterValue}
                   onChange={(e) => setAppFilter(e.target.value)}
-                  className="h-9 max-w-full min-w-0 rounded-lg bg-muted/70 px-2.5 font-sans text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-9 max-w-full min-w-0 rounded-lg border border-border/70 bg-transparent px-2.5 font-sans text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <option value="all">All apps</option>
                   {appOptions.map((a) => (
