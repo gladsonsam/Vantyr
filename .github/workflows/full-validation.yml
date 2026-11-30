@@ -1,0 +1,224 @@
+name: Full validation
+
+# Expensive platform, database, and build checks are opt-in.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  server:
+    name: server (rust)
+    runs-on: ubuntu-latest
+    env:
+      # Expand the `sqlx::query!` macros from the committed `server/.sqlx` cache; the
+      # "sqlx query cache" step below fails if that cache is stale.
+      SQLX_OFFLINE: "true"
+    services:
+      # `#[sqlx::test]` creates and drops a migrated database per test on this server.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vantyr
+          POSTGRES_PASSWORD: vantyr
+          POSTGRES_DB: vantyr
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vantyr -d vantyr"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install sqlx-cli
+        uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: sqlx-cli@0.9.1
+
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: check
+        run: cargo check --workspace --locked
+
+      - name: sqlx query cache
+        # Migrate the service database, then compare every macro query against `server/.sqlx`.
+        working-directory: server
+        env:
+          DATABASE_URL: postgres://vantyr:vantyr@localhost:5432/vantyr
+        run: |
+          sqlx migrate run --source migrations
+          cargo sqlx prepare --check -- --all-targets
+
+      - name: test
+        run: cargo test --workspace --locked
+        env:
+          DATABASE_URL: postgres://vantyr:vantyr@localhost:5432/vantyr
+
+      - name: generated types are current
+        # Re-export the dashboard types, then fail on any drift (changed or new files).
+        run: |
+          SQLX_OFFLINE=true cargo test --workspace --locked export_bindings
+          git add -N frontend/src/api/types/generated
+          git diff --exit-code frontend/src/api/types/generated
+
+  frontend:
+    name: frontend (react)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        # One lockfile at the repo root covers every JS workspace.
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint -w frontend
+
+      - name: Lint & type-check shared UI package
+        run: |
+          npm run lint -w packages/ui
+          npm run typecheck -w packages/ui
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Type-check & build
+        run: npm run build -w frontend
+
+      - name: Type-check & build (demo mode)
+        run: npm run build:demo -w frontend
+
+  agent:
+    name: agent (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install voxl native codec dependencies
+        shell: pwsh
+        run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          & "$env:VCPKG_ROOT/vcpkg.exe" install x264 libyuv --triplet x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=C:/Program Files/LLVM/bin" >> $env:GITHUB_ENV
+      - name: Set up Node
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Build agent settings UI
+        # tauri-build expects the frontend dist to exist for `cargo check`.
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w agent/ui-src
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: agent
+
+      - name: rustfmt (agent)
+        run: cargo fmt --manifest-path agent/Cargo.toml --all --check
+
+      - name: Agent UI lint
+        run: npm run lint -w agent/ui-src
+
+      - name: check (agent)
+        # The agent crate is excluded from the root workspace; check the Windows build here.
+        run: cargo check --manifest-path agent/Cargo.toml --locked --features voxl
+
+      - name: test (agent)
+        run: |
+          cargo test --manifest-path agent/Cargo.toml --locked --features voxl
+          cargo test --manifest-path agent/Cargo.toml -p vantyr-voxl-codec --locked
+
+  agent-linux:
+    name: agent (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Linux desktop build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxrandr-dev libxtst-dev libxdo-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-shm0-dev libxcb-xfixes0-dev libdbus-1-dev \
+            libpipewire-0.3-dev libwayland-dev libxkbcommon-dev \
+            libegl1-mesa-dev libgbm-dev pkg-config clang libclang-dev libx264-dev libyuv-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: agent
+
+      - name: rustfmt (agent linux)
+        run: cargo fmt --manifest-path agent/Cargo.toml --all --check
+
+      - name: check (agent linux)
+        run: cargo check --manifest-path agent/Cargo.toml --locked --features voxl
+
+      - name: test (agent)
+        run: |
+          cargo test --manifest-path agent/Cargo.toml --locked --features voxl
+          cargo test --manifest-path agent/Cargo.toml -p vantyr-voxl-codec --locked
+
+  release-tools:
+    name: release tooling
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Install updater signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign age
+
+      - name: Test release metadata and asset validation
+        run: python -m unittest discover -s tools/tests -t tools

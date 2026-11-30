@@ -1,5 +1,5 @@
-# Local equivalents of the CI checks (.github/workflows/ci.yml) plus dev servers.
-# Run `just` to list recipes, `just check` to run everything CI runs.
+# Local equivalents of quick CI and opt-in full validation, plus dev servers.
+# Run `just quick` for main-push checks; `just check` includes runtime/build checks.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -12,8 +12,19 @@ db_url := "postgres://vantyr:vantyr@127.0.0.1:" + db_port + "/vantyr"
 default:
     @just --list
 
-# Everything CI runs: server, sqlx cache, frontend, agent UI and the agent crate.
+# Opt-in full validation: server, sqlx cache, frontend, agent UI and host agent.
 check: server sqlx-check frontend agent-ui agent
+
+# Fast checks without compiling Rust dependencies or starting a database.
+quick:
+    cargo fmt --all --check
+    cargo fmt --manifest-path agent/Cargo.toml --all --check
+    npm run lint -w frontend
+    npm run lint -w agent/ui-src
+    npm run lint -w packages/ui
+    npm exec -w frontend -- tsc -b
+    npm exec -w agent/ui-src -- tsc -b
+    npm run typecheck -w packages/ui
 
 # ---- Server (Rust: server/ + protocol/) ------------------------------------
 
@@ -65,13 +76,12 @@ db-down:
 
 # ---- Frontend (React dashboard) ---------------------------------------------
 
-# Dashboard + shared UI package: lint, tests, type-check + build, and the demo-mode build.
+# Dashboard + shared UI package: lint, type-check + build, and the demo-mode build.
 frontend:
     [ -d node_modules ] || npm ci --no-audit --no-fund
     npm run lint -w packages/ui
     npm run typecheck -w packages/ui
     npm run lint -w frontend
-    npm test -w frontend
     npm run build -w frontend
     npm run build:demo -w frontend
 

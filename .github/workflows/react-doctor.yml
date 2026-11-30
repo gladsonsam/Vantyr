@@ -1,21 +1,11 @@
 name: React Doctor
 
-# Scan both React applications and keep the full-project diagnostics clean.
+# Full-project diagnostics are opt-in, rather than a pull-request matrix.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - "frontend/**"
-      - "packages/ui/**"
-      - "packages/oxlint-config/**"
-      - "package.json"
-      - "package-lock.json"
-      - "agent/ui-src/**"
-      - ".github/workflows/react-doctor.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   react-doctor:
@@ -33,5 +23,5 @@ jobs:
           directory: ${{ matrix.directory }}
           scope: full
           blocking: warning
-          comment: ${{ matrix.directory == 'frontend' }}
+          comment: false
           node-version: 26

@@ -5,13 +5,9 @@ name: agent-test-build
 # touches the updater feed: the only output is a short-lived workflow artifact
 # holding the unsigned agent .exe, its SHA256 and a provenance record.
 #
-# Use it from any branch that is not the default one: push a throwaway branch
-# named test-build/<topic> (the push trigger works even though this file is not
-# on the default branch yet), or dispatch it once the file exists on main.
+# Run manually from Actions, selecting the branch to build.
 on:
   workflow_dispatch:
-  push:
-    branches: ["test-build/**"]
 
 permissions:
   contents: read
