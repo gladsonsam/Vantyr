@@ -1,9 +1,11 @@
 "use client";
 
+import { capturePointer } from "@/lib/pointerCapture";
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, { useEffect, useId, useRef, useState } from "react";
 import {
   animate,
-  motion,
+  m,
   useMotionTemplate,
   useMotionValue,
   useMotionValueEvent,
@@ -208,9 +210,7 @@ const ScrubField: React.FC<ScrubFieldProps> = ({
       slack: e.pointerType === "touch" ? 8 : 3,
       left: chipRef.current ? chipRef.current.getBoundingClientRect().left : 0,
     };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
+    capturePointer(e.currentTarget, e.pointerId);
     escRef.current = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") endRef.current(true);
     };
@@ -270,7 +270,7 @@ const ScrubField: React.FC<ScrubFieldProps> = ({
     }
     if (g.moved && valueRef.current !== g.before) onCommit?.(valueRef.current);
   };
-  endRef.current = end;
+  useCommittedRef(endRef, end);
 
   const leaveTyping = () => {
     typingRef.current = false;
@@ -332,7 +332,7 @@ const ScrubField: React.FC<ScrubFieldProps> = ({
   const dirty = showDirty && value !== defaultValue;
 
   return (
-    <motion.div
+    <m.div
       ref={chipRef}
       className={`group relative inline-flex h-[var(--sf-h)] w-[var(--sf-w)] items-center gap-1 rounded-[var(--sf-r)] pl-1 pr-2 leading-none select-none isolate [font-family:inherit] [font-size:var(--sf-fs)] [background:var(--sf-chip)] [box-shadow:0_0_0_1px_transparent] cursor-ew-resize touch-pan-y data-[typing=true]:cursor-text data-[disabled=true]:cursor-default [-webkit-tap-highlight-color:transparent] [-webkit-touch-callout:none] [transition:background-color_200ms_ease,box-shadow_200ms_ease] data-[dirty=true]:[box-shadow:0_0_0_1px_color-mix(in_srgb,var(--sf-accent)_55%,transparent)] data-[dirty=true]:[transition-duration:0ms] data-[typing=true]:[background:color-mix(in_srgb,currentColor_7%,var(--sf-chip))] data-[disabled=true]:opacity-50${className ? ` ${className}` : ""}`}
       data-dirty={dirty ? "true" : "false"}
@@ -364,7 +364,7 @@ const ScrubField: React.FC<ScrubFieldProps> = ({
           className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[inherit]"
           aria-hidden="true"
         >
-          <motion.span
+          <m.span
             className="absolute inset-0 origin-left [background:color-mix(in_srgb,var(--sf-accent)_16%,transparent)]"
             style={{ transform: fillTransform }}
           />
@@ -412,7 +412,7 @@ const ScrubField: React.FC<ScrubFieldProps> = ({
           aria-hidden="true"
         />
       ) : null}
-    </motion.div>
+    </m.div>
   );
 };
 

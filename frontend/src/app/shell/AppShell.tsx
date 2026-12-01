@@ -447,60 +447,13 @@ export function AppShell({
             ))}
           </SidebarContent>
 
-          <SidebarFooter className="p-3 group-data-[collapsible=icon]:p-2">
-            <SidebarVersion />
-            <SidebarMenu>
-              <SidebarMenuItem>
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={
-                      <SidebarMenuButton
-                        size="lg"
-                        aria-label="Account options"
-                        className="data-popup-open:bg-sidebar-accent"
-                      />
-                    }
-                  >
-                    <DashboardUserAvatar
-                      username={currentUser?.username ?? "account"}
-                      displayName={currentUser?.display_name}
-                      displayIcon={currentUser?.display_icon}
-                      size={32}
-                    />
-                    <div className="grid flex-1 text-left text-sm leading-tight">
-                      <span className="truncate font-medium">{userLabel}</span>
-                      <span className="truncate text-xs text-sidebar-foreground/60 capitalize">
-                        {currentUser?.role ?? "user"}
-                      </span>
-                    </div>
-                    <ChevronsUpDown className="ml-auto" />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent
-                    side={phone ? "top" : "right"}
-                    align="end"
-                    sideOffset={8}
-                    className="w-56"
-                  >
-                    <DropdownMenuGroup>
-                      <DropdownMenuLabel>
-                        Signed in as{" "}
-                        <span className="text-foreground">
-                          {currentUser?.username ?? "unknown"}
-                        </span>
-                      </DropdownMenuLabel>
-                      <DropdownMenuItem onClick={onShowPreferences}>
-                        <UserCog /> Account settings
-                      </DropdownMenuItem>
-                    </DropdownMenuGroup>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem variant="destructive" onClick={onLogout}>
-                      <LogOut /> Log out
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </SidebarMenuItem>
-            </SidebarMenu>
-          </SidebarFooter>
+          <AccountSidebarFooter
+            currentUser={currentUser}
+            userLabel={userLabel}
+            phone={phone}
+            onShowPreferences={onShowPreferences}
+            onLogout={onLogout}
+          />
           <SidebarRail />
         </Sidebar>
 
@@ -583,5 +536,74 @@ export function LoadContent({ label = "Loading…" }: { label?: string }) {
       />
       <div className="text-[13px] font-medium tracking-wide">{label}</div>
     </div>
+  );
+}
+
+function AccountSidebarFooter({
+  currentUser,
+  userLabel,
+  phone,
+  onShowPreferences,
+  onLogout,
+}: {
+  currentUser: DashboardNavUser | null;
+  userLabel: string;
+  phone: boolean;
+  onShowPreferences: () => void;
+  onLogout: () => void;
+}) {
+  return (
+    <SidebarFooter className="p-3 group-data-[collapsible=icon]:p-2">
+      <SidebarVersion />
+      <SidebarMenu>
+        <SidebarMenuItem>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <SidebarMenuButton
+                  size="lg"
+                  aria-label="Account options"
+                  className="data-popup-open:bg-sidebar-accent"
+                />
+              }
+            >
+              <DashboardUserAvatar
+                username={currentUser?.username ?? "account"}
+                displayName={currentUser?.display_name}
+                displayIcon={currentUser?.display_icon}
+                size={32}
+              />
+              <div className="grid flex-1 text-left text-sm leading-tight">
+                <span className="truncate font-medium">{userLabel}</span>
+                <span className="truncate text-xs text-sidebar-foreground/60 capitalize">
+                  {currentUser?.role ?? "user"}
+                </span>
+              </div>
+              <ChevronsUpDown className="ml-auto" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              side={phone ? "top" : "right"}
+              align="end"
+              sideOffset={8}
+              className="w-56"
+            >
+              <DropdownMenuGroup>
+                <DropdownMenuLabel>
+                  Signed in as{" "}
+                  <span className="text-foreground">{currentUser?.username ?? "unknown"}</span>
+                </DropdownMenuLabel>
+                <DropdownMenuItem onClick={onShowPreferences}>
+                  <UserCog /> Account settings
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onClick={onLogout}>
+                <LogOut /> Log out
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </SidebarMenuItem>
+      </SidebarMenu>
+    </SidebarFooter>
   );
 }

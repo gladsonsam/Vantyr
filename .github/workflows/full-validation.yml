@@ -103,6 +103,12 @@ jobs:
       - name: Lint
         run: npm run lint -w frontend
 
+      - name: Frontend contract tests
+        run: npm run test:frontend
+
+      - name: React Doctor (dashboard and agent UI)
+        run: npm run doctor
+
       - name: Lint & type-check shared UI package
         run: |
           npm run lint -w packages/ui

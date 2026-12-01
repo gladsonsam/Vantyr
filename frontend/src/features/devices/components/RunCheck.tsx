@@ -42,35 +42,7 @@ export function RunCheck({
   const run = () => check.mutate({ deviceId, kind });
   if (!runtime.canRunCheck) return null;
   if (compact) {
-    return (
-      <div className="flex flex-col items-end gap-1">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label="Run check"
-          title={`${NAME[kind]}. One check cannot prove gateway reachability, the DNS decision, proxy sign-in, certificate trust and coverage.`}
-          disabled={state === "running"}
-          onClick={run}
-        >
-          {state === "running" ? (
-            <Loader2 className="size-4 animate-spin" />
-          ) : (
-            <RotateCw className={cn("size-4", state === "error" && "text-destructive")} />
-          )}
-        </Button>
-        {result ? (
-          <p
-            className={cn(
-              "max-w-40 text-right text-xs",
-              result.ok ? "text-success" : "text-destructive",
-            )}
-          >
-            {result.detail}
-            {result.ok ? ` ${result.ms} ms.` : ""}
-          </p>
-        ) : null}
-      </div>
-    );
+    return <CompactCheckAction kind={kind} state={state} run={run} result={result} />;
   }
   return (
     <div className="space-y-2">
@@ -97,6 +69,48 @@ export function RunCheck({
       )}
       {result ? (
         <p className="text-sm text-muted-foreground">
+          {result.detail}
+          {result.ok ? ` ${result.ms} ms.` : ""}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function CompactCheckAction({
+  kind,
+  state,
+  run,
+  result,
+}: {
+  kind: "dns" | "proxy";
+  state: "idle" | "done" | "error" | "running";
+  run: () => void;
+  result: ConnectionCheck | null;
+}) {
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label="Run check"
+        title={`${NAME[kind]}. One check cannot prove gateway reachability, the DNS decision, proxy sign-in, certificate trust and coverage.`}
+        disabled={state === "running"}
+        onClick={run}
+      >
+        {state === "running" ? (
+          <Loader2 className="size-4 animate-spin" />
+        ) : (
+          <RotateCw className={cn("size-4", state === "error" && "text-destructive")} />
+        )}
+      </Button>
+      {result ? (
+        <p
+          className={cn(
+            "max-w-40 text-right text-xs",
+            result.ok ? "text-success" : "text-destructive",
+          )}
+        >
           {result.detail}
           {result.ok ? ` ${result.ms} ms.` : ""}
         </p>

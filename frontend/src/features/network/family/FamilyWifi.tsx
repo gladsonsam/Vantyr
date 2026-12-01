@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { Check, Wifi } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
@@ -32,34 +33,34 @@ const requestOptions = {
 
 /** Confirms access for the assigned phone, never identifies the browser by IP. */
 export function FamilyWifi({ csrf, expected }: { csrf: string; expected: boolean }) {
-  const [entry, setEntry] = useState<Entry | null>(null);
-  const [loading, setLoading] = useState(true);
+  const queryClient = useQueryClient();
   const [connecting, setConnecting] = useState(false);
   const [finished, setFinished] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const response = await fetch("/api/family/wifi", {
-          ...requestOptions,
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
-        });
-        if (!response.ok) {
-          if (!expected && [401, 404, 409].includes(response.status)) return;
-          throw new Error("entry unavailable");
-        }
-        const value = entrySchema.parse(await response.json());
-        if (!controller.signal.aborted) setEntry(value);
-      } catch {
-        if (!controller.signal.aborted && expected)
-          setError("Reconnect to Home Wi-Fi, or ask a parent to check your phone’s assignment.");
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
+  const [actionError, setError] = useState("");
+  const query = useQuery({
+    queryKey: ["family", "wifi", expected],
+    queryFn: async ({ signal }): Promise<Entry | null> => {
+      const response = await fetch("/api/family/wifi", {
+        ...requestOptions,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+      });
+      if (!response.ok) {
+        if (!expected && [401, 404, 409].includes(response.status)) return null;
+        throw new Error("entry unavailable");
       }
-    })();
-    return () => controller.abort();
-  }, [expected]);
+      return entrySchema.parse(await response.json());
+    },
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const entry = query.data;
+  const loading = query.isPending;
+  const error =
+    actionError ||
+    (expected && query.isError
+      ? "Reconnect to Home Wi-Fi, or ask a parent to check your phone’s assignment."
+      : "");
   async function connect() {
     if (!entry || connecting || finished) return;
     setConnecting(true);
@@ -102,7 +103,10 @@ export function FamilyWifi({ csrf, expected }: { csrf: string; expected: boolean
       const result = resultSchema.parse(await response.json());
       if (!["applied_verified", "already_applied"].includes(result.operation.state))
         throw new Error("access unconfirmed");
-      setEntry({ ...entry, guest_access_authorized: true });
+      queryClient.setQueryData(["family", "wifi", expected], {
+        ...entry,
+        guest_access_authorized: true,
+      });
     } catch {
       setError(
         sent
@@ -132,24 +136,12 @@ export function FamilyWifi({ csrf, expected }: { csrf: string; expected: boolean
           <span>Checking Wi-Fi</span>
         </div>
       ) : entry ? (
-        <>
-          <p className="break-words text-sm font-medium">{entry.label}</p>
-          {entry.guest_access_authorized ? (
-            <p role="status" className="flex items-center gap-2 text-sm">
-              <Check className="size-4 text-primary" aria-hidden="true" />
-              Wi-Fi access allowed
-            </p>
-          ) : (
-            <Button
-              className="w-full"
-              disabled={connecting || finished}
-              onClick={() => void connect()}
-            >
-              {connecting ? <Spinner /> : <Wifi className="size-4" aria-hidden="true" />}
-              {connecting ? "Connecting…" : "Connect for 60 minutes"}
-            </Button>
-          )}
-        </>
+        <WifiConnectionDetails
+          entry={entry}
+          connecting={connecting}
+          finished={finished}
+          connect={connect}
+        />
       ) : null}
       {error ? (
         <p role="alert" className="text-sm text-destructive">
@@ -157,5 +149,34 @@ export function FamilyWifi({ csrf, expected }: { csrf: string; expected: boolean
         </p>
       ) : null}
     </section>
+  );
+}
+
+function WifiConnectionDetails({
+  entry,
+  connecting,
+  finished,
+  connect,
+}: {
+  entry: { device_id: string; label: string; guest_access_authorized: boolean; access_minutes: 60 };
+  connecting: boolean;
+  finished: boolean;
+  connect: () => Promise<void>;
+}) {
+  return (
+    <>
+      <p className="break-words text-sm font-medium">{entry.label}</p>
+      {entry.guest_access_authorized ? (
+        <p role="status" className="flex items-center gap-2 text-sm">
+          <Check className="size-4 text-primary" aria-hidden="true" />
+          Wi-Fi access allowed
+        </p>
+      ) : (
+        <Button className="w-full" disabled={connecting || finished} onClick={() => void connect()}>
+          {connecting ? <Spinner /> : <Wifi className="size-4" aria-hidden="true" />}
+          {connecting ? "Connecting…" : "Connect for 60 minutes"}
+        </Button>
+      )}
+    </>
   );
 }

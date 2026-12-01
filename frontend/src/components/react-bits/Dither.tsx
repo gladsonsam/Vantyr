@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import { useEffect, useRef, type CSSProperties } from "react";
 
 export type DitherColor = string | [number, number, number];
@@ -401,7 +402,7 @@ const Dither = ({
     dpr,
   };
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  useCommittedRef(settingsRef, settings);
 
   useEffect(() => {
     const container = containerRef.current;

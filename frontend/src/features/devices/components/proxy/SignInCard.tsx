@@ -10,7 +10,7 @@ import { IssueCredentialDialog } from "@/features/network/proxy/IssueCredentialD
 import {
   credentialsForDevice,
   credentialStatus,
-  PROXY_CREDENTIAL_HELP,
+  PROXY_SIGNIN_GUIDANCE,
   STATUS_TEXT,
 } from "@/features/network/proxy/proxyAccessLib";
 import {
@@ -135,7 +135,7 @@ function SignInBody({
       title={TITLE}
       help={
         <HelpTip label="What is this?">
-          {PROXY_CREDENTIAL_HELP} Revoking a credential also ends its sessions.
+          {PROXY_SIGNIN_GUIDANCE} Revoking a credential also ends its sessions.
         </HelpTip>
       }
     >

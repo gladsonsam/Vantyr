@@ -278,14 +278,18 @@ export default function CountUp({
 
   useEffect(() => {
     if (!active || !startWhen) return;
-    startedRef.current = true;
-    setPlay((previous) => ({
-      id: (previous?.id || 0) + 1,
-      from: valueRef.current,
-      to: endValue,
-      spin: false,
-      wait: true,
-    }));
+    // Start after layout; changing the target before this frame cancels the obsolete start.
+    const frame = requestAnimationFrame(() => {
+      startedRef.current = true;
+      setPlay((previous) => ({
+        id: (previous?.id || 0) + 1,
+        from: valueRef.current,
+        to: endValue,
+        spin: false,
+        wait: true,
+      }));
+    });
+    return () => cancelAnimationFrame(frame);
   }, [active, startWhen, endValue]);
 
   useEffect(() => {

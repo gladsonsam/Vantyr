@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router-dom";
 import { z } from "zod";
 import { Check, Clock, LogIn, LogOut, RefreshCw } from "lucide-react";
@@ -8,7 +9,6 @@ import { familyMemberSchema } from "@/api/endpoints/familyPortal";
 import { AuthLayout } from "@/features/auth/AuthLayout";
 import { FamilyDevices } from "./FamilyDevices";
 import { FamilyWifi } from "./FamilyWifi";
-import { FamilyPersonalWifi } from "./FamilyPersonalWifi";
 
 const sessionSchema = z.object({
   home_id: z.uuid(),
@@ -34,10 +34,33 @@ function homeFrom(pathname: string) {
 export function FamilyPortalPage() {
   const location = useLocation();
   const home = homeFrom(location.pathname);
-  const [session, setSession] = useState<FamilySession | null>(null);
-  const [pending, setPending] = useState(true);
-  const [error, setError] = useState("");
-  const [refresh, setRefresh] = useState(0);
+  const queryClient = useQueryClient();
+  const [actionPending, setActionPending] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const sessionKey = ["family", "session", home];
+  const sessionQuery = useQuery({
+    queryKey: sessionKey,
+    queryFn: async ({ signal }): Promise<FamilySession | null> => {
+      const response = await fetch("/api/family/me", {
+        credentials: "same-origin",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal,
+      });
+      if (response.status === 401) return null;
+      if (!response.ok) throw new Error("Couldn’t check sign-in. Please try again.");
+      const value = sessionSchema.parse(await response.json());
+      return home && home !== value.home_id ? null : value;
+    },
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchInterval: (query) => (query.state.data?.member.state === "pending" ? 5000 : false),
+  });
+  const session = sessionQuery.data;
+  const pending = actionPending || sessionQuery.isPending;
+  const error =
+    actionError || (sessionQuery.isError ? "Couldn’t check sign-in. Please try again." : "");
   const [wifiExpected] = useState(() => {
     if (new URLSearchParams(location.search).get("wifi") === "join") return true;
     try {
@@ -68,57 +91,21 @@ export function FamilyPortalPage() {
     }
   }, [home, location.search]);
   useEffect(() => {
-    if (home) {
-      try {
-        sessionStorage.setItem(savedHome, home);
-      } catch {
-        /* sign-in does not depend on browser storage */
-      }
+    if (!home) return;
+    try {
+      sessionStorage.setItem(savedHome, home);
+    } catch {
+      // A blocked browser store does not change the cookie-backed session.
     }
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const response = await fetch("/api/family/me", {
-          credentials: "same-origin",
-          cache: "no-store",
-          referrerPolicy: "no-referrer",
-          signal: controller.signal,
-        });
-        if (response.status === 401) {
-          if (!controller.signal.aborted) {
-            setSession(null);
-            setError("");
-          }
-          return;
-        }
-        if (!response.ok) throw new Error("Couldn’t check sign-in. Please try again.");
-        const value = sessionSchema.parse(await response.json());
-        if (!controller.signal.aborted) {
-          setSession(home && home !== value.home_id ? null : value);
-          setError("");
-        }
-      } catch {
-        if (!controller.signal.aborted) setError("Couldn’t check sign-in. Please try again.");
-      } finally {
-        if (!controller.signal.aborted) setPending(false);
-      }
-    })();
-    return () => controller.abort();
-  }, [home, refresh]);
-  useEffect(() => {
-    if (session?.member.state !== "pending") return;
-    const timer = window.setInterval(() => setRefresh((n) => n + 1), 5000);
-    return () => window.clearInterval(timer);
-  }, [session?.member.state]);
+  }, [home]);
   function reload() {
-    setPending(true);
-    setError("");
-    setRefresh((n) => n + 1);
+    setActionError("");
+    void sessionQuery.refetch();
   }
   async function signOut() {
     if (!session) return;
-    setPending(true);
-    setError("");
+    setActionPending(true);
+    setActionError("");
     try {
       const response = await fetch("/api/family/logout", {
         method: "POST",
@@ -128,11 +115,13 @@ export function FamilyPortalPage() {
         headers: { "X-CSRF-Token": session.csrf_token },
       });
       if (!response.ok) throw new Error("sign-out failed");
-      setSession(null);
+      queryClient.setQueryData(sessionKey, null);
+      queryClient.removeQueries({ queryKey: ["family", "devices"] });
+      queryClient.removeQueries({ queryKey: ["family", "wifi"] });
     } catch {
-      setError("Couldn’t sign out. Please try again.");
+      setActionError("Couldn’t sign out. Please try again.");
     } finally {
-      setPending(false);
+      setActionPending(false);
     }
   }
   return (
@@ -149,36 +138,12 @@ export function FamilyPortalPage() {
             <span className="sr-only">Checking sign-in</span>
           </div>
         ) : session ? (
-          <>
-            {session.member.state === "approved" ? (
-              <Check className="mx-auto size-7 text-primary" aria-hidden="true" />
-            ) : (
-              <Clock className="mx-auto size-7 text-muted-foreground" aria-hidden="true" />
-            )}
-            <h2 className="break-words text-lg font-medium">{session.member.display_name}</h2>
-            <p className="text-sm text-muted-foreground">
-              {session.member.state === "approved"
-                ? "Family access approved"
-                : "Waiting for a parent’s approval"}
-            </p>
-            {session.member.state === "approved" ? (
-              <>
-                <FamilyWifi csrf={session.csrf_token} expected={wifiExpected} />
-                <FamilyPersonalWifi />
-                <FamilyDevices csrf={session.csrf_token} />
-              </>
-            ) : null}
-            <div className="flex flex-wrap justify-center gap-2">
-              <Button variant="outline" onClick={reload}>
-                <RefreshCw className="size-4" aria-hidden="true" />
-                Refresh
-              </Button>
-              <Button variant="ghost" onClick={() => void signOut()}>
-                <LogOut className="size-4" aria-hidden="true" />
-                Sign out
-              </Button>
-            </div>
-          </>
+          <FamilyMemberStatus
+            session={session}
+            wifiExpected={wifiExpected}
+            reload={reload}
+            signOut={signOut}
+          />
         ) : home ? (
           <>
             <p className="text-sm text-muted-foreground">Use your family’s existing login.</p>
@@ -207,5 +172,60 @@ export function FamilyPortalPage() {
         ) : null}
       </div>
     </AuthLayout>
+  );
+}
+
+function FamilyMemberStatus({
+  session,
+  wifiExpected,
+  reload,
+  signOut,
+}: {
+  session: {
+    home_id: string;
+    member: {
+      id: string;
+      display_name: string;
+      person_id: string | null;
+      revision: number;
+      state: "pending" | "approved" | "revoked";
+    };
+    csrf_token: string;
+    expires_at: string;
+  };
+  wifiExpected: boolean;
+  reload: () => void;
+  signOut: () => Promise<void>;
+}) {
+  return (
+    <>
+      {session.member.state === "approved" ? (
+        <Check className="mx-auto size-7 text-primary" aria-hidden="true" />
+      ) : (
+        <Clock className="mx-auto size-7 text-muted-foreground" aria-hidden="true" />
+      )}
+      <h2 className="break-words text-lg font-medium">{session.member.display_name}</h2>
+      <p className="text-sm text-muted-foreground">
+        {session.member.state === "approved"
+          ? "Family access approved"
+          : "Waiting for a parent’s approval"}
+      </p>
+      {session.member.state === "approved" ? (
+        <>
+          <FamilyWifi csrf={session.csrf_token} expected={wifiExpected} />
+          <FamilyDevices csrf={session.csrf_token} />
+        </>
+      ) : null}
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button variant="outline" onClick={reload}>
+          <RefreshCw className="size-4" aria-hidden="true" />
+          Refresh
+        </Button>
+        <Button variant="ghost" onClick={() => void signOut()}>
+          <LogOut className="size-4" aria-hidden="true" />
+          Sign out
+        </Button>
+      </div>
+    </>
   );
 }

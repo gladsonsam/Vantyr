@@ -239,7 +239,7 @@ function searchEvents(all: DnsEventRow[], q: DnsEventsRequest): DnsEventsRespons
     return (
       at >= fromMs &&
       at <= toMs &&
-      (!needle || (r.domain ?? "").includes(needle)) &&
+      matchesDomainSearch(r.domain, needle) &&
       (q.deviceId === undefined || r.device_id === q.deviceId) &&
       (q.reason === undefined || r.reason_code === q.reason) &&
       (q.allow === undefined || r.allow === q.allow)
@@ -457,4 +457,8 @@ export function demoDnsEventsApi(): Partial<ApiClient> {
     dnsStats: async (_household, query = {}) => statsFor(all, query),
     dnsReporters: async () => demoReporters(),
   };
+}
+
+function matchesDomainSearch(domain: string | null, needle: string | undefined): boolean {
+  return !needle || (domain ?? "").includes(needle);
 }

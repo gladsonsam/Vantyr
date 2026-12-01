@@ -487,7 +487,8 @@ export function validateBlockPageHtml(html: string): string | null {
 }
 
 function unknownFields(value: object, allowed: readonly string[]): string[] {
-  return Object.keys(value).filter((key) => !allowed.includes(key));
+  const keys = new Set(allowed);
+  return Object.keys(value).filter((key) => !keys.has(key));
 }
 
 /**

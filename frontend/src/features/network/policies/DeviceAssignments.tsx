@@ -107,69 +107,12 @@ export function DeviceAssignments({
             </Select>
           </div>
 
-          <ul className="divide-y divide-border/50">
-            {devices.isPending ? (
-              <li className="py-3 text-sm text-muted-foreground">Loading devices…</li>
-            ) : null}
-            {(devices.data?.devices ?? []).map((device) => {
-              const chosen = assignments.byDevice[device.id];
-              return (
-                <li
-                  key={device.id}
-                  className="flex flex-wrap items-center justify-between gap-3 py-2.5"
-                >
-                  <span className="min-w-0 text-sm">
-                    <span className="font-medium">{device.label}</span>
-                    <span className="text-muted-foreground"> / {device.device_type}</span>
-                  </span>
-                  <Select
-                    value={chosen ?? FALLBACK}
-                    onValueChange={(v) => {
-                      const next = { ...assignments.byDevice };
-                      if (v === FALLBACK || v === null) delete next[device.id];
-                      else next[device.id] = v as string;
-                      onChange({ ...assignments, byDevice: next });
-                    }}
-                  >
-                    <SelectTrigger aria-label={`Profile for ${device.label}`} className="w-52">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={FALLBACK}>
-                        Use the fallback{assignments.fallback ? ` (${assignments.fallback})` : ""}
-                      </SelectItem>
-                      {named.map((p) => (
-                        <SelectItem key={p.key} value={p.profileId}>
-                          {p.profileId}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </li>
-              );
-            })}
-            {Object.entries(assignments.byDevice)
-              .filter(([id]) => devices.data && !devices.data.devices.some((d) => d.id === id))
-              .map(([id, name]) => (
-                <li key={id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
-                  <span className="text-sm text-destructive">
-                    A device that is no longer in this household ({id.slice(0, 8)}…) is assigned to
-                    “{name}”. Remove it before publishing.
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      const next = { ...assignments.byDevice };
-                      delete next[id];
-                      onChange({ ...assignments, byDevice: next });
-                    }}
-                  >
-                    Remove
-                  </Button>
-                </li>
-              ))}
-          </ul>
+          <DeviceProfileAssignments
+            devices={devices}
+            assignments={assignments}
+            onChange={onChange}
+            named={named}
+          />
 
           {locked ? (
             <div className="space-y-2">
@@ -186,28 +129,7 @@ export function DeviceAssignments({
                   {failure}
                 </p>
               ) : null}
-              {outcome ? (
-                <div role="status" className="space-y-1 text-[0.8125rem] text-muted-foreground">
-                  <p>
-                    Saved as revision {outcome.revision} without device assignments (changed:{" "}
-                    {outcome.changed_fields.join(", ") || "nothing"}). Not applied.
-                  </p>
-                  {outcome.gateways_still_pinned_to_managed.length > 0 ? (
-                    <p className="text-warning">
-                      Still pinned to an older managed revision:{" "}
-                      {outcome.gateways_still_pinned_to_managed
-                        .map(
-                          (id) =>
-                            gateways.data?.gateways.find((g) => g.id === id)?.label ??
-                            `${id.slice(0, 8)}…`,
-                        )
-                        .join(", ")}
-                      . Disabling does not move them: set this revision as each gateway’s desired
-                      revision from History.
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
+              {outcome ? <ProfileAssignmentOutcome outcome={outcome} gateways={gateways} /> : null}
               <ConfirmDeleteDialog
                 open={confirming}
                 pending={disableDeviceProfiles.isPending}
@@ -242,6 +164,117 @@ export function DeviceAssignments({
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function DeviceProfileAssignments({
+  devices,
+  assignments,
+  onChange,
+  named,
+}: {
+  devices: import("@tanstack/react-query").UseQueryResult<
+    { devices: import("@/api/types").NetworkDevice[] },
+    Error
+  >;
+  assignments: EditorAssignments;
+  onChange: (next: EditorAssignments | null) => void;
+  named: EditorProfile[];
+}) {
+  return (
+    <ul className="divide-y divide-border/50">
+      {devices.isPending ? (
+        <li className="py-3 text-sm text-muted-foreground">Loading devices…</li>
+      ) : null}
+      {(devices.data?.devices ?? []).map((device) => {
+        const chosen = assignments.byDevice[device.id];
+        return (
+          <li key={device.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+            <span className="min-w-0 text-sm">
+              <span className="font-medium">{device.label}</span>
+              <span className="text-muted-foreground"> / {device.device_type}</span>
+            </span>
+            <Select
+              value={chosen ?? FALLBACK}
+              onValueChange={(v) => {
+                const next = { ...assignments.byDevice };
+                if (v === FALLBACK || v === null) delete next[device.id];
+                else next[device.id] = v as string;
+                onChange({ ...assignments, byDevice: next });
+              }}
+            >
+              <SelectTrigger aria-label={`Profile for ${device.label}`} className="w-52">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={FALLBACK}>
+                  Use the fallback{assignments.fallback ? ` (${assignments.fallback})` : ""}
+                </SelectItem>
+                {named.map((p) => (
+                  <SelectItem key={p.key} value={p.profileId}>
+                    {p.profileId}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </li>
+        );
+      })}
+      {Object.entries(assignments.byDevice)
+        .filter(([id]) => devices.data && !devices.data.devices.some((d) => d.id === id))
+        .map(([id, name]) => (
+          <li key={id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+            <span className="text-sm text-destructive">
+              A device that is no longer in this household ({id.slice(0, 8)}…) is assigned to “
+              {name}”. Remove it before publishing.
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const next = { ...assignments.byDevice };
+                delete next[id];
+                onChange({ ...assignments, byDevice: next });
+              }}
+            >
+              Remove
+            </Button>
+          </li>
+        ))}
+    </ul>
+  );
+}
+
+function ProfileAssignmentOutcome({
+  outcome,
+  gateways,
+}: {
+  outcome: DisableDeviceProfilesResult;
+  gateways: import("@tanstack/react-query").UseQueryResult<
+    { gateways: import("@/api/types").NetworkGateway[] },
+    Error
+  >;
+}) {
+  return (
+    <div role="status" className="space-y-1 text-[0.8125rem] text-muted-foreground">
+      <p>
+        Saved as revision {outcome.revision} without device assignments (changed:{" "}
+        {outcome.changed_fields.join(", ") || "nothing"}). Not applied.
+      </p>
+      {outcome.gateways_still_pinned_to_managed.length > 0 ? (
+        <p className="text-warning">
+          Still pinned to an older managed revision:{" "}
+          {outcome.gateways_still_pinned_to_managed
+            .map(
+              (id) =>
+                gateways.data?.gateways.find((g) => g.id === id)?.label ?? `${id.slice(0, 8)}…`,
+            )
+            .join(", ")}
+          . Disabling does not move them: set this revision as each gateway’s desired revision from
+          History.
+        </p>
+      ) : null}
     </div>
   );
 }

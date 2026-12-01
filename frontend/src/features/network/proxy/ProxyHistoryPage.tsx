@@ -215,68 +215,13 @@ export function ProxyHistoryPage({
     const events = pages.flatMap((p) => (p.state === "ready" ? p.data.events : []));
     const meta = first?.state === "ready" ? first.data : null;
     return (
-      <SettingsSection
-        title="Requests"
-        icon={<Globe />}
-        help="Stored requests and connection blocks. Expand a row for details. Connection-only rows have no page path. Requests outside Vantyr and unsaved requests are not included."
-      >
-        {events.length === 0 ? (
-          <p className="px-5 py-6 text-sm text-muted-foreground">
-            No web requests received for this selection.
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left" aria-label="Web requests">
-              <thead className="border-b border-border text-xs text-muted-foreground">
-                <tr>
-                  {["Time", "Website", "Client", "Result", "Why"].map((heading) => (
-                    <th key={heading} scope="col" className="px-3 py-2 font-medium">
-                      {heading}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {events.map((event) => (
-                  <Row
-                    key={event.id}
-                    event={event}
-                    deviceLabel={
-                      deviceLabels.get(event.deviceId) ?? `Device ${shortId(event.deviceId)}`
-                    }
-                    personLabel={
-                      event.reportedPersonId
-                        ? (personLabels.get(event.reportedPersonId) ??
-                          `reported person ${shortId(event.reportedPersonId)}`)
-                        : null
-                    }
-                  />
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 px-5 py-3">
-          <p className="text-xs text-muted-foreground">
-            {meta
-              ? `Up to ${retentionText(meta.retentionSecs)} / ${meta.retainedEventCap.toLocaleString("en")} stored requests`
-              : null}
-          </p>
-          {history.hasNextPage ? (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={history.isFetchingNextPage}
-              onClick={() => void history.fetchNextPage()}
-            >
-              {history.isFetchingNextPage ? <Spinner /> : null}
-              Load more
-            </Button>
-          ) : events.length > 0 ? (
-            <span className="text-xs text-muted-foreground">No more retained requests match.</span>
-          ) : null}
-        </div>
-      </SettingsSection>
+      <ProxyRequestsSection
+        events={events}
+        deviceLabels={deviceLabels}
+        personLabels={personLabels}
+        meta={meta}
+        history={history}
+      />
     );
   })();
 
@@ -312,69 +257,226 @@ export function ProxyHistoryPage({
         ) : (
           <span />
         )}
-        <div className="flex flex-wrap items-center gap-2">
-          {scoped ? null : (
-            <Select value={device} onValueChange={(v) => setDevice((v as string | null) ?? ALL)}>
-              <SelectTrigger aria-label="Device" className="w-44">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL}>All devices</SelectItem>
-                {(devices.data?.devices ?? []).map((d) => (
-                  <SelectItem key={d.id} value={d.id}>
-                    {d.label}
-                  </SelectItem>
+        <ProxyHistoryFilters
+          scoped={scoped}
+          device={device}
+          setDevice={setDevice}
+          devices={devices}
+          range={range}
+          setRange={setRange}
+          history={history}
+          counts={counts}
+          live={live}
+          setLive={setLive}
+          eventsLink={eventsLink}
+        />
+      </div>
+      {body}
+    </div>
+  );
+}
+
+function ProxyRequestsSection({
+  events,
+  deviceLabels,
+  personLabels,
+  meta,
+  history,
+}: {
+  events: ProxyObservation[];
+  deviceLabels: Map<string, string>;
+  personLabels: Map<string, string>;
+  meta: import("@/features/network/runtime/types").ProxyHistoryPage | null;
+  history:
+    | import("@tanstack/query-core").InfiniteQueryObserverSuccessResult<
+        import("@tanstack/query-core").InfiniteData<
+          import("@/features/network/runtime/types").Availability<
+            import("@/features/network/runtime/types").ProxyHistoryPage
+          >,
+          unknown
+        >,
+        Error
+      >
+    | import("@tanstack/query-core").InfiniteQueryObserverPlaceholderResult<
+        import("@tanstack/query-core").InfiniteData<
+          import("@/features/network/runtime/types").Availability<
+            import("@/features/network/runtime/types").ProxyHistoryPage
+          >,
+          unknown
+        >,
+        Error
+      >;
+}) {
+  return (
+    <SettingsSection
+      title="Requests"
+      icon={<Globe />}
+      help="Stored requests and connection blocks. Expand a row for details. Connection-only rows have no page path. Requests outside Vantyr and unsaved requests are not included."
+    >
+      {events.length === 0 ? (
+        <p className="px-5 py-6 text-sm text-muted-foreground">
+          No web requests received for this selection.
+        </p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left" aria-label="Web requests">
+            <thead className="border-b border-border text-xs text-muted-foreground">
+              <tr>
+                {["Time", "Website", "Client", "Result", "Why"].map((heading) => (
+                  <th key={heading} scope="col" className="px-3 py-2 font-medium">
+                    {heading}
+                  </th>
                 ))}
-              </SelectContent>
-            </Select>
-          )}
-          <Select
-            value={range.id}
-            onValueChange={(v) => {
-              const id = ((v as string | null) ?? "7d") as HistoryRangeId;
-              setRange({ id, from: rangeStart(id) });
-            }}
-          >
-            <SelectTrigger aria-label="Time range" className="w-44">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {HISTORY_RANGES.map((r) => (
-                <SelectItem key={r.id} value={r.id}>
-                  {r.label}
-                </SelectItem>
+              </tr>
+            </thead>
+            <tbody>
+              {events.map((event) => (
+                <Row
+                  key={event.id}
+                  event={event}
+                  deviceLabel={
+                    deviceLabels.get(event.deviceId) ?? `Device ${shortId(event.deviceId)}`
+                  }
+                  personLabel={
+                    event.reportedPersonId
+                      ? (personLabels.get(event.reportedPersonId) ??
+                        `reported person ${shortId(event.reportedPersonId)}`)
+                      : null
+                  }
+                />
               ))}
-            </SelectContent>
-          </Select>
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 px-5 py-3">
+        <p className="text-xs text-muted-foreground">
+          {meta
+            ? `Up to ${retentionText(meta.retentionSecs)} / ${meta.retainedEventCap.toLocaleString("en")} stored requests`
+            : null}
+        </p>
+        {history.hasNextPage ? (
           <Button
             variant="outline"
             size="sm"
-            disabled={history.isFetching || counts.isFetching}
-            onClick={() => {
-              void history.refetch();
-              void counts.refetch();
-            }}
+            disabled={history.isFetchingNextPage}
+            onClick={() => void history.fetchNextPage()}
           >
-            <RefreshCw className="size-4" aria-hidden="true" />
-            Refresh
+            {history.isFetchingNextPage ? <Spinner /> : null}
+            Load more
           </Button>
-          <Button
-            variant={live ? "default" : "outline"}
-            size="sm"
-            aria-pressed={live}
-            onClick={() => setLive(!live)}
-          >
-            {live ? (
-              <Pause className="size-4" aria-hidden="true" />
-            ) : (
-              <Play className="size-4" aria-hidden="true" />
-            )}
-            {live ? "Pause live" : "Live"}
-          </Button>
-          {eventsLink ? <CopyTextButton text={eventsLink} label="Copy events link" /> : null}
-        </div>
+        ) : events.length > 0 ? (
+          <span className="text-xs text-muted-foreground">No more retained requests match.</span>
+        ) : null}
       </div>
-      {body}
+    </SettingsSection>
+  );
+}
+
+function ProxyHistoryFilters({
+  scoped,
+  device,
+  setDevice,
+  devices,
+  range,
+  setRange,
+  history,
+  counts,
+  live,
+  setLive,
+  eventsLink,
+}: {
+  scoped: boolean;
+  device: string;
+  setDevice: import("react").Dispatch<import("react").SetStateAction<string>>;
+  devices: import("@tanstack/react-query").UseQueryResult<
+    { devices: import("../../../api/types").NetworkDevice[] },
+    Error
+  >;
+  range: { id: HistoryRangeId; from: string | undefined };
+  setRange: import("react").Dispatch<
+    import("react").SetStateAction<{ id: HistoryRangeId; from: string | undefined }>
+  >;
+  history: import("@tanstack/react-query").UseInfiniteQueryResult<
+    import("@tanstack/query-core").InfiniteData<
+      import("@/features/network/runtime/types").Availability<
+        import("@/features/network/runtime/types").ProxyHistoryPage
+      >,
+      unknown
+    >,
+    Error
+  >;
+  counts: import("@tanstack/react-query").UseQueryResult<
+    import("@/features/network/runtime/types").Availability<
+      import("@/features/network/runtime/types").ProxyCounts
+    >,
+    Error
+  >;
+  live: boolean;
+  setLive: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+  eventsLink: string | null;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {scoped ? null : (
+        <Select value={device} onValueChange={(v) => setDevice((v as string | null) ?? ALL)}>
+          <SelectTrigger aria-label="Device" className="w-44">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={ALL}>All devices</SelectItem>
+            {(devices.data?.devices ?? []).map((d) => (
+              <SelectItem key={d.id} value={d.id}>
+                {d.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+      <Select
+        value={range.id}
+        onValueChange={(v) => {
+          const id = ((v as string | null) ?? "7d") as HistoryRangeId;
+          setRange({ id, from: rangeStart(id) });
+        }}
+      >
+        <SelectTrigger aria-label="Time range" className="w-44">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {HISTORY_RANGES.map((r) => (
+            <SelectItem key={r.id} value={r.id}>
+              {r.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={history.isFetching || counts.isFetching}
+        onClick={() => {
+          void history.refetch();
+          void counts.refetch();
+        }}
+      >
+        <RefreshCw className="size-4" aria-hidden="true" />
+        Refresh
+      </Button>
+      <Button
+        variant={live ? "default" : "outline"}
+        size="sm"
+        aria-pressed={live}
+        onClick={() => setLive(!live)}
+      >
+        {live ? (
+          <Pause className="size-4" aria-hidden="true" />
+        ) : (
+          <Play className="size-4" aria-hidden="true" />
+        )}
+        {live ? "Pause live" : "Live"}
+      </Button>
+      {eventsLink ? <CopyTextButton text={eventsLink} label="Copy events link" /> : null}
     </div>
   );
 }

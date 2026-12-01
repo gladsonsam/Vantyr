@@ -89,56 +89,15 @@ export function AuditRowItem({
         </p>
       )}
       {pairs.length > 0 && (
-        <>
-          <button
-            type="button"
-            className={TOGGLE_CLASS}
-            aria-expanded={open}
-            aria-controls={detailId}
-            onClick={() => setOpen((value) => !value)}
-          >
-            <span className="sr-only">Details: </span>
-            <span
-              className={cn(
-                "min-w-0 flex-1 break-words [overflow-wrap:anywhere]",
-                !open && "line-clamp-2",
-              )}
-            >
-              {pairs.map((pair) => (
-                <span key={pair.label} className="mr-3">
-                  <span className="text-muted-foreground/70">{pair.label}</span> {pair.value}
-                </span>
-              ))}
-            </span>
-            <ChevronDown
-              aria-hidden
-              className={cn(
-                "mt-0.5 size-3.5 shrink-0 transition-transform motion-reduce:transition-none",
-                open && "rotate-180",
-              )}
-            />
-          </button>
-          {open && (
-            <div
-              id={detailId}
-              className="mb-1 flex flex-col gap-3 rounded-lg border border-border/70 p-3 text-[13px]"
-            >
-              <dl className="grid gap-x-4 gap-y-1.5 sm:grid-cols-[max-content_minmax(0,1fr)]">
-                <Fact label="When" value={fmtDateTimePrecise(row.ts)} />
-                <Fact label="Record" value={`#${row.id}`} />
-              </dl>
-              {full && (
-                <pre
-                  tabIndex={0}
-                  aria-label={`Raw record for ${action}`}
-                  className="max-h-56 overflow-auto rounded-md border border-border/60 p-2 font-sans text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                >
-                  {full}
-                </pre>
-              )}
-            </div>
-          )}
-        </>
+        <AuditEntryDetails
+          open={open}
+          detailId={detailId}
+          setOpen={setOpen}
+          pairs={pairs}
+          row={row}
+          full={full}
+          action={action}
+        />
       )}
     </li>
   );
@@ -149,6 +108,77 @@ function Fact({ label, value }: { label: string; value: string }) {
     <>
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 break-words [overflow-wrap:anywhere]">{value}</dd>
+    </>
+  );
+}
+
+function AuditEntryDetails({
+  open,
+  detailId,
+  setOpen,
+  pairs,
+  row,
+  full,
+  action,
+}: {
+  open: boolean;
+  detailId: string;
+  setOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+  pairs: import("./auditDetail").AuditDetailPair[];
+  row: AuditRow;
+  full: string | null;
+  action: string;
+}) {
+  return (
+    <>
+      <button
+        type="button"
+        className={TOGGLE_CLASS}
+        aria-expanded={open}
+        aria-controls={detailId}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="sr-only">Details: </span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 break-words [overflow-wrap:anywhere]",
+            !open && "line-clamp-2",
+          )}
+        >
+          {pairs.map((pair) => (
+            <span key={pair.label} className="mr-3">
+              <span className="text-muted-foreground/70">{pair.label}</span> {pair.value}
+            </span>
+          ))}
+        </span>
+        <ChevronDown
+          aria-hidden
+          className={cn(
+            "mt-0.5 size-3.5 shrink-0 transition-transform motion-reduce:transition-none",
+            open && "rotate-180",
+          )}
+        />
+      </button>
+      {open && (
+        <div
+          id={detailId}
+          className="mb-1 flex flex-col gap-3 rounded-lg border border-border/70 p-3 text-[13px]"
+        >
+          <dl className="grid gap-x-4 gap-y-1.5 sm:grid-cols-[max-content_minmax(0,1fr)]">
+            <Fact label="When" value={fmtDateTimePrecise(row.ts)} />
+            <Fact label="Record" value={`#${row.id}`} />
+          </dl>
+          {full && (
+            <pre
+              tabIndex={0}
+              aria-label={`Raw record for ${action}`}
+              className="max-h-56 overflow-auto rounded-md border border-border/60 p-2 font-sans text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              {full}
+            </pre>
+          )}
+        </div>
+      )}
     </>
   );
 }

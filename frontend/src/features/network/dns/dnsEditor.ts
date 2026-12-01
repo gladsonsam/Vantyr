@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@/api";
 import { dnsKeys, usePatchDnsManagement } from "@/api/queries/dnsManagement";
@@ -76,7 +76,7 @@ export interface DnsEditor {
  * as a conflict with a reload, never retried or overwritten.
  */
 export function useDnsEditor(householdId: string, desired: DnsDesiredView | null): DnsEditor {
-  const patch = usePatchDnsManagement(householdId);
+  const { mutateAsync: patchConfig, isPending: patchPending } = usePatchDnsManagement(householdId);
   const queryClient = useQueryClient();
   const [conflict, setConflict] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -101,7 +101,7 @@ export function useDnsEditor(householdId: string, desired: DnsDesiredView | null
       const problems = validateDnsOperations(operations, basis.basisConfig, basis.basisVersion);
       if (problems.length > 0) throw new Error(problems[0]!.message);
       try {
-        const result = await patch.mutateAsync({
+        const result = await patchConfig({
           expected_config_version: basis.basisVersion,
           operations,
         });
@@ -118,7 +118,7 @@ export function useDnsEditor(householdId: string, desired: DnsDesiredView | null
         throw e;
       }
     },
-    [patch, raiseConflict],
+    [patchConfig, raiseConflict],
   );
 
   const run = useCallback(
@@ -170,17 +170,20 @@ export function useDnsEditor(householdId: string, desired: DnsDesiredView | null
     void queryClient.invalidateQueries({ queryKey: dnsKeys.root(householdId) });
   }, [queryClient, householdId]);
 
-  return {
-    expectedVersion,
-    busy: patch.isPending,
-    conflict,
-    error,
-    message,
-    submit,
-    run,
-    exec,
-    reload,
-  };
+  return useMemo(
+    () => ({
+      expectedVersion,
+      busy: patchPending,
+      conflict,
+      error,
+      message,
+      submit,
+      run,
+      exec,
+      reload,
+    }),
+    [expectedVersion, patchPending, conflict, error, message, submit, run, exec, reload],
+  );
 }
 
 /** The config a dialog opened with. `pin` re-snapshots the latest when the dialog opens. */

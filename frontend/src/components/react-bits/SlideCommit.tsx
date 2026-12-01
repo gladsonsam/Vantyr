@@ -1,9 +1,11 @@
 "use client";
 
+import { capturePointer, releasePointer } from "@/lib/pointerCapture";
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   animate,
-  motion,
+  m,
   useMotionValue,
   useMotionValueEvent,
   useReducedMotion,
@@ -302,9 +304,7 @@ const SlideCommit: React.FC<SlideCommitProps> = ({
     x.stop();
     grip.current = { id: e.pointerId, grab: null, moved: false, hist: [] };
     setHeld(true);
-    try {
-      trackRef.current?.setPointerCapture(e.pointerId);
-    } catch {}
+    capturePointer(trackRef.current, e.pointerId);
     unwatch.current?.();
     const onMove = (ev: PointerEvent) => ev.isTrusted && live.current.move(ev);
     const onUp = (ev: PointerEvent) => ev.isTrusted && live.current.up(ev);
@@ -339,14 +339,12 @@ const SlideCommit: React.FC<SlideCommitProps> = ({
     if (!g || g.id !== e.pointerId) return;
     grip.current = null;
     unwatch.current?.();
-    try {
-      trackRef.current?.releasePointerCapture(e.pointerId);
-    } catch {}
+    releasePointer(trackRef.current, e.pointerId);
     setHeld(false);
     if (x.get() >= TRAVEL) commit(false);
     else if (g.moved) goHome(velocityOf(g.hist));
   };
-  live.current = { move, up };
+  useCommittedRef(live, { move, up });
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (disabled || phase === "pending" || phase === "done") return;
@@ -398,13 +396,13 @@ const SlideCommit: React.FC<SlideCommitProps> = ({
       }
     >
       <style>{STYLE}</style>
-      <motion.div
+      <m.div
         ref={trackRef}
         className="relative h-full w-full cursor-grab touch-none select-none [-webkit-touch-callout:none] [-webkit-tap-highlight-color:transparent] rounded-[var(--sc-radius)] [background:var(--sc-track)] group-data-[held]:cursor-grabbing group-data-[phase=pending]:cursor-default group-data-[phase=done]:cursor-default"
         style={{ transform: trackTransform }}
         onPointerDown={down}
       >
-        <motion.span
+        <m.span
           className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap font-medium leading-none tracking-[-0.006em] [font-size:var(--sc-font)]"
           style={{ opacity: say }}
           aria-hidden="true"
@@ -415,8 +413,8 @@ const SlideCommit: React.FC<SlideCommitProps> = ({
           <span className="[grid-area:1/1] [transition:opacity_200ms_ease,filter_200ms_ease] [color:var(--sc-no)] opacity-0 blur-[2px] group-data-[phase=error]:opacity-100 group-data-[phase=error]:blur-none">
             {errorLabel}
           </span>
-        </motion.span>
-        <motion.div
+        </m.span>
+        <m.div
           ref={capsuleRef}
           role="slider"
           tabIndex={disabled ? -1 : 0}
@@ -434,33 +432,18 @@ const SlideCommit: React.FC<SlideCommitProps> = ({
           onPointerLeave={() => setHot(false)}
           onKeyDown={onKeyDown}
         >
-          <motion.div className="absolute inset-0" style={{ transform: content }}>
-            <motion.span
-              className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 whitespace-nowrap font-semibold leading-none tracking-[-0.006em] [font-size:var(--sc-font)] [transition:filter_200ms_ease] group-data-[phase=pending]:blur-[2px] [&>svg]:block"
-              style={{ opacity: arrow }}
-              aria-hidden="true"
-            >
-              {icon ?? <HugeiconsIcon icon={ArrowRight02Icon} size={iconSize} strokeWidth={2} />}
-            </motion.span>
-            <motion.span
-              className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 whitespace-nowrap font-semibold leading-none tracking-[-0.006em] [font-size:var(--sc-font)] [transition:filter_200ms_ease] blur-[2px] group-data-[phase=pending]:blur-none"
-              style={{ opacity: spin }}
-              aria-hidden="true"
-            >
-              <Spinner size={iconSize} />
-            </motion.span>
-            <motion.span
-              className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 whitespace-nowrap font-semibold leading-none tracking-[-0.006em] [font-size:var(--sc-font)] [&>svg]:block"
-              aria-hidden="true"
-              initial={false}
-              animate={{ opacity: done ? 1 : 0, scale: done || reduce ? 1 : 0.95 }}
-              transition={{ duration: 0.2, ease: EASE_OUT }}
-            >
-              <HugeiconsIcon icon={Tick02Icon} size={Math.round(GRIP * 0.38)} strokeWidth={2.5} />
-              {doneLabel}
-            </motion.span>
-          </motion.div>
-        </motion.div>
+          <SlideCommitContent
+            content={content}
+            arrow={arrow}
+            icon={icon}
+            iconSize={iconSize}
+            spin={spin}
+            done={done}
+            reduce={reduce}
+            GRIP={GRIP}
+            doneLabel={doneLabel}
+          />
+        </m.div>
         <span className="sr-only" aria-live="polite">
           {phase === "pending"
             ? "Working"
@@ -470,9 +453,60 @@ const SlideCommit: React.FC<SlideCommitProps> = ({
                 ? errorLabel
                 : ""}
         </span>
-      </motion.div>
+      </m.div>
     </div>
   );
 };
 
 export default SlideCommit;
+
+function SlideCommitContent({
+  content,
+  arrow,
+  icon,
+  iconSize,
+  spin,
+  done,
+  reduce,
+  GRIP,
+  doneLabel,
+}: {
+  content: import("motion/react").MotionValue<string>;
+  arrow: import("motion/react").MotionValue<number>;
+  icon: React.ReactNode;
+  iconSize: number;
+  spin: import("motion/react").MotionValue<number>;
+  done: boolean;
+  reduce: boolean | null;
+  GRIP: number;
+  doneLabel: React.ReactNode;
+}) {
+  return (
+    <m.div className="absolute inset-0" style={{ transform: content }}>
+      <m.span
+        className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 whitespace-nowrap font-semibold leading-none tracking-[-0.006em] [font-size:var(--sc-font)] [transition:filter_200ms_ease] group-data-[phase=pending]:blur-[2px] [&>svg]:block"
+        style={{ opacity: arrow }}
+        aria-hidden="true"
+      >
+        {icon ?? <HugeiconsIcon icon={ArrowRight02Icon} size={iconSize} strokeWidth={2} />}
+      </m.span>
+      <m.span
+        className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 whitespace-nowrap font-semibold leading-none tracking-[-0.006em] [font-size:var(--sc-font)] [transition:filter_200ms_ease] blur-[2px] group-data-[phase=pending]:blur-none"
+        style={{ opacity: spin }}
+        aria-hidden="true"
+      >
+        <Spinner size={iconSize} />
+      </m.span>
+      <m.span
+        className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 whitespace-nowrap font-semibold leading-none tracking-[-0.006em] [font-size:var(--sc-font)] [&>svg]:block"
+        aria-hidden="true"
+        initial={false}
+        animate={{ opacity: done ? 1 : 0, scale: done || reduce ? 1 : 0.95 }}
+        transition={{ duration: 0.2, ease: EASE_OUT }}
+      >
+        <HugeiconsIcon icon={Tick02Icon} size={Math.round(GRIP * 0.38)} strokeWidth={2.5} />
+        {doneLabel}
+      </m.span>
+    </m.div>
+  );
+}

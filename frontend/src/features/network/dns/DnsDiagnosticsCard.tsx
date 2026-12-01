@@ -1,5 +1,6 @@
+import { useRowKeys } from "@/hooks/useRowKeys";
 import { useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Search } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
@@ -9,6 +10,7 @@ import { networkQueries } from "@/api/queries/network";
 import { SettingsSection } from "@/features/network/components/SettingsSection";
 const selectClass = "h-9 rounded-md border border-input bg-background px-3 text-sm";
 export function DnsDiagnosticsCard({ householdId }: { householdId: string }) {
+  const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [recordType, setRecordType] = useState("A");
   const [target, setTarget] = useState<"gateway" | "upstream">("gateway");
@@ -32,11 +34,15 @@ export function DnsDiagnosticsCard({ householdId }: { householdId: string }) {
         record_type: recordType,
         target,
       }),
-    onSuccess: (result) => setProbeId(result.id),
+    onSuccess: (result) => {
+      queryClient.setQueryData(["network", householdId, "dns-diagnostic", result.id], result);
+      setProbeId(result.id);
+    },
     onMutate: () => setProbeId(null),
   });
   const busy = request.isPending || status.data?.state === "pending";
   const result = status.data?.result;
+  const answerKeys = useRowKeys(result?.answers ?? []);
   return (
     <SettingsSection
       title="Check DNS"
@@ -107,17 +113,7 @@ export function DnsDiagnosticsCard({ householdId }: { householdId: string }) {
             </select>
           </label>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <Button type="submit" disabled={busy || !gateway || !name.trim()}>
-            {busy ? <Spinner /> : null}
-            {busy ? "Checking…" : "Run check"}
-          </Button>
-          {status.data?.state === "pending" ? (
-            <p role="status" className="text-sm text-muted-foreground">
-              Waiting for the gateway. Checks expire after one minute.
-            </p>
-          ) : null}
-        </div>
+        <DiagnosticActions busy={busy} gateway={gateway} name={name} status={status} />
         {gateways.isError ? (
           <p role="alert" className="text-sm text-destructive">
             Couldn’t load DNS gateways. Try reloading this page.
@@ -134,35 +130,89 @@ export function DnsDiagnosticsCard({ householdId }: { householdId: string }) {
           </p>
         ) : null}
         {result ? (
-          <div role="status" className="space-y-2 rounded-lg border border-border p-4 text-sm">
-            <p className="font-medium">
-              {result.outcome === "answered"
-                ? `${result.response_code ?? "Response"} · ${result.elapsed_ms} ms`
-                : result.outcome === "timed_out"
-                  ? "The DNS lookup timed out."
-                  : "The gateway could not complete this DNS check."}
-            </p>
-            {result.answers.length ? (
-              <ul className="space-y-1 break-all font-mono text-xs">
-                {result.answers.map((answer, i) => (
-                  <li key={i}>{answer}</li>
-                ))}
-              </ul>
-            ) : result.outcome === "answered" ? (
-              <p className="text-muted-foreground">No answer records were returned.</p>
-            ) : null}
-            {result.truncated ? (
-              <p className="text-xs text-muted-foreground">
-                The response was shortened. Use a DNS client for the complete result.
-              </p>
-            ) : null}
-            <p className="text-xs text-muted-foreground">
-              Reported by the gateway for {status.data?.name}. This does not test a particular
-              device’s network connection.
-            </p>
-          </div>
+          <DiagnosticResult result={result} answerKeys={answerKeys} status={status} />
         ) : null}
       </form>
     </SettingsSection>
+  );
+}
+
+function DiagnosticResult({
+  result,
+  answerKeys,
+  status,
+}: {
+  result: {
+    id: string;
+    outcome: "answered" | "timed_out" | "failed";
+    response_code: string | null;
+    answers: string[];
+    elapsed_ms: number;
+    bundle_generation: number | null;
+    truncated: boolean;
+  };
+  answerKeys: readonly string[];
+  status: import("@tanstack/react-query").UseQueryResult<
+    import("../../../api/types").DnsDiagnosticResult,
+    Error
+  >;
+}) {
+  return (
+    <div role="status" className="space-y-2 rounded-lg border border-border p-4 text-sm">
+      <p className="font-medium">
+        {result.outcome === "answered"
+          ? `${result.response_code ?? "Response"} · ${result.elapsed_ms} ms`
+          : result.outcome === "timed_out"
+            ? "The DNS lookup timed out."
+            : "The gateway could not complete this DNS check."}
+      </p>
+      {result.answers.length ? (
+        <ul className="space-y-1 break-all font-mono text-xs">
+          {result.answers.map((answer, i) => (
+            <li key={answerKeys[i]}>{answer}</li>
+          ))}
+        </ul>
+      ) : result.outcome === "answered" ? (
+        <p className="text-muted-foreground">No answer records were returned.</p>
+      ) : null}
+      {result.truncated ? (
+        <p className="text-xs text-muted-foreground">
+          The response was shortened. Use a DNS client for the complete result.
+        </p>
+      ) : null}
+      <p className="text-xs text-muted-foreground">
+        Reported by the gateway for {status.data?.name}. This does not test a particular device’s
+        network connection.
+      </p>
+    </div>
+  );
+}
+
+function DiagnosticActions({
+  busy,
+  gateway,
+  name,
+  status,
+}: {
+  busy: boolean;
+  gateway: string;
+  name: string;
+  status: import("@tanstack/react-query").UseQueryResult<
+    import("../../../api/types").DnsDiagnosticResult,
+    Error
+  >;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <Button type="submit" disabled={busy || !gateway || !name.trim()}>
+        {busy ? <Spinner /> : null}
+        {busy ? "Checking…" : "Run check"}
+      </Button>
+      {status.data?.state === "pending" ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          Waiting for the gateway. Checks expire after one minute.
+        </p>
+      ) : null}
+    </div>
   );
 }

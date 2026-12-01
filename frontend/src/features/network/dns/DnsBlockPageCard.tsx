@@ -90,59 +90,14 @@ export function DnsBlockPageCard({
             </Button>
           ))}
         </div>
-        <div className="grid gap-4 lg:grid-cols-2">
-          <div className="space-y-1.5">
-            <label htmlFor="block-page-text" className="text-sm font-medium">
-              Page text
-            </label>
-            <Textarea
-              id="block-page-text"
-              value={text}
-              disabled={locked}
-              rows={10}
-              spellCheck={false}
-              aria-invalid={problem ? true : undefined}
-              placeholder="<h1>This site is blocked</h1>"
-              className="min-h-56 font-mono text-[0.8125rem]"
-              onChange={(e) => change(e.target.value)}
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>
-                Headings, paragraphs, lists, bold, italic, code and quotes. Links, images, styles,
-                forms and scripts are removed.
-              </span>
-              <span className={bytes > BLOCK_PAGE_MAX_BYTES ? "text-destructive" : undefined}>
-                {bytes.toLocaleString("en")} / {BLOCK_PAGE_MAX_BYTES.toLocaleString("en")} bytes
-              </span>
-            </div>
-            {problem ? (
-              <p role="alert" className="text-xs text-destructive">
-                {problem}
-              </p>
-            ) : null}
-          </div>
-          <div className="space-y-1.5">
-            <p className="text-sm font-medium">Preview</p>
-            {text.trim() === "" ? (
-              <div className="flex h-[17rem] items-center justify-center rounded-lg border border-dashed border-border/70 px-4 text-center text-sm text-muted-foreground">
-                {managed
-                  ? "Write some text to preview it."
-                  : "Vantyr’s built-in page is used until you save your own text."}
-              </div>
-            ) : (
-              <iframe
-                title="Block page preview"
-                sandbox=""
-                srcDoc={previewDocument(text)}
-                className="h-[17rem] w-full rounded-lg border border-border/70 bg-[#161616]"
-              />
-            )}
-            <p className="text-xs text-muted-foreground">
-              Approximate. The real page uses a fixed Vantyr layout, and saving shows the cleaned
-              text the server kept.
-            </p>
-          </div>
-        </div>
+        <BlockPageEditor
+          text={text}
+          locked={locked}
+          problem={problem}
+          change={change}
+          bytes={bytes}
+          managed={managed}
+        />
       </div>
       <SettingsActionBar
         dirty={dirty}
@@ -175,5 +130,77 @@ export function DnsBlockPageCard({
         }
       />
     </SettingsSection>
+  );
+}
+
+function BlockPageEditor({
+  text,
+  locked,
+  problem,
+  change,
+  bytes,
+  managed,
+}: {
+  text: string;
+  locked: boolean;
+  problem: string | null;
+  change: (next: string) => void;
+  bytes: number;
+  managed: boolean;
+}) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <div className="space-y-1.5">
+        <label htmlFor="block-page-text" className="text-sm font-medium">
+          Page text
+        </label>
+        <Textarea
+          id="block-page-text"
+          value={text}
+          disabled={locked}
+          rows={10}
+          spellCheck={false}
+          aria-invalid={problem ? true : undefined}
+          placeholder="<h1>This site is blocked</h1>"
+          className="min-h-56 font-mono text-[0.8125rem]"
+          onChange={(e) => change(e.target.value)}
+        />
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>
+            Headings, paragraphs, lists, bold, italic, code and quotes. Links, images, styles, forms
+            and scripts are removed.
+          </span>
+          <span className={bytes > BLOCK_PAGE_MAX_BYTES ? "text-destructive" : undefined}>
+            {bytes.toLocaleString("en")} / {BLOCK_PAGE_MAX_BYTES.toLocaleString("en")} bytes
+          </span>
+        </div>
+        {problem ? (
+          <p role="alert" className="text-xs text-destructive">
+            {problem}
+          </p>
+        ) : null}
+      </div>
+      <div className="space-y-1.5">
+        <p className="text-sm font-medium">Preview</p>
+        {text.trim() === "" ? (
+          <div className="flex h-[17rem] items-center justify-center rounded-lg border border-dashed border-border/70 px-4 text-center text-sm text-muted-foreground">
+            {managed
+              ? "Write some text to preview it."
+              : "Vantyr’s built-in page is used until you save your own text."}
+          </div>
+        ) : (
+          <iframe
+            title="Block page preview"
+            sandbox=""
+            srcDoc={previewDocument(text)}
+            className="h-[17rem] w-full rounded-lg border border-border/70 bg-[#161616]"
+          />
+        )}
+        <p className="text-xs text-muted-foreground">
+          Approximate. The real page uses a fixed Vantyr layout, and saving shows the cleaned text
+          the server kept.
+        </p>
+      </div>
+    </div>
   );
 }

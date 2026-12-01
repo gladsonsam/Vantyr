@@ -1,3 +1,4 @@
+import { useRowKeys } from "@/hooks/useRowKeys";
 import { normalizeGroup } from "./dnsUpstreamForm";
 import { useState } from "react";
 import { Globe, Plus, Trash2 } from "lucide-react";
@@ -47,6 +48,7 @@ export function GroupEditor({
   allowDefault?: boolean;
 }) {
   const encrypted = value.mode === "encrypted" ? value.upstreams : [];
+  const upstreamKeys = useRowKeys(encrypted);
   const update = (index: number, server: DnsEncryptedUpstream) =>
     onChange({ mode: "encrypted", upstreams: encrypted.map((s, i) => (i === index ? server : s)) });
   return (
@@ -101,7 +103,10 @@ export function GroupEditor({
       ) : null}
       {value.mode === "encrypted"
         ? encrypted.map((server, index) => (
-            <div key={index} className="space-y-3 rounded-lg border border-border p-3">
+            <div
+              key={upstreamKeys[index]}
+              className="space-y-3 rounded-lg border border-border p-3"
+            >
               <div className="grid gap-3 sm:grid-cols-3">
                 <label className="space-y-1 text-sm">
                   Protocol
@@ -243,6 +248,7 @@ export function DnsUpstreamsCard({
   const saved = desired?.config.runtime.upstream_settings;
   const [draft, setDraft] = useState<{ settings: DnsUpstreamSettings; basis: number } | null>(null);
   const value = draft?.settings ?? saved ?? empty();
+  const routeKeys = useRowKeys(value.routes);
   const version = editor.expectedVersion;
   const locked = editor.busy || editor.conflict;
   const moved = draft !== null && draft.basis !== version;
@@ -373,7 +379,10 @@ export function DnsUpstreamsCard({
                 resolver.
               </p>
               {value.routes.map((route, index) => (
-                <div key={index} className="space-y-3 rounded-lg border border-border p-3">
+                <div
+                  key={routeKeys[index]}
+                  className="space-y-3 rounded-lg border border-border p-3"
+                >
                   <label className="text-sm">
                     Domain
                     <Input

@@ -1,3 +1,4 @@
+import { useRowKeys } from "@/hooks/useRowKeys";
 import { useState } from "react";
 import { ChevronRight, Globe, Trash2, X } from "lucide-react";
 import { DNS_LIMITS, validateDnsCatalog, type DnsFieldError } from "@/api/dnsManagementValidation";
@@ -106,6 +107,7 @@ function ServiceFormFields({
   errors: DnsFieldError[];
   mode: "add" | "edit";
 }) {
+  const domainKeys = useRowKeys(draft.domains);
   const set = <K extends keyof ServiceDraft>(key: K, value: ServiceDraft[K]) =>
     setDraft({ ...draft, [key]: value });
   const err = (key: string) => errorAt(errors, `catalog.services[0].${key}`);
@@ -150,7 +152,7 @@ function ServiceFormFields({
         {draft.domains.map((d, i) => {
           const msg = d.value.length > 0 ? err(`domains[${i}].value`) : null;
           return (
-            <div key={i} className="space-y-1">
+            <div key={domainKeys[i]} className="space-y-1">
               <div className="flex gap-2">
                 <Input
                   aria-label={`Website ${i + 1}`}
@@ -334,33 +336,16 @@ function ServiceDialog({
       onReset={() => setDraft(service ? draftOf(service) : EMPTY_SERVICE)}
       footerExtra={
         service ? (
-          <div className="space-y-2 border-t border-border/50 pt-3">
-            <HoldAction
-              ariaLabel={`Hold to remove ${service.label}`}
-              doneLabel="Removing"
-              icon={<Trash2 />}
-              disabled={stale}
-              onHold={() => {
-                setRemoveError(null);
-                editor.submit(removeOps(), basis).catch((e: unknown) => {
-                  setRemoveError(e instanceof Error ? e.message : "Request failed");
-                });
-              }}
-            >
-              Hold to remove
-            </HoldAction>
-            {removeError ? (
-              <p role="alert" className="text-sm text-destructive">
-                {removeError}
-              </p>
-            ) : null}
-            {selected.includes(service.id) ? (
-              <p className="text-xs text-muted-foreground">
-                This service is selected for blocking. Removing it also unselects it, saved together
-                in one change.
-              </p>
-            ) : null}
-          </div>
+          <RemoveServiceAction
+            service={service}
+            stale={stale}
+            setRemoveError={setRemoveError}
+            editor={editor}
+            removeOps={removeOps}
+            basis={basis}
+            removeError={removeError}
+            selected={selected}
+          />
         ) : null
       }
     >
@@ -390,6 +375,7 @@ function ServiceRow({
   desired: DnsDesiredView;
   onToggle: (checked: boolean) => void;
 }) {
+  const domainKeys = useRowKeys(service.domains);
   const [open, setOpen] = useState(false);
   const detailId = `svc-detail-${service.id}`;
   return (
@@ -425,24 +411,7 @@ function ServiceRow({
         </div>
       </div>
       {open ? (
-        <div id={detailId} className="mt-3 space-y-2 pl-7 text-[0.8125rem]">
-          <ul className="space-y-0.5 font-mono text-xs">
-            {service.domains.map((d, i) => (
-              <li key={i}>
-                <span className="inline-block w-14 font-sans text-muted-foreground">{d.type}</span>
-                {d.value}
-              </li>
-            ))}
-          </ul>
-          {service.source || service.evidence || service.license ? (
-            <dl className="space-y-0.5 text-muted-foreground">
-              {service.source ? <div>Source: {service.source}</div> : null}
-              {service.evidence ? <div>Evidence: {service.evidence}</div> : null}
-              {service.license ? <div>Licence: {service.license}</div> : null}
-              <div>Declared by the operator, not verified.</div>
-            </dl>
-          ) : null}
-        </div>
+        <ServiceDomains detailId={detailId} service={service} domainKeys={domainKeys} />
       ) : null}
     </div>
   );
@@ -507,6 +476,7 @@ export function DnsServicesCard({
 }) {
   const services = desired?.config.catalog?.services ?? [];
   const selected = desired?.config.selected_services ?? [];
+  const selectedIds = new Set(selected);
   const toggle = (id: string, on: boolean) => {
     const ids = on ? [...new Set([...selected, id])] : selected.filter((x) => x !== id);
     void editor.run([{ op: "select_services", ids }], desired?.config_version ?? 0);
@@ -528,7 +498,7 @@ export function DnsServicesCard({
           <ServiceRow
             key={service.id}
             service={service}
-            checked={selected.includes(service.id)}
+            checked={selectedIds.has(service.id)}
             editor={editor}
             desired={desired}
             onToggle={(on) => toggle(service.id, on)}
@@ -546,5 +516,86 @@ export function DnsServicesCard({
         </div>
       ) : null}
     </SettingsSection>
+  );
+}
+
+function RemoveServiceAction({
+  service,
+  stale,
+  setRemoveError,
+  editor,
+  removeOps,
+  basis,
+  removeError,
+  selected,
+}: {
+  service: DnsServiceDefinition;
+  stale: boolean;
+  setRemoveError: import("react").Dispatch<import("react").SetStateAction<string | null>>;
+  editor: DnsEditor;
+  removeOps: () => DnsOperation[];
+  basis: import("./dnsEditor").DnsBasis;
+  removeError: string | null;
+  selected: string[];
+}) {
+  return (
+    <div className="space-y-2 border-t border-border/50 pt-3">
+      <HoldAction
+        ariaLabel={`Hold to remove ${service.label}`}
+        doneLabel="Removing"
+        icon={<Trash2 />}
+        disabled={stale}
+        onHold={() => {
+          setRemoveError(null);
+          editor.submit(removeOps(), basis).catch((e: unknown) => {
+            setRemoveError(e instanceof Error ? e.message : "Request failed");
+          });
+        }}
+      >
+        Hold to remove
+      </HoldAction>
+      {removeError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {removeError}
+        </p>
+      ) : null}
+      {selected.includes(service.id) ? (
+        <p className="text-xs text-muted-foreground">
+          This service is selected for blocking. Removing it also unselects it, saved together in
+          one change.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function ServiceDomains({
+  detailId,
+  service,
+  domainKeys,
+}: {
+  detailId: string;
+  service: DnsServiceDefinition;
+  domainKeys: readonly string[];
+}) {
+  return (
+    <div id={detailId} className="mt-3 space-y-2 pl-7 text-[0.8125rem]">
+      <ul className="space-y-0.5 font-mono text-xs">
+        {service.domains.map((d, i) => (
+          <li key={domainKeys[i]}>
+            <span className="inline-block w-14 font-sans text-muted-foreground">{d.type}</span>
+            {d.value}
+          </li>
+        ))}
+      </ul>
+      {service.source || service.evidence || service.license ? (
+        <dl className="space-y-0.5 text-muted-foreground">
+          {service.source ? <div>Source: {service.source}</div> : null}
+          {service.evidence ? <div>Evidence: {service.evidence}</div> : null}
+          {service.license ? <div>Licence: {service.license}</div> : null}
+          <div>Declared by the operator, not verified.</div>
+        </dl>
+      ) : null}
+    </div>
   );
 }

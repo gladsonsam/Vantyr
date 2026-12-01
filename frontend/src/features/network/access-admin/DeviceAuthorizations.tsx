@@ -47,28 +47,12 @@ export function DeviceAuthorizations({
       </div>
 
       {active ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <Select value={device} onValueChange={(v) => setDevice(v as string | null)}>
-            <SelectTrigger className="w-64" aria-label="Device to authorize">
-              <SelectValue placeholder="Choose a household device" />
-            </SelectTrigger>
-            <SelectContent>
-              {deviceRows.map((d) => (
-                <SelectItem key={d.id} value={d.id}>
-                  {d.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!device || authorize.isPending}
-            onClick={() => device && authorize.mutate(device, { onSuccess: () => setDevice(null) })}
-          >
-            {authorize.isPending ? <Spinner /> : <ShieldPlus />} Authorize device
-          </Button>
-        </div>
+        <AuthorizeDeviceControls
+          device={device}
+          setDevice={setDevice}
+          deviceRows={deviceRows}
+          authorize={authorize}
+        />
       ) : (
         <p className="text-sm text-muted-foreground">
           This binding is revoked, so no new devices can be authorized.
@@ -117,6 +101,48 @@ export function DeviceAuthorizations({
           {list.isFetchingNextPage ? <Spinner /> : null} Load more
         </Button>
       ) : null}
+    </div>
+  );
+}
+
+function AuthorizeDeviceControls({
+  device,
+  setDevice,
+  deviceRows,
+  authorize,
+}: {
+  device: string | null;
+  setDevice: import("react").Dispatch<import("react").SetStateAction<string | null>>;
+  deviceRows: import("../../../api/types").NetworkDevice[];
+  authorize: import("@tanstack/react-query").UseMutationResult<
+    { ok: boolean; enrollment_id: string },
+    Error,
+    string,
+    unknown
+  >;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Select value={device} onValueChange={(v) => setDevice(v as string | null)}>
+        <SelectTrigger className="w-64" aria-label="Device to authorize">
+          <SelectValue placeholder="Choose a household device" />
+        </SelectTrigger>
+        <SelectContent>
+          {deviceRows.map((d) => (
+            <SelectItem key={d.id} value={d.id}>
+              {d.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={!device || authorize.isPending}
+        onClick={() => device && authorize.mutate(device, { onSuccess: () => setDevice(null) })}
+      >
+        {authorize.isPending ? <Spinner /> : <ShieldPlus />} Authorize device
+      </Button>
     </div>
   );
 }

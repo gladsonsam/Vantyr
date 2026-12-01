@@ -43,18 +43,7 @@ export function DeviceCard({ row }: { row: DeviceRow }) {
   return (
     <ResourceCard
       onClick={() => navigate(href)}
-      icon={
-        <div
-          className={cn(
-            "flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground",
-            !online && "opacity-60",
-          )}
-          title={`${presentation.label}: ${online ? "Online" : "Offline"}`}
-          aria-label={`${presentation.label}: ${online ? "Online" : "Offline"}`}
-        >
-          <Icon size={19} />
-        </div>
-      }
+      icon={<DeviceIdentityIcon online={online} presentation={presentation} Icon={Icon} />}
       title={
         <>
           <div
@@ -95,50 +84,76 @@ export function DeviceCard({ row }: { row: DeviceRow }) {
       }
       fields={
         hasTraffic || apps.length > 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3 text-xs">
-            {hasTraffic && (
-              <div
-                className="flex items-center gap-3 tabular-nums"
-                aria-label="Traffic in the last 24 hours"
-              >
-                <span
-                  className="inline-flex items-center gap-1"
-                  title="Downloaded in the last 24 hours"
-                >
-                  <ArrowDown className="size-3.5 text-info" aria-hidden="true" />
-                  <span className="sr-only">Downloaded </span>
-                  {down === null ? "—" : formatBytes(down)}
-                </span>
-                <span
-                  className="inline-flex items-center gap-1"
-                  title="Uploaded in the last 24 hours"
-                >
-                  <ArrowUp className="size-3.5 text-violet-400" aria-hidden="true" />
-                  <span className="sr-only">Uploaded </span>
-                  {up === null ? "—" : formatBytes(up)}
-                </span>
-              </div>
-            )}
-            {apps.length > 0 && (
-              <div
-                className="flex items-center gap-3"
-                aria-label="Top applications in the last 24 hours"
-              >
-                {apps.map((app) => (
-                  <span
-                    key={app}
-                    title={app}
-                    className="inline-flex size-5 items-center justify-center"
-                  >
-                    <ServiceIcon name={app} className="size-4" />
-                    <span className="sr-only">{app}</span>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
+          <DeviceTraffic hasTraffic={hasTraffic} down={down} up={up} apps={apps} />
         ) : undefined
       }
     />
+  );
+}
+
+function DeviceTraffic({
+  hasTraffic,
+  down,
+  up,
+  apps,
+}: {
+  hasTraffic: boolean;
+  down: number | null;
+  up: number | null;
+  apps: string[];
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3 text-xs">
+      {hasTraffic && (
+        <div
+          className="flex items-center gap-3 tabular-nums"
+          aria-label="Traffic in the last 24 hours"
+        >
+          <span className="inline-flex items-center gap-1" title="Downloaded in the last 24 hours">
+            <ArrowDown className="size-3.5 text-info" aria-hidden="true" />
+            <span className="sr-only">Downloaded </span>
+            {down === null ? "—" : formatBytes(down)}
+          </span>
+          <span className="inline-flex items-center gap-1" title="Uploaded in the last 24 hours">
+            <ArrowUp className="size-3.5 text-violet-400" aria-hidden="true" />
+            <span className="sr-only">Uploaded </span>
+            {up === null ? "—" : formatBytes(up)}
+          </span>
+        </div>
+      )}
+      {apps.length > 0 && (
+        <div className="flex items-center gap-3" aria-label="Top applications in the last 24 hours">
+          {apps.map((app) => (
+            <span key={app} title={app} className="inline-flex size-5 items-center justify-center">
+              <ServiceIcon name={app} className="size-4" />
+              <span className="sr-only">{app}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DeviceIdentityIcon({
+  online,
+  presentation,
+  Icon,
+}: {
+  online: boolean;
+  presentation: { icon: import("lucide-react").LucideIcon; label: string };
+  Icon: import("lucide-react").LucideIcon;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground",
+        !online && "opacity-60",
+      )}
+      title={`${presentation.label}: ${online ? "Online" : "Offline"}`}
+      aria-label={`${presentation.label}: ${online ? "Online" : "Offline"}`}
+    >
+      <Icon size={19} />
+    </div>
   );
 }

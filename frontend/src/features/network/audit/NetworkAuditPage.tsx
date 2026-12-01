@@ -94,8 +94,8 @@ export function NetworkAuditPage() {
     return next;
   }, [pageSize, appliedAction, appliedActor, from, to, rangeProblem]);
   const filterKey = JSON.stringify(filters);
-  const filtered = Boolean(filters.action || filters.actor || filters.from || filters.to);
-  const anyInput = Boolean(actionDraft || actorDraft || fromValue || toValue);
+  const filtered = [filters.action, filters.actor, filters.from, filters.to].some(Boolean);
+  const anyInput = [actionDraft, actorDraft, fromValue, toValue].some(Boolean);
 
   // Later pages, keyed by the filters they were fetched for, so changing a filter resets the list.
   const [more, setMore] = useState<{ key: string; offsets: number[] }>({ key: "", offsets: [] });
@@ -108,19 +108,10 @@ export function NetworkAuditPage() {
   const lastExtra = extra[extra.length - 1];
   const lastPage = lastExtra ?? first;
 
-  const rows: NetworkAuditRow[] = [];
-  {
-    const seen = new Set<number>();
-    const lists = [first.data?.rows ?? [], ...extra.map((page) => page.data?.rows ?? [])];
-    for (const list of lists) {
-      for (const row of list) {
-        // Inserts between page fetches can shift rows across a boundary; show each record once.
-        if (seen.has(row.id)) continue;
-        seen.add(row.id);
-        rows.push(row);
-      }
-    }
-  }
+  const rows = uniqueAuditRows([
+    first.data?.rows ?? [],
+    ...extra.map((page) => page.data?.rows ?? []),
+  ]);
   // Suggestions come from what is loaded now, so they follow the current filters.
   const seenActions = [...new Set(rows.map((row) => row.action))].sort();
   const seenActors = [...new Set(rows.map((row) => row.actor))].sort();
@@ -152,12 +143,8 @@ export function NetworkAuditPage() {
   );
 
   if (first.isPending) return <PageLoading />;
-  const status = isApiError(first.error) ? first.error.status : null;
-  if (
-    first.isError &&
-    !first.data &&
-    (status === 403 || status === 404 || status === null || status >= 500)
-  ) {
+  const { fatal, nextOffset, limited, serverMessage } = auditPageState(first, lastPage);
+  if (fatal) {
     return (
       <div className="space-y-8">
         {header}
@@ -172,130 +159,40 @@ export function NetworkAuditPage() {
   }
 
   const data = first.data;
-  const nextOffset = lastPage.data?.next_offset ?? null;
-  const limited = Boolean(lastPage.data && nextOffset === null && lastPage.data.pagination_limited);
-  const serverMessage =
-    first.isError && isApiError(first.error) && first.error.status === 400
-      ? first.error.message
-      : null;
   const stale = first.isPlaceholderData;
 
-  const days: { key: string; label: string; rows: NetworkAuditRow[] }[] = [];
-  for (const row of rows) {
-    const day = dayOf(row);
-    const tail = days[days.length - 1];
-    if (tail?.key === day.key) tail.rows.push(row);
-    else days.push({ ...day, rows: [row] });
-  }
+  const days = auditDays(rows);
 
   const fieldLabel = "text-xs font-medium text-muted-foreground";
   const problemText = "text-xs text-destructive";
   return (
     <div className="space-y-6">
       {header}
-      <div className="space-y-4 rounded-xl border border-border/70 bg-card/10 p-4">
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="space-y-1.5">
-            <label htmlFor={`${ids}-action`} className={fieldLabel}>
-              Action (exact)
-            </label>
-            <Input
-              id={`${ids}-action`}
-              list={`${ids}-actions`}
-              value={actionDraft}
-              maxLength={MAX_TEXT}
-              placeholder="e.g. network.policy.saved"
-              autoComplete="off"
-              aria-invalid={Boolean(actionProblem)}
-              onChange={(event) => {
-                setActionDraft(event.target.value);
-                commitAction(event.target.value);
-              }}
-            />
-            <datalist id={`${ids}-actions`}>
-              {seenActions.map((value) => (
-                <option key={value} value={value} label={formatAuditAction(value)} />
-              ))}
-            </datalist>
-            {actionProblem ? <p className={problemText}>{actionProblem}</p> : null}
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor={`${ids}-actor`} className={fieldLabel}>
-              Actor (exact)
-            </label>
-            <Input
-              id={`${ids}-actor`}
-              list={`${ids}-actors`}
-              value={actorDraft}
-              maxLength={MAX_TEXT}
-              placeholder="Stored actor value"
-              autoComplete="off"
-              aria-invalid={Boolean(actorProblem)}
-              onChange={(event) => {
-                setActorDraft(event.target.value);
-                commitActor(event.target.value);
-              }}
-            />
-            <datalist id={`${ids}-actors`}>
-              {seenActors.map((value) => (
-                <option key={value} value={value} />
-              ))}
-            </datalist>
-            {actorProblem ? <p className={problemText}>{actorProblem}</p> : null}
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor={`${ids}-from`} className={fieldLabel}>
-              From
-            </label>
-            <Input
-              id={`${ids}-from`}
-              type="datetime-local"
-              value={fromValue}
-              max={toValue || undefined}
-              aria-invalid={Boolean(rangeProblem)}
-              onChange={(event) => setFromValue(event.target.value)}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor={`${ids}-to`} className={fieldLabel}>
-              To
-            </label>
-            <Input
-              id={`${ids}-to`}
-              type="datetime-local"
-              value={toValue}
-              min={fromValue || undefined}
-              aria-invalid={Boolean(rangeProblem)}
-              onChange={(event) => setToValue(event.target.value)}
-            />
-          </div>
-        </div>
-        {rangeProblem ? (
-          <p role="alert" className={problemText}>
-            {rangeProblem}
-          </p>
-        ) : null}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <span className={fieldLabel}>Per page</span>
-            <Select value={pageSize} onValueChange={(value) => setPageSize(value as string)}>
-              <SelectTrigger className="w-24" aria-label="Entries per page">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {PAGE_SIZES.map((size) => (
-                  <SelectItem key={size} value={size}>
-                    {size}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <Button variant="outline" disabled={!anyInput && !filtered} onClick={clearFilters}>
-            Clear filters
-          </Button>
-        </div>
-      </div>
+      <AuditFilters
+        ids={ids}
+        fieldLabel={fieldLabel}
+        actionDraft={actionDraft}
+        actionProblem={actionProblem}
+        setActionDraft={setActionDraft}
+        commitAction={commitAction}
+        seenActions={seenActions}
+        problemText={problemText}
+        actorDraft={actorDraft}
+        actorProblem={actorProblem}
+        setActorDraft={setActorDraft}
+        commitActor={commitActor}
+        seenActors={seenActors}
+        fromValue={fromValue}
+        toValue={toValue}
+        rangeProblem={rangeProblem}
+        setFromValue={setFromValue}
+        setToValue={setToValue}
+        pageSize={pageSize}
+        setPageSize={setPageSize}
+        anyInput={anyInput}
+        filtered={filtered}
+        clearFilters={clearFilters}
+      />
 
       {serverMessage ? (
         <p
@@ -306,53 +203,17 @@ export function NetworkAuditPage() {
         </p>
       ) : null}
 
-      {data ? (
-        <p className="text-sm text-muted-foreground" aria-live="polite">
-          Showing {stale ? data.rows.length : rows.length} of {data.total.toLocaleString()}
-          {filtered ? " matching entries" : " entries"}
-        </p>
-      ) : null}
+      {data ? <AuditResultCount stale={stale} data={data} rows={rows} filtered={filtered} /> : null}
 
-      {days.length === 0 ? (
-        serverMessage ? null : (
-          <EmptyState
-            title={filtered ? "No audit entries match these filters" : "No audit records yet"}
-            description={
-              filtered
-                ? "Action and actor must match the stored value exactly."
-                : "Changes to this household will appear here."
-            }
-            icon={<ScrollText className="size-5" />}
-            iconVariant="icon"
-            action={
-              filtered ? (
-                <Button variant="outline" onClick={clearFilters}>
-                  Clear filters
-                </Button>
-              ) : undefined
-            }
-          />
-        )
-      ) : (
-        <div
-          className="overflow-hidden rounded-xl border border-border/70 bg-card/10 data-[stale=true]:opacity-60"
-          data-stale={stale}
-          aria-busy={stale}
-        >
-          {days.map((day) => (
-            <Fragment key={day.key}>
-              <h3 className="border-b border-border/70 px-4 py-2 text-xs font-medium text-muted-foreground">
-                {day.label}
-              </h3>
-              <ul aria-label={`Audit, ${day.label}`}>
-                {day.rows.map((row) => (
-                  <AuditRow key={row.id} row={row} />
-                ))}
-              </ul>
-            </Fragment>
-          ))}
-        </div>
-      )}
+      {
+        <AuditResults
+          days={days}
+          serverMessage={serverMessage}
+          filtered={filtered}
+          clearFilters={clearFilters}
+          stale={stale}
+        />
+      }
 
       {lastExtra?.isError ? (
         <div
@@ -370,23 +231,342 @@ export function NetworkAuditPage() {
           {LIMITED_MESSAGE}
         </p>
       ) : null}
-      {!stale && nextOffset !== null ? (
-        <div className="flex justify-center">
-          <Button
-            variant="outline"
-            disabled={lastPage.isFetching}
-            onClick={() => setMore({ key: filterKey, offsets: [...offsets, nextOffset] })}
-          >
-            {lastPage.isFetching ? <Spinner /> : null}
-            Load more
-          </Button>
-        </div>
-      ) : null}
+      {
+        <LoadAuditPage
+          stale={stale}
+          nextOffset={nextOffset}
+          lastPage={lastPage}
+          setMore={setMore}
+          filterKey={filterKey}
+          offsets={offsets}
+        />
+      }
       {lastExtra?.isFetching && !lastExtra.data ? (
         <div className="flex justify-center">
           <Spinner />
         </div>
       ) : null}
     </div>
+  );
+}
+
+function uniqueAuditRows(lists: NetworkAuditRow[][]): NetworkAuditRow[] {
+  const seen = new Set<number>();
+  return lists.flat().filter((row) => {
+    if (seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
+}
+function auditDays(rows: NetworkAuditRow[]) {
+  const days: { key: string; label: string; rows: NetworkAuditRow[] }[] = [];
+  for (const row of rows) {
+    const day = dayOf(row);
+    const tail = days[days.length - 1];
+    if (tail?.key === day.key) tail.rows.push(row);
+    else days.push({ ...day, rows: [row] });
+  }
+
+  return days;
+}
+
+function AuditFilters({
+  ids,
+  fieldLabel,
+  actionDraft,
+  actionProblem,
+  setActionDraft,
+  commitAction,
+  seenActions,
+  problemText,
+  actorDraft,
+  actorProblem,
+  setActorDraft,
+  commitActor,
+  seenActors,
+  fromValue,
+  toValue,
+  rangeProblem,
+  setFromValue,
+  setToValue,
+  pageSize,
+  setPageSize,
+  anyInput,
+  filtered,
+  clearFilters,
+}: {
+  ids: string;
+  fieldLabel: "text-xs font-medium text-muted-foreground";
+  actionDraft: string;
+  actionProblem: string | null;
+  setActionDraft: import("react").Dispatch<import("react").SetStateAction<string>>;
+  commitAction: (value: string) => void;
+  seenActions: string[];
+  problemText: "text-xs text-destructive";
+  actorDraft: string;
+  actorProblem: string | null;
+  setActorDraft: import("react").Dispatch<import("react").SetStateAction<string>>;
+  commitActor: (value: string) => void;
+  seenActors: string[];
+  fromValue: string;
+  toValue: string;
+  rangeProblem: "“From” must be before or equal to “To”." | null;
+  setFromValue: import("react").Dispatch<import("react").SetStateAction<string>>;
+  setToValue: import("react").Dispatch<import("react").SetStateAction<string>>;
+  pageSize: string;
+  setPageSize: import("react").Dispatch<import("react").SetStateAction<string>>;
+  anyInput: boolean;
+  filtered: boolean;
+  clearFilters: () => void;
+}) {
+  return (
+    <div className="space-y-4 rounded-xl border border-border/70 bg-card/10 p-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="space-y-1.5">
+          <label htmlFor={`${ids}-action`} className={fieldLabel}>
+            Action (exact)
+          </label>
+          <Input
+            id={`${ids}-action`}
+            list={`${ids}-actions`}
+            value={actionDraft}
+            maxLength={MAX_TEXT}
+            placeholder="e.g. network.policy.saved"
+            autoComplete="off"
+            aria-invalid={Boolean(actionProblem)}
+            onChange={(event) => {
+              setActionDraft(event.target.value);
+              commitAction(event.target.value);
+            }}
+          />
+          <datalist id={`${ids}-actions`}>
+            {seenActions.map((value) => (
+              <option key={value} value={value} label={formatAuditAction(value)} />
+            ))}
+          </datalist>
+          {actionProblem ? <p className={problemText}>{actionProblem}</p> : null}
+        </div>
+        <div className="space-y-1.5">
+          <label htmlFor={`${ids}-actor`} className={fieldLabel}>
+            Actor (exact)
+          </label>
+          <Input
+            id={`${ids}-actor`}
+            list={`${ids}-actors`}
+            value={actorDraft}
+            maxLength={MAX_TEXT}
+            placeholder="Stored actor value"
+            autoComplete="off"
+            aria-invalid={Boolean(actorProblem)}
+            onChange={(event) => {
+              setActorDraft(event.target.value);
+              commitActor(event.target.value);
+            }}
+          />
+          <datalist id={`${ids}-actors`}>
+            {seenActors.map((value) => (
+              <option key={value} value={value} />
+            ))}
+          </datalist>
+          {actorProblem ? <p className={problemText}>{actorProblem}</p> : null}
+        </div>
+        <div className="space-y-1.5">
+          <label htmlFor={`${ids}-from`} className={fieldLabel}>
+            From
+          </label>
+          <Input
+            id={`${ids}-from`}
+            type="datetime-local"
+            value={fromValue}
+            max={toValue || undefined}
+            aria-invalid={Boolean(rangeProblem)}
+            onChange={(event) => setFromValue(event.target.value)}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <label htmlFor={`${ids}-to`} className={fieldLabel}>
+            To
+          </label>
+          <Input
+            id={`${ids}-to`}
+            type="datetime-local"
+            value={toValue}
+            min={fromValue || undefined}
+            aria-invalid={Boolean(rangeProblem)}
+            onChange={(event) => setToValue(event.target.value)}
+          />
+        </div>
+      </div>
+      {rangeProblem ? (
+        <p role="alert" className={problemText}>
+          {rangeProblem}
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span className={fieldLabel}>Per page</span>
+          <Select value={pageSize} onValueChange={(value) => setPageSize(value as string)}>
+            <SelectTrigger className="w-24" aria-label="Entries per page">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PAGE_SIZES.map((size) => (
+                <SelectItem key={size} value={size}>
+                  {size}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <Button variant="outline" disabled={!anyInput && !filtered} onClick={clearFilters}>
+          Clear filters
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function AuditResults({
+  days,
+  serverMessage,
+  filtered,
+  clearFilters,
+  stale,
+}: {
+  days: { key: string; label: string; rows: NetworkAuditRow[] }[];
+  serverMessage: string | null;
+  filtered: boolean;
+  clearFilters: () => void;
+  stale: boolean;
+}) {
+  if (days.length === 0)
+    return serverMessage ? null : (
+      <EmptyState
+        title={filtered ? "No audit entries match these filters" : "No audit records yet"}
+        description={
+          filtered
+            ? "Action and actor must match the stored value exactly."
+            : "Changes to this household will appear here."
+        }
+        icon={<ScrollText className="size-5" />}
+        iconVariant="icon"
+        action={
+          filtered ? (
+            <Button variant="outline" onClick={clearFilters}>
+              Clear filters
+            </Button>
+          ) : undefined
+        }
+      />
+    );
+  return (
+    <div
+      className="overflow-hidden rounded-xl border border-border/70 bg-card/10 data-[stale=true]:opacity-60"
+      data-stale={stale}
+      aria-busy={stale}
+    >
+      {days.map((day) => (
+        <Fragment key={day.key}>
+          <h3 className="border-b border-border/70 px-4 py-2 text-xs font-medium text-muted-foreground">
+            {day.label}
+          </h3>
+          <ul aria-label={`Audit, ${day.label}`}>
+            {day.rows.map((row) => (
+              <AuditRow key={row.id} row={row} />
+            ))}
+          </ul>
+        </Fragment>
+      ))}
+    </div>
+  );
+}
+
+function LoadAuditPage({
+  stale,
+  nextOffset,
+  lastPage,
+  setMore,
+  filterKey,
+  offsets,
+}: {
+  stale: boolean;
+  nextOffset: number | null;
+  lastPage:
+    | import("@tanstack/query-core").QueryObserverLoadingErrorResult<
+        import("@/api/types").NetworkAuditResponse,
+        Error
+      >
+    | import("@tanstack/query-core").QueryObserverLoadingResult<
+        import("@/api/types").NetworkAuditResponse,
+        Error
+      >
+    | import("@tanstack/query-core").QueryObserverPendingResult<
+        import("@/api/types").NetworkAuditResponse,
+        Error
+      >
+    | import("@tanstack/query-core").QueryObserverPlaceholderResult<
+        import("@/api/types").NetworkAuditResponse,
+        Error
+      >
+    | import("@tanstack/react-query").DefinedUseQueryResult<
+        import("@/api/types").NetworkAuditResponse,
+        Error
+      >;
+  setMore: import("react").Dispatch<
+    import("react").SetStateAction<{ key: string; offsets: number[] }>
+  >;
+  filterKey: string;
+  offsets: number[];
+}) {
+  if (!stale && nextOffset !== null)
+    return (
+      <div className="flex justify-center">
+        <Button
+          variant="outline"
+          disabled={lastPage.isFetching}
+          onClick={() => setMore({ key: filterKey, offsets: [...offsets, nextOffset] })}
+        >
+          {lastPage.isFetching ? <Spinner /> : null}
+          Load more
+        </Button>
+      </div>
+    );
+  return null;
+}
+
+function auditPageState(
+  first: Pick<ReturnType<typeof useAudit>, "data" | "error" | "isError">,
+  lastPage: Pick<ReturnType<typeof useAudit>, "data">,
+) {
+  const status = isApiError(first.error) ? first.error.status : null;
+  const fatal =
+    first.isError &&
+    !first.data &&
+    (status === 403 || status === 404 || status === null || status >= 500);
+  const nextOffset = lastPage.data?.next_offset ?? null;
+  const limited = Boolean(lastPage.data && nextOffset === null && lastPage.data.pagination_limited);
+  const serverMessage =
+    first.isError && isApiError(first.error) && first.error.status === 400
+      ? first.error.message
+      : null;
+  return { fatal, nextOffset, limited, serverMessage };
+}
+
+function AuditResultCount({
+  stale,
+  data,
+  rows,
+  filtered,
+}: {
+  stale: boolean;
+  data: import("@/api/types").NetworkAuditResponse;
+  rows: NetworkAuditRow[];
+  filtered: boolean;
+}) {
+  return (
+    <p className="text-sm text-muted-foreground" aria-live="polite">
+      Showing {stale ? data.rows.length : rows.length} of {data.total.toLocaleString()}
+      {filtered ? " matching entries" : " entries"}
+    </p>
   );
 }

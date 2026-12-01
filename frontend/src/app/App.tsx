@@ -40,7 +40,9 @@ export function App() {
       <ThemeProvider>
         <ErrorBoundary resetKey={location.pathname} label="family sign-in">
           <Suspense fallback={<LoadShell label="Opening family sign-in…" />}>
-            <FamilyPortalPage key={location.pathname} />
+            <QueryProvider key={location.pathname}>
+              <FamilyPortalPage />
+            </QueryProvider>
           </Suspense>
         </ErrorBoundary>
       </ThemeProvider>
@@ -51,7 +53,9 @@ export function App() {
       <ThemeProvider>
         <ErrorBoundary resetKey={location.pathname} label="phone setup">
           <Suspense fallback={<LoadShell label="Opening phone setup…" />}>
-            <PhoneSetupPage />
+            <QueryProvider key={location.key}>
+              <PhoneSetupPage />
+            </QueryProvider>
           </Suspense>
         </ErrorBoundary>
       </ThemeProvider>

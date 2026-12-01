@@ -35,50 +35,15 @@ export function OverviewDnsStats({
   const top = stats.topBlocked[0];
   return (
     <div className="space-y-3">
-      <div
-        className={
-          leading.length > 0
-            ? "grid grid-cols-2 gap-5 lg:grid-cols-3"
-            : top
-              ? "grid grid-cols-2 gap-5 lg:grid-cols-4"
-              : "grid grid-cols-2 gap-5 lg:grid-cols-3"
-        }
-      >
-        {leading}
-        <StatCard
-          label="Observations"
-          value={total.toLocaleString()}
-          trend={stats.series.map((b) => b.total)}
-          hue="text-primary"
-        />
-        <StatCard
-          label="Allowed"
-          value={allowed.toLocaleString()}
-          delta={pct(allowed, total)}
-          trend={split ? stats.series.map((b) => b.total - (b.blocked ?? 0)) : undefined}
-          hue="text-info"
-        />
-        <StatCard
-          label="Blocked"
-          value={blocked.toLocaleString()}
-          delta={pct(blocked, total)}
-          trend={split ? stats.series.map((b) => b.blocked ?? 0) : undefined}
-          hue="text-destructive"
-        />
-        {top ? (
-          <StatCard
-            label="Top blocked"
-            value={
-              <span title={top.domain} className="block truncate text-xl leading-9">
-                {top.domain}
-              </span>
-            }
-            delta={`seen ${top.count.toLocaleString()}×`}
-            trend={split ? stats.series.map((b) => b.blocked ?? 0) : undefined}
-            hue="text-warning"
-          />
-        ) : null}
-      </div>
+      <DnsStatsGrid
+        leading={leading}
+        top={top}
+        total={total}
+        stats={stats}
+        allowed={allowed}
+        split={split}
+        blocked={blocked}
+      />
       <StatsWindowNote window={stats.window} />
     </div>
   );
@@ -136,6 +101,71 @@ export function OverviewProxyStats({ deviceId }: { deviceId: string }) {
         ) : null}
       </div>
       <StatsWindowNote window={stats.window} />
+    </div>
+  );
+}
+
+function DnsStatsGrid({
+  leading,
+  top,
+  total,
+  stats,
+  allowed,
+  split,
+  blocked,
+}: {
+  leading: ReactNode[];
+  top: import("../../network/runtime/types").DomainCount;
+  total: number;
+  stats: import("../../network/runtime/types").DnsStats;
+  allowed: number;
+  split: boolean;
+  blocked: number;
+}) {
+  return (
+    <div
+      className={
+        leading.length > 0
+          ? "grid grid-cols-2 gap-5 lg:grid-cols-3"
+          : top
+            ? "grid grid-cols-2 gap-5 lg:grid-cols-4"
+            : "grid grid-cols-2 gap-5 lg:grid-cols-3"
+      }
+    >
+      {leading}
+      <StatCard
+        label="Observations"
+        value={total.toLocaleString()}
+        trend={stats.series.map((b) => b.total)}
+        hue="text-primary"
+      />
+      <StatCard
+        label="Allowed"
+        value={allowed.toLocaleString()}
+        delta={pct(allowed, total)}
+        trend={split ? stats.series.map((b) => b.total - (b.blocked ?? 0)) : undefined}
+        hue="text-info"
+      />
+      <StatCard
+        label="Blocked"
+        value={blocked.toLocaleString()}
+        delta={pct(blocked, total)}
+        trend={split ? stats.series.map((b) => b.blocked ?? 0) : undefined}
+        hue="text-destructive"
+      />
+      {top ? (
+        <StatCard
+          label="Top blocked"
+          value={
+            <span title={top.domain} className="block truncate text-xl leading-9">
+              {top.domain}
+            </span>
+          }
+          delta={`seen ${top.count.toLocaleString()}×`}
+          trend={split ? stats.series.map((b) => b.blocked ?? 0) : undefined}
+          hue="text-warning"
+        />
+      ) : null}
     </div>
   );
 }

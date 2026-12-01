@@ -1,5 +1,6 @@
 "use client";
 
+import { capturePointer } from "@/lib/pointerCapture";
 import React, {
   useEffect,
   useLayoutEffect,
@@ -10,7 +11,7 @@ import React, {
 } from "react";
 import {
   animate,
-  motion,
+  m,
   useMotionValue,
   useReducedMotion,
   useTransform,
@@ -262,9 +263,7 @@ const RubberSegment: React.FC<RubberSegmentProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>, i: number) => {
     if (disabled || drag.current || e.button !== 0) return;
     box.current = trackRef.current?.getBoundingClientRect() ?? null;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
+    capturePointer(e.currentTarget, e.pointerId);
     const x = localX(e);
     const onThumb = draggable && x >= edgeL.get() && x <= edgeR.get();
     drag.current = {
@@ -426,7 +425,7 @@ const RubberSegment: React.FC<RubberSegmentProps> = ({
           {item.label}
         </button>
       ))}
-      <motion.div
+      <m.div
         className="pointer-events-none absolute inset-[var(--rs-inset)] grid grid-flow-col auto-cols-auto group-data-[equal]:auto-cols-[minmax(0,1fr)] [background:var(--rs-thumb)] [color:var(--rs-ink-active)]"
         aria-hidden="true"
         style={{ clipPath }}
@@ -440,7 +439,7 @@ const RubberSegment: React.FC<RubberSegmentProps> = ({
             {item.label}
           </span>
         ))}
-      </motion.div>
+      </m.div>
     </div>
   );
 };

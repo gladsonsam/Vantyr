@@ -129,36 +129,16 @@ function Devices({ home }: { home: string }) {
               savedSetup.authorization_current !== false &&
               Date.parse(savedSetup.expires_at) > saved.dataUpdatedAt;
             return (
-              <li key={device.id} className="flex flex-wrap items-center gap-3 p-4">
-                <Smartphone className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <div className="min-w-0 flex-1">
-                  <p className="break-words font-medium">{device.label}</p>
-                  <p className="text-sm text-muted-foreground">
-                    {current ? "Setup saved / connection not yet verified here" : "Not set up"}
-                  </p>
-                </div>
-                <Button
-                  variant={current ? "outline" : "default"}
-                  disabled={pending || !wifi.data?.scope}
-                  onClick={() =>
-                    current ? setConfirm({ device, action: "replace" }) : setup.mutate(device)
-                  }
-                >
-                  {setup.isPending && setup.variables?.id === device.id ? <Spinner /> : null}
-                  {current ? "Set up again" : "Set up"}
-                </Button>
-                {savedSetup ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    aria-label={`Remove web protection for ${device.label}`}
-                    disabled={pending}
-                    onClick={() => setConfirm({ device, action: "remove" })}
-                  >
-                    <Trash2 aria-hidden="true" />
-                  </Button>
-                ) : null}
-              </li>
+              <WebProtectionDevice
+                device={device}
+                current={current}
+                pending={pending}
+                wifi={wifi}
+                setConfirm={setConfirm}
+                setup={setup}
+                savedSetup={savedSetup}
+                key={device.id}
+              />
             );
           })}
         </ul>
@@ -182,25 +162,13 @@ function Devices({ home }: { home: string }) {
           separate. Removing access here does not remove the phone’s connection or certificate.
         </p>
       </details>
-      <ConfirmDeleteDialog
-        open={confirm !== null}
+      <WebProtectionConfirmation
+        confirm={confirm}
         pending={pending}
-        title={
-          confirm?.action === "replace" ? "Replace this phone’s setup?" : "Remove web protection?"
-        }
-        confirmLabel={confirm?.action === "replace" ? "Replace setup" : "Remove access"}
-        onClose={() => setConfirm(null)}
-        onConfirm={() => {
-          if (confirm) {
-            if (confirm.action === "replace") setup.mutate(confirm.device);
-            else remove.mutate(confirm.device);
-          }
-        }}
-      >
-        {confirm?.action === "replace"
-          ? "The previous connection will stop. Open the new setup on the phone to reconnect."
-          : "This stops the phone’s access. Also remove its Vantyr connection and certificate in the phone’s settings."}
-      </ConfirmDeleteDialog>
+        setConfirm={setConfirm}
+        setup={setup}
+        remove={remove}
+      />
     </div>
   );
 }
@@ -300,5 +268,112 @@ function PrivateSetup({
         </>
       )}
     </section>
+  );
+}
+
+function WebProtectionDevice({
+  device,
+  current,
+  pending,
+  wifi,
+  setConfirm,
+  setup,
+  savedSetup,
+}: {
+  device: NetworkDevice;
+  current: boolean | undefined;
+  pending: boolean;
+  wifi: import("@tanstack/react-query").UseQueryResult<
+    { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope | null },
+    Error
+  >;
+  setConfirm: import("react").Dispatch<
+    import("react").SetStateAction<{ device: NetworkDevice; action: "replace" | "remove" } | null>
+  >;
+  setup: import("@tanstack/react-query").UseMutationResult<
+    HomeWebSetup,
+    Error,
+    NetworkDevice,
+    unknown
+  >;
+  savedSetup: import("@/api/endpoints/homeWebProtection").HomeWebDevice | undefined;
+}) {
+  return (
+    <li key={device.id} className="flex flex-wrap items-center gap-3 p-4">
+      <Smartphone className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <div className="min-w-0 flex-1">
+        <p className="break-words font-medium">{device.label}</p>
+        <p className="text-sm text-muted-foreground">
+          {current ? "Setup saved / connection not yet verified here" : "Not set up"}
+        </p>
+      </div>
+      <Button
+        variant={current ? "outline" : "default"}
+        disabled={pending || !wifi.data?.scope}
+        onClick={() => (current ? setConfirm({ device, action: "replace" }) : setup.mutate(device))}
+      >
+        {setup.isPending && setup.variables?.id === device.id ? <Spinner /> : null}
+        {current ? "Set up again" : "Set up"}
+      </Button>
+      {savedSetup ? (
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={`Remove web protection for ${device.label}`}
+          disabled={pending}
+          onClick={() => setConfirm({ device, action: "remove" })}
+        >
+          <Trash2 aria-hidden="true" />
+        </Button>
+      ) : null}
+    </li>
+  );
+}
+
+function WebProtectionConfirmation({
+  confirm,
+  pending,
+  setConfirm,
+  setup,
+  remove,
+}: {
+  confirm: { device: NetworkDevice; action: "replace" | "remove" } | null;
+  pending: boolean;
+  setConfirm: import("react").Dispatch<
+    import("react").SetStateAction<{ device: NetworkDevice; action: "replace" | "remove" } | null>
+  >;
+  setup: import("@tanstack/react-query").UseMutationResult<
+    HomeWebSetup,
+    Error,
+    NetworkDevice,
+    unknown
+  >;
+  remove: import("@tanstack/react-query").UseMutationResult<
+    { ok: boolean },
+    Error,
+    NetworkDevice,
+    unknown
+  >;
+}) {
+  return (
+    <ConfirmDeleteDialog
+      open={confirm !== null}
+      pending={pending}
+      title={
+        confirm?.action === "replace" ? "Replace this phone’s setup?" : "Remove web protection?"
+      }
+      confirmLabel={confirm?.action === "replace" ? "Replace setup" : "Remove access"}
+      onClose={() => setConfirm(null)}
+      onConfirm={() => {
+        if (confirm) {
+          if (confirm.action === "replace") setup.mutate(confirm.device);
+          else remove.mutate(confirm.device);
+        }
+      }}
+    >
+      {confirm?.action === "replace"
+        ? "The previous connection will stop. Open the new setup on the phone to reconnect."
+        : "This stops the phone’s access. Also remove its Vantyr connection and certificate in the phone’s settings."}
+    </ConfirmDeleteDialog>
   );
 }

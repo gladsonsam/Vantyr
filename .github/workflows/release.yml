@@ -194,6 +194,12 @@ jobs:
       - name: Frontend lint
         run: npm run lint -w frontend
 
+      - name: Frontend contract tests
+        run: npm run test:frontend
+
+      - name: React Doctor (dashboard and agent UI)
+        run: npm run doctor
+
       - name: Check formatting
         run: npm run format:check
 

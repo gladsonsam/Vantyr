@@ -1,4 +1,5 @@
 import { StrictMode } from "react";
+import { LazyMotion, domAnimation } from "motion/react";
 import { createRoot } from "react-dom/client";
 import { Root } from "@/app/Root";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
@@ -11,7 +12,9 @@ import "@/styles/ui.css";
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ErrorBoundary label="app-root">
-      <Root />
+      <LazyMotion features={domAnimation}>
+        <Root />
+      </LazyMotion>
     </ErrorBoundary>
   </StrictMode>,
 );

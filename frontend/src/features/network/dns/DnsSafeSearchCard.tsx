@@ -34,9 +34,8 @@ export function DnsSafeSearchCard({
   const version = editor.expectedVersion;
   const [draft, setDraft] = useState<{ form: SafeSearchForm; basis: number } | null>(null);
   const form = draft?.form ?? (managed ? formOfSafeSearch(saved) : null);
-  const dirty =
-    draft !== null && (!managed || !sameSafeSearchForm(draft.form, formOfSafeSearch(saved)));
-  const moved = dirty && draft.basis !== version;
+  const dirty = hasSafeSearchChanges(saved, draft);
+  const moved = dirty && draft?.basis !== version;
   const locked = editor.conflict || editor.busy;
   const errors = useMemo(
     () => (form ? validateDnsSafeSearch(safeSearchOf(form), "safe_search") : []),
@@ -127,38 +126,92 @@ export function DnsSafeSearchCard({
               {err("enabled") ?? err("google") ?? err("bing") ?? err("youtube")}
             </p>
           ) : null}
-          <SettingsActionBar
+          <SafeSearchActions
             dirty={dirty}
-            warning={
-              moved
-                ? `The saved settings changed to v${version} after you started editing (from v${draft.basis}). Your edits are kept; saving replaces the managed global default.`
-                : undefined
-            }
-            note={
-              managed
-                ? "Managed. Saving records what the gateway should do, not that it did."
-                : "Not managed: gateways use their own local setting."
-            }
-            onDiscard={() => setDraft(null)}
-            onSave={() => void save()}
-            saveLabel={moved ? `Save over v${version}` : managed ? "Save" : "Save global default"}
-            saveDisabled={(!dirty && managed) || errors.length > 0}
-            busy={locked}
-            secondary={
-              managed && desired ? (
-                <ConfirmButton
-                  label="Use gateway setting"
-                  title="Stop managing SafeSearch?"
-                  confirmLabel="Restore"
-                  disabled={locked}
-                  body="Removes only this managed global default, so gateways use their own local SafeSearch setting. Cache, blocked answers, lists, services and all managed device policies stay as they are."
-                  onConfirm={() => reset()}
-                />
-              ) : null
-            }
+            moved={moved}
+            version={version}
+            draftBasis={draft?.basis}
+            managed={managed}
+            setDraft={setDraft}
+            save={save}
+            errors={errors}
+            locked={locked}
+            desired={desired}
+            reset={reset}
           />
         </>
       )}
     </SettingsSection>
+  );
+}
+
+function SafeSearchActions({
+  dirty,
+  moved,
+  version,
+  draftBasis,
+  managed,
+  setDraft,
+  save,
+  errors,
+  locked,
+  desired,
+  reset,
+}: {
+  dirty: boolean;
+  moved: boolean;
+  version: number;
+  draftBasis: number | undefined;
+  managed: boolean;
+  setDraft: import("react").Dispatch<
+    import("react").SetStateAction<{ form: SafeSearchForm; basis: number } | null>
+  >;
+  save: () => Promise<void>;
+  errors: import("@/api/dnsManagementValidation").DnsFieldError[];
+  locked: boolean;
+  desired: DnsDesiredView | null;
+  reset: () => Promise<void>;
+}) {
+  return (
+    <SettingsActionBar
+      dirty={dirty}
+      warning={
+        moved
+          ? `The saved settings changed to v${version} after you started editing (from v${draftBasis}). Your edits are kept; saving replaces the managed global default.`
+          : undefined
+      }
+      note={
+        managed
+          ? "Managed. Saving records what the gateway should do, not that it did."
+          : "Not managed: gateways use their own local setting."
+      }
+      onDiscard={() => setDraft(null)}
+      onSave={() => void save()}
+      saveLabel={moved ? `Save over v${version}` : managed ? "Save" : "Save global default"}
+      saveDisabled={(!dirty && managed) || errors.length > 0}
+      busy={locked}
+      secondary={
+        managed && desired ? (
+          <ConfirmButton
+            label="Use gateway setting"
+            title="Stop managing SafeSearch?"
+            confirmLabel="Restore"
+            disabled={locked}
+            body="Removes only this managed global default, so gateways use their own local SafeSearch setting. Cache, blocked answers, lists, services and all managed device policies stay as they are."
+            onConfirm={() => reset()}
+          />
+        ) : null
+      }
+    />
+  );
+}
+
+function hasSafeSearchChanges(
+  saved: import("@/api/types").DnsSafeSearchSettings | undefined,
+  draft: { form: SafeSearchForm; basis: number } | null,
+) {
+  return (
+    draft !== null &&
+    (saved === undefined || !sameSafeSearchForm(draft.form, formOfSafeSearch(saved)))
   );
 }

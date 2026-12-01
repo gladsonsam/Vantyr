@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import {
   useEffect,
   useId,
@@ -246,7 +247,7 @@ const AnimatedList = ({
     fadeSize,
   };
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  useCommittedRef(settingsRef, settings);
 
   useIsomorphicLayoutEffect(() => {
     const root = rootRef.current;

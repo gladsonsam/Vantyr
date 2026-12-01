@@ -127,10 +127,7 @@ export function AgentDetailPage({
   const effectiveHighlightTimestamp = timelineHighlight ?? highlightTimestamp ?? null;
   const currentStatus = statusFor(agent, liveStatus);
   const tone = statusTone(currentStatus.status);
-  const infoUpdatedTsSecs =
-    typeof resolvedInfo?.ts === "number" && Number.isFinite(resolvedInfo.ts)
-      ? resolvedInfo.ts
-      : null;
+  const infoUpdatedTsSecs = agentInfoTimestamp(resolvedInfo);
   const uptimeSecs = useMemo(() => {
     if (resolvedInfo?.uptime_secs == null) return undefined;
     if (!agent.online) return resolvedInfo.uptime_secs;
@@ -338,33 +335,17 @@ export function AgentDetailPage({
             </div>
           )}
           {/* Live desktop first, full width; the device facts are a slim strip underneath. */}
-          <div
-            className={`flex flex-col gap-3 ${embedded ? "" : "px-3 pt-3 sm:px-5 sm:pt-4 md:px-8"} [&>.screen-remote-panel]:flex-[0_0_auto]!`}
-          >
-            {/* Offline: no live panel to show, just the device facts. */}
-            {agent.online && (
-              <ScreenTab
-                key={`${agent.id}:${dashboardAccountId ?? "unverified"}`}
-                embedded
-                agentId={agent.id}
-                sendWsMessage={sendWsMessage}
-                dashboardRole={dashboardRole}
-                streamActive={agent.online}
-                online={agent.online}
-                agentInfo={resolvedInfo}
-                placeholderTitle={liveStatus?.window}
-                placeholderSub={liveStatus?.app}
-              />
-            )}
-            <AgentVitals
-              agent={agent}
-              info={resolvedInfo}
-              liveStatus={liveStatus}
-              uptimeText={formatUptime(uptimeSecs)}
-              lastSeenText={formatLastSeen(agent.last_seen)}
-              version={version}
-            />
-          </div>
+          <AgentToolHeader
+            embedded={embedded}
+            agent={agent}
+            dashboardAccountId={dashboardAccountId}
+            sendWsMessage={sendWsMessage}
+            dashboardRole={dashboardRole}
+            resolvedInfo={resolvedInfo}
+            liveStatus={liveStatus}
+            uptimeSecs={uptimeSecs}
+            version={version}
+          />
 
           <AgentSectionNav
             agentName={agent.name}
@@ -498,4 +479,62 @@ function AgentActionDialogs({
       </AlertDialog>
     </>
   );
+}
+
+function AgentToolHeader({
+  embedded,
+  agent,
+  dashboardAccountId,
+  sendWsMessage,
+  dashboardRole,
+  resolvedInfo,
+  liveStatus,
+  uptimeSecs,
+  version,
+}: {
+  embedded: boolean;
+  agent: Agent;
+  dashboardAccountId: string | null;
+  sendWsMessage: (msg: unknown) => void;
+  dashboardRole: "admin" | "operator" | "viewer" | null;
+  resolvedInfo: AgentInfo | null;
+  liveStatus: AgentLiveStatus | undefined;
+  uptimeSecs: number | undefined;
+  version: string;
+}) {
+  return (
+    <div
+      className={`flex flex-col gap-3 ${embedded ? "" : "px-3 pt-3 sm:px-5 sm:pt-4 md:px-8"} [&>.screen-remote-panel]:flex-[0_0_auto]!`}
+    >
+      {/* Offline: no live panel to show, just the device facts. */}
+      {agent.online && (
+        <ScreenTab
+          key={`${agent.id}:${dashboardAccountId ?? "unverified"}`}
+          embedded
+          agentId={agent.id}
+          sendWsMessage={sendWsMessage}
+          dashboardRole={dashboardRole}
+          streamActive={agent.online}
+          online={agent.online}
+          agentInfo={resolvedInfo}
+          placeholderTitle={liveStatus?.window}
+          placeholderSub={liveStatus?.app}
+        />
+      )}
+      <AgentVitals
+        agent={agent}
+        info={resolvedInfo}
+        liveStatus={liveStatus}
+        uptimeText={formatUptime(uptimeSecs)}
+        lastSeenText={formatLastSeen(agent.last_seen)}
+        version={version}
+      />
+    </div>
+  );
+}
+
+function agentInfoTimestamp(resolvedInfo: import("@/api/types").AgentInfo | null) {
+  return typeof resolvedInfo?.ts === "number" && Number.isFinite(resolvedInfo.ts)
+    ? resolvedInfo.ts
+    : null;
 }

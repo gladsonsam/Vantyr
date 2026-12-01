@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, {
   useEffect,
   useLayoutEffect,
@@ -94,13 +95,12 @@ const CallChip: React.FC<CallChipProps> = ({
   const clock = useRef({ ms: 0 });
   const shakeAnim = useRef<Animation | null>(null);
   const statusRef = useRef(status);
-  statusRef.current = status;
-  const [mounted, setMounted] = useState(false);
+  useCommittedRef(statusRef, status);
   const [pressed, setPressed] = useState(false);
   const [announce, setAnnounce] = useState("");
-  const roll = useRef<{ cur: Glyph; prev: Glyph | null }>({ cur: glyphOf(status), prev: null });
-  if (glyphOf(status) !== roll.current.cur)
-    roll.current = { cur: glyphOf(status), prev: roll.current.cur };
+  const glyph = glyphOf(status);
+  const [roll, setRoll] = useState<{ cur: Glyph; prev: Glyph | null }>({ cur: glyph, prev: null });
+  if (glyph !== roll.cur) setRoll({ cur: glyph, prev: roll.cur });
 
   const setFraction = (f: number, instant: boolean) => {
     const fill = fillRef.current;
@@ -138,7 +138,7 @@ const CallChip: React.FC<CallChipProps> = ({
 
   useEffect(() => {
     mountedRef.current = true;
-    setMounted(true);
+    rootRef.current?.setAttribute("data-mounted", "");
     apply(statusRef.current, statusRef.current === "running");
     return () => {
       mountedRef.current = false;
@@ -190,8 +190,7 @@ const CallChip: React.FC<CallChipProps> = ({
   }, [status]);
 
   const font = Math.max(11, Math.round(size * 0.38));
-  const glyphState = (g: Glyph) =>
-    g === roll.current.cur ? "in" : g === roll.current.prev ? "out" : undefined;
+  const glyphState = (g: Glyph) => (g === roll.cur ? "in" : g === roll.prev ? "out" : undefined);
   const toolIcon =
     typeof icon === "string" ? (ICONS[icon as CallChipIcon] ?? ICONS.terminal) : null;
   const iconSize = font + 2;
@@ -202,7 +201,6 @@ const CallChip: React.FC<CallChipProps> = ({
       role="status"
       aria-busy={status === "running" || undefined}
       data-status={status}
-      data-mounted={mounted ? "" : undefined}
       data-pressed={pressed ? "" : undefined}
       className={`group relative box-border inline-flex items-center overflow-hidden leading-none whitespace-nowrap select-none [-webkit-touch-callout:none] [height:var(--cc-size)] [padding:0_var(--cc-pad)] [gap:var(--cc-gap)] [border-radius:var(--cc-radius)] [background:var(--cc-surface)] [color:var(--cc-color)] [font-size:var(--cc-font)] [transition:transform_160ms_cubic-bezier(0.23,1,0.32,1)] data-[status=error]:cursor-pointer data-[pressed]:scale-[0.97] motion-reduce:data-[pressed]:scale-100${className ? ` ${className}` : ""}`}
       style={

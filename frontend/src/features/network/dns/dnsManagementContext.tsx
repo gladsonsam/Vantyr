@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { Navigate } from "react-router-dom";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { Button } from "@vantyr/ui/components/button";
@@ -31,6 +31,11 @@ export function DnsManagementProvider({
   const query = useDnsManagement(householdId);
   const desired = query.data?.desired ?? null;
   const editor = useDnsEditor(householdId, desired);
+  const supported = query.data?.supported;
+  const context = useMemo(
+    () => (supported ? { householdId, desired, supported, editor } : null),
+    [householdId, desired, supported, editor],
+  );
 
   if (query.isPending) {
     return (
@@ -48,7 +53,7 @@ export function DnsManagementProvider({
     );
   }
   return (
-    <Context.Provider value={{ householdId, desired, supported: query.data.supported, editor }}>
+    <Context.Provider value={context}>
       <div className="space-y-6">
         {editor.conflict ? (
           <div

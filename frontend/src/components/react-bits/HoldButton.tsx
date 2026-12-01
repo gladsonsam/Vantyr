@@ -1,5 +1,7 @@
 "use client";
 
+import { capturePointer, releasePointer } from "@/lib/pointerCapture";
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, {
   useEffect,
   useId,
@@ -141,6 +143,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
   };
 
   const motion = useRef<Motion>({ raf: 0, p: 0, from: 0, to: 0, start: 0 });
+  const completeRef = useRef<() => void>(() => {});
   const drive = (to: number, duration: number, ease: (t: number) => number) => {
     const m = motion.current;
     cancelAnimationFrame(m.raf);
@@ -156,7 +159,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
         return;
       }
       m.raf = 0;
-      if (m.to === 1) complete();
+      if (m.to === 1) completeRef.current();
     };
     m.raf = requestAnimationFrame(step);
   };
@@ -174,6 +177,8 @@ const HoldButton: React.FC<HoldButtonProps> = ({
       }, resetAfter);
     }
   };
+
+  useCommittedRef(completeRef, complete);
 
   const begin = (kind: Input) => {
     if (disabled || phaseRef.current !== "idle") return false;
@@ -196,24 +201,19 @@ const HoldButton: React.FC<HoldButtonProps> = ({
     if (!drifted && held < TAP_MS) onTap?.();
   };
   const releaseRef = useRef(release);
-  releaseRef.current = release;
+  useCommittedRef(releaseRef, release);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0 || !e.isPrimary || gesture.current.pointerId !== null) return;
     if (!begin("pointer")) return;
     gesture.current.pointerId = e.pointerId;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
+    capturePointer(e.currentTarget, e.pointerId);
   };
 
   const endPointer = (e: React.PointerEvent<HTMLButtonElement>, options?: ReleaseOptions) => {
     if (e.pointerId !== gesture.current.pointerId) return;
     gesture.current.pointerId = null;
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId))
-        e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {}
+    releasePointer(e.currentTarget, e.pointerId);
     release(options);
   };
 

@@ -1,5 +1,7 @@
 "use client";
 
+import { capturePointer, releasePointer } from "@/lib/pointerCapture";
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, {
   useCallback,
   useEffect,
@@ -101,7 +103,7 @@ const WakeSlider: React.FC<WakeSliderProps> = ({
   const pointerId = useRef<number | null>(null);
   const lastAmp = useRef(0);
   const latest = useRef(value);
-  latest.current = value;
+  useCommittedRef(latest, value);
 
   const target = useMotionValue(pct);
   const w0 = SETTLE / glide;
@@ -140,7 +142,7 @@ const WakeSlider: React.FC<WakeSliderProps> = ({
     lastAmp.current = amp;
   };
   const paintRef = useRef(paint);
-  paintRef.current = paint;
+  useCommittedRef(paintRef, paint);
   const run = useCallback(() => paintRef.current(), []);
   const schedule = useCallback(() => frame.render(run, false, true), [run]);
   useMotionValueEvent(head, "change", schedule);
@@ -168,9 +170,7 @@ const WakeSlider: React.FC<WakeSliderProps> = ({
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled || pointerId.current !== null) return;
     pointerId.current = e.pointerId;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
+    capturePointer(e.currentTarget, e.pointerId);
     rootRef.current?.removeAttribute("data-instant");
     handleRef.current?.focus({ preventScroll: true });
     commitFromX(e.clientX);
@@ -180,9 +180,7 @@ const WakeSlider: React.FC<WakeSliderProps> = ({
   };
   const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== pointerId.current) return;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {}
+    releasePointer(e.currentTarget, e.pointerId);
     pointerId.current = null;
   };
   const onKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -208,9 +206,11 @@ const WakeSlider: React.FC<WakeSliderProps> = ({
     commit(clean);
   };
 
-  const barNodes = useMemo(() => {
+  useLayoutEffect(() => {
     barEls.current.length = bars;
     crestEls.current.length = bars;
+  }, [bars]);
+  const barNodes = useMemo(() => {
     return Array.from({ length: bars }, (_, i) => (
       <span
         key={i}

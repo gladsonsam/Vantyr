@@ -9,10 +9,11 @@ export function GatewayCapabilityRows({
   kind: NetworkGateway["kind"];
   reported: string[];
 }) {
+  const reportedIds = new Set(reported);
   return (
     <ul className="divide-y divide-border/50">
       {capabilitiesFor(kind).map((id) => {
-        const has = reported.includes(id);
+        const has = reportedIds.has(id);
         return (
           <li key={id} className="flex items-center justify-between gap-4 px-5 py-2.5 text-sm">
             <span>{CAPABILITY_TEXT[id] ?? id}</span>

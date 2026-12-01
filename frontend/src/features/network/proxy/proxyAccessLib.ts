@@ -40,5 +40,5 @@ export function credentialsForDevice(
   return credentials.filter((c) => c.label === label);
 }
 
-export const PROXY_CREDENTIAL_HELP =
+export const PROXY_SIGNIN_GUIDANCE =
   "A proxy sign-in credential lets one person sign in through the Vantyr proxy, so requests can be tied to them. It is not a gateway worker token (how a gateway talks to Vantyr), not a BYOD setup grant (how a device is enrolled), and not HTTPS-inspection CA trust (what lets the proxy read encrypted traffic).";
