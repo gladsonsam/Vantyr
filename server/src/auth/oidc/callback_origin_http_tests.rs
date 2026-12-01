@@ -1605,9 +1605,13 @@ async fn vantyr_network_proxy_denies_saved_domain(endpoint: SocketAddr, handoff:
     roots
         .add(rustls::pki_types::CertificateDer::from(cert))
         .unwrap();
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let socket = tokio::net::TcpStream::connect(endpoint).await.unwrap();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(
