@@ -119,9 +119,12 @@ fn verify_at(
 ) -> Result<(), rustls::Error> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
-    let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
+    let verifier = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .build()
+    .unwrap();
     verifier
         .verify_server_cert(
             &CertificateDer::from(leaf_der.to_vec()),
@@ -439,19 +442,27 @@ fn real_tls_loopback_accepts_the_issued_leaf_and_hostname() {
         .map(|der| CertificateDer::from(der.clone()))
         .collect();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.private_key_der.to_vec()));
-    let server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+    let server_config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .unwrap();
     let mut server = rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
 
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(signer.public_cert_der().to_vec()))
         .unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let mut client = rustls::ClientConnection::new(
         Arc::new(client_config),
         ServerName::try_from("proxy.example.test").unwrap(),
