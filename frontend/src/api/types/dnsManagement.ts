@@ -85,7 +85,12 @@ export interface DnsSafeSearchSettings {
 }
 
 /** The only runtime settings the server manages. Replaced as a whole, never patched field by field. */
+export type DnsLocalRecord =
+  | { type: "a" | "aaaa"; name: string; ttl: number; addr: string }
+  | { type: "cname"; name: string; ttl: number; target: string };
+
 export interface DnsRuntimeSettings {
+  local_records?: DnsLocalRecord[];
   cache: DnsCacheSettings;
   deny: DnsDenySettings;
   /** Genuinely optional: omitted means unmanaged, not an explicit off. Carry it unchanged on cache/deny edits. */
@@ -136,6 +141,7 @@ export interface DnsDeliveryView {
 
 /** What the server supports. `worker_consumer: "opt_in"` is not evidence of installation or verification. */
 export interface DnsSupportedView {
+  local_records?: boolean;
   scheduled_fetch: boolean;
   manual_refresh: boolean;
   service_blocking: string;
@@ -207,7 +213,9 @@ export type DnsOperation =
    */
   | { op: "reset_device_safe_search"; device_id: string }
   | { op: "set_block_page_html"; html: string }
-  | { op: "reset_block_page_html" };
+  | { op: "reset_block_page_html" }
+  | { op: "set_local_records"; records: DnsLocalRecord[] }
+  | { op: "reset_local_records" };
 
 export interface DnsManagementPatchBody {
   /** 0 creates version 1; otherwise must equal the stored version (409 when stale). */

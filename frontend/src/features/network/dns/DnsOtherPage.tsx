@@ -1,3 +1,4 @@
+import { DnsLocalRecordsCard } from "./DnsLocalRecordsCard";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import {
@@ -8,7 +9,7 @@ import type { DnsView } from "@/features/network/runtime/types";
 import { useDnsQuery } from "@/features/network/runtime/useRuntimeQueries";
 import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
 import { AccessCard, CacheCard, FilteringCard, LoggingCard } from "./DnsSettingsCards";
-import { EncryptedCard, RewritesCard, UpstreamsCard } from "./DnsReadOnlyCards";
+import { EncryptedCard, UpstreamsCard } from "./DnsReadOnlyCards";
 import { RequireDnsManagement } from "./dnsManagementContext";
 import { PendingDnsSection } from "./PendingDnsSection";
 import { DnsSettingsNotices, DnsSettingsStatusLine } from "./DnsRuntimeStatus";
@@ -35,9 +36,6 @@ function ReadyDnsSections({ dns }: { dns: DnsView }) {
       </AvailabilityGate>
       <AvailabilityGate title="Upstream servers" value={dns.upstreams}>
         {(upstreams) => <UpstreamsCard upstreams={upstreams} />}
-      </AvailabilityGate>
-      <AvailabilityGate title="Local records" value={dns.rewrites}>
-        {(rewrites) => <RewritesCard rewrites={rewrites} />}
       </AvailabilityGate>
       <AvailabilityGate title="Encrypted DNS" value={dns.encrypted}>
         {(encrypted) => <EncryptedCard encrypted={encrypted} />}
@@ -76,19 +74,19 @@ function RuntimeDnsSections() {
   return <ReadyDnsSections dns={query.data.data} />;
 }
 
-/**
- * Everything DNS the server does not manage yet: the demo-only previews (read-only upstreams, local
- * records, access, query log) and the "Not available yet" list. Nothing here is a working server control.
- */
+/** Managed local records alongside read-only previews of other gateway settings. */
 export function DnsOtherPage() {
   return (
     <RequireDnsManagement>
-      {() => (
+      {({ desired, editor, supported }) => (
         <div className="space-y-8">
           <SettingsPageHeader
             title="Other settings"
-            description="DNS settings this server does not manage yet. They stay with the gateway operator, and nothing here changes a real gateway."
+            description="Manage local DNS records and inspect other gateway settings."
           />
+          {supported.local_records ? (
+            <DnsLocalRecordsCard desired={desired} editor={editor} />
+          ) : null}
           <RuntimeDnsSections />
           <PendingDnsSection />
         </div>

@@ -2036,6 +2036,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
         safe_search: None,
         device_safe_search: BTreeMap::new(),
         block_page_html: None,
+        local_records: None,
     };
     let desired = ManagementConfig {
         sources: Vec::new(),
@@ -4497,4 +4498,114 @@ async fn failed_managed_cache_candidate_keeps_local_cidr_state_and_age() {
         ResponseCode::NoError,
     );
     h.stop().await;
+}
+
+#[tokio::test]
+async fn managed_local_records_apply_edit_delete_restart_and_restore_local_baseline() {
+    use family_dns::management_dto::LocalRecordDto;
+    let st = fixture("local-records");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["rewrites"] = json!([{"type":"a","name":"printer.test.","ttl":60,"addr":"192.0.2.10"}]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local.clone()).await;
+    let mut desired = managed_safe_search(None);
+    desired.runtime.local_records = Some(vec![
+        LocalRecordDto::A {
+            name: "printer.test.".into(),
+            ttl: 60,
+            addr: "192.0.2.20".into(),
+        },
+        LocalRecordDto::Aaaa {
+            name: "v6.test.".into(),
+            ttl: 60,
+            addr: "2001:db8::20".into(),
+        },
+        LocalRecordDto::Cname {
+            name: "alias.test.".into(),
+            ttl: 60,
+            target: "printer.test.".into(),
+        },
+    ]);
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    let v6 = udp_query(mapped(), server.bind_addr(), "v6.test.", RecordType::AAAA).await;
+    assert_eq!(
+        addresses(&v6),
+        vec!["2001:db8::20".parse::<IpAddr>().unwrap()]
+    );
+    let alias = tcp_query(mapped(), server.bind_addr(), "alias.test.", RecordType::A).await;
+    assert!(cname_targets(&alias).contains(&"printer.test.".to_owned()));
+    let answer = udp_query(mapped(), server.bind_addr(), "printer.test.", RecordType::A).await;
+    assert_eq!(
+        addresses(&answer),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    desired.runtime.local_records = Some(vec![LocalRecordDto::A {
+        name: "printer.test.".into(),
+        ttl: 60,
+        addr: "192.0.2.30".into(),
+    }]);
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    let answer = tcp_query(mapped(), server.bind_addr(), "printer.test.", RecordType::A).await;
+    assert_eq!(
+        addresses(&answer),
+        vec!["192.0.2.30".parse::<IpAddr>().unwrap()]
+    );
+    let mut invalid = desired.clone();
+    invalid.runtime.local_records = Some(vec![LocalRecordDto::A {
+        name: "bad.test.".into(),
+        ttl: 0,
+        addr: "192.0.2.99".into(),
+    }]);
+    let generation = server.status().bundle_generation;
+    set_desired(&control, 3, &invalid);
+    worker.sync_once(&server).await;
+    assert_eq!(server.status().bundle_generation, generation);
+    assert_eq!(server.management_state().unwrap().config_version, 2);
+    // A raw config reload refreshes the baseline while managed values still win.
+    local["policy_revision"] = json!(3);
+    local["rewrites"][0]["addr"] = json!("192.0.2.11");
+    server
+        .reload(&serde_json::to_vec(&local).unwrap(), Utc::now())
+        .unwrap();
+    server.stop_shared().await;
+    worker.shutdown().await;
+    let server = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    let worker = local_worker(&st);
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_local_records
+        .is_some());
+    let answer = udp_query(mapped(), server.bind_addr(), "printer.test.", RecordType::A).await;
+    assert_eq!(
+        addresses(&answer),
+        vec!["192.0.2.30".parse::<IpAddr>().unwrap()]
+    );
+    // Deleting all managed records is different from unmanaging the list.
+    desired.runtime.local_records = Some(vec![]);
+    set_desired(&control, 4, &desired);
+    worker.sync_once(&server).await;
+    assert!(server.local_config().rewrites.is_empty());
+    desired.runtime.local_records = None;
+    set_desired(&control, 5, &desired);
+    worker.sync_once(&server).await;
+    let answer = udp_query(mapped(), server.bind_addr(), "printer.test.", RecordType::A).await;
+    assert_eq!(
+        addresses(&answer),
+        vec!["192.0.2.11".parse::<IpAddr>().unwrap()]
+    );
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_local_records
+        .is_none());
+    server.stop_shared().await;
+    worker.shutdown().await;
 }

@@ -1,5 +1,6 @@
 import type {
   DnsManagementConfig,
+  DnsLocalRecord,
   DnsRuntimeSettings,
   DnsManagementPatchBody,
   DnsOperation,
@@ -305,6 +306,51 @@ function isIpv6Literal(raw: string): boolean {
   }
 }
 
+export function validateDnsLocalRecords(
+  records: DnsLocalRecord[],
+  path = "local_records",
+): DnsFieldError[] {
+  const errors: DnsFieldError[] = [];
+  if (records.length > 128) errors.push({ path, message: "At most 128 records are allowed" });
+  const seen = new Set<string>();
+  const owners = new Map<string, { type: string; ttl: number }>();
+  const nameError = (name: string) =>
+    !name.endsWith(".") || name.length > 253 || name !== name.toLowerCase()
+      ? "Use a lowercase DNS name ending with a dot"
+      : validateDnsDomain(name.slice(0, -1));
+  records.forEach((r, i) => {
+    const p = `${path}[${i}]`;
+    const name = nameError(r.name);
+    if (name) errors.push({ path: `${p}.name`, message: name });
+    if (!Number.isInteger(r.ttl) || r.ttl < 1 || r.ttl > 86400)
+      errors.push({ path: `${p}.ttl`, message: "TTL must be whole seconds from 1 to 86400" });
+    let value: string;
+    if (r.type === "cname") {
+      value = r.target;
+      const problem = nameError(value);
+      if (problem) errors.push({ path: `${p}.target`, message: problem });
+    } else {
+      value = r.addr;
+      if (r.type === "a" ? !IPV4_RE.test(value) : !isIpv6Literal(value))
+        errors.push({
+          path: `${p}.addr`,
+          message: "Enter a valid IP address for this record type",
+        });
+    }
+    const before = owners.get(r.name);
+    if (before && (before.type === "cname" || r.type === "cname" || before.ttl !== r.ttl))
+      errors.push({
+        path: p,
+        message: "A CNAME must be the only record for its name; address records must share a TTL",
+      });
+    owners.set(r.name, { type: r.type, ttl: r.ttl });
+    const key = `${r.name}:${r.type}:${value}`;
+    if (seen.has(key)) errors.push({ path: p, message: "Duplicate local record" });
+    seen.add(key);
+  });
+  return errors;
+}
+
 const SAFE_SEARCH_KEYS = ["enabled", "google", "bing", "youtube"] as const;
 const SAFE_SEARCH_YOUTUBE = ["off", "moderate", "strict"] as const;
 // The server rejects unknown fields on every tagged PatchOperation variant too.
@@ -387,6 +433,8 @@ export function validateDnsRuntime(runtime: DnsRuntimeSettings, path = "runtime"
   if (safe_search !== undefined) {
     errors.push(...validateDnsSafeSearch(safe_search, `${path}.safe_search`));
   }
+  if (runtime.local_records !== undefined)
+    errors.push(...validateDnsLocalRecords(runtime.local_records, `${path}.local_records`));
   if (runtime.block_page_html !== undefined) {
     const message = validateBlockPageHtml(runtime.block_page_html);
     if (message) errors.push({ path: `${path}.block_page_html`, message });
@@ -588,6 +636,12 @@ export function applyDnsOperations(
         // stay as they are; no local baseline is invented here.
         delete config.runtime.safe_search;
         break;
+      case "set_local_records":
+        config.runtime.local_records = structuredClone(op.records);
+        break;
+      case "reset_local_records":
+        delete config.runtime.local_records;
+        break;
       case "set_block_page_html":
         // Narrow write: only this field. The server stores its canonical form, so this is only the
         // client's estimate for the size check.
@@ -695,6 +749,9 @@ export function validateDnsOperations(
         }
         break;
       }
+      case "set_local_records":
+      case "reset_local_records":
+        break;
       case "set_block_page_html": {
         const unknown = unknownFields(op, SET_BLOCK_PAGE_OP_KEYS);
         if (unknown.length) {

@@ -209,7 +209,7 @@ export function DnsRuntimeCard({
     <SettingsSection
       title="Cache and blocked answers"
       icon={<Database />}
-      help="Only these settings are managed from here. Safe search (the global default) has its own card below, and editing the cache or blocked answers keeps it unchanged. Local records, per-device settings, upstream servers and listener, trust or path settings stay with the gateway operator. A saved setting is what the gateway should do; the gateway status shows what it reports having applied."
+      help="Only these settings are managed from here. Safe search (the global default) has its own card below, and editing the cache or blocked answers keeps it unchanged. Local records and per-device SafeSearch have their own controls. Upstream servers and listener, trust or path settings stay with the gateway operator. A saved setting is what the gateway should do; the gateway status shows what it reports having applied."
     >
       {supported.cache_ttl_controls ? (
         <>

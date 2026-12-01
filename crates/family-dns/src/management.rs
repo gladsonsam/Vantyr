@@ -60,6 +60,9 @@ pub struct ManagementState {
     pub applied_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Operator rewrite list captured before management; restored on reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_local_records: Option<Vec<crate::config::RecordSpec>>,
     /// Local-state bookkeeping, NOT a desired/wire provider field. The actual
     /// operator-local global SafeSearch captured before the first managed
     /// overlay. It lets a later managed->unmanaged transition restore the real
@@ -137,6 +140,13 @@ fn validate_runtime(settings: &RuntimeSettingsDto) -> Result<(), ManagementError
     // point. A raw, unsafe, over-cap or noncanonical value fails closed here;
     // it is never rewritten, sanitized, defaulted or repaired. No stored byte
     // or persistence history is touched by this check.
+    if let Some(records) = &settings.local_records {
+        if records.len() > 128 {
+            return Err(invalid());
+        }
+        let records = records.iter().map(|r| r.to_local()).collect::<Vec<_>>();
+        crate::config::validate_rewrite_records(&records).map_err(|_| invalid())?;
+    }
     if let Some(snippet) = &settings.block_page_html {
         vantyr_network_block_page::validate_canonical(snippet).map_err(|_| invalid())?;
     }
@@ -145,6 +155,15 @@ fn validate_runtime(settings: &RuntimeSettingsDto) -> Result<(), ManagementError
 
 /// Structural checks used by bundle consistency on load and apply.
 pub fn validate_state(state: &ManagementState) -> Result<(), ManagementError> {
+    if state.config.runtime.local_records.is_some() != state.captured_local_records.is_some() {
+        return Err(ManagementError::Integrity(
+            "local record baseline is missing".into(),
+        ));
+    }
+    if let Some(records) = &state.captured_local_records {
+        crate::config::validate_rewrite_records(records)
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
     if state.config_version == 0 || !is_digest(&state.digest) {
         return Err(ManagementError::Integrity(
             "applied management version or digest is invalid".into(),
@@ -723,6 +742,7 @@ mod tests {
             receipt_expiry: BTreeMap::new(),
             applied_at: None,
             last_error: None,
+            captured_local_records: None,
             captured_local_safe_search: None,
             captured_device_safe_search: BTreeMap::new(),
         }

@@ -241,6 +241,14 @@ impl ManagementWorker {
                     ));
                 }
             }
+            let previous_records = applied
+                .as_ref()
+                .and_then(|s| s.captured_local_records.clone());
+            let captured_local_records = desired.runtime.local_records.as_ref().map(|_| {
+                previous_records
+                    .clone()
+                    .unwrap_or_else(|| local.rewrites.clone())
+            });
             let previous_baseline = applied
                 .as_ref()
                 .and_then(|state| state.captured_local_safe_search.clone());
@@ -329,7 +337,15 @@ impl ManagementWorker {
                 previous_baseline.as_ref(),
                 &previous_device_baselines,
             )?;
+            candidate.rewrites = match &desired.runtime.local_records {
+                Some(records) => records.iter().map(|r| r.to_local()).collect(),
+                None => previous_records.unwrap_or_else(|| local.rewrites.clone()),
+            };
+            candidate
+                .validate()
+                .map_err(|e| ManagementError::Integrity(e.to_string()))?;
             let state = ManagementState {
+                captured_local_records,
                 config_version: version,
                 digest: digest_value.to_owned(),
                 config: desired.clone(),

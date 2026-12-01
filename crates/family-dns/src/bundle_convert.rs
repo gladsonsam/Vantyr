@@ -170,6 +170,7 @@ fn runtime_from_local(config: &Config) -> RuntimeSettingsDto {
         safe_search: None,
         device_safe_search: BTreeMap::new(),
         block_page_html: None,
+        local_records: None,
     }
 }
 
@@ -238,6 +239,7 @@ fn convert_management(
         receipt_expiry: prior.receipt_expiry.clone(),
         applied_at: prior.applied_at,
         last_error: prior.last_error.clone(),
+        captured_local_records: None,
         captured_local_safe_search: None,
         captured_device_safe_search: BTreeMap::new(),
     };
@@ -579,6 +581,7 @@ mod tests {
             safe_search: None,
             device_safe_search: BTreeMap::new(),
             block_page_html: None,
+            local_records: None,
         };
         let state = prior_state(&config, 2, Some(runtime.clone()));
         let expected_digest = state.digest.clone();

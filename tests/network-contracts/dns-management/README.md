@@ -16,3 +16,21 @@ Fixed timestamps keep content age reproducible: `applied_at` and the clear
 attempt are original observations, not report freshness. These fixtures check
 the wire contract; authenticated server/worker, download, durable-publication
 and origin-hit tests provide the behavioral evidence.
+
+Local record client-contract checks:
+
+```sh
+cd tests/network-contracts/dns-management
+bun test local-records.test.ts
+```
+
+The resolver lifecycle regression uses real UDP/TCP, a verified local HTTPS
+management service, and durable restart:
+
+```sh
+cargo test -p family-dns --test dns_management managed_local_records
+```
+
+Server shape/wire checks: `SQLX_OFFLINE=true cargo test -p vantyr-server local_record_tests`.
+The `local_records_patch_preserves_other_settings_and_enforces_cas` SQLx test additionally
+requires a disposable PostgreSQL `DATABASE_URL`; never use the household database.

@@ -127,6 +127,14 @@ pub async fn patch(
 
     for operation in body.operations {
         match operation {
+            dto::PatchOperation::SetLocalRecords { records } => {
+                dto::validate_local_records(&records)?;
+                config.runtime.local_records = Some(records);
+            }
+            dto::PatchOperation::ResetLocalRecords {} => {
+                config.runtime.local_records = None;
+            }
+
             dto::PatchOperation::AddList { source } => {
                 if let Some(existing) = config.sources.iter().find(|s| s.id == source.id) {
                     if *existing == source {

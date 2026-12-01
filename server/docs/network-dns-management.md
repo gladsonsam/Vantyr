@@ -346,3 +346,31 @@ bump, then disables the cache and confirms every query reaches the origin.
 Offline bundle restart and worker-side digest-failure tests confirm applied
 settings and original times survive without poisoning last-known-good. No
 deploy, push, live provider or host change is part of this work.
+
+## Managed local DNS records
+
+`runtime.local_records` optionally manages the gateway's exact-owner rewrite
+list. Omission leaves operator-local records unmanaged; an explicit empty list
+removes all managed rewrites. The narrow operations are
+`set_local_records { records: [...] }` and `reset_local_records {}`. They use the
+same household admin grant, CSRF protection, CAS version and audit flow as other
+settings and preserve lists, cache, denial settings and SafeSearch.
+
+Each record is `{type:"a"|"aaaa", name, ttl, addr}` or
+`{type:"cname", name, ttl, target}`. Names and CNAME targets are lowercase,
+absolute DNS names ending in a dot. TTL is 1–86400 seconds; there are at most 128
+records and the existing aggregate 16 KiB config limit still applies. Addresses
+must match the selected family. Duplicate values, conflicting CNAME owners and
+inconsistent owner TTLs are rejected.
+
+The worker persists the original operator rewrite list with the applied bundle.
+Reset restores that list, including after a restart. Reloading the raw operator
+configuration refreshes that baseline while the managed list continues serving.
+Records remain subject to network policy. Existing wire bytes and digests are
+unchanged when the optional field is absent; no schema migration is required.
+
+The app exposes this under DNS → Other settings → Local DNS records.
+Save is desired state; the separate Status page reports gateway delivery and
+application. Both server and gateway must run software supporting this field
+before using it. Older workers reject unknown fields and retain their last good
+configuration. This is not a claim that a particular deployment was upgraded.

@@ -234,6 +234,26 @@ pub struct SafeSearchSettingsDto {
     pub youtube: SafeSearchYouTubeDto,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalRecordDto {
+    A {
+        name: String,
+        ttl: u32,
+        addr: String,
+    },
+    Aaaa {
+        name: String,
+        ttl: u32,
+        addr: String,
+    },
+    Cname {
+        name: String,
+        ttl: u32,
+        target: String,
+    },
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsDto {
@@ -265,6 +285,9 @@ pub struct RuntimeSettingsDto {
     /// request data or operator-local listener setting lives here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_page_html: Option<String>,
+    /// None leaves operator records alone; Some replaces them until reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_records: Option<Vec<LocalRecordDto>>,
 }
 
 /// The ONLY desired config shape. Canonical bytes are `serde_json::to_vec` of
@@ -298,6 +321,10 @@ pub struct PatchBody {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchOperation {
+    SetLocalRecords {
+        records: Vec<LocalRecordDto>,
+    },
+    ResetLocalRecords {},
     AddList {
         source: SubscriptionSourceDto,
     },
@@ -376,6 +403,8 @@ impl PatchOperation {
             Self::ResetSafeSearch {} => "reset_safe_search",
             Self::SetDeviceSafeSearch { .. } => "set_device_safe_search",
             Self::ResetDeviceSafeSearch { .. } => "reset_device_safe_search",
+            Self::SetLocalRecords { .. } => "set_local_records",
+            Self::ResetLocalRecords {} => "reset_local_records",
             Self::SetBlockPageHtml { .. } => "set_block_page_html",
             Self::ResetBlockPageHtml {} => "reset_block_page_html",
         }
@@ -514,6 +543,7 @@ pub struct WorkerStatusBody {
 
 #[derive(Debug, Serialize)]
 pub struct SupportedView {
+    pub local_records: bool,
     pub scheduled_fetch: bool,
     pub manual_refresh: bool,
     pub service_blocking: &'static str,
@@ -546,6 +576,7 @@ pub struct SupportedView {
 impl Default for SupportedView {
     fn default() -> Self {
         Self {
+            local_records: true,
             scheduled_fetch: true,
             manual_refresh: true,
             service_blocking: "dns_domains",
@@ -1001,7 +1032,70 @@ pub fn validate_stored_block_page(config: &ManagementConfig) -> ApiResult<()> {
 
 /// Validate only the explicitly supported runtime settings. Every other
 /// runtime knob is absent from the DTO (unknown fields are rejected at parse).
+pub fn validate_local_records(records: &[LocalRecordDto]) -> ApiResult<()> {
+    if records.len() > 128 {
+        return Err(bad("at most 128 local records are allowed"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut owners: BTreeMap<String, (bool, u32)> = BTreeMap::new();
+    for record in records {
+        let (name, ttl, value, kind) = match record {
+            LocalRecordDto::A { name, ttl, addr } => {
+                addr.parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| bad("invalid local A address"))?;
+                (name, *ttl, addr, "a")
+            }
+            LocalRecordDto::Aaaa { name, ttl, addr } => {
+                addr.parse::<std::net::Ipv6Addr>()
+                    .map_err(|_| bad("invalid local AAAA address"))?;
+                (name, *ttl, addr, "aaaa")
+            }
+            LocalRecordDto::Cname { name, ttl, target } => {
+                validate_record_name(target)?;
+                (name, *ttl, target, "cname")
+            }
+        };
+        validate_record_name(name)?;
+        if !(1..=MAX_TTL_SECS).contains(&ttl) {
+            return Err(bad("local record TTL must be 1..=86400"));
+        }
+        let key = name.to_ascii_lowercase();
+        if let Some((alias, previous_ttl)) = owners.get(&key) {
+            if *alias || kind == "cname" || *previous_ttl != ttl {
+                return Err(bad("conflicting local record owner or TTL"));
+            }
+        }
+        owners.insert(key.clone(), (kind == "cname", ttl));
+        let value = match record {
+            LocalRecordDto::A { addr, .. } => {
+                addr.parse::<std::net::Ipv4Addr>().unwrap().to_string()
+            }
+            LocalRecordDto::Aaaa { addr, .. } => {
+                addr.parse::<std::net::Ipv6Addr>().unwrap().to_string()
+            }
+            _ => value.to_ascii_lowercase(),
+        };
+        if !seen.insert((key, kind, value)) {
+            return Err(bad("duplicate local record"));
+        }
+    }
+    Ok(())
+}
+fn validate_record_name(name: &str) -> ApiResult<()> {
+    let absolute = name
+        .strip_suffix('.')
+        .ok_or_else(|| bad("local record names must end with a dot"))?;
+    if name.len() > 253 || name != name.to_ascii_lowercase() {
+        return Err(bad("use lowercase DNS names up to 253 characters"));
+    }
+    validate_domain(absolute)
+}
+
 pub fn validate_runtime_settings(settings: &RuntimeSettingsDto) -> ApiResult<()> {
+    if let Some(records) = &settings.local_records {
+        validate_local_records(records)?;
+    }
+
     if settings.cache.max_entries > MAX_CACHE_ENTRIES {
         return Err(bad("cache max_entries must be 0..=65536 responses"));
     }
@@ -1592,5 +1686,59 @@ mod tests {
         assert!(validate_stored_block_page(&config).is_err());
         // Strict validation never repairs the stored bytes.
         assert_eq!(config.runtime.block_page_html.as_deref(), Some(raw));
+    }
+}
+
+#[cfg(test)]
+mod local_record_tests {
+    use super::*;
+    fn a(name: &str, addr: &str) -> LocalRecordDto {
+        LocalRecordDto::A {
+            name: name.into(),
+            ttl: 60,
+            addr: addr.into(),
+        }
+    }
+    #[test]
+    fn local_records_validate_and_keep_unmanaged_digest_unchanged() {
+        let mut config = ManagementConfig::default();
+        let old = canonical_bytes(&config).unwrap();
+        assert!(!String::from_utf8(old.clone())
+            .unwrap()
+            .contains("local_records"));
+        config.runtime.local_records = Some(vec![a("printer.home.arpa.", "192.168.1.25")]);
+        validate_config(&config).unwrap();
+        let changed = canonical_bytes(&config).unwrap();
+        assert_ne!(digest(&old), digest(&changed));
+        let worker: family_dns::ManagementConfig = serde_json::from_slice(&changed).unwrap();
+        assert_eq!(
+            family_dns::management_dto::canonical_bytes(&worker).unwrap(),
+            changed
+        );
+        config.runtime.local_records = None;
+        assert_eq!(old, canonical_bytes(&config).unwrap());
+    }
+    #[test]
+    fn local_records_reject_invalid_conflicting_and_oversized_sets() {
+        for records in [
+            vec![a("missing-dot.test", "192.0.2.1")],
+            vec![a("bad.test.", "not-an-ip")],
+            vec![a("dup.test.", "192.0.2.1"), a("dup.test.", "192.0.2.1")],
+            vec![
+                a("alias.test.", "192.0.2.1"),
+                LocalRecordDto::Cname {
+                    name: "alias.test.".into(),
+                    ttl: 60,
+                    target: "target.test.".into(),
+                },
+            ],
+            vec![a("many.test.", "192.0.2.1"); 129],
+        ] {
+            assert!(validate_local_records(&records).is_err());
+        }
+        assert!(serde_json::from_value::<PatchOperation>(
+            serde_json::json!({"op":"set_local_records","records":[],"extra":true})
+        )
+        .is_err());
     }
 }

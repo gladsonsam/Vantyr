@@ -799,6 +799,11 @@ impl DnsServer {
             .as_ref()
             .is_some_and(|state| state.config.runtime.safe_search.is_some());
         if let Some(state) = management.as_mut() {
+            if let Some(records) = &state.config.runtime.local_records {
+                state.captured_local_records = Some(config.rewrites.clone());
+                config.rewrites = records.iter().map(|r| r.to_local()).collect();
+            }
+
             if managed_safe_search {
                 // The reloaded file is fresh raw operator intent, not the
                 // compiled/effective value held in active.config. Capture it

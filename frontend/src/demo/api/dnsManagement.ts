@@ -201,6 +201,7 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
         },
       ],
       supported: {
+        local_records: true,
         scheduled_fetch: true,
         manual_refresh: true,
         service_blocking: "dns_domains",

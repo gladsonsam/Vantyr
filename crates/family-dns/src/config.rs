@@ -2498,37 +2498,7 @@ impl Config {
             }
         }
 
-        if self.rewrites.len() > MAX_REWRITES {
-            bail!("at most {MAX_REWRITES} exact rewrites are allowed");
-        }
-        // One owner is either canonical (CNAME) or carries address data, never
-        // both. Duplicate values are rejected so the answer set is deterministic.
-        let mut seen_rewrites = BTreeSet::new();
-        let mut cname_owners = BTreeSet::new();
-        let mut address_owners = BTreeSet::new();
-        for record in &self.rewrites {
-            validate_rewrite_record(record)?;
-            let owner = record.name().to_ascii_lowercase();
-            let (kind, value) = match record {
-                RecordSpec::A { addr, .. } => ("a", addr.clone()),
-                RecordSpec::Aaaa { addr, .. } => ("aaaa", addr.clone()),
-                RecordSpec::Cname { target, .. } => ("cname", target.to_ascii_lowercase()),
-            };
-            if !seen_rewrites.insert((owner.clone(), kind, value)) {
-                bail!("duplicate exact rewrite for {owner}");
-            }
-            if matches!(record, RecordSpec::Cname { .. }) {
-                if address_owners.contains(&owner) {
-                    bail!("rewrite owner {owner} has both a canonical name and address data");
-                }
-                cname_owners.insert(owner);
-            } else {
-                if cname_owners.contains(&owner) {
-                    bail!("rewrite owner {owner} has both a canonical name and address data");
-                }
-                address_owners.insert(owner);
-            }
-        }
+        validate_rewrite_records(&self.rewrites)?;
 
         if let Some(retention) = self.event_retention_secs {
             let max = family_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS;
@@ -5456,4 +5426,40 @@ mod tests {
         assert_eq!(reparsed.cache.bogus_nxdomain_ips, raws);
         assert_eq!(serde_json::to_vec(&reparsed).unwrap(), bytes);
     }
+}
+
+pub(crate) fn validate_rewrite_records(records: &[RecordSpec]) -> Result<()> {
+    if records.len() > MAX_REWRITES {
+        bail!("at most {MAX_REWRITES} exact rewrites are allowed");
+    }
+    // One owner is either canonical (CNAME) or carries address data, never
+    // both. Duplicate values are rejected so the answer set is deterministic.
+    let mut seen_rewrites = BTreeSet::new();
+    let mut cname_owners = BTreeSet::new();
+    let mut address_owners = BTreeSet::new();
+    for record in records {
+        validate_rewrite_record(record)?;
+        let owner = record.name().to_ascii_lowercase();
+        let (kind, value) = match record {
+            RecordSpec::A { addr, .. } => ("a", addr.clone()),
+            RecordSpec::Aaaa { addr, .. } => ("aaaa", addr.clone()),
+            RecordSpec::Cname { target, .. } => ("cname", target.to_ascii_lowercase()),
+        };
+        if !seen_rewrites.insert((owner.clone(), kind, value)) {
+            bail!("duplicate exact rewrite for {owner}");
+        }
+        if matches!(record, RecordSpec::Cname { .. }) {
+            if address_owners.contains(&owner) {
+                bail!("rewrite owner {owner} has both a canonical name and address data");
+            }
+            cname_owners.insert(owner);
+        } else {
+            if cname_owners.contains(&owner) {
+                bail!("rewrite owner {owner} has both a canonical name and address data");
+            }
+            address_owners.insert(owner);
+        }
+    }
+
+    Ok(())
 }

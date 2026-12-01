@@ -492,6 +492,7 @@ fn managed_material_is_preserved_and_unrelated_derivation_corruption_rejected() 
         receipt_expiry: Default::default(),
         applied_at: Some(published()),
         last_error: Some("prior scoped pull error".into()),
+        captured_local_records: None,
         captured_local_safe_search: None,
         captured_device_safe_search: Default::default(),
     });

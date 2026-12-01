@@ -178,6 +178,26 @@ impl SafeSearchSettingsDto {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalRecordDto {
+    A {
+        name: String,
+        ttl: u32,
+        addr: String,
+    },
+    Aaaa {
+        name: String,
+        ttl: u32,
+        addr: String,
+    },
+    Cname {
+        name: String,
+        ttl: u32,
+        target: String,
+    },
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsDto {
@@ -206,6 +226,9 @@ pub struct RuntimeSettingsDto {
     /// pinned fixture bytes unchanged, so the server-owned digest stays put.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_page_html: Option<String>,
+    /// None leaves operator records alone; Some replaces them until reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_records: Option<Vec<LocalRecordDto>>,
 }
 
 /// The ONLY desired config shape. `runtime` is required: an older body that
@@ -476,5 +499,27 @@ mod tests {
         let mut unsupported = current["config"].clone();
         unsupported["runtime"]["cache"]["serve_expired"] = json!(true);
         assert!(serde_json::from_value::<ManagementConfig>(unsupported).is_err());
+    }
+}
+
+impl LocalRecordDto {
+    pub fn to_local(&self) -> crate::config::RecordSpec {
+        match self {
+            Self::A { name, ttl, addr } => crate::config::RecordSpec::A {
+                name: name.clone(),
+                ttl: *ttl,
+                addr: addr.clone(),
+            },
+            Self::Aaaa { name, ttl, addr } => crate::config::RecordSpec::Aaaa {
+                name: name.clone(),
+                ttl: *ttl,
+                addr: addr.clone(),
+            },
+            Self::Cname { name, ttl, target } => crate::config::RecordSpec::Cname {
+                name: name.clone(),
+                ttl: *ttl,
+                target: target.clone(),
+            },
+        }
     }
 }

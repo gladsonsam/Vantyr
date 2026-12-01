@@ -12,7 +12,6 @@ const MANAGEMENT: PendingItem[] = [
     name: "Encrypted upstreams (DoT/DoH)",
     meaning: "Currently set only in the gateway’s command line or config file, not from here.",
   },
-  { name: "Local records", meaning: "Add, edit or remove a local A, AAAA or CNAME record." },
   { name: "Resolve test", meaning: "Test that a name resolves through the gateway." },
   { name: "CIDR allow list", meaning: "Edit the address ranges (CIDR) that may ask this server." },
   { name: "Per-device overrides", meaning: "Give one device its own DNS settings." },

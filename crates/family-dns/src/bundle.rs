@@ -235,6 +235,14 @@ fn consistency(
         ));
     }
     if let Some(state) = management {
+        if let Some(records) = &state.config.runtime.local_records {
+            let expected: Vec<_> = records.iter().map(|r| r.to_local()).collect();
+            if config.rewrites != expected {
+                return Err(LkgError::Malformed(
+                    "managed local records disagree with effective config".into(),
+                ));
+            }
+        }
         for id in state.config.runtime.device_safe_search.keys() {
             if config.configured_device_index(id).is_none() {
                 return Err(LkgError::Malformed(

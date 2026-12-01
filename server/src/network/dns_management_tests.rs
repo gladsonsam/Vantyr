@@ -2505,3 +2505,58 @@ async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_rep
     .unwrap();
     assert_eq!(after, bytes);
 }
+
+#[sqlx::test]
+async fn local_records_patch_preserves_other_settings_and_enforces_cas(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let path = format!("/api/network/households/{hid}/dns/management");
+    let records = json!([{"type":"a","name":"printer.home.arpa.","addr":"192.168.1.25","ttl":60}]);
+    let (code, body) = http.patch(&path, patch_with(0, vec![
+        json!({"op":"set_runtime_settings","runtime":{"cache":{"enabled":false,"max_entries":128},"deny":{"mode":"refused"}}}),
+        json!({"op":"set_local_records","records":records})
+    ])).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["local_records"],
+        records
+    );
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["cache"]["enabled"],
+        false
+    );
+    let (code, _) = http
+        .patch(
+            &path,
+            patch_with(0, vec![json!({"op":"reset_local_records"})]),
+        )
+        .await;
+    assert_eq!(code, 409);
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(1, vec![json!({"op":"set_local_records","records":records})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["changed"], false);
+    let (code, body) = http.patch(&path, patch_with(1, vec![json!({"op":"set_local_records","records":[{"type":"a","name":"bad.test.","addr":"invalid","ttl":60}]})])).await;
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(1, vec![json!({"op":"reset_local_records"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body["desired"]["config"]["runtime"]
+        .get("local_records")
+        .is_none());
+    assert_eq!(
+        body["desired"]["config"]["runtime"]["deny"]["mode"],
+        "refused"
+    );
+}
