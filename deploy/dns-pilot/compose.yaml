@@ -18,11 +18,11 @@ services:
     ports:
       - target: 15353
         published: "53"
-        host_ip: "${DNS_PILOT_HOST_IP:-10.77.0.53}"
+        host_ip: "${DNS_PILOT_HOST_IP:?Set DNS_PILOT_HOST_IP to the intended LAN interface address}"
         protocol: udp
       - target: 15353
         published: "53"
-        host_ip: "${DNS_PILOT_HOST_IP:-10.77.0.53}"
+        host_ip: "${DNS_PILOT_HOST_IP:?Set DNS_PILOT_HOST_IP to the intended LAN interface address}"
         protocol: tcp
 
     # Real CLI seams: durable mode. --check-config / --state-status are used

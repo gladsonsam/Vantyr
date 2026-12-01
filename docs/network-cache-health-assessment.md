@@ -3,7 +3,7 @@
 **Scope and basis.** Read-only assessment against parent commit
 `229f93bf01061334df0fc9580eeb3f1d05b61319`. The dependency is the already-pinned
 `hickory-resolver 0.26.4` in `Cargo.lock`, inspected at
-`/home/operator/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/hickory-resolver-0.26.4/src`.
+`$CARGO_HOME/registry/src/<registry>/hickory-resolver-0.26.4/src`.
 No code, config field, HTTP surface, dependency, cache layer or scheduler was
 added, changed or run for this assessment, and no build or test was executed.
 Catalog row statuses are unchanged here: [CAC-02](network-dns-capabilities.md)

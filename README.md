@@ -7,10 +7,6 @@
 
 <br />
 
-Demo recording removed
-
-<br />
-
 **A self-hosted monitoring and remote desktop system built with Rust and React.** Windows and Linux agents feed a web dashboard with live desktops, activity history and searchable screen captures. Features depend on the device platform and permissions.
 
 > [!WARNING]

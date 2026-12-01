@@ -23,13 +23,13 @@ this README.
    **inside the container only**, so Docker's published-port DNAT/proxy reaches
    it over the ordinary project-default bridge; there is no fixed IPAM, static
    IP or host network. The host publish in `compose.yaml` is one explicit LAN
-   address (`DNS_PILOT_HOST_IP`, default `10.77.0.53`) for UDP and TCP 53 to
+   address (`DNS_PILOT_HOST_IP`, required; choose your interface address) for UDP and TCP 53 to
    container port 15353 — never `0.0.0.0`, `::` or empty on the host. Binding
    permission is not client access: source-IP device/admission mapping is
    unchanged.
 
    **Closed explicitly:** the host publish advertises one endpoint,
-   `DNS_PILOT_HOST_IP:53` (default `10.77.0.53:53`), into container port
+   `DNS_PILOT_HOST_IP:53` (operator-supplied), into container port
    15353. That host address is not a local interface address inside the
    container, so interface discovery cannot find it. `config.example.json`
    therefore carries `"additional_self_endpoints": ["10.77.0.53:53"]`: an
@@ -81,7 +81,7 @@ re-verify when updated; never float it to a tag.
   is older than the bound, new allows are refused (fail closed) while denies
   keep applying. Pinning a publication time is an explicit operator option.
 - **Identity and address:** set `household_id`, `DNS_PILOT_WORKER_ID`, and
-  `DNS_PILOT_HOST_IP` (default `10.77.0.53`) to the intended values; confirm
+  `DNS_PILOT_HOST_IP` (required; choose your interface address) to the intended values; confirm
   host port 53/udp+tcp is actually free on that LAN address. The host IP must
   be one explicit address — never `0.0.0.0`, `::` or empty. No alternate LAN
   address (including the operator's pending-confirmation rollback candidate)
@@ -180,3 +180,6 @@ no fallback to a public resolver.
   CA/credential requirement. `SIGUSR1` (certificate rotation) is unused.
 - The full DNS product goal is preserved in the underlying binary; this pilot
   is a source package only and does not change any DNS/DHCP/router configuration.
+
+All addresses in this guide are fictional examples. Set `DNS_PILOT_HOST_IP`
+explicitly and update `additional_self_endpoints` to match before starting.

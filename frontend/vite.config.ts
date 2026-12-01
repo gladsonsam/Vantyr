@@ -6,7 +6,8 @@ import tailwindcss from "@tailwindcss/vite";
 // `VANTYR_API_TARGET` points the dev proxy at another server, e.g. the live one with
 // `npm run dev:live` (see .env.live). Defaults to a local server on port 9000.
 export default defineConfig(({ mode }) => {
-  const apiTarget = loadEnv(mode, process.cwd(), "").VANTYR_API_TARGET || "http://localhost:9000";
+  const env = loadEnv(mode, process.cwd(), "");
+  const apiTarget = env.VANTYR_API_TARGET || "http://localhost:9000";
 
   return {
     plugins: [react(), tailwindcss()],
@@ -40,7 +41,10 @@ export default defineConfig(({ mode }) => {
     // In dev mode, proxy API and WS requests to the Rust server so
     // `npm run dev` works without CORS issues.
     server: {
-      allowedHosts: ["dev1-5173.example.com"],
+      allowedHosts:
+        env.VANTYR_DEV_ALLOWED_HOSTS?.split(",")
+          .map((host) => host.trim())
+          .filter(Boolean) ?? [],
       proxy: {
         // The server refuses plain HTTP unless it sees a TLS-terminating proxy.
         "/api": {

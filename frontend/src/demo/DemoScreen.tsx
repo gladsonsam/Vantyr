@@ -555,7 +555,9 @@ function BrowserScene() {
           >
             ● Open
           </span>
-          <span style={{ fontSize: 12, color: C.dim }}>demo-contributor wants to merge 12 commits</span>
+          <span style={{ fontSize: 12, color: C.dim }}>
+            demo-contributor wants to merge 12 commits
+          </span>
         </div>
         {[88, 72, 80, 64].map((w, i) => (
           <div

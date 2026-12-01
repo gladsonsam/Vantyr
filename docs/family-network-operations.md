@@ -271,7 +271,7 @@ opted-in client** with operator approval, a narrow scope and a short review wind
 
 **[BRIEF-SOURCED — not verified against a live deployment; required to preserve.]** The
 brief describes an existing split-DNS arrangement in which the operator-owned full app
-name, written as `full-app-name.example.com`, resolves to Traefik, with Cloudflared
+name, written as `vantyr.example.com`, resolves to Traefik, with Cloudflared
 used for **ingress only**. Confirm this against the deployment before relying on it; the
 exact production FQDN is operator-owned and must be confirmed, not guessed here. The
 family-network egress proxy is a separate service and must not replace, shadow or reroute
