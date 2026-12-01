@@ -381,7 +381,7 @@ pub enum PatchOperation {
     /// Never touches operator-local fields. The whole runtime object is
     /// replaced, including its optional `safe_search` field.
     SetRuntimeSettings {
-        runtime: RuntimeSettingsDto,
+        runtime: Box<RuntimeSettingsDto>,
     },
     /// Restore the current runtime defaults, retaining the runtime object.
     /// This clears a managed global SafeSearch and the managed block-page HTML

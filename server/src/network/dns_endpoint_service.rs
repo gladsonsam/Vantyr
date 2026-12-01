@@ -253,6 +253,19 @@ fn report_view_from_row(row: endpoint_db::EndpointReportRow) -> ApiResult<dto::E
     })
 }
 
+// All callers already hold the household lock. Preserve reads of disabled
+// DNS gateways, but never synthesize an empty view for a foreign/nonexistent ID.
+async fn require_dns_gateway(conn: &mut PgConnection, hid: Uuid, gid: Uuid) -> ApiResult<()> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_gateways WHERE household_id=$1 AND id=$2 AND kind='dns')")
+        .bind(hid).bind(gid).fetch_one(conn).await?;
+    if !exists {
+        return Err(ApiError::not_found(
+            "DNS gateway not found in this household",
+        ));
+    }
+    Ok(())
+}
+
 /// Admin GET of the latest authenticated endpoint report.
 pub async fn endpoints_view(
     pool: &PgPool,
@@ -263,6 +276,7 @@ pub async fn endpoints_view(
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, hid).await?;
     require_admin(&mut tx, hid, actor).await?;
+    require_dns_gateway(&mut tx, hid, gid).await?;
     let report = endpoint_db::latest_report_on_conn(&mut tx, hid, gid)
         .await?
         .map(report_view_from_row)
@@ -292,6 +306,7 @@ pub async fn put_intent(
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, hid).await?;
     require_admin(&mut tx, hid, actor).await?;
+    require_dns_gateway(&mut tx, hid, gid).await?;
     let current = endpoint_db::intent_on_conn(&mut tx, hid, gid).await?;
     let next = match current {
         None if body.expected_version == 0 => 1i64,
@@ -336,6 +351,7 @@ pub async fn status(
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, hid).await?;
     require_admin(&mut tx, hid, actor).await?;
+    require_dns_gateway(&mut tx, hid, gid).await?;
     let report = endpoint_db::latest_report_on_conn(&mut tx, hid, gid)
         .await?
         .map(report_view_from_row)

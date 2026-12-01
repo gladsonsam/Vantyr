@@ -12,7 +12,6 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use serde_json::Value;
 use sqlx::{Acquire, Connection, PgConnection, Postgres, Transaction};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -30,10 +29,8 @@ pub const MAX_EVALUATIONS: i64 = 262_144;
 pub const MAX_COOLDOWNS: i64 = 4096;
 pub const MAX_HISTORY: i64 = 5000;
 pub const MAX_OUTBOX: i64 = 4096;
-pub const MAX_ATTEMPTS: i32 = 8;
-pub const LEASE_SECS: i64 = 30;
+
 pub const MAX_HISTORY_PAGE: i64 = 200;
-pub const EXTERNAL_DELIVERY_ENABLED: bool = false;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -43,7 +40,6 @@ pub enum StoreError {
     Capacity(&'static str),
     Sql(sqlx::Error),
     Encoding(serde_json::Error),
-    DeliveryDisabled,
 }
 impl From<sqlx::Error> for StoreError {
     fn from(value: sqlx::Error) -> Self {
@@ -213,6 +209,7 @@ fn provider_allowed(provider: &str) -> bool {
 /// `actor` equal to `approved_by`, not a user id supplied as an assertion.
 pub enum BindingDestination {
     UserPush,
+    #[cfg(test)]
     GlobalProvider {
         provider_id: String,
         approved_by: Uuid,
@@ -225,12 +222,13 @@ pub async fn create_binding(
     recipient: Uuid,
     destination: BindingDestination,
 ) -> StoreResult<Uuid> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     let mut sp = tx.begin().await?;
     let result = async {
         admin(&mut sp, ctx, actor).await?;
         let (kind, provider_id, approved_by) = match destination {
             BindingDestination::UserPush => ("user_push", "web_push".to_string(), None),
+            #[cfg(test)]
             BindingDestination::GlobalProvider {
                 provider_id,
                 approved_by,
@@ -273,7 +271,7 @@ pub async fn save_rule(
     rule: ValidatedNetworkRule,
     now: DateTime<Utc>,
 ) -> StoreResult<(Uuid, i64)> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     let mut sp = tx.begin().await?;
     let result = async {
         admin(&mut sp, ctx, actor).await?;
@@ -330,7 +328,7 @@ pub async fn delete_rule(
     id: Uuid,
     revision: i64,
 ) -> StoreResult<()> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     let mut sp = tx.begin().await?;
     let result = async {
         admin(&mut sp, ctx, actor).await?;
@@ -487,13 +485,14 @@ struct HistoryPayload<'a> {
     match_snapshot: VersionedMatchSnapshot,
 }
 
+#[cfg(test)]
 pub async fn admit_observation(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &PrelockedHousehold,
     input: &RetainedAdmission,
     now: DateTime<Utc>,
 ) -> StoreResult<AdmissionOutcome> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     let mut sp = tx.begin().await?;
     let result = admit_inner(&mut sp, ctx, input, now, false).await;
     finish(sp, result).await
@@ -506,8 +505,8 @@ pub(super) async fn admit_reserved_observation(
     input: &RetainedAdmission,
     now: DateTime<Utc>,
 ) -> StoreResult<AdmissionOutcome> {
-    ctx.validate(&mut **tx).await?;
-    token.consume(&mut **tx, input).await?;
+    ctx.validate(tx).await?;
+    token.consume(tx, input).await?;
     let mut sp = tx.begin().await?;
     let result = admit_inner(&mut sp, ctx, input, now, true).await;
     if matches!(&result, Err(StoreError::Capacity(_))) {
@@ -761,7 +760,7 @@ pub async fn read_history(
     now: DateTime<Utc>,
     limit: i64,
 ) -> StoreResult<Vec<db::HistoryRow>> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     ctx.user(user)?;
     if !(1..=MAX_HISTORY_PAGE).contains(&limit) {
         return Err(StoreError::Invalid("history page bound"));
@@ -772,178 +771,12 @@ pub async fn read_history(
     Ok(db::history_page(tx, ctx.household_id, before_at, before_id, now, limit).await?)
 }
 
-/// Owned adapter seam only: immutable history payload plus a stable delivery ID.
-/// It contains no provider URL/token, inferred agent/person or screenshot.
-#[derive(Debug)]
-pub struct DeliveryEnvelope {
-    pub version: u8,
-    pub delivery_id: Uuid,
-    pub history_id: Uuid,
-    pub household_id: Uuid,
-    pub binding_id: Uuid,
-    pub recipient_user_id: Uuid,
-    pub provider_id: String,
-    pub payload: Value,
-    pub expires_at: DateTime<Utc>,
-}
-#[derive(Debug)]
-pub struct DeliveryLease {
-    pub envelope: DeliveryEnvelope,
-    pub lease_id: Uuid,
-    pub lease_until: DateTime<Utc>,
-    pub attempt: i32,
-}
-#[derive(Clone, Copy, Debug)]
-pub enum DeliveryResult {
-    Accepted,
-    Retryable,
-    Terminal,
-}
-
-/// Legacy generic provider prototype, not the registered browser dispatcher.
-/// Owned browser delivery uses immutable targets and fresh authorization in
-/// network_alert_push; never send household data through the agent broadcast.
-/// Generic retries are at-least-once on uncertain provider acknowledgement.
-#[async_trait::async_trait]
-pub trait ScopedDeliveryAdapter: Send + Sync {
-    async fn deliver(&self, envelope: &DeliveryEnvelope) -> Result<DeliveryResult, &'static str>;
-}
-pub fn external_dispatch_disabled() -> StoreResult<()> {
-    Err(StoreError::DeliveryDisabled)
-}
-
-/// Lease creation alone sends nothing. Caller commits the lease before the
-/// future dispatcher can perform I/O; production dispatch remains disabled.
-pub async fn claim_delivery(
-    tx: &mut Transaction<'_, Postgres>,
-    ctx: &PrelockedHousehold,
-    now: DateTime<Utc>,
-) -> StoreResult<Option<DeliveryLease>> {
-    ctx.validate(&mut **tx).await?;
-    let mut sp = tx.begin().await?;
-    let result = async {
-        all_coordinates(&mut sp, ctx).await?;
-        db::cancel_ineligible_jobs(&mut sp, ctx.household_id, now).await?;
-        let Some(job) = db::next_job(&mut sp, ctx.household_id, now).await? else {
-            return Ok(None);
-        };
-        let binding = db::bindings(&mut sp, ctx.household_id, &[job.binding_id])
-            .await?
-            .pop()
-            .ok_or(StoreError::Forbidden)?;
-        approved_binding(&mut sp, ctx, &binding).await?;
-        let lease_id = Uuid::new_v4();
-        let lease_until = (now + Duration::seconds(LEASE_SECS)).min(job.expires_at);
-        db::lease_job(&mut sp, ctx.household_id, job.id, lease_id, lease_until).await?;
-        Ok(Some(DeliveryLease {
-            envelope: DeliveryEnvelope {
-                version: 1,
-                delivery_id: job.id,
-                history_id: job.history_id,
-                household_id: ctx.household_id,
-                binding_id: binding.id,
-                recipient_user_id: binding.recipient_user_id,
-                provider_id: binding.provider_id,
-                payload: job.payload,
-                expires_at: job.expires_at,
-            },
-            lease_id,
-            lease_until,
-            attempt: job.attempts + 1,
-        }))
-    }
-    .await;
-    finish(sp, result).await
-}
-pub async fn complete_delivery(
-    tx: &mut Transaction<'_, Postgres>,
-    ctx: &PrelockedHousehold,
-    lease: &DeliveryLease,
-    result: DeliveryResult,
-    now: DateTime<Utc>,
-) -> StoreResult<()> {
-    ctx.validate(&mut **tx).await?;
-    let mut sp = tx.begin().await?;
-    let outcome = async {
-        if lease.envelope.household_id != ctx.household_id
-            || !(1..=MAX_ATTEMPTS).contains(&lease.attempt)
-        {
-            return Err(StoreError::Invalid("invalid delivery lease"));
-        }
-        all_coordinates(&mut sp, ctx).await?;
-        db::cancel_ineligible_jobs(&mut sp, ctx.household_id, now).await?;
-        let (state, error) = match result {
-            DeliveryResult::Accepted => ("delivered", None),
-            DeliveryResult::Terminal => ("terminal", Some("terminal")),
-            DeliveryResult::Retryable if lease.attempt >= MAX_ATTEMPTS => {
-                ("terminal", Some("attempt_limit"))
-            }
-            DeliveryResult::Retryable => ("retry", Some("retryable")),
-        };
-        let retry_at = now + Duration::seconds((5_i64 * (1_i64 << lease.attempt.min(6))).min(300));
-        let applied = db::finish_job(
-            &mut sp,
-            ctx.household_id,
-            lease.envelope.delivery_id,
-            lease.lease_id,
-            now,
-            lease.attempt,
-            state,
-            retry_at,
-            error,
-        )
-        .await?;
-        Ok(applied)
-    }
-    .await;
-    // Preserve cancellation/expiry reconciliation even when this particular
-    // acknowledgement lost its lease. A stale ack still returns a conflict.
-    if finish(sp, outcome).await? {
-        Ok(())
-    } else {
-        Err(StoreError::Conflict(
-            "delivery lease expired, cancelled or replaced",
-        ))
-    }
-}
-
-/// Does not send. Must be invoked again by any future owned dispatcher before
-/// resolving a scoped destination. The lease/binding data is read from DB, not
-/// trusted from the envelope. Production dispatch remains explicitly disabled.
-pub async fn recheck_delivery_authorization(
-    tx: &mut Transaction<'_, Postgres>,
-    ctx: &PrelockedHousehold,
-    lease: &DeliveryLease,
-    now: DateTime<Utc>,
-) -> StoreResult<()> {
-    ctx.validate(&mut **tx).await?;
-    if lease.envelope.household_id != ctx.household_id {
-        return Err(StoreError::Forbidden);
-    }
-    all_coordinates(tx, ctx).await?;
-    let binding_id = db::owns_live_lease(
-        tx,
-        ctx.household_id,
-        lease.envelope.delivery_id,
-        lease.lease_id,
-        lease.attempt,
-        now,
-    )
-    .await?
-    .ok_or(StoreError::Conflict("delivery lease is not live"))?;
-    let binding = db::bindings(tx, ctx.household_id, &[binding_id])
-        .await?
-        .pop()
-        .ok_or(StoreError::Forbidden)?;
-    approved_binding(tx, ctx, &binding).await
-}
-
 pub async fn read_rules(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &PrelockedHousehold,
     actor: Uuid,
 ) -> StoreResult<Vec<db::RuleRow>> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     admin(tx, ctx, actor).await?;
     let rows = db::list_rules(tx, ctx.household_id).await?;
     if rows.len() > MAX_RULES_PER_HOUSEHOLD {
@@ -957,7 +790,7 @@ pub async fn read_rule(
     actor: Uuid,
     rule: Uuid,
 ) -> StoreResult<Option<db::RuleRow>> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     admin(tx, ctx, actor).await?;
     Ok(db::get_rule(tx, ctx.household_id, rule).await?)
 }
@@ -970,7 +803,7 @@ pub async fn disable_binding(
     actor: Uuid,
     id: Uuid,
 ) -> StoreResult<()> {
-    ctx.validate(&mut **tx).await?;
+    ctx.validate(tx).await?;
     admin(tx, ctx, actor).await?;
     all_coordinates(tx, ctx).await?;
     let mut sp = tx.begin().await?;

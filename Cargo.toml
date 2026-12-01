@@ -8,7 +8,6 @@ members  = [
   "crates/network-policy",
   "crates/network-dns",
   "crates/network-proxy",
-  "crates/gateway-compat-spike",
   # Vantyr Network worker runtime: worker-local LKG + bounded events.
   "crates/network-runtime",
   # Backend PKI foundation: dedicated inspection CA and encrypted key custody.

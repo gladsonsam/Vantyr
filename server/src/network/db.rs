@@ -89,11 +89,6 @@ pub async fn lock_household(conn: &mut PgConnection, household_id: Uuid) -> sqlx
 
 // ─── Grants ──────────────────────────────────────────────────────────────────
 
-pub async fn dashboard_user_exists(pool: &PgPool, user_id: Uuid) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    dashboard_user_exists_on_conn(&mut conn, user_id).await
-}
-
 pub async fn dashboard_user_exists_on_conn(
     conn: &mut PgConnection,
     user_id: Uuid,
@@ -128,18 +123,6 @@ pub async fn insert_grant_on_conn(
     .execute(conn)
     .await?;
     Ok(res.rows_affected() == 1)
-}
-
-/// Returns `false` when the grant already existed (idempotent grant).
-pub async fn insert_grant(
-    pool: &PgPool,
-    household_id: Uuid,
-    user_id: Uuid,
-    grant: NetworkGrant,
-    granted_by: Uuid,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    insert_grant_on_conn(&mut conn, household_id, user_id, grant, granted_by).await
 }
 
 pub async fn count_admins(conn: &mut PgConnection, household_id: Uuid) -> sqlx::Result<i64> {
@@ -208,7 +191,7 @@ pub async fn list_grants(
 
 // Retained for the older test fixtures; production person creation now runs
 // through mutation_db::insert_person_on_conn inside the household lock.
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn insert_person(
     pool: &PgPool,
     household_id: Uuid,
@@ -253,15 +236,6 @@ pub async fn list_persons(
     .await
 }
 
-pub async fn person_in_household(
-    pool: &PgPool,
-    household_id: Uuid,
-    person_id: Uuid,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    person_in_household_on_conn(&mut conn, household_id, person_id).await
-}
-
 pub async fn person_in_household_on_conn(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -278,6 +252,7 @@ pub async fn person_in_household_on_conn(
 
 // ─── Devices (household-owned; never a global key oracle) ───────────────────
 
+#[cfg(test)]
 pub async fn insert_device(
     pool: &PgPool,
     household_id: Uuid,
@@ -346,15 +321,6 @@ pub async fn list_devices(
     .await
 }
 
-pub async fn device_in_household(
-    pool: &PgPool,
-    household_id: Uuid,
-    device_id: Uuid,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    device_in_household_on_conn(&mut conn, household_id, device_id).await
-}
-
 pub async fn device_in_household_on_conn(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -366,26 +332,6 @@ pub async fn device_in_household_on_conn(
     .bind(household_id)
     .bind(device_id)
     .fetch_one(conn)
-    .await
-}
-
-pub async fn update_device(
-    pool: &PgPool,
-    household_id: Uuid,
-    device_id: Uuid,
-    label: Option<&str>,
-    device_type: Option<&str>,
-    shared: Option<bool>,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    update_device_on_conn(
-        &mut conn,
-        household_id,
-        device_id,
-        label,
-        device_type,
-        shared,
-    )
     .await
 }
 
@@ -418,25 +364,11 @@ pub async fn update_device_on_conn(
 
 // ─── Explicit agent enrollment ──────────────────────────────────────────────
 
-pub async fn agent_exists(pool: &PgPool, agent_id: Uuid) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    agent_exists_on_conn(&mut conn, agent_id).await
-}
-
 pub async fn agent_exists_on_conn(conn: &mut PgConnection, agent_id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1)")
         .bind(agent_id)
         .fetch_one(conn)
         .await
-}
-
-pub async fn agent_enrolled_in_household(
-    pool: &PgPool,
-    household_id: Uuid,
-    agent_id: Uuid,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    agent_enrolled_in_household_on_conn(&mut conn, household_id, agent_id).await
 }
 
 pub async fn agent_enrolled_in_household_on_conn(
@@ -453,6 +385,7 @@ pub async fn agent_enrolled_in_household_on_conn(
     .await
 }
 
+#[cfg(test)]
 pub async fn insert_enrollment(
     pool: &PgPool,
     household_id: Uuid,
@@ -509,6 +442,7 @@ pub async fn list_enrollments(
 // ─── Assignments ─────────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn insert_assignment(
     pool: &PgPool,
     household_id: Uuid,
@@ -584,15 +518,6 @@ pub async fn list_assignments(
     .await
 }
 
-pub async fn assignment_in_household(
-    pool: &PgPool,
-    household_id: Uuid,
-    assignment_id: Uuid,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    assignment_in_household_on_conn(&mut conn, household_id, assignment_id).await
-}
-
 pub async fn assignment_in_household_on_conn(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -604,29 +529,6 @@ pub async fn assignment_in_household_on_conn(
     .bind(household_id)
     .bind(assignment_id)
     .fetch_one(conn)
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn update_assignment(
-    pool: &PgPool,
-    household_id: Uuid,
-    assignment_id: Uuid,
-    agent_id: Option<Option<Uuid>>,
-    role: Option<&str>,
-    active: Option<bool>,
-    note: Option<Option<&str>>,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    update_assignment_on_conn(
-        &mut conn,
-        household_id,
-        assignment_id,
-        agent_id,
-        role,
-        active,
-        note,
-    )
     .await
 }
 
@@ -675,41 +577,6 @@ pub async fn update_assignment_on_conn(
 }
 
 // ─── Connections ─────────────────────────────────────────────────────────────
-
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_connection(
-    pool: &PgPool,
-    household_id: Uuid,
-    device_id: Uuid,
-    assignment_id: Option<Uuid>,
-    enrolled_agent_id: Option<Uuid>,
-    kind: &str,
-    provenance: &str,
-    capabilities: &serde_json::Value,
-    status: &str,
-    observed_at: Option<chrono::DateTime<chrono::Utc>>,
-    last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
-    revoked_at: Option<chrono::DateTime<chrono::Utc>>,
-    note: Option<&str>,
-) -> sqlx::Result<Uuid> {
-    let mut conn = pool.acquire().await?;
-    insert_connection_on_conn(
-        &mut conn,
-        household_id,
-        device_id,
-        assignment_id,
-        enrolled_agent_id,
-        kind,
-        provenance,
-        capabilities,
-        status,
-        observed_at,
-        last_seen_at,
-        revoked_at,
-        note,
-    )
-    .await
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_connection_on_conn(
@@ -774,39 +641,6 @@ pub async fn list_connections(
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn update_connection(
-    pool: &PgPool,
-    household_id: Uuid,
-    connection_id: Uuid,
-    assignment_id: Option<Option<Uuid>>,
-    enrolled_agent_id: Option<Option<Uuid>>,
-    provenance: Option<&str>,
-    capabilities: Option<&serde_json::Value>,
-    status: Option<&str>,
-    observed_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
-    last_seen_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
-    revoked_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
-    note: Option<Option<&str>>,
-) -> sqlx::Result<bool> {
-    let mut conn = pool.acquire().await?;
-    update_connection_on_conn(
-        &mut conn,
-        household_id,
-        connection_id,
-        assignment_id,
-        enrolled_agent_id,
-        provenance,
-        capabilities,
-        status,
-        observed_at,
-        last_seen_at,
-        revoked_at,
-        note,
-    )
     .await
 }
 

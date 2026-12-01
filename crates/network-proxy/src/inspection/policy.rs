@@ -47,17 +47,26 @@ pub(crate) enum InnerPolicyError {
     InvalidPath,
 }
 
+/// Policy inputs captured from one accepted request snapshot.
+pub(crate) struct InspectionPolicySnapshot {
+    pub policy: Arc<Policy>,
+    pub filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
+    pub device: Device,
+}
 impl InspectPolicy {
     pub(crate) fn new(
         auth: Arc<AuthState>,
         client: &AuthenticatedClient,
-        policy: Arc<Policy>,
-        filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
-        mut device: Device,
+        snapshot: InspectionPolicySnapshot,
         observations: ProxyObservations,
         heartbeat_ttl_secs: u64,
         admission: AdmissionGate,
     ) -> Self {
+        let InspectionPolicySnapshot {
+            policy,
+            filter,
+            mut device,
+        } = snapshot;
         let (authorization, identity) = client.capture_inspected();
         if let Some(profile) = authorization.profile() {
             device.default_profile = profile.to_owned();

@@ -305,7 +305,6 @@ impl Listener for TlsListener {
 struct FakeControllerOptions {
     session: bool,
     guest: bool,
-    creation: bool,
     firewall: bool,
     info_status: u16,
     put_status: u16,
@@ -317,7 +316,6 @@ impl Default for FakeControllerOptions {
         Self {
             session: false,
             guest: false,
-            creation: false,
             firewall: false,
             info_status: 200,
             put_status: 200,
@@ -336,7 +334,6 @@ struct FakeController {
     guest_authorized: Arc<Mutex<bool>>,
     guest_revoke_ambiguous: Arc<Mutex<bool>>,
     guest_settings: Arc<Mutex<Value>>,
-    created_wifi: Arc<Mutex<Option<Value>>>,
     firewall_policies: Arc<Mutex<Vec<Value>>>,
     _server: ServerGuard,
 }
@@ -542,27 +539,11 @@ impl FakeController {
         ));
         let session_guest_settings = guest_settings.clone();
         let guest = options.guest;
-        let creation = options.creation;
-        let created_wifi = Arc::new(Mutex::new(None::<Value>));
-        let session_created_wifi = created_wifi.clone();
         let associated_at = Utc::now().timestamp() - 10;
         if guest {
             document.lock().unwrap()["ip_subnet"] = json!("192.168.40.1/24");
             document.lock().unwrap()["site_id"] = json!("fixture-site");
         }
-        if creation {
-            let mut network = document.lock().unwrap();
-            network["site_id"] = json!("fixture-site");
-            network["vlan_enabled"] = json!(false);
-            network["ip_subnet"] = json!("192.168.40.1/24");
-        }
-        let enterprise_wifi = Arc::new(Mutex::new(
-            json!({"_id":"fixture-wifi","name":"Family Wi-Fi","enabled":true,"is_guest":true,"networkconf_id":NETWORK,
-            "security":"wpapsk","wpa_mode":"wpa2","x_passphrase":"private-enterprise-old-psk","radius_mac_auth_enabled":false,"hotspot2conf_enabled":false,"ap_group_mode":"all"}),
-        ));
-        let enterprise_profiles = Arc::new(Mutex::new(vec![
-            json!({"_id":"fixture-profile","name":"Existing accounts","auth_servers":[{"ip":"192.0.2.10","port":1812,"x_secret":"private-enterprise-radius"}],"x_client_private_key":"private-enterprise-key"}),
-        ]));
         let firewall = options.firewall;
         let firewall_policies = Arc::new(Mutex::new(vec![
             fixture_firewall_rule("existing-isolation", 10, "BLOCK", false),
@@ -578,10 +559,7 @@ impl FakeController {
             let guest_authorized = guest_state.clone();
             let revoke_ambiguous = revoke_ambiguous.clone();
             let guest_settings = session_guest_settings.clone();
-            let created_wifi = session_created_wifi.clone();
             let firewall_policies = session_firewall.clone();
-            let enterprise_wifi = enterprise_wifi.clone();
-            let enterprise_profiles = enterprise_profiles.clone();
             async move {
                 record(&calls, &request);
                 if !session {
@@ -610,48 +588,6 @@ impl FakeController {
                     return axum::Json(json!({"ok":true})).into_response();
                 }
                 if firewall {
-                    let legacy = format!("/proxy/network/api/s/{SITE_A}");
-                    if path == format!("{legacy}/rest/wlanconf") {
-                        assert_eq!(request.method(), axum::http::Method::GET);
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":[enterprise_wifi.lock().unwrap().clone()]})).into_response();
-                    }
-                    if path == format!("{legacy}/rest/radiusprofile") {
-                        if request.method() == axum::http::Method::POST {
-                            let bytes = axum::body::to_bytes(request.into_body(), 16384)
-                                .await
-                                .unwrap();
-                            let mut body: Value = serde_json::from_slice(&bytes).unwrap();
-                            body["_id"] = json!("owned-personal-profile");
-                            enterprise_profiles.lock().unwrap().push(body);
-                            return axum::Json(json!({"meta":{"rc":"ok"},"data":[{"_id":"owned-personal-profile"}]})).into_response();
-                        }
-                        assert_eq!(request.method(), axum::http::Method::GET);
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":enterprise_profiles.lock().unwrap().clone()})).into_response();
-                    }
-                    if path == format!("{legacy}/rest/wlanconf/fixture-wifi")
-                        && request.method() == axum::http::Method::PUT
-                    {
-                        let bytes = axum::body::to_bytes(request.into_body(), 65536)
-                            .await
-                            .unwrap();
-                        *enterprise_wifi.lock().unwrap() = serde_json::from_slice(&bytes).unwrap();
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":[]})).into_response();
-                    }
-                    if path == format!("{legacy}/rest/radiusprofile/owned-personal-profile")
-                        && request.method() == axum::http::Method::DELETE
-                    {
-                        enterprise_profiles
-                            .lock()
-                            .unwrap()
-                            .retain(|p| p["_id"] != "owned-personal-profile");
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":[]})).into_response();
-                    }
-                    if path == format!("{legacy}/stat/device") {
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":[{"_id":"fixture-ap","name":"Living room","type":"uap","adopted":true,"state":1,"ip":"192.168.40.4","mac":"aa:bb:cc:dd:ee:99","x_ssh_password":"private-enterprise-ssh"}]})).into_response();
-                    }
-                    if path == format!("/proxy/network/v2/api/site/{SITE_A}/apgroups") {
-                        return axum::Json(json!([])).into_response();
-                    }
                     let v2 = format!("/proxy/network/v2/api/site/{SITE_A}/firewall-policies");
                     if path == format!("/proxy/network/api/s/{SITE_A}/rest/firewallgroup")
                         || path == format!("/proxy/network/api/s/{SITE_A}/rest/firewallrule")
@@ -714,52 +650,6 @@ impl FakeController {
                         assert!(id.starts_with("owned-"), "never delete existing policy");
                         firewall_policies.lock().unwrap().retain(|p| p["_id"] != id);
                         return axum::Json(json!({})).into_response();
-                    }
-                }
-                if creation {
-                    if path == format!("/proxy/network/api/s/{SITE_A}/get/setting") {
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":[{"key":"teleport","subnet_cidr":"192.168.2.0/24","x_password":"never-project-vpn-secret"}]})).into_response();
-                    }
-                    if path == format!("/proxy/network/api/s/{SITE_A}/list/usergroup")
-                        || path == format!("/proxy/network/api/s/{SITE_A}/list/wlangroup")
-                    {
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":[{"_id":"fixture-group","name":"Home"}]})).into_response();
-                    }
-                    if path == format!("/proxy/network/v2/api/site/{SITE_A}/apgroups") {
-                        return axum::Json(json!([{"_id":"fixture-group","name":"Home"}]))
-                            .into_response();
-                    }
-                    if path == format!("/proxy/network/api/s/{SITE_A}/add/wlanconf") {
-                        assert_eq!(request.method(), axum::http::Method::POST);
-                        assert_eq!(request.headers()["x-csrf-token"], "fixture-session-csrf");
-                        assert!(
-                            created_wifi.lock().unwrap().is_none(),
-                            "CREATE must not be retried"
-                        );
-                        let mut body: Value = serde_json::from_slice(
-                            &axum::body::to_bytes(request.into_body(), 4096)
-                                .await
-                                .unwrap(),
-                        )
-                        .unwrap();
-                        assert_eq!(body["enabled"], false);
-                        assert_eq!(body["is_guest"], false);
-                        assert_eq!(body["security"], "wpapsk");
-                        body["_id"] = json!("created-wifi");
-                        body["site_id"] = json!("fixture-site");
-                        *created_wifi.lock().unwrap() = Some(body);
-                        return axum::Json(
-                            json!({"meta":{"rc":"ok"},"data":[{"_id":"created-wifi"}]}),
-                        )
-                        .into_response();
-                    }
-                    if path == format!("/proxy/network/api/s/{SITE_A}/rest/wlanconf")
-                        || path
-                            == format!("/proxy/network/api/s/{SITE_A}/rest/wlanconf/created-wifi")
-                    {
-                        let rows: Vec<Value> =
-                            created_wifi.lock().unwrap().iter().cloned().collect();
-                        return axum::Json(json!({"meta":{"rc":"ok"},"data":rows})).into_response();
                     }
                 }
                 if path == format!("/proxy/network/api/s/{SITE_A}/stat/sysinfo") {
@@ -929,7 +819,6 @@ impl FakeController {
             guest_authorized,
             guest_revoke_ambiguous,
             guest_settings,
-            created_wifi,
             firewall_policies,
             _server: ServerGuard(handle),
         }
@@ -1750,7 +1639,6 @@ async fn startup_reload_decrypts_existing_row_and_deleted_key_never_regenerates(
     // Startup reads only the distinct non-secret key ids from stored rows.
     let required = controller_db::required_key_ids(&pool).await.unwrap();
     assert_eq!(required, vec![key_id]);
-    drop(store);
 
     let (reloaded, error) = controller_custody::initialize(Some(custody.path()), None, &required);
     assert!(error.is_none());
@@ -2116,8 +2004,6 @@ async fn phone_home_wifi_choice_is_persistent_scoped_and_compare_and_swap(pool: 
     })).await;
     assert_eq!(status, 200, "{connected}");
     let cid = Uuid::parse_str(connected["connection"]["id"].as_str().unwrap()).unwrap();
-    let portal_wifi_path = format!("{}/portal/wifi", controller_path(hid, cid));
-    assert_eq!(http.get(&portal_wifi_path).await.0, 409);
     let networks_path = format!(
         "{}/sites/{SITE_A}/phone-networks",
         controller_path(hid, cid)
@@ -2150,24 +2036,6 @@ async fn phone_home_wifi_choice_is_persistent_scoped_and_compare_and_swap(pool: 
     assert_eq!(saved["scope"]["revision"], 1);
     assert_eq!(http.get(&path).await, (200, saved.clone()));
     assert_eq!(http.post(&path, request.clone()).await.0, 409);
-    let (status, portal_wifi) = http.get(&portal_wifi_path).await;
-    assert_eq!(status, 200, "{portal_wifi}");
-    assert_eq!(
-        portal_wifi["wifi"],
-        json!([{"id":"fixture-wifi","label":"Family Wi-Fi","guest":null}])
-    );
-    assert_eq!(portal_wifi["scope_revision"], 1);
-    let portal_preview = format!("{}/portal/preview", controller_path(hid, cid));
-    let portal_body = json!({"expected_revision":choices["connection_revision"],"expected_scope_revision":1,"wifi_id":"fixture-wifi"});
-    assert_eq!(
-        http.post_no_csrf(&portal_preview, portal_body.clone())
-            .await
-            .0,
-        403
-    );
-    let mut injected = portal_body;
-    injected["ready"] = json!(true);
-    assert_eq!(http.post(&portal_preview, injected).await.0, 422);
     let busy_plan = insert_plan(
         &pool,
         hid,
@@ -2495,12 +2363,15 @@ async fn family_wifi_confirm_is_scoped_journaled_and_parent_recoverable(pool: Pg
         SITE_A,
         NETWORK,
         "fixture-wifi",
-        &PortalTarget::new("10.77.0.53".parse().unwrap(), "https://home.example.test").unwrap(),
-        PortalReadiness {
-            local_bootstrap_reachable: true,
-            family_signin_ready: true,
-            provider_preauthorization_ready: true,
-            authority_closure_ready: true,
+        vantyr_network_unifi::session_portal::PortalSetup {
+            target: &PortalTarget::new("10.77.0.53".parse().unwrap(), "https://home.example.test")
+                .unwrap(),
+            ready: PortalReadiness {
+                local_bootstrap_reachable: true,
+                family_signin_ready: true,
+                provider_preauthorization_ready: true,
+                authority_closure_ready: true,
+            },
         },
         &["10.77.0.53".parse().unwrap()],
         Utc::now(),
@@ -2542,11 +2413,6 @@ async fn family_wifi_confirm_is_scoped_journaled_and_parent_recoverable(pool: Pg
     .unwrap();
     tx.commit().await.unwrap();
     insert_operation(&pool, hid, cid, portal_id, "applied_verified").await;
-    let (status, portal_history) = parent
-        .get(&format!("{}/portal/plans", controller_path(hid, cid)))
-        .await;
-    assert_eq!(status, 200, "{portal_history}");
-    assert_eq!(portal_history["plans"][0]["id"], json!(portal_id));
     let (status, review) = Http::send(post("/api/family/wifi/preview")).await;
     assert_eq!(status, 200, "{review}");
     assert_eq!(review["device_id"], json!(device));
@@ -2748,221 +2614,6 @@ async fn family_wifi_confirm_is_scoped_journaled_and_parent_recoverable(pool: Pg
     assert!(!state.home_web_protection.wifi_cleanup_running());
 }
 
-/// Real parent routes, current session/CSRF, private PostgreSQL and verified
-/// controller TLS. Only this fixture's disabled WLAN is created; no live router.
-#[sqlx::test]
-async fn parent_prepared_wifi_selection_keeps_keys_private_and_recovers_exact_ids(pool: PgPool) {
-    let address = if_addrs::get_if_addrs()
-        .unwrap()
-        .into_iter()
-        .find_map(|i| match i.ip() {
-            IpAddr::V4(ip) if ip.is_private() => Some(ip),
-            _ => None,
-        })
-        .expect("owned DNS fixture needs a local private IPv4 interface");
-    let dns = vantyr_network_dns::DnsServer::start(vantyr_network_dns::Config::parse(json!({
-        "household_id":Uuid::new_v4(),"policy_revision":1,
-        "bind":{"address":address,"port":0,"allow_non_loopback":true},
-        "local_zones":{"example.org.":[{"type":"a","name":"example.org.","ttl":30,"addr":"192.0.2.10"}]},
-        "profiles":{"fixture":[{"effect":"allow","match":{"type":"exact","value":"example.org"},"reason":"owned fixture"}]},
-        "default_device_profile":"fixture","devices":[]
-    }).to_string().as_bytes()).unwrap()).await.unwrap();
-    let fake = FakeController::start(FakeControllerOptions {
-        session: true,
-        creation: true,
-        ..Default::default()
-    })
-    .await;
-    {
-        let mut network = fake.document.lock().unwrap();
-        network["dhcpd_dns_enabled"] = json!(true);
-        network["dhcpd_dns_1"] = json!(address.to_string());
-    }
-    let custody = PrivateCustody::new();
-    let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
-    let local = PrivateCustody::new();
-    let config = local.path().join("dns.json");
-    std::fs::write(&config, b"{}").unwrap();
-    let gid = Uuid::new_v4();
-    let installation = super::local_appliance::LocalAppliance::open(
-        local.path().join("state"),
-        local.path(),
-        Some(address.into()),
-        Some(super::local_appliance::ExistingDns {
-            gateway_id: gid,
-            credential_id: Uuid::new_v4(),
-            config_file: config,
-        }),
-    )
-    .unwrap()
-    .with_planning_test_port(dns.bind_addr().port());
-    let mut state = app_state_with_custody(pool.clone(), Some(store.clone()));
-    Arc::get_mut(&mut state).unwrap().local_appliance = Some(Arc::new(installation));
-    let (base, _server) = spawn_router_state(state).await;
-    let admin = insert_user(&pool, "creation-parent", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "creation-parent").await;
-    let parent = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&parent, "Home").await;
-    sqlx::query(
-        "INSERT INTO network_gateways(id,household_id,kind,label) VALUES($1,$2,'dns','Owned DNS')",
-    )
-    .bind(gid)
-    .bind(hid)
-    .execute(&pool)
-    .await
-    .unwrap();
-    let (status,connected)=parent.post(&controllers_path(hid),json!({"label":"Router","base_url":fake.base.strip_suffix(LOCAL_BASE_PATH).unwrap(),"auth_kind":"session","username":"fixture-parent","password":"fixture-session-password","site_allowlist":[SITE_A],"allow_hostname":true,"connect_ip":"127.0.0.1","trusted_ca_pem":fake.ca_pem})).await;
-    assert_eq!(status, 200, "{connected}");
-    let cid = Uuid::parse_str(connected["connection"]["id"].as_str().unwrap()).unwrap();
-    let path = format!("{}/provisioning", controller_path(hid, cid));
-    let (status, choices) = parent
-        .post(
-            &format!("{path}/choices"),
-            json!({"site_id":SITE_A,"expected_revision":1}),
-        )
-        .await;
-    assert_eq!(status, 200, "{choices}");
-    assert_eq!(choices["networks"][0]["dns_ready"], true);
-    let (status,preview)=parent.post(&format!("{path}/preview"),json!({"site_id":SITE_A,"expected_revision":1,"draft":{
-        "network":{"mode":"existing","network_id":NETWORK},"wifi":{"name":"Family prepared","user_group_id":"fixture-group","wlan_group_id":"fixture-group","ap_group_ids":["fixture-group"]}
-    }})).await;
-    assert_eq!(status, 200, "{preview}");
-    assert_eq!(fake.count("POST", "/add/wlanconf"), 0);
-    let pid = Uuid::parse_str(preview["plan_id"].as_str().unwrap()).unwrap();
-    let encrypted:Vec<u8>=sqlx::query_scalar("SELECT wifi_key_ciphertext FROM network_controller_creations WHERE household_id=$1 AND connection_id=$2 AND plan_id=$3").bind(hid).bind(cid).bind(pid).fetch_one(&pool).await.unwrap();
-    let scope = controller_custody::WifiKeyScope {
-        household_id: hid,
-        connection_id: cid,
-        plan_id: pid,
-    };
-    let key = store.unseal_wifi_key(scope, &encrypted).unwrap();
-    assert!(store
-        .unseal_wifi_key(
-            controller_custody::WifiKeyScope {
-                plan_id: Uuid::new_v4(),
-                ..scope
-            },
-            &encrypted
-        )
-        .is_err());
-    let password = std::str::from_utf8(key.expose()).unwrap();
-    assert!(!preview.to_string().contains(password));
-    let request = Uuid::new_v4();
-    assert_eq!(
-        parent
-            .post(
-                &format!("{path}/prepare"),
-                json!({"plan_id":pid,"request_id":request,"approved":false})
-            )
-            .await
-            .0,
-        400
-    );
-    let approved = json!({"plan_id":pid,"request_id":request,"approved":true});
-    let (status, receipt) = parent
-        .post(&format!("{path}/prepare"), approved.clone())
-        .await;
-    assert_eq!(status, 200, "{receipt}");
-    assert_eq!(receipt["stage"], "prepared");
-    assert_eq!(
-        parent.post(&format!("{path}/prepare"), approved).await.0,
-        200
-    );
-    assert_eq!(fake.count("POST", "/add/wlanconf"), 1);
-    {
-        let wifi = fake.created_wifi.lock().unwrap();
-        let wifi = wifi.as_ref().unwrap();
-        assert_eq!(wifi["enabled"], false);
-        assert_eq!(wifi["is_guest"], false);
-        assert!(wifi["x_passphrase"].as_str() == Some(password));
-    }
-    let (status,saved)=parent.post(&format!("{path}/select"),json!({"plan_id":pid,"expected_connection_revision":1,"expected_scope_revision":0,"approved":true})).await;
-    assert_eq!(status, 200, "{saved}");
-    assert_eq!(
-        saved["scope"]["network"]["creation_plan_id"],
-        pid.to_string()
-    );
-    let revision = saved["scope"]["revision"].as_i64().unwrap();
-    let selection = json!({"plan_id":pid,"expected_connection_revision":1,"expected_scope_revision":revision,"approved":true});
-    assert_eq!(
-        parent
-            .post(&format!("{path}/select"), selection.clone())
-            .await
-            .1["scope"]["revision"],
-        revision
-    );
-    let (status, join) = parent
-        .post(
-            &format!("{path}/{pid}/join"),
-            json!({"expected_scope_revision":revision}),
-        )
-        .await;
-    assert_eq!(status, 409);
-    assert!(!join.to_string().contains(password));
-    fake.created_wifi.lock().unwrap().as_mut().unwrap()["client_isolation"] = json!(true);
-    assert_eq!(
-        parent.post(&format!("{path}/select"), selection).await.0,
-        409
-    );
-    fake.created_wifi.lock().unwrap().take();
-    let (status, recovered) = parent
-        .post(
-            &format!("{path}/check"),
-            json!({"plan_id":pid,"request_id":Uuid::new_v4()}),
-        )
-        .await;
-    assert_eq!(status, 200, "{recovered}");
-    assert_eq!(recovered["stage"], "recovered");
-    assert_eq!(fake.count("POST", "/add/wlanconf"), 1);
-    for url in [format!("{path}/plans"), format!("{path}/{pid}")] {
-        let (status, view) = parent.get(&url).await;
-        assert_eq!(status, 200);
-        assert!(!view.to_string().contains(password));
-    }
-    let (status,reserved)=parent.post(&format!("{path}/preview"),json!({"site_id":SITE_A,"expected_revision":1,"draft":{
-        "network":{"mode":"new","settings":{"name":"Family absent","gateway_cidr":"192.168.2.1/24","vlan_id":2,"dhcp_start":"192.168.2.20","dhcp_end":"192.168.2.240"}},
-        "wifi":{"name":"Family absent Wi-Fi","user_group_id":"fixture-group","wlan_group_id":"fixture-group","ap_group_ids":["fixture-group"]}
-    }})).await;
-    assert_eq!(status, 409, "{reserved}");
-    assert_eq!(reserved["code"], "controller_subnet_reserved");
-    let (status,preview)=parent.post(&format!("{path}/preview"),json!({"site_id":SITE_A,"expected_revision":1,"draft":{
-        "network":{"mode":"new","settings":{"name":"Family absent","gateway_cidr":"192.168.3.1/24","vlan_id":2,"dhcp_start":"192.168.3.20","dhcp_end":"192.168.3.240"}},
-        "wifi":{"name":"Family absent Wi-Fi","user_group_id":"fixture-group","wlan_group_id":"fixture-group","ap_group_ids":["fixture-group"]}
-    }})).await;
-    assert_eq!(status, 200, "{preview}");
-    assert!(!preview.to_string().contains("never-project-vpn-secret"));
-    let missing = Uuid::parse_str(preview["plan_id"].as_str().unwrap()).unwrap();
-    // Model a lost network reply with no usable ID. Check must read only and
-    // refuse any resource conflict rather than guess ownership from a name.
-    sqlx::query("UPDATE network_controller_creations SET stage='network_uncertain' WHERE household_id=$1 AND connection_id=$2 AND plan_id=$3")
-        .bind(hid).bind(cid).bind(missing).execute(&pool).await.unwrap();
-    let original_name = fake.document.lock().unwrap()["name"].clone();
-    fake.document.lock().unwrap()["name"] = json!("Family absent");
-    assert_eq!(
-        parent
-            .post(
-                &format!("{path}/check"),
-                json!({"plan_id":missing,"request_id":Uuid::new_v4()})
-            )
-            .await
-            .0,
-        503
-    );
-    fake.document.lock().unwrap()["name"] = original_name;
-    let (status, recovered) = parent
-        .post(
-            &format!("{path}/check"),
-            json!({"plan_id":missing,"request_id":Uuid::new_v4()}),
-        )
-        .await;
-    assert_eq!(status, 200, "{recovered}");
-    assert_eq!(recovered["stage"], "recovered");
-    assert!(recovered["network_id"].is_null() && recovered["wifi_id"].is_null());
-    assert_eq!(fake.count("POST", "/rest/networkconf"), 0);
-    assert_eq!(fake.count("POST", "/add/wlanconf"), 1);
-    dns.stop().await;
-}
-
 /// Parent HTTP/session/CSRF + private PostgreSQL + verified controller TLS.
 /// Resolver answers come from the owned home DNS, not public DNS or server NSS.
 #[sqlx::test]
@@ -3008,17 +2659,6 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
     )
     .unwrap()
     .with_planning_test_port(dns.bind_addr().port());
-    let personal_file = local.path().join("personal-wifi.json");
-    let personal_config = |home: Uuid| {
-        json!({"version":1,"home_id":home,"wifi_id":"fixture-wifi","network_id":NETWORK,
-        "server_name":"wifi.home.example.test","listen_address":"192.168.40.30","port":1812,"nas_addresses":["192.168.40.4"],
-        "certificate_expires_at":Utc::now()+chrono::Duration::days(90),"ca_pem":fake.ca_pem,"nas_secret":"ab".repeat(32)})
-    };
-    std::fs::write(&personal_file, personal_config(Uuid::new_v4()).to_string()).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&personal_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
     let mut state = app_state_with_custody(pool.clone(), Some(store));
     let settings = &mut Arc::get_mut(&mut state).unwrap().settings;
     settings.public_base_url = Some("https://home.example.test".into());
@@ -3034,15 +2674,11 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
         auto_login: false,
     });
     Arc::get_mut(&mut state).unwrap().local_appliance = Some(Arc::new(installation));
-    Arc::get_mut(&mut state).unwrap().personal_wifi = Some(Arc::new(
-        super::controller_enterprise_runtime::Service::open(personal_file.clone()).unwrap(),
-    ));
     let (base, _server) = spawn_router_state(state).await;
     let admin = insert_user(&pool, "access-parent", "admin").await;
     let (token, csrf) = session_for(&pool, admin, "access-parent").await;
     let parent = Http::new(&base, token, csrf);
     let hid = bootstrap_as(&parent, "Home").await;
-    std::fs::write(&personal_file, personal_config(hid).to_string()).unwrap();
     sqlx::query(
         "INSERT INTO network_gateways(id,household_id,kind,label) VALUES($1,$2,'dns','Owned DNS')",
     )
@@ -3071,20 +2707,6 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
         "connection_id":cid,"site_id":SITE_A,"network_id":NETWORK,"expected_connection_revision":1,
         "expected_scope_revision":0,"candidate_fingerprint":choices["networks"][0]["fingerprint"],"approved":true})).await;
     assert_eq!(status, 200, "{saved}");
-    let (status, personal) = parent.get(&format!("{path}/enterprise/options")).await;
-    assert_eq!(status, 200, "{personal}");
-    assert_eq!(personal["connection_revision"], 1);
-    assert_eq!(personal["scope_revision"], 1);
-    assert_eq!(personal["wifi"][0]["access_points"][0]["id"], "fixture-ap");
-    assert_eq!(personal["wifi"][0]["issues"], json!([]));
-    for private in [
-        "private-enterprise-old-psk",
-        "private-enterprise-radius",
-        "private-enterprise-key",
-        "private-enterprise-ssh",
-    ] {
-        assert!(!personal.to_string().contains(private));
-    }
     let access = format!("{path}/access");
     let preview = json!({"expected_revision":1,"expected_scope_revision":1});
     assert_eq!(
@@ -3134,85 +2756,6 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
     assert_eq!(status, 200, "{applied}");
     assert_eq!(applied["state"], "applied_verified");
     assert_eq!(fake.count("POST", "/firewall-policies"), 4);
-    let enterprise = format!("{path}/enterprise");
-    let personal_preview = json!({"expected_revision":1,"expected_scope_revision":1});
-    assert_eq!(
-        parent
-            .post_no_csrf(&format!("{enterprise}/preview"), personal_preview.clone())
-            .await
-            .0,
-        403
-    );
-    let (status, personal_review) = parent
-        .post(&format!("{enterprise}/preview"), personal_preview.clone())
-        .await;
-    assert_eq!(status, 200, "{personal_review}");
-    assert_eq!(personal_review["phone_verification"], "pending");
-    let private_id = Uuid::parse_str(personal_review["plan_id"].as_str().unwrap()).unwrap();
-    let (public,cipher):(Value,Vec<u8>)=sqlx::query_as("SELECT p.body,e.backup_ciphertext FROM network_controller_plans p JOIN network_controller_enterprise_changes e ON e.plan_id=p.id AND e.household_id=p.household_id AND e.connection_id=p.connection_id WHERE p.id=$1").bind(private_id).fetch_one(&pool).await.unwrap();
-    assert!(!public.to_string().contains("private-enterprise-old-psk"));
-    assert!(!public.to_string().contains(&"ab".repeat(32)));
-    assert!(!cipher
-        .windows(26)
-        .any(|w| w == b"private-enterprise-old-psk"));
-    let personal_request =
-        json!({"plan_id":private_id,"request_id":Uuid::new_v4(),"approved":true});
-    let (status, switched) = parent
-        .post(&format!("{enterprise}/apply"), personal_request.clone())
-        .await;
-    assert_eq!(status, 200, "{switched}");
-    assert_eq!(switched["state"], "applied_verified");
-    assert_eq!(fake.count("POST", "/rest/radiusprofile"), 1);
-    assert_eq!(
-        parent
-            .post(&format!("{enterprise}/apply"), personal_request)
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        fake.count("POST", "/rest/radiusprofile"),
-        1,
-        "A repeated request must not create another provider"
-    );
-    assert_eq!(
-        parent
-            .post(&format!("{enterprise}/preview"), personal_preview)
-            .await
-            .0,
-        409
-    );
-    assert_eq!(
-        parent.delete(&path).await.0,
-        409,
-        "Router deletion must preserve personal Wi-Fi recovery"
-    );
-    assert_eq!(
-        parent
-            .post(
-                &format!("{access}/recover"),
-                json!({"plan_id":pid,"request_id":Uuid::new_v4(),"approved":true})
-            )
-            .await
-            .0,
-        409,
-        "Keep required access until personal sign-in is restored"
-    );
-    let (status, unswitched) = parent
-        .post(
-            &format!("{enterprise}/recover"),
-            json!({"plan_id":private_id,"request_id":Uuid::new_v4(),"approved":true}),
-        )
-        .await;
-    assert_eq!(status, 200, "{unswitched}");
-    assert_eq!(unswitched["state"], "restored_verified");
-    assert_eq!(fake.count("DELETE", "/rest/radiusprofile/"), 1);
-    assert_eq!(
-        parent.get(&format!("{path}/plans")).await.1["plans"],
-        json!([]),
-        "Secret-free personal reviews have their own history"
-    );
-
     assert_eq!(
         parent.post(&format!("{access}/apply"), request).await.1["operation_id"],
         applied["operation_id"]
@@ -3253,10 +2796,6 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
     let other = Http::new(&base, token, csrf);
     let other_home = insert_household(&pool).await;
     assert_ne!(other_home, hid);
-    assert_eq!(
-        other.get(&format!("{path}/enterprise/options")).await.0,
-        403
-    );
     assert_eq!(other.get(&access).await.0, 403);
     let recovery = json!({"plan_id":pid,"request_id":Uuid::new_v4(),"approved":true});
     assert_eq!(

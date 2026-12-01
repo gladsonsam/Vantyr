@@ -32,6 +32,7 @@ const PUSH_TTL: Duration = Duration::from_secs(60 * 60 * 12);
 pub struct WebPushNotifier {
     db: PgPool,
     client: reqwest::Client,
+    #[cfg(test)]
     public_key: String,
     private_key_b64: String,
     subject: String,
@@ -53,14 +54,14 @@ impl WebPushNotifier {
         Ok(Self {
             db,
             client: super::network_push::public_client()?,
+            #[cfg(test)]
             public_key: vapid.public_key.clone(),
             private_key_b64: vapid.private_key.clone(),
             subject: vapid.subject.clone(),
         })
     }
 
-    /// The base64url VAPID public key the frontend needs for `applicationServerKey`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn public_key(&self) -> &str {
         &self.public_key
     }

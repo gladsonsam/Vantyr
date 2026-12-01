@@ -76,6 +76,7 @@ pub fn is_proof_hex(raw: &str) -> bool {
 }
 
 /// Strict qname shape check, used when validating a supplied answer name.
+#[cfg(test)]
 pub fn is_qname(raw: &str) -> bool {
     let parts: Vec<&str> = raw.split('.').collect();
     parts.len() == 4

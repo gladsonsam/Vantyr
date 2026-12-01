@@ -63,7 +63,7 @@ fn flat_and_already_allowed_networks_do_not_acquire_exceptions() {
         ..flow()
     };
     assert_eq!(
-        inv.assess("family", &[same.clone()]).unwrap()[0].access,
+        inv.assess("family", std::slice::from_ref(&same)).unwrap()[0].access,
         Access::SameSubnet
     );
     assert!(inv.exceptions("family", &[same]).unwrap().is_empty());

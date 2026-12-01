@@ -131,7 +131,9 @@ async fn revoke_invalidates_a_registered_socket_even_with_a_full_command_queue(
             .try_send(crate::state::AgentControl::Text("queued".into()))
             .unwrap();
     }
-    assert!(sender.try_send(crate::state::AgentControl::Close).is_err());
+    assert!(sender
+        .try_send(crate::state::AgentControl::Text("overflow".into()))
+        .is_err());
     let response = revoke_agent_credentials(
         Path(id),
         State(state.clone()),

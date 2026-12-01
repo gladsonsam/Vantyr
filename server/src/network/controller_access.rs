@@ -273,7 +273,7 @@ async fn change(
     let row = connection(&mut tx, hid, cid, None).await?;
     if recovery && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM network_controller_enterprise_changes WHERE household_id=$1 AND connection_id=$2 AND has_effects AND NOT recovered)")
         .bind(hid).bind(cid).fetch_one(&mut *tx).await? {
-        return Err(ApiError::conflict("Restore personal Wi-Fi before removing its network access"));
+        return Err(ApiError::conflict("Reconcile retired Wi-Fi changes before removing network access"));
     }
 
     let now = proof.authorize(&mut tx, hid, false).await?;
@@ -339,7 +339,7 @@ async fn change(
             }
         )
         .await?,
-        storage::ReserveOutcome::Reserved(_)
+        storage::ReserveOutcome::Reserved
     ) {
         return Err(stale());
     }
@@ -402,9 +402,7 @@ async fn change(
     };
     if !storage::finalize_operation(
         &mut tx,
-        hid,
-        cid,
-        op,
+        (hid, cid, op),
         kind,
         terminal,
         Some(if result.is_ok() {

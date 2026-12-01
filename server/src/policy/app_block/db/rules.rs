@@ -292,44 +292,6 @@ pub async fn app_block_rule_create(
     Ok(id)
 }
 
-#[allow(dead_code)]
-pub async fn app_block_rule_set_schedules(
-    pool: &PgPool,
-    rule_id: i64,
-    schedules: &[RuleScheduleJson],
-) -> Result<bool> {
-    let mut tx = pool.begin().await?;
-    let r = sqlx::query_scalar!("SELECT 1 FROM app_block_rules WHERE id = $1", rule_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if r.is_none() {
-        tx.rollback().await?;
-        return Ok(false);
-    }
-    sqlx::query!(
-        "DELETE FROM app_block_rule_schedules WHERE rule_id = $1",
-        rule_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    for s in schedules {
-        sqlx::query!(
-            r"
-            INSERT INTO app_block_rule_schedules (rule_id, day_of_week, start_minute, end_minute)
-            VALUES ($1, $2, $3, $4)
-            ",
-            rule_id,
-            s.day_of_week,
-            s.start_minute,
-            s.end_minute
-        )
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(true)
-}
-
 /// A scope row used by app-block rule operations: `(kind, group_id, agent_id)`.
 pub type ScopeRow = (String, Option<Uuid>, Option<Uuid>);
 
@@ -426,23 +388,6 @@ pub async fn app_block_rule_update(
 
     tx.commit().await?;
     Ok(true)
-}
-
-/// Toggle a rule's enabled state. Returns false if the rule wasn't found.
-#[allow(dead_code)]
-pub async fn app_block_rule_set_enabled(
-    pool: &PgPool,
-    rule_id: i64,
-    enabled: bool,
-) -> Result<bool> {
-    let r = sqlx::query!(
-        "UPDATE app_block_rules SET enabled = $2 WHERE id = $1",
-        rule_id,
-        enabled
-    )
-    .execute(pool)
-    .await?;
-    Ok(r.rows_affected() > 0)
 }
 
 /// Delete a rule (cascades to scopes). Returns false if not found.

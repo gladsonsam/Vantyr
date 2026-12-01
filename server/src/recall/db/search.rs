@@ -16,63 +16,6 @@ struct SearchRow {
     snippet: Option<String>,
 }
 
-/// Full-text search over one agent's OCR'd keyframes in a time range, ranked by
-/// relevance. Each hit carries a highlighted `snippet` (`ts_headline`). Empty or
-/// stop-word-only queries match nothing (the caller should reject blank input).
-#[allow(dead_code)] // Preserve the existing DB facade for callers that only need the first page.
-pub async fn search_screen_frames(
-    pool: &PgPool,
-    agent_id: Uuid,
-    query: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-    monitor: Option<i32>,
-    limit: i64,
-) -> Result<Vec<FrameMeta>> {
-    Ok(search_screen_frames_page(
-        pool,
-        agent_id,
-        query,
-        Some(from),
-        to,
-        monitor,
-        limit,
-        false,
-        None,
-    )
-    .await?
-    .items)
-}
-
-/// Ranked (rank/time/id DESC) or newest (time/id DESC) keyset search.
-/// A missing lower bound explicitly searches all retained history.
-#[allow(clippy::too_many_arguments)]
-pub async fn search_screen_frames_page(
-    pool: &PgPool,
-    agent_id: Uuid,
-    query: &str,
-    from: Option<DateTime<Utc>>,
-    to: DateTime<Utc>,
-    monitor: Option<i32>,
-    limit: i64,
-    newest: bool,
-    after: Option<&ScreenFramePosition>,
-) -> Result<ScreenFramePage> {
-    search_screen_frames_filtered_page(
-        pool,
-        agent_id,
-        query,
-        from,
-        to,
-        monitor,
-        limit,
-        newest,
-        after,
-        &crate::recall::context::Filters::default(),
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn search_screen_frames_filtered_page(
     pool: &PgPool,

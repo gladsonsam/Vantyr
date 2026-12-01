@@ -67,28 +67,6 @@ impl FrameRow {
     }
 }
 
-/// Frame metadata (no blob) for one agent over a time range, oldest-first (timelapse order).
-///
-/// `monitor` selects a single display; `None` returns every monitor's frames
-/// interleaved. Filtering matters on multi-head machines: the agent captures each
-/// monitor independently, so an unfiltered timelapse cuts between two different
-/// screens on alternating frames.
-#[allow(dead_code)] // Preserve the existing DB facade for callers that only need the first page.
-pub async fn list_screen_frames(
-    pool: &PgPool,
-    agent_id: Uuid,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-    monitor: Option<i32>,
-    limit: i64,
-) -> Result<Vec<FrameMeta>> {
-    Ok(
-        list_screen_frames_page(pool, agent_id, from, to, monitor, limit, None)
-            .await?
-            .items,
-    )
-}
-
 /// Exact keyset position, read directly from PostgreSQL (including its float4 rank).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

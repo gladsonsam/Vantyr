@@ -115,4 +115,6 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{start, Control};
+pub use unix::start;
+#[cfg(all(unix, test))]
+pub use unix::Control;

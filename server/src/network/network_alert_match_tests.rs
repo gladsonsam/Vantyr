@@ -510,8 +510,8 @@ fn retained_source_boundary_rejects_wrong_kind_host_visibility_and_category_basi
 fn household_check_and_rule_budget_precede_matching() {
     let event = dns(None, ObservedDecision::Allowed, CategoryEvidence::Unknown);
     let r = rule(keyword("host", "example", true));
-    assert!(evaluate_rules(id(99), &[r.clone()], &event).is_err());
-    assert!(evaluate_rules(Uuid::nil(), &[r.clone()], &event).is_err());
+    assert!(evaluate_rules(id(99), std::slice::from_ref(&r), &event).is_err());
+    assert!(evaluate_rules(Uuid::nil(), std::slice::from_ref(&r), &event).is_err());
     assert_eq!(evaluate_rules(id(1), &[], &event).unwrap(), vec![]);
     assert_eq!(
         evaluate_rules(id(1), &vec![r.clone(); 64], &event)

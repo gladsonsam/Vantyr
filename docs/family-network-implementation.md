@@ -124,9 +124,7 @@ and remains future work; none of it overrides Vantyr's scope/OIDC boundaries.
    service-level tests: egress-before-CONNECT-ack, denial of metadata/private/
    literal destinations without dialling, malformed CONNECT rejection,
    `Proxy-Authorization` stripping, unique CA custody.
-4. An executable spike binary (`gateway-compat-spike`) that runs and prints a
-   real TV/shared-device policy decision and destination-policy checks.
-5. Pinned dependency versions/features in `Cargo.toml` and an updated
+4. Pinned dependency versions/features in `Cargo.toml` and an updated
    `Cargo.lock`.
 
 At that checkpoint there was no running proxy listener or TLS inspection.
@@ -139,12 +137,10 @@ capability set and the independently managed frontend remain unfinished.
 cargo test -p vantyr-network-policy
 cargo test -p vantyr-network-dns
 cargo test -p vantyr-network-proxy
-cargo run  -p gateway-compat-spike
 ```
 
 Recorded results in this checkout: `vantyr-network-policy` 16 passed / 0 failed;
-`vantyr-network-dns` 3 passed / 0 failed; `vantyr-network-proxy` 5 passed / 0 failed; spike
-binary exits 0 and prints `device_profile_deny` for the TV example. All
+`vantyr-network-dns` 3 passed / 0 failed; `vantyr-network-proxy` 5 passed / 0 failed . All
 listeners used in tests are `127.0.0.1:0` ephemeral sockets; no privileged
 ports, no host resolver/DHCP changes.
 

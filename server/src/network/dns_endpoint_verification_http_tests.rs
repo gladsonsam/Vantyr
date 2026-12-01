@@ -546,7 +546,8 @@ fn management_client(fx: &Fx) -> ManagementClient {
 }
 
 /// Actual bound UDP/TCP listeners on OS-assigned loopback ports. The policy is
-/// loaded by the maintained controller sync, never hand-injected.
+/// loaded through the authenticated controller client and maintained compiler.
+/// The following sync must accept that exact same revision unchanged.
 async fn bound_server(fx: &Fx) -> DnsServer {
     let raw = serde_json::to_vec(&json!({
         "household_id": fx.hid.to_string(),
@@ -555,8 +556,11 @@ async fn bound_server(fx: &Fx) -> DnsServer {
     }))
     .unwrap();
     let config = vantyr_network_dns::Config::parse(&raw).unwrap();
+    let client = controller_client(fx);
+    let policy = client.verify(client.fetch().await.unwrap()).unwrap();
+    let config = vantyr_network_dns::compile(&config, &policy).unwrap();
     let server = DnsServer::start(config).await.unwrap();
-    sync_once(&server, &controller_client(fx), Utc::now())
+    sync_once(&server, &client, Utc::now())
         .await
         .expect("maintained controller policy sync");
     server
@@ -606,11 +610,11 @@ async fn report_body(
     }
 }
 
-fn report_path(fx: &Fx) -> String {
+fn report_path() -> String {
     "/worker/network/dns/endpoints/report".to_owned()
 }
 
-fn read_path(fx: &Fx) -> String {
+fn read_path() -> String {
     "/worker/network/dns/verification/read".to_owned()
 }
 
@@ -635,7 +639,7 @@ async fn authenticated_report_intent_challenge_txt_and_status_flow(pool: PgPool)
         .report_endpoints(&mgmt, observed)
         .await
         .expect("endpoint report over verified HTTPS");
-    let (revision, published, digest) = policy_coords(&fx).await;
+    let (revision, _, digest) = policy_coords(&fx).await;
     assert_eq!(
         server.policy_digest(),
         digest,
@@ -794,7 +798,7 @@ async fn admin_routes_require_exact_session_household_grant_and_intent_cas(pool:
     assert_eq!(code, 403, "a grantless session read endpoints");
 
     // A worker bearer is not a dashboard session.
-    let bearer = gateway_auth::format_bearer(fx.credential_id, &fx.bearer);
+    let bearer = fx.bearer.clone();
     let (code, _) = fx.worker.post(&endpoints, Some(bearer), json!({})).await;
     assert_ne!(code, 200, "bearer was accepted on an admin route");
 
@@ -871,20 +875,20 @@ async fn admin_routes_require_exact_session_household_grant_and_intent_cas(pool:
 #[sqlx::test]
 async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) {
     let fx = fixture(&pool, "worker-boundary").await;
-    let bearer = gateway_auth::format_bearer(fx.credential_id, &fx.bearer);
+    let bearer = fx.bearer.clone();
     let body = report_body(&fx, Uuid::new_v4(), Utc::now()).await;
     let body_value = serde_json::to_value(&body).unwrap();
 
     // No bearer, wrong secret, and a credential without the report command.
     let (code, _) = fx
         .worker
-        .post(&report_path(&fx), None, body_value.clone())
+        .post(&report_path(), None, body_value.clone())
         .await;
     assert_eq!(code, 401, "bodyless bearer was accepted");
     let bad = gateway_auth::format_bearer(fx.credential_id, &"b".repeat(64));
     let (code, _) = fx
         .worker
-        .post(&report_path(&fx), Some(bad), body_value.clone())
+        .post(&report_path(), Some(bad), body_value.clone())
         .await;
     assert_eq!(code, 401, "wrong worker secret was accepted");
     let read_only = gateway_service::issue_credential(
@@ -900,11 +904,7 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     let read_only_bearer = gateway_auth::format_bearer(read_only.0, &read_only.1);
     let (code, _) = fx
         .worker
-        .post(
-            &report_path(&fx),
-            Some(read_only_bearer),
-            body_value.clone(),
-        )
+        .post(&report_path(), Some(read_only_bearer), body_value.clone())
         .await;
     assert_eq!(code, 401, "an unscoped credential reported endpoints");
 
@@ -913,7 +913,7 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     wrong_scope["household_id"] = json!(Uuid::new_v4().to_string());
     let (code, _) = fx
         .worker
-        .post(&report_path(&fx), Some(bearer.clone()), wrong_scope)
+        .post(&report_path(), Some(bearer.clone()), wrong_scope)
         .await;
     assert_ne!(code, 200, "foreign household report was accepted");
 
@@ -921,13 +921,13 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     // the report id must be retained while the receipt is still live.
     let (code, first) = fx
         .worker
-        .post(&report_path(&fx), Some(bearer.clone()), body_value.clone())
+        .post(&report_path(), Some(bearer.clone()), body_value.clone())
         .await;
     assert_eq!(code, 200, "first report failed");
     let first_id = first["report_id"].as_str().unwrap().to_owned();
     let (code, again) = fx
         .worker
-        .post(&report_path(&fx), Some(bearer.clone()), body_value.clone())
+        .post(&report_path(), Some(bearer.clone()), body_value.clone())
         .await;
     assert_eq!(code, 200, "same-identity renewal failed");
     assert_eq!(
@@ -942,7 +942,7 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     let (code, fresh) = fx
         .worker
         .post(
-            &report_path(&fx),
+            &report_path(),
             Some(bearer.clone()),
             serde_json::to_value(changed_boot).unwrap(),
         )
@@ -966,7 +966,7 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     });
     let (code, _) = fx
         .worker
-        .post(&read_path(&fx), Some(bearer.clone()), read_body)
+        .post(&read_path(), Some(bearer.clone()), read_body)
         .await;
     assert_ne!(code, 200, "a stale boot/report pair was accepted");
 
@@ -990,7 +990,7 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     let (code, short_report) = fx
         .worker
         .post(
-            &report_path(&fx),
+            &report_path(),
             Some(short_bearer.clone()),
             body_value.clone(),
         )
@@ -1011,7 +1011,7 @@ async fn worker_scope_report_identity_and_short_expiry_boundaries(pool: PgPool) 
     assert_ne!(code, 200, "issue succeeded on an expired receipt");
     let (code, revived) = fx
         .worker
-        .post(&report_path(&fx), Some(short_bearer), body_value)
+        .post(&report_path(), Some(short_bearer), body_value)
         .await;
     assert_ne!(code, 200, "an expired credential reported again");
     let _ = revived;

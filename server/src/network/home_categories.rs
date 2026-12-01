@@ -20,6 +20,17 @@ use sqlx::PgConnection;
 use std::sync::Arc;
 use uuid::Uuid;
 
+type CategoryStatusRow = (
+    bool,
+    String,
+    Option<DateTime<Utc>>,
+    bool,
+    i64,
+    bool,
+    Option<String>,
+    bool,
+);
+
 async fn instance_admin(conn: &mut PgConnection, user: Uuid) -> ApiResult<bool> {
     let role: Option<String> = sqlx::query_scalar("SELECT role FROM dashboard_users WHERE id=$1")
         .bind(user)
@@ -37,17 +48,9 @@ async fn status(
     let parent = ParentSession::from_request(&user, &headers, false)?;
     let mut tx = parent.begin(&state.db, home).await?;
     let admin = instance_admin(&mut tx, parent.user()).await?;
-    let (enabled, source, updated, failed, count, active, phase, running): (
-        bool,
-        String,
-        Option<DateTime<Utc>>,
-        bool,
-        i64,
-        bool,
-        Option<String>,
-        bool,
-    ) = sqlx::query_as(
-        r"
+    let (enabled, source, updated, failed, count, active, phase, running): CategoryStatusRow =
+        sqlx::query_as(
+            r"
         SELECT s.enabled,s.source_url,s.last_update_at,s.last_update_error IS NOT NULL,
           (SELECT count(*) FROM url_categories),
           CASE WHEN (SELECT count(*)=1 AND COALESCE(bool_and(sha256 ~ '^[0-9a-f]{64}$'),false)
@@ -59,10 +62,10 @@ async fn status(
             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
             AND classid=$1::int4::oid AND objid=1 AND objsubid=2)
         FROM url_categorization_settings s WHERE s.id=1",
-    )
-    .bind(categories::IMPORT_LOCK)
-    .fetch_one(&mut *tx)
-    .await?;
+        )
+        .bind(categories::IMPORT_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
     let phase = match phase.as_deref() {
         Some("downloading" | "importing") if !running => "interrupted",
         Some("idle") => "idle",

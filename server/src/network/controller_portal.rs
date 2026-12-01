@@ -1,28 +1,16 @@
-//! Parent-only portal discovery and immutable previews. The selected Home,
+//! Validation of retained portal plans. The selected Home,
 //! controller credentials, origin and readiness evidence are server-owned.
-use super::{
-    controller_db as storage, controller_service as controllers, home_network_scope::Saved,
-    parent_session::ParentSession,
-};
+use super::{controller_service as controllers, home_network_scope::Saved};
 use crate::{
     error::{ApiError, ApiResult},
-    http::AuthUser,
     state::AppState,
 };
-use axum::{
-    extract::{DefaultBodyLimit, Extension, Path, State},
-    http::HeaderMap,
-    routing::{get, post},
-    Json, Router,
-};
 use chrono::Utc;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr},
-    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -47,35 +35,7 @@ pub(super) async fn scope(conn: &mut PgConnection, hid: Uuid, cid: Uuid) -> ApiR
     }
     Ok(saved)
 }
-fn current(saved: &Saved, row: &storage::ConnectionRow) -> ApiResult<()> {
-    let sites: Vec<String> =
-        serde_json::from_value(row.site_allowlist.clone()).map_err(|_| ApiError::forbidden())?;
-    if row.auth_kind != "session"
-        || saved.connection_revision != row.revision
-        || !sites.contains(&saved.site_id)
-    {
-        return Err(ApiError::conflict(
-            "Router connection changed; choose Home Wi-Fi again",
-        ));
-    }
-    Ok(())
-}
-pub(super) async fn selection(
-    s: &AppState,
-    proof: &ParentSession,
-    hid: Uuid,
-    cid: Uuid,
-) -> ApiResult<(Saved, storage::ConnectionRow)> {
-    let mut tx = proof.begin(&s.db, hid).await?;
-    let row = storage::lock_connection(&mut tx, hid, cid)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Router connection not found"))?;
-    let saved = scope(&mut tx, hid, cid).await?;
-    current(&saved, &row)?;
-    proof.authorize(&mut tx, hid, false).await?;
-    tx.commit().await?;
-    Ok((saved, row))
-}
+
 pub(super) async fn observed_scope(
     s: &AppState,
     hid: Uuid,
@@ -143,50 +103,6 @@ pub(super) async fn verify_applied_portal(
         None => executor.verify(plan, Utc::now()).await,
     }
     .map_err(controllers::controller_error)
-}
-async fn wifi(
-    Path((hid, cid)): Path<(Uuid, Uuid)>,
-    State(s): State<Arc<AppState>>,
-    Extension(user): Extension<AuthUser>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    let proof = ParentSession::from_request(&user, &headers, false)?;
-    let (saved, row) = selection(&s, &proof, hid, cid).await?;
-    let _permit = controllers::controller_io()?;
-    let client =
-        controllers::stored_session(&row, controllers::custody(&s.controller_credentials)?)?;
-    let choices = async {
-        if let Some(owned) = observed_scope(&s, hid, &client, &saved).await? {
-            return Ok(vec![vantyr_network_unifi::session_portal::WifiChoice {
-                id: owned.wifi_id().into(),
-                label: owned.ssid().into(),
-                guest: Some(owned.enabled()),
-            }]);
-        }
-        client
-            .portal_wifi(&saved.site_id, &saved.network.network_id)
-            .await
-            .map_err(controllers::controller_error)
-    }
-    .await;
-    let _ = client.logout().await;
-    let mut choices = choices?;
-    choices.retain(|w| saved.network.wifi_ssids.contains(&w.label));
-    let (fresh, fresh_row) = selection(&s, &proof, hid, cid).await?;
-    if fresh.revision != saved.revision || fresh_row.revision != row.revision {
-        return Err(ApiError::conflict("Home Wi-Fi changed; refresh it"));
-    }
-    Ok(Json(
-        json!({"wifi":choices,"network_label":saved.network.label,"connection_revision":row.revision,"scope_revision":saved.revision}),
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Preview {
-    expected_revision: i64,
-    expected_scope_revision: i64,
-    wifi_id: String,
 }
 
 pub(super) async fn target(s: &AppState, hid: Uuid) -> ApiResult<(Ipv4Addr, String, PortalTarget)> {
@@ -517,141 +433,4 @@ pub(super) async fn reviewed_readiness(
             matches && session_portal::preauthorization_plan_covers(plan, &destinations.addresses);
     }
     Ok(ready)
-}
-async fn preview(
-    Path((hid, cid)): Path<(Uuid, Uuid)>,
-    State(s): State<Arc<AppState>>,
-    Extension(user): Extension<AuthUser>,
-    headers: HeaderMap,
-    Json(body): Json<Preview>,
-) -> ApiResult<Json<Value>> {
-    let proof = ParentSession::from_request(&user, &headers, true)?;
-    let (saved, row) = selection(&s, &proof, hid, cid).await?;
-    if body.expected_revision != row.revision || body.expected_scope_revision != saved.revision {
-        return Err(ApiError::conflict("Home Wi-Fi changed; refresh it"));
-    }
-    vantyr_network_unifi::config::validate_resource_id(&body.wifi_id)
-        .map_err(|_| ApiError::bad_request("Choose a Wi-Fi"))?;
-    let _permit = controllers::controller_io()?;
-    let client =
-        controllers::stored_session(&row, controllers::custody(&s.controller_credentials)?)?;
-    let built = async {
-        let ready = readiness(&s, hid, &saved, &body.wifi_id, &client).await?;
-        let (ip, _, target) = target(&s, hid).await?;
-        let destinations = signin_destinations(&s, hid, ip).await?;
-        let plan = if let Some(pid) = saved.network.creation_plan_id {
-            let owned =
-                super::controller_creation::prepared_ownership(&s, hid, cid, pid, &client).await?;
-            if owned.wifi_id() != body.wifi_id {
-                return Err(ApiError::conflict("Choose the prepared Wi-Fi"));
-            }
-            session_portal::preview_created_with_preauthorization(
-                &client,
-                &owned,
-                &target,
-                ready,
-                &destinations.addresses,
-                chrono::Utc::now(),
-            )
-            .await
-            .map_err(controllers::controller_error)?
-        } else {
-            session_portal::preview_with_preauthorization(
-                &client,
-                &saved.site_id,
-                &saved.network.network_id,
-                &body.wifi_id,
-                &target,
-                ready,
-                &destinations.addresses,
-                chrono::Utc::now(),
-            )
-            .await
-            .map_err(controllers::controller_error)?
-        };
-        let plan = session_portal::bind_signin_destinations(plan, destinations.pins)
-            .map_err(controllers::controller_error)?;
-        let name = match &plan.changes[1].before {
-            vantyr_network_unifi::BeforeValue::Present(v) => v["name"].as_str(),
-            _ => None,
-        };
-        if name.is_none_or(|name| !saved.network.wifi_ssids.iter().any(|n| n == name)) {
-            return Err(ApiError::conflict(
-                "Choose Wi-Fi from the saved Home network",
-            ));
-        }
-        session_portal::bind_scope_revision(plan, saved.revision)
-            .map_err(controllers::controller_error)
-    }
-    .await;
-    let _ = client.logout().await;
-    let plan: SetupPlan = built?;
-    let mut tx = proof.begin(&s.db, hid).await?;
-    let fresh_row = storage::lock_connection(&mut tx, hid, cid)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Router connection not found"))?;
-    let fresh = scope(&mut tx, hid, cid).await?;
-    current(&fresh, &fresh_row)?;
-    if fresh.revision != saved.revision || fresh_row.revision != row.revision {
-        return Err(ApiError::conflict("Home Wi-Fi changed; refresh it"));
-    }
-    let now = proof.authorize(&mut tx, hid, false).await?;
-    storage::prune_expired_plans_on_conn(&mut tx, hid, cid, now).await?;
-    if storage::count_plans(&mut tx, hid, cid).await? >= storage::TARGET_MAX_PLANS_PER_CONNECTION {
-        return Err(ApiError::conflict("Router preview history is full"));
-    }
-    let value = serde_json::to_value(&plan)
-        .map_err(|_| ApiError::bad_request("Portal preview is unavailable"))?;
-    if serde_json::to_vec(&value)
-        .map_err(|_| ApiError::bad_request("Portal preview is unavailable"))?
-        .len()
-        > 32768
-    {
-        return Err(ApiError::bad_request("Portal preview exceeds size limit"));
-    }
-    let id = Uuid::new_v4();
-    storage::insert_plan(
-        &mut tx,
-        id,
-        hid,
-        cid,
-        row.revision,
-        &value,
-        &plan.fingerprint,
-        plan.expires_at,
-        Some(user.user_id),
-    )
-    .await?;
-    proof.authorize(&mut tx, hid, false).await?;
-    tx.commit().await?;
-    Ok(Json(
-        json!({"id":id,"plan":value,"connection_revision":row.revision,"scope_revision":saved.revision}),
-    ))
-}
-async fn history(
-    Path((hid, cid)): Path<(Uuid, Uuid)>,
-    State(s): State<Arc<AppState>>,
-    Extension(user): Extension<AuthUser>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    let proof = ParentSession::from_request(&user, &headers, false)?;
-    super::controller_setup::portal_history(&s, hid, cid, &proof)
-        .await
-        .map(Json)
-}
-pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route(
-            "/network/households/{hid}/controllers/{cid}/portal/plans",
-            get(history),
-        )
-        .route(
-            "/network/households/{hid}/controllers/{cid}/portal/wifi",
-            get(wifi),
-        )
-        .route(
-            "/network/households/{hid}/controllers/{cid}/portal/preview",
-            post(preview),
-        )
-        .layer(DefaultBodyLimit::max(4096))
 }

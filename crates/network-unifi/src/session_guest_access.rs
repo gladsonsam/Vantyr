@@ -27,6 +27,11 @@ struct Access {
 fn invalid() -> Error {
     Error::Malformed("guest access plan")
 }
+/// Frozen review time and expiry supplied by the caller's clock.
+pub struct GuestReviewWindow {
+    pub now: DateTime<Utc>,
+    pub not_after: DateTime<Utc>,
+}
 pub async fn preview(
     client: &SessionClient,
     guest: &SessionGuest,
@@ -34,9 +39,9 @@ pub async fn preview(
     wifi: &str,
     site: &str,
     application_scope: String,
-    now: DateTime<Utc>,
-    not_after: DateTime<Utc>,
+    window: GuestReviewWindow,
 ) -> Result<SetupPlan, Error> {
+    let GuestReviewWindow { now, not_after } = window;
     if not_after <= now
         || guest.authorized()
         || application_scope.is_empty()

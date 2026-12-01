@@ -205,29 +205,7 @@ pub async fn end_agent_session(pool: &PgPool, session_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Returns (`last_connected_at`, `last_disconnected_at`) for an agent.
-#[allow(dead_code)] // Retained for ad-hoc use; hot paths use [`agent_last_session_times_batch`].
-pub async fn agent_last_session_times(
-    pool: &PgPool,
-    agent_id: Uuid,
-) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
-    let row = sqlx::query!(
-        r"
-        SELECT
-            MAX(connected_at)    AS last_connected_at,
-            MAX(disconnected_at) AS last_disconnected_at
-        FROM agent_sessions
-        WHERE agent_id = $1
-        ",
-        agent_id,
-    )
-    .fetch_one(pool)
-    .await?;
-
-    Ok((row.last_connected_at, row.last_disconnected_at))
-}
-
-/// Batch variant of [`agent_last_session_times`] for many agents in one round-trip.
+/// Session timestamps for many agents in one round-trip.
 pub async fn agent_last_session_times_batch(
     pool: &PgPool,
     agent_ids: &[Uuid],

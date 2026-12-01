@@ -353,6 +353,7 @@ pub(super) fn validate_rule(
 }
 
 /// Validate the whole draft and assemble the server-owned canonical Policy.
+#[cfg(test)]
 pub fn build_policy(
     draft: PolicyDraft,
     household_id: Uuid,

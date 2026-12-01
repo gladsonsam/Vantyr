@@ -167,8 +167,10 @@ async fn preview(
             &bound.wifi,
             &bound.saved.site_id,
             scope(&bound)?,
-            Utc::now(),
-            bound.expires_at.min(bound.proof.expires_at()),
+            access::GuestReviewWindow {
+                now: Utc::now(),
+                not_after: bound.expires_at.min(bound.proof.expires_at()),
+            },
         )
         .await
         .map_err(controllers::controller_error)
@@ -240,9 +242,7 @@ async fn connect(
     let bound = family_guest_entry::resolve(&s, &headers, peer, true).await?;
     execute(
         &s,
-        bound.proof.home(),
-        bound.saved.connection_id,
-        body.plan_id,
+        (bound.proof.home(), bound.saved.connection_id, body.plan_id),
         body.expected_revision,
         body.request_id,
         Kind::Apply,
@@ -323,14 +323,13 @@ async fn row_authority(
 }
 async fn execute(
     s: &AppState,
-    hid: Uuid,
-    cid: Uuid,
-    pid: Uuid,
+    target: (Uuid, Uuid, Uuid),
     expected: i64,
     request: Uuid,
     kind: Kind,
     authority: Authority<'_>,
 ) -> ApiResult<Value> {
+    let (hid, cid, pid) = target;
     let _permit = controllers::controller_io()?;
     let mut tx = s.db.begin().await?;
     authorize(s, &mut tx, hid, &authority).await?;
@@ -486,9 +485,7 @@ pub(super) async fn cleanup_batch(s: &AppState, after: Option<Uuid>) -> ApiResul
     for (hid, cid, id, revision) in rows {
         if execute(
             s,
-            hid,
-            cid,
-            id,
+            (hid, cid, id),
             revision,
             Uuid::new_v4(),
             Kind::Revoke,
@@ -513,12 +510,11 @@ async fn recover(
     s: Arc<AppState>,
     user: AuthUser,
     headers: HeaderMap,
-    hid: Uuid,
-    cid: Uuid,
-    pid: Uuid,
+    target: (Uuid, Uuid, Uuid),
     body: Recovery,
     kind: Kind,
 ) -> ApiResult<Json<Value>> {
+    let (hid, cid, pid) = target;
     if body.request_id.is_nil() || (!matches!(kind, Kind::Verify) && !body.approved) {
         return Err(ApiError::bad_request(
             "Review and confirm this Wi-Fi change",
@@ -527,9 +523,7 @@ async fn recover(
     let parent = ParentSession::from_request(&user, &headers, !matches!(kind, Kind::Verify))?;
     execute(
         &s,
-        hid,
-        cid,
-        pid,
+        (hid, cid, pid),
         body.expected_revision,
         body.request_id,
         kind,
@@ -545,7 +539,7 @@ async fn verify(
     headers: HeaderMap,
     Json(body): Json<Recovery>,
 ) -> ApiResult<Json<Value>> {
-    recover(s, user, headers, hid, cid, pid, body, Kind::Verify).await
+    recover(s, user, headers, (hid, cid, pid), body, Kind::Verify).await
 }
 async fn revoke(
     Path((hid, cid, pid)): Path<(Uuid, Uuid, Uuid)>,
@@ -554,7 +548,7 @@ async fn revoke(
     headers: HeaderMap,
     Json(body): Json<Recovery>,
 ) -> ApiResult<Json<Value>> {
-    recover(s, user, headers, hid, cid, pid, body, Kind::Revoke).await
+    recover(s, user, headers, (hid, cid, pid), body, Kind::Revoke).await
 }
 async fn history(
     Path((hid, cid)): Path<(Uuid, Uuid)>,

@@ -54,17 +54,6 @@ pub async fn receipt(
         .bind(hid).bind(gid).bind(bid).fetch_optional(conn).await
 }
 
-/// Return the exact persisted digest for duplicate/conflict classification.
-pub async fn event_digest(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    gid: Uuid,
-    eid: Uuid,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT payload_sha256 FROM network_proxy_events WHERE household_id=$1 AND gateway_id=$2 AND event_id=$3")
-        .bind(hid).bind(gid).bind(eid).fetch_optional(conn).await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_event(
     conn: &mut PgConnection,

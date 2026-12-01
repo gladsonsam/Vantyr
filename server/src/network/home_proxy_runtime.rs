@@ -482,6 +482,7 @@ impl Owner {
 }
 
 // Retain the public wrapper for installations/tests with web protection.
+#[cfg(test)]
 pub fn start(state: Weak<AppState>, shared: Arc<Shared>, options: Options) -> Handle {
     start_optional(state, shared, Some(options))
 }

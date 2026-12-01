@@ -236,7 +236,7 @@ pub async fn patch(
                     runtime.block_page_html = Some(dto::canonicalize_block_page_html(&html)?);
                 }
                 dto::validate_runtime_settings(&runtime)?;
-                config.runtime = runtime;
+                config.runtime = *runtime;
             }
             dto::PatchOperation::ResetRuntimeSettings {} => {
                 // Reset to the ONE current default runtime, not to an older shape.

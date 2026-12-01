@@ -143,14 +143,6 @@ fn origin(state: &AppState) -> ApiResult<url::Url> {
     Ok(url)
 }
 
-pub(super) async fn begin(
-    state: &AppState,
-    actor: Uuid,
-    home: Uuid,
-    device: Uuid,
-) -> ApiResult<Created> {
-    begin_inner(state, actor, home, device, None).await
-}
 async fn begin_inner(
     state: &AppState,
     actor: Uuid,

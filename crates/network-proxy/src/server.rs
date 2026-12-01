@@ -1287,9 +1287,11 @@ impl ProxyService {
                 request.extensions().insert(InspectPolicy::new(
                     self.auth.clone(),
                     &client,
-                    self.policy.clone(),
-                    self.filter.clone(),
-                    device,
+                    crate::inspection::InspectionPolicySnapshot {
+                        policy: self.policy.clone(),
+                        filter: self.filter.clone(),
+                        device,
+                    },
                     self.observations.clone(),
                     self.heartbeat_ttl_secs,
                     self.admission.clone(),

@@ -246,7 +246,6 @@ async fn actual_dns_worker_http_commits_source_guard_history_jobs_and_replay_onc
     assert_eq!(s["outbox"].as_array().unwrap().len(), 1);
     assert!(s["history"][0]["payload"]["device_id"].is_null());
     assert_eq!(s["guard"][0]["digest_kind"], "dns_typed_v1");
-    assert!(!alerts::EXTERNAL_DELIVERY_ENABLED);
 }
 #[sqlx::test]
 async fn actual_proxy_worker_http_commits_persisted_path_not_reported_person_inference(
@@ -531,7 +530,6 @@ async fn source_valid_underscore_dns_and_ipv6_proxy_remain_ingestible_without_fa
             }
         }
     }
-    assert!(!alerts::EXTERNAL_DELIVERY_ENABLED);
 }
 #[sqlx::test]
 async fn token_wrong_transaction_and_reuse_are_refused(pool: PgPool) {
@@ -852,7 +850,6 @@ async fn global_binding_approver_losing_household_grant_cannot_enqueue_new_jobs(
     let s = f.snapshot().await;
     assert_eq!(s["history"].as_array().unwrap().len(), 1);
     assert!(s["outbox"].as_array().unwrap().is_empty());
-    assert!(!alerts::EXTERNAL_DELIVERY_ENABLED);
 }
 
 #[sqlx::test]

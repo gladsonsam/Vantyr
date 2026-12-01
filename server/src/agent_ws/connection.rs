@@ -229,10 +229,6 @@ pub(super) async fn run(
                                 }
                             }
                         }
-                        Some(AgentControl::Close) => {
-                            let _ = ws.send(Message::Close(None)).await;
-                            break;
-                        }
                         None => break, // All senders dropped.
                     }
                 }

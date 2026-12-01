@@ -435,8 +435,10 @@ async fn creation_preflight_and_single_attempt_writes_keep_wifi_disabled_and_unk
             "default",
             &network,
             &wifi,
-            &target,
-            ready(),
+            vantyr_network_unifi::session_portal::PortalSetup {
+                target: &target,
+                ready: ready()
+            },
             &destinations,
             chrono::Utc::now()
         )
@@ -1515,8 +1517,10 @@ async fn guest_session_binds_wifi_and_network_and_reuses_verified_cookie_login()
         wifi,
         SITE,
         "owned-family-scope".into(),
-        chrono::Utc::now(),
-        chrono::Utc::now() + chrono::Duration::minutes(5),
+        vantyr_network_unifi::session_guest_access::GuestReviewWindow {
+            now: chrono::Utc::now(),
+            not_after: chrono::Utc::now() + chrono::Duration::minutes(5),
+        },
     )
     .await
     .unwrap();
@@ -1995,8 +1999,10 @@ async fn portal_prelogin_access_is_reviewed_ordered_and_restored_without_touchin
         SITE,
         NETWORK,
         "owned-wifi",
-        &target,
-        ready,
+        vantyr_network_unifi::session_portal::PortalSetup {
+            target: &target,
+            ready,
+        },
         &addresses,
         chrono::Utc::now(),
     )
@@ -2089,8 +2095,10 @@ async fn portal_prelogin_ipv6_full_slots_and_other_guest_wifi_remain_manual() {
         SITE,
         NETWORK,
         "owned-wifi",
-        &target,
-        portal_readiness(true),
+        vantyr_network_unifi::session_portal::PortalSetup {
+            target: &target,
+            ready: portal_readiness(true),
+        },
         &ipv6,
         chrono::Utc::now(),
     )
@@ -2109,8 +2117,10 @@ async fn portal_prelogin_ipv6_full_slots_and_other_guest_wifi_remain_manual() {
         SITE,
         NETWORK,
         "owned-wifi",
-        &target,
-        portal_readiness(true),
+        vantyr_network_unifi::session_portal::PortalSetup {
+            target: &target,
+            ready: portal_readiness(true),
+        },
         &addresses,
         chrono::Utc::now(),
     )
@@ -2127,8 +2137,10 @@ async fn portal_prelogin_ipv6_full_slots_and_other_guest_wifi_remain_manual() {
         SITE,
         NETWORK,
         "owned-wifi",
-        &target,
-        portal_readiness(true),
+        vantyr_network_unifi::session_portal::PortalSetup {
+            target: &target,
+            ready: portal_readiness(true),
+        },
         &addresses,
         chrono::Utc::now(),
     )
@@ -2208,7 +2220,7 @@ async fn firewall_inventory_checks_modern_rules_and_does_not_downgrade_denied_re
     };
     let inv = client.firewall_inventory("default").await.unwrap();
     assert_eq!(
-        inv.assess("children", &[flow.clone()]).unwrap()[0].access,
+        inv.assess("children", std::slice::from_ref(&flow)).unwrap()[0].access,
         Access::BlockedByPolicy,
         "empty legacy rules must not conceal zone-based isolation"
     );
@@ -2611,533 +2623,6 @@ async fn firewall_recovery_refuses_an_operator_reordering_owned_rules() {
         Err(Error::StalePlan)
     ));
     assert_eq!(state.lock().unwrap().deletes, 0);
-}
-
-#[tokio::test]
-async fn enterprise_inventory_is_site_scoped_verified_and_redacts_credentials() {
-    use vantyr_network_unifi::session::{SessionClient, SessionConfig};
-    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen = calls.clone();
-    let deny = Arc::new(AtomicUsize::new(0));
-    let denied = deny.clone();
-    let router=Router::new().fallback(move |request:Request|{
-        let seen=seen.clone();let denied=denied.clone();
-        async move{
-            let path=request.uri().path().to_owned();seen.lock().unwrap().push(path.clone());
-            if path=="/api/auth/login"{
-                assert_eq!(request.method(),axum::http::Method::POST);
-                return ([("set-cookie","TOKEN=enterprise; Secure; HttpOnly; Path=/"),("x-csrf-token","enterprise-csrf")],axum::Json(json!({}))).into_response();
-            }
-            assert_eq!(request.method(),axum::http::Method::GET);
-            assert_eq!(request.headers()["cookie"],"TOKEN=enterprise");assert_eq!(request.headers()["x-csrf-token"],"enterprise-csrf");
-            let data=match path.as_str(){
-                "/proxy/network/api/s/default/rest/wlanconf"=>json!([{"_id":"wifi","name":"Family","enabled":false,"networkconf_id":"home","security":"wpapsk","x_passphrase":"secret-psk","radius_mac_auth_enabled":false,"hotspot2conf_enabled":false,"ap_group_mode":"all"}]),
-                "/proxy/network/api/s/default/rest/radiusprofile"=>{
-                    if denied.load(Ordering::SeqCst)==1{return StatusCode::FORBIDDEN.into_response();}
-                    json!([{"_id":"profile","name":"Other profile","auth_servers":[{"ip":"10.0.0.2","port":1812,"x_secret":"secret-radius"}]}])
-                },
-                "/proxy/network/api/s/default/stat/device"=>json!([{"_id":"ap","type":"uap","adopted":true,"state":1,"mac":"aa:bb:cc:dd:ee:01","ip":"10.0.0.3","x_ssh_password":"secret-ssh"}]),
-                "/proxy/network/v2/api/site/default/apgroups"=>return axum::Json(json!([])).into_response(),
-                _=>panic!("unexpected enterprise inventory path"),
-            };
-            axum::Json(json!({"meta":{"rc":"ok"},"data":data})).into_response()
-        }
-    });
-    let (base, ca, _server) = spawn_router(router).await;
-    let config = SessionConfig::new(
-        base.strip_suffix(LOCAL_BASE_PATH).unwrap(),
-        "parent".into(),
-        "private-login".into(),
-        vec!["default".into()],
-        true,
-    )
-    .unwrap()
-    .with_trusted_ca_pem(ca);
-    let client = SessionClient::new(config).unwrap();
-    assert!(matches!(
-        client.enterprise_inventory("outside").await,
-        Err(Error::SiteNotAllowed(_))
-    ));
-    assert!(calls.lock().unwrap().is_empty());
-    let inv = client.enterprise_inventory("default").await.unwrap();
-    let candidate = inv.candidate("home", "wifi").unwrap();
-    assert_eq!(candidate.access_points[0].id, "ap");
-    assert!(candidate.issues.is_empty());
-    let public = serde_json::to_string(&(candidate, inv.radius_profiles())).unwrap();
-    for secret in ["secret-psk", "secret-radius", "secret-ssh", "private-login"] {
-        assert!(!public.contains(secret));
-    }
-    assert_eq!(calls.lock().unwrap().len(), 5);
-    deny.store(1, Ordering::SeqCst);
-    assert!(
-        matches!(
-            client.enterprise_inventory("default").await,
-            Err(Error::AuthDenied)
-        ),
-        "permission denial must not look like empty profiles or permit an automatic replacement"
-    );
-}
-
-struct EnterpriseFixture {
-    wifi: Value,
-    profiles: Vec<Value>,
-    writes: Vec<String>,
-    lose_create: bool,
-    lose_wifi: bool,
-    lose_delete: bool,
-    ignore_security_options: bool,
-    reject_create: bool,
-}
-struct EnterpriseHook {
-    now: chrono::DateTime<chrono::Utc>,
-    deny: bool,
-    saved: Mutex<Vec<vantyr_network_unifi::session_enterprise_execute::EnterpriseJournal>>,
-}
-#[async_trait::async_trait]
-impl vantyr_network_unifi::session_enterprise_execute::EnterpriseCheckpoint for EnterpriseHook {
-    async fn save(
-        &self,
-        j: &vantyr_network_unifi::session_enterprise_execute::EnterpriseJournal,
-    ) -> Result<chrono::DateTime<chrono::Utc>, Error> {
-        if self.deny {
-            return Err(Error::AuthDenied);
-        }
-        self.saved.lock().unwrap().push(j.clone());
-        Ok(self.now)
-    }
-}
-async fn enterprise_changes_fixture() -> (
-    vantyr_network_unifi::session::SessionClient,
-    Arc<Mutex<EnterpriseFixture>>,
-    EnterpriseHook,
-    OwnedServer,
-) {
-    use vantyr_network_unifi::session::{SessionClient, SessionConfig};
-    let state = Arc::new(Mutex::new(EnterpriseFixture {
-        wifi: json!({"_id":"family-wifi","name":"Family","networkconf_id":"home","enabled":true,
-            "security":"wpapsk","wpa_mode":"wpa2","x_passphrase":"old-private-wifi-password",
-            "radius_mac_auth_enabled":false,"hotspot2conf_enabled":false,"ap_group_mode":"all",
-            "is_guest":true,"unrelated_setting":{"preserve":true}}),
-        profiles: vec![],
-        writes: vec![],
-        lose_create: false,
-        lose_wifi: false,
-        lose_delete: false,
-        ignore_security_options: false,
-        reject_create: false,
-    }));
-    let controller = state.clone();
-    let router=Router::new().fallback(move |request:Request|{
-        let controller=controller.clone();
-        async move {
-            let path=request.uri().path().to_owned();let method=request.method().clone();
-            if path=="/api/auth/login"{
-                return ([("set-cookie","TOKEN=personal-wifi; Secure; HttpOnly; Path=/"),("x-csrf-token","personal-csrf")],axum::Json(json!({}))).into_response();
-            }
-            assert_eq!(request.headers()["cookie"],"TOKEN=personal-wifi");assert_eq!(request.headers()["x-csrf-token"],"personal-csrf");
-            let body=to_bytes(request.into_body(),256*1024).await.unwrap();
-            let mut st=controller.lock().unwrap();
-            let rows=if method==axum::http::Method::GET {
-                match path.as_str(){
-                    "/proxy/network/api/s/default/stat/sysinfo"=>json!([{"version":"10.4.1"}]),
-                    "/proxy/network/api/s/default/rest/wlanconf"=>json!([st.wifi]),
-                    "/proxy/network/api/s/default/rest/radiusprofile"=>json!(st.profiles),
-                    "/proxy/network/api/s/default/stat/device"=>json!([{"_id":"ap","type":"uap","adopted":true,"state":1,"mac":"aa:bb:cc:dd:ee:01","ip":"10.81.0.2"}]),
-                    "/proxy/network/v2/api/site/default/apgroups"=>return axum::Json(json!([])).into_response(),
-                    _=>panic!("unexpected personal Wi-Fi read {path}"),
-                }
-            }else{
-                st.writes.push(format!("{method} {path}"));
-                if method==axum::http::Method::POST && path=="/proxy/network/api/s/default/rest/radiusprofile" {
-                    let mut value:Value=serde_json::from_slice(&body).unwrap();
-                    assert_eq!(value["auth_servers"][0]["ip"],"10.81.0.30");
-                    assert_eq!(value["auth_servers"][0]["port"],1812);
-                    assert_eq!(value["auth_servers"][0]["x_secret"].as_str().unwrap().len(),48);
-                    assert_eq!(value["accounting_enabled"],false);
-                    assert_eq!(value["vlan_enabled"],false);
-                    assert_eq!(value["interim_update_interval"],3600);
-                    assert_eq!(value["x_ca_crts"],json!([]));
-                    if st.reject_create {
-                        return (StatusCode::BAD_REQUEST,axum::Json(json!({"meta":{"rc":"error","msg":"api.err.InvalidPayload"}}))).into_response();
-                    }
-                    value["_id"]=json!("owned-profile");value["site_id"]=json!("site-internal");
-                    // Real controller presentation can mask secrets and stringify ports.
-                    value["auth_servers"][0]["x_secret"]=json!("********");
-                    value["auth_servers"][0]["port"]=json!("1812");
-                    st.profiles.push(value);
-                    if st.lose_create{return StatusCode::BAD_GATEWAY.into_response();}
-                    json!([{"_id":"owned-profile"}])
-                }else if method==axum::http::Method::PUT && path=="/proxy/network/api/s/default/rest/wlanconf/family-wifi" {
-                    let mut value:Value=serde_json::from_slice(&body).unwrap();
-                    assert_eq!(value["enabled"],true);assert_eq!(value["is_guest"],true);
-                    assert_eq!(value["unrelated_setting"],json!({"preserve":true}));
-                    if value["security"] == "wpaeap" {
-                        assert!(value.get("x_passphrase").is_none(),"Do not send an invalid empty shared password for EAP");
-                        if let Some(previous) = st.wifi.get("x_passphrase") {value["x_passphrase"] = previous.clone();}
-                    }
-                    if !(st.ignore_security_options && value["security"]=="wpapsk") {st.wifi=value;}
-                    if st.lose_wifi{return StatusCode::BAD_GATEWAY.into_response();}
-                    json!([])
-                }else if method==axum::http::Method::DELETE && path=="/proxy/network/api/s/default/rest/radiusprofile/owned-profile" {
-                    st.profiles.clear();
-                    if st.lose_delete{return StatusCode::BAD_GATEWAY.into_response();}
-                    json!([])
-                }else{panic!("unexpected personal Wi-Fi write {method} {path}");}
-            };
-            axum::Json(json!({"meta":{"rc":"ok"},"data":rows})).into_response()
-        }
-    });
-    let (base, ca, server) = spawn_router(router).await;
-    let client = SessionClient::new(
-        SessionConfig::new(
-            base.strip_suffix(LOCAL_BASE_PATH).unwrap(),
-            "parent".into(),
-            "private-fixture-login".into(),
-            vec!["default".into()],
-            true,
-        )
-        .unwrap()
-        .with_trusted_ca_pem(ca),
-    )
-    .unwrap();
-    (
-        client,
-        state,
-        EnterpriseHook {
-            now: chrono::Utc::now(),
-            deny: false,
-            saved: Mutex::new(vec![]),
-        },
-        server,
-    )
-}
-async fn enterprise_review(
-    client: &vantyr_network_unifi::session::SessionClient,
-    now: chrono::DateTime<chrono::Utc>,
-) -> vantyr_network_unifi::session_enterprise_execute::EnterprisePlan {
-    use vantyr_network_unifi::{
-        session_enterprise_execute::{EnterprisePlan, CONTRACT},
-        ControllerIdentity,
-    };
-    let inventory = client.enterprise_inventory("default").await.unwrap();
-    EnterprisePlan::new(
-        ControllerIdentity {
-            authority: client.authority(),
-            site_id: "default".into(),
-            application_version: Some("10.4.1".into()),
-            api_doc_version: CONTRACT.into(),
-        },
-        "home",
-        "family-wifi",
-        &inventory,
-        "10.81.0.30".parse().unwrap(),
-        1812,
-        "ab".repeat(24).into(),
-        now,
-    )
-    .unwrap()
-}
-#[tokio::test]
-async fn personal_wifi_review_switch_and_recovery_preserve_other_fields_and_hide_secrets() {
-    use vantyr_network_unifi::session_enterprise_execute::{
-        EnterpriseExecutor, EnterpriseJournal, EnterprisePlan,
-    };
-    let (client, state, hook, _server) = enterprise_changes_fixture().await;
-    let original = state.lock().unwrap().wifi.clone();
-    let plan = enterprise_review(&client, hook.now).await;
-    let public = serde_json::to_string(plan.review()).unwrap();
-    assert!(!public.contains("old-private-wifi-password"));
-    assert!(!public.contains(&"ab".repeat(24)));
-    let plan = EnterprisePlan::from_private_backup(&plan.private_backup().unwrap()).unwrap();
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert!(journal.applied);
-    assert_eq!(state.lock().unwrap().wifi["security"], "wpaeap");
-    executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert_eq!(
-        state.lock().unwrap().writes.len(),
-        2,
-        "completed apply is read-only"
-    );
-    executor
-        .rollback(
-            &plan,
-            &mut journal,
-            &hook,
-            hook.now + chrono::Duration::minutes(6),
-        )
-        .await
-        .unwrap();
-    assert!(journal.recovered);
-    let st = state.lock().unwrap();
-    assert_eq!(st.wifi, original);
-    assert!(st.profiles.is_empty());
-    assert_eq!(st.writes.len(), 4);
-    drop(st);
-    executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert_eq!(state.lock().unwrap().writes.len(), 4);
-    let saved = hook.saved.lock().unwrap();
-    assert!(saved
-        .iter()
-        .any(|j| j.profile_create_started && j.profile_id.is_none()));
-    assert!(saved.iter().any(|j| j.wifi_write_started && !j.applied));
-    assert!(saved.iter().any(|j| j.restore_started && !j.restored));
-}
-#[tokio::test]
-async fn personal_wifi_lost_acknowledgements_never_duplicate_writes_or_adopt_by_name() {
-    use vantyr_network_unifi::session_enterprise_execute::{EnterpriseExecutor, EnterpriseJournal};
-    let (client, state, hook, _server) = enterprise_changes_fixture().await;
-    let plan = enterprise_review(&client, hook.now).await;
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    state.lock().unwrap().lose_create = true;
-    assert!(executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    assert!(journal.profile_id.is_none());
-    state.lock().unwrap().lose_create = false;
-    assert!(executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    assert!(executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    assert!(executor
-        .rollback_confirming_absent_profile(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    assert_eq!(state.lock().unwrap().writes.len(), 1);
-    let (client, state, hook, _server2) = enterprise_changes_fixture().await;
-    let plan = enterprise_review(&client, hook.now).await;
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    state.lock().unwrap().lose_wifi = true;
-    assert!(executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    state.lock().unwrap().lose_wifi = false;
-    executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert_eq!(state.lock().unwrap().writes.len(), 2);
-    state.lock().unwrap().lose_delete = true;
-    assert!(executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    state.lock().unwrap().lose_delete = false;
-    executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert_eq!(state.lock().unwrap().writes.len(), 4);
-}
-#[tokio::test]
-async fn personal_wifi_drift_authority_expiry_and_new_profile_users_block_destructive_changes() {
-    use vantyr_network_unifi::session_enterprise_execute::{EnterpriseExecutor, EnterpriseJournal};
-    let (client, state, mut hook, _server) = enterprise_changes_fixture().await;
-    let plan = enterprise_review(&client, hook.now).await;
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    assert_eq!(
-        executor
-            .apply(
-                &plan,
-                &mut journal,
-                &hook,
-                hook.now + chrono::Duration::minutes(5)
-            )
-            .await,
-        Err(Error::PlanExpired)
-    );
-    hook.deny = true;
-    assert_eq!(
-        executor.apply(&plan, &mut journal, &hook, hook.now).await,
-        Err(Error::AuthDenied)
-    );
-    assert!(state.lock().unwrap().writes.is_empty());
-    // A failed checkpoint means the in-memory intent must be discarded in favour
-    // of durable state; no controller write occurred.
-    hook.deny = false;
-    journal = EnterpriseJournal::new(&plan);
-    state.lock().unwrap().wifi["enabled"] = json!(false);
-    assert_eq!(
-        executor.apply(&plan, &mut journal, &hook, hook.now).await,
-        Err(Error::StalePlan)
-    );
-    assert!(state.lock().unwrap().writes.is_empty());
-    state.lock().unwrap().wifi["enabled"] = json!(true);
-    executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    state.lock().unwrap().wifi["unrelated_setting"] = json!({"operator":"edit"});
-    assert_eq!(
-        executor
-            .rollback(&plan, &mut journal, &hook, hook.now)
-            .await,
-        Err(Error::StalePlan)
-    );
-    assert_eq!(state.lock().unwrap().writes.len(), 2);
-}
-
-#[tokio::test]
-async fn personal_wifi_unset_options_are_verified_before_authentication_changes() {
-    use vantyr_network_unifi::session_enterprise_execute::{EnterpriseExecutor, EnterpriseJournal};
-    let (client, state, hook, _server) = enterprise_changes_fixture().await;
-    {
-        let mut st = state.lock().unwrap();
-        st.wifi
-            .as_object_mut()
-            .unwrap()
-            .remove("radius_mac_auth_enabled");
-        st.wifi
-            .as_object_mut()
-            .unwrap()
-            .remove("hotspot2conf_enabled");
-        st.wifi["private_preshared_keys"] = json!([]);
-        st.wifi["private_preshared_keys_enabled"] = json!(false);
-    }
-    let original = state.lock().unwrap().wifi.clone();
-    let plan = enterprise_review(&client, hook.now).await;
-    assert!(plan.review().normalizes_options);
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    state.lock().unwrap().lose_wifi = true;
-    assert!(executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    assert!(journal.security_write_started);
-    assert!(!journal.wifi_write_started);
-    assert_eq!(state.lock().unwrap().wifi["security"], "wpapsk");
-    assert!(state.lock().unwrap().profiles.is_empty());
-    state.lock().unwrap().lose_wifi = false;
-    executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert_eq!(
-        state.lock().unwrap().writes.len(),
-        3,
-        "Lost preparation ACK is reconciled, never repeated"
-    );
-    executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert_eq!(state.lock().unwrap().wifi, original);
-    assert!(journal.recovered);
-
-    let (client, state, hook, _server2) = enterprise_changes_fixture().await;
-    {
-        let mut st = state.lock().unwrap();
-        st.wifi
-            .as_object_mut()
-            .unwrap()
-            .remove("hotspot2conf_enabled");
-        st.ignore_security_options = true;
-    }
-    let plan = enterprise_review(&client, hook.now).await;
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    assert_eq!(
-        executor.apply(&plan, &mut journal, &hook, hook.now).await,
-        Err(Error::StalePlan)
-    );
-    assert!(!journal.profile_create_started);
-    assert!(!journal.wifi_write_started);
-    assert_eq!(state.lock().unwrap().wifi["security"], "wpapsk");
-    executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert!(journal.recovered);
-    assert_eq!(
-        state.lock().unwrap().writes.len(),
-        1,
-        "No authentication change follows missing preparation readback"
-    );
-}
-
-#[tokio::test]
-async fn personal_wifi_explicit_missing_profile_recovery_never_replays_creation() {
-    use vantyr_network_unifi::session_enterprise_execute::{EnterpriseExecutor, EnterpriseJournal};
-    let (client, state, hook, _server) = enterprise_changes_fixture().await;
-    let builtin = json!({"_id":"default-profile","name":"Default","attr_hidden_id":"Default","attr_no_delete":true,"attr_no_edit":false});
-    state.lock().unwrap().profiles.push(builtin.clone());
-    state
-        .lock()
-        .unwrap()
-        .wifi
-        .as_object_mut()
-        .unwrap()
-        .remove("radius_mac_auth_enabled");
-    let before = state.lock().unwrap().wifi.clone();
-    let plan = enterprise_review(&client, hook.now).await;
-    let mut journal = EnterpriseJournal::new(&plan);
-    let executor = EnterpriseExecutor::new(&client);
-    state.lock().unwrap().reject_create = true;
-    assert!(matches!(
-        executor.apply(&plan, &mut journal, &hook, hook.now).await,
-        Err(Error::CreationRejected { status: 400, .. })
-    ));
-    assert!(!journal.wifi_write_started);
-    assert!(executor
-        .rollback(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
-    executor
-        .rollback_confirming_absent_profile(&plan, &mut journal, &hook, hook.now)
-        .await
-        .unwrap();
-    assert!(journal.recovered && journal.profile_absence_confirmed);
-    assert_eq!(
-        state.lock().unwrap().profiles,
-        vec![builtin],
-        "The pre-existing built-in profile must remain exact"
-    );
-    let mut restored = state.lock().unwrap().wifi.clone();
-    assert_eq!(
-        restored
-            .as_object_mut()
-            .unwrap()
-            .remove("radius_mac_auth_enabled"),
-        Some(json!(false))
-    );
-    assert_eq!(
-        restored, before,
-        "Only the reviewed explicit disabled default may remain"
-    );
-    assert_eq!(
-        state
-            .lock()
-            .unwrap()
-            .writes
-            .iter()
-            .filter(|s| s.starts_with("POST "))
-            .count(),
-        1
-    );
-    assert!(executor
-        .apply(&plan, &mut journal, &hook, hook.now)
-        .await
-        .is_err());
 }
 
 #[tokio::test]

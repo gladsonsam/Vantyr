@@ -1494,7 +1494,7 @@ impl Fixture {
         let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
             root.join("dns/bundle.json"),
             home,
-            &gateway.to_string(),
+            gateway.to_string(),
             vantyr_network_dns::bundle::BundleValidator,
             vantyr_network_dns::MAX_FILTER_BUNDLE_BYTES,
         )

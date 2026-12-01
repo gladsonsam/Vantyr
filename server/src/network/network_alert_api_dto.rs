@@ -111,7 +111,7 @@ pub struct TargetSummary {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HistoryRecord {
-    Available { history: HistoryView },
+    Available { history: Box<HistoryView> },
     Unreadable { id: Uuid, reason: &'static str },
 }
 #[derive(Serialize)]
@@ -409,7 +409,9 @@ pub(super) fn decode(
         })
     };
     match parse() {
-        Some(history) => HistoryRecord::Available { history },
+        Some(history) => HistoryRecord::Available {
+            history: Box::new(history),
+        },
         None => HistoryRecord::Unreadable {
             id,
             reason: "unsupported_or_invalid_snapshot",

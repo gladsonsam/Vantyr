@@ -413,7 +413,7 @@ fn generic_publication_rejects_exception_id_payload_add_remove_reorder_and_rewri
     );
 
     let mut rewritten_expiry = first.clone();
-    rewritten_expiry.expires_at = rewritten_expiry.expires_at + Duration::hours(1);
+    rewritten_expiry.expires_at += Duration::hours(1);
     attempt(vec![rewritten_expiry, second.clone()], "expiry rewrite");
 
     let mut rewritten_revocation = first.clone();
@@ -661,7 +661,7 @@ fn historical_source_must_contain_every_current_exception_exactly() {
     );
 
     let mut rewritten = first.clone();
-    rewritten.expires_at = rewritten.expires_at + Duration::minutes(1);
+    rewritten.expires_at += Duration::minutes(1);
     let rewritten_source = with_exceptions(base_policy(3), vec![rewritten, second.clone()]);
     assert_conflict(
         enforce_historical_exception_transition(&current, &rewritten_source, cas),

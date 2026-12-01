@@ -1987,19 +1987,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gateway-compat-spike"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "tokio",
- "uuid",
- "vantyr-network-dns",
- "vantyr-network-policy",
- "vantyr-network-proxy",
-]
-
-[[package]]
 name = "generator"
 version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"

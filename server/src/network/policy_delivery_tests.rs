@@ -392,7 +392,7 @@ async fn setup_fixture(pool: &PgPool, label: &str) -> Fixture {
     let (credential_id, bearer) = issue_worker_credential(&http, hid, gid).await;
     let worker = Worker::new(&base, bearer);
 
-    let f = Fixture {
+    Fixture {
         _server: server,
         pool: pool.clone(),
         hid,
@@ -405,8 +405,7 @@ async fn setup_fixture(pool: &PgPool, label: &str) -> Fixture {
         worker,
         gid,
         credential_id,
-    };
-    f
+    }
 }
 
 /// Retained internal-source fixture for the earlier bounded delivery tests.

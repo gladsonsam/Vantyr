@@ -96,29 +96,6 @@ pub struct WifiKeyScope {
     pub connection_id: Uuid,
     pub plan_id: Uuid,
 }
-/// Recovery material for one reviewed personal Wi-Fi switch. A separate AAD
-/// prevents substitution with controller credentials or created-network keys.
-#[derive(Clone, Copy)]
-pub struct EnterpriseScope {
-    pub household_id: Uuid,
-    pub connection_id: Uuid,
-    pub plan_id: Uuid,
-}
-impl EnterpriseScope {
-    fn aad(self, key: Uuid) -> Result<Vec<u8>, CustodyError> {
-        if self.household_id.is_nil() || self.connection_id.is_nil() || self.plan_id.is_nil() {
-            return Err(CustodyError::InvalidScope);
-        }
-        let mut aad = b"vantyr/network-personal-wifi-recovery/v1\0".to_vec();
-        for id in [self.household_id, self.connection_id, self.plan_id, key] {
-            aad.extend_from_slice(id.as_bytes());
-        }
-        Ok(aad)
-    }
-}
-pub const MAX_ENTERPRISE_SECRET_BYTES: usize = 256 * 1024;
-pub const MAX_ENTERPRISE_ENVELOPE_BYTES: usize =
-    HEADER_BYTES + MAX_ENTERPRISE_SECRET_BYTES + TAG_BYTES;
 impl WifiKeyScope {
     fn aad(self, key_id: Uuid) -> Result<Vec<u8>, CustodyError> {
         if self.household_id.is_nil() || self.connection_id.is_nil() || self.plan_id.is_nil() {
@@ -259,13 +236,7 @@ impl ControllerCredentialStore {
     pub fn seal(&self, scope: CredentialScope, secret: &[u8]) -> Result<Vec<u8>, CustodyError> {
         self.seal_with_aad(scope.aad(self.key_id)?, secret)
     }
-    pub fn seal_wifi_key(
-        &self,
-        scope: WifiKeyScope,
-        secret: &[u8],
-    ) -> Result<Vec<u8>, CustodyError> {
-        self.seal_with_aad(scope.aad(self.key_id)?, secret)
-    }
+
     pub fn unseal_wifi_key(
         &self,
         scope: WifiKeyScope,
@@ -273,24 +244,7 @@ impl ControllerCredentialStore {
     ) -> Result<ControllerSecret, CustodyError> {
         self.unseal_with_aad(scope.aad(self.key_id)?, envelope)
     }
-    pub fn seal_enterprise(
-        &self,
-        scope: EnterpriseScope,
-        secret: &[u8],
-    ) -> Result<Vec<u8>, CustodyError> {
-        self.seal_bounded(scope.aad(self.key_id)?, secret, MAX_ENTERPRISE_SECRET_BYTES)
-    }
-    pub fn unseal_enterprise(
-        &self,
-        scope: EnterpriseScope,
-        envelope: &[u8],
-    ) -> Result<ControllerSecret, CustodyError> {
-        self.unseal_bounded(
-            scope.aad(self.key_id)?,
-            envelope,
-            MAX_ENTERPRISE_ENVELOPE_BYTES,
-        )
-    }
+
     fn seal_with_aad(&self, aad: Vec<u8>, secret: &[u8]) -> Result<Vec<u8>, CustodyError> {
         self.seal_bounded(aad, secret, MAX_SECRET_BYTES)
     }
@@ -543,50 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn personal_wifi_recovery_is_large_bounded_and_has_distinct_scope() {
-        let directory = PrivateTestDirectory::new();
-        let store = ControllerCredentialStore::open_managed(&directory.0, &[]).unwrap();
-        let cred = scope();
-        let target = EnterpriseScope {
-            household_id: cred.household_id,
-            connection_id: cred.connection_id,
-            plan_id: Uuid::new_v4(),
-        };
-        let raw = vec![b'x'; 65536];
-        let cipher = store.seal_enterprise(target, &raw).unwrap();
-        assert_eq!(
-            store.unseal_enterprise(target, &cipher).unwrap().expose(),
-            raw
-        );
-        assert!(store.unseal(cred, &cipher).is_err());
-        assert!(store
-            .unseal_enterprise(
-                EnterpriseScope {
-                    plan_id: Uuid::new_v4(),
-                    ..target
-                },
-                &cipher
-            )
-            .is_err());
-        assert!(store
-            .unseal_enterprise(
-                EnterpriseScope {
-                    household_id: Uuid::new_v4(),
-                    ..target
-                },
-                &cipher
-            )
-            .is_err());
-        assert!(
-            store.seal(cred, &raw).is_err(),
-            "Router credential bounds stay unchanged"
-        );
-        assert!(store
-            .seal_enterprise(target, &vec![0; MAX_ENTERPRISE_SECRET_BYTES + 1])
-            .is_err());
-    }
-
-    #[test]
     fn generated_wifi_keys_are_bound_to_plan_and_distinct_from_router_credentials() {
         let directory = PrivateTestDirectory::new();
         let store = ControllerCredentialStore::open_managed(&directory.0, &[]).unwrap();
@@ -597,7 +507,10 @@ mod tests {
             plan_id: Uuid::new_v4(),
         };
         let ciphertext = store
-            .seal_wifi_key(wifi, b"random-generated-wifi-key")
+            .seal_with_aad(
+                wifi.aad(store.key_id()).unwrap(),
+                b"random-generated-wifi-key",
+            )
             .unwrap();
         assert_eq!(
             store.unseal_wifi_key(wifi, &ciphertext).unwrap().expose(),
@@ -642,7 +555,6 @@ mod tests {
             .windows(secret.len())
             .any(|window| window == secret));
         let key_id = store.key_id();
-        drop(store);
         let recovered = ControllerCredentialStore::open_managed(&directory.0, &[key_id]).unwrap();
         assert!(recovered.unseal(scope, &encrypted).unwrap().expose() == secret);
         for wrong in [

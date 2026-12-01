@@ -26,10 +26,6 @@ pub(super) struct Prepared {
     pub config: vantyr_network_proxy::Config,
     pub filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
     pub authority: AuthoritySnapshot,
-    pub source_generation: u64,
-    pub filter_generation: u64,
-    pub source_config_version: Option<u64>,
-    pub source_household_id: Uuid,
 }
 
 fn source_policy(source: &Bundle, home: Uuid) -> ApiResult<Policy> {
@@ -189,9 +185,5 @@ pub(super) async fn prepare(
         config,
         filter,
         authority: AuthoritySnapshot::new(store, Arc::new(Vec::new()), Duration::from_secs(10)),
-        source_generation: source.generation(),
-        filter_generation: source.filter_generation(),
-        source_config_version: source.management.as_ref().map(|state| state.config_version),
-        source_household_id: source.policy.household_id,
     }))
 }

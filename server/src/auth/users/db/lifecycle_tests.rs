@@ -156,7 +156,7 @@ async fn role_change_invalidates_sessions_without_removing_bindings_or_grants(po
     assert!(intact);
     assert_eq!(policy_snapshot(&pool, f.hid).await, before);
     assert_eq!(
-        role(&mut *pool.acquire().await.unwrap(), f.user)
+        role(&mut pool.acquire().await.unwrap(), f.user)
             .await
             .unwrap()
             .as_deref(),
@@ -331,7 +331,7 @@ async fn provisioning_is_atomic_and_never_rewrites_existing_role_or_revives_uuid
     .unwrap();
     assert_eq!(same, first);
     assert_eq!(
-        role(&mut *pool.acquire().await.unwrap(), first)
+        role(&mut pool.acquire().await.unwrap(), first)
             .await
             .unwrap()
             .as_deref(),
@@ -379,7 +379,7 @@ async fn provisioning_is_atomic_and_never_rewrites_existing_role_or_revives_uuid
         .await
         .unwrap();
     assert_eq!(grants, 0);
-    let actual = role(&mut *pool.acquire().await.unwrap(), fresh)
+    let actual = role(&mut pool.acquire().await.unwrap(), fresh)
         .await
         .unwrap();
     assert_eq!(actual.as_deref(), Some("viewer"));

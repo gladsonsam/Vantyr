@@ -75,8 +75,8 @@ pub struct NotifyHub {
 }
 
 impl NotifyHub {
-    /// For tests or future programmatic registration (e.g. DB-backed providers).
-    #[allow(dead_code)]
+    /// Explicit provider fixtures for notification tests.
+    #[cfg(test)]
     pub fn new(providers: Vec<Arc<dyn AlertNotifier>>) -> Self {
         Self {
             providers,

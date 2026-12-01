@@ -21,6 +21,8 @@ pub(super) fn error(error: StoreError) -> ApiError {
 }
 /// H -> ALL sorted binding users -> gateway. Final credential auth is still
 /// performed by the existing source service AFTER this function returns.
+type DnsObservationRow = (String, Option<Uuid>, DateTime<Utc>, DateTime<Utc>, bool);
+
 pub(super) async fn lock_prefix(
     conn: &mut PgConnection,
     hid: Uuid,
@@ -296,7 +298,7 @@ pub(super) async fn evaluate_dns(
     if eid.is_nil() {
         return Ok(());
     }
-    let row:Option<(String,Option<Uuid>,DateTime<Utc>,DateTime<Utc>,bool)>=sqlx::query_as("SELECT name,device_id,observed_at,received_at,allow FROM network_dns_events WHERE household_id=$1 AND event_id=$2 AND name IS NOT NULL AND allow IS NOT NULL")
+    let row:Option<DnsObservationRow>=sqlx::query_as("SELECT name,device_id,observed_at,received_at,allow FROM network_dns_events WHERE household_id=$1 AND event_id=$2 AND name IS NOT NULL AND allow IS NOT NULL")
         .bind(token.key.household_id()).bind(eid).fetch_optional(&mut **tx).await?;
     let Some((host, device, observed, received, allowed)) = row else {
         return Ok(());

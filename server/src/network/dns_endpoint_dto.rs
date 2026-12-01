@@ -84,6 +84,7 @@ impl Transport {
         Self::ALL.into_iter().find(|t| t.as_str() == raw)
     }
 
+    #[cfg(test)]
     pub const fn is_encrypted(self) -> bool {
         matches!(
             self,
@@ -314,7 +315,7 @@ pub fn validate_endpoint(endpoint: &ActualEndpoint) -> ApiResult<()> {
 
 /// Reject duplicate transports, enforce the cap and return the canonical
 /// fixed-order vector. The caller's ordering never changes report identity.
-pub fn canonicalize_endpoints(endpoints: &mut Vec<ActualEndpoint>) -> ApiResult<()> {
+pub fn canonicalize_endpoints(endpoints: &mut [ActualEndpoint]) -> ApiResult<()> {
     if endpoints.len() > MAX_ENDPOINTS {
         return Err(bad("too many reported endpoints"));
     }

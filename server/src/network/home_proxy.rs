@@ -280,6 +280,7 @@ family_member_revision=EXCLUDED.family_member_revision,family_assignment_id=EXCL
     Ok(Issued { protection, secret })
 }
 
+#[cfg(test)]
 pub async fn remove(pool: &PgPool, hid: Uuid, actor: Uuid, did: Uuid) -> ApiResult<Option<Uuid>> {
     remove_inner(pool, hid, actor, did, None).await
 }

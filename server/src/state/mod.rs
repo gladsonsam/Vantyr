@@ -46,7 +46,6 @@ impl std::fmt::Debug for Broadcast {
 
 /// Global application state (DB pool, live agents, sessions, telemetry broadcast).
 pub struct AppState {
-    pub(crate) personal_wifi: Option<Arc<crate::network::controller_enterprise_runtime::Service>>,
     pub(crate) controller_credentials:
         Option<Arc<crate::network::controller_custody::ControllerCredentialStore>>,
     pub local_appliance: Option<Arc<crate::network::local_appliance::LocalAppliance>>,
@@ -87,7 +86,6 @@ impl AppState {
         let (tx, _) = broadcast::channel(4096);
         Self {
             controller_credentials: None,
-            personal_wifi: None,
             local_appliance: None,
             #[cfg(target_os = "linux")]
             home_web_protection: Arc::new(Default::default()),

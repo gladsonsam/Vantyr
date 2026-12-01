@@ -512,15 +512,14 @@ async fn phase_stdout(
 
 /// Child itself lives in resources, never in this cancellable scenario future.
 async fn phase(
-    owner: &Path,
-    harness: &Path,
+    files: (&Path, &Path, &Path),
     base: &str,
-    fixture: &Path,
     name: &str,
     out: Option<&Path>,
     resources: &Resources,
     context: Option<Checkpoints<'_>>,
 ) -> Option<FirstTerminal> {
+    let (owner, harness, fixture) = files;
     assert_eq!(sha(&bounded_file(harness, false)), HARNESS_SHA);
     assert_eq!(context.is_some(), name == "main");
     let mut command = Command::new("bun");
@@ -794,10 +793,8 @@ async fn scenario(
     Http::write_contract_fixture(private_file(&fixture_path), fixture.clone(), &actors);
     let main_path = dir.join("main.json");
     let first_terminal = phase(
-        &owner,
-        &harness,
+        (&owner, &harness, &fixture_path),
         &base,
-        &fixture_path,
         "main",
         Some(&main_path),
         &resources,
@@ -912,10 +909,8 @@ async fn scenario(
     std::fs::remove_file(&fixture_path).unwrap();
     Http::write_contract_fixture(private_file(&fixture_path), fixture.clone(), &actors);
     let _ = phase(
-        &owner,
-        &harness,
+        (&owner, &harness, &fixture_path),
         &base,
-        &fixture_path,
         "origin-ended",
         None,
         &resources,
@@ -926,10 +921,8 @@ async fn scenario(
     assert_eq!(ledger(&pool, hid).await, before_ledger);
     let expiry_path = dir.join("expiry.json");
     let _ = phase(
-        &owner,
-        &harness,
+        (&owner, &harness, &fixture_path),
         &base,
-        &fixture_path,
         "expiry-create",
         Some(&expiry_path),
         &resources,
@@ -982,10 +975,8 @@ async fn scenario(
     std::fs::remove_file(&fixture_path).unwrap();
     Http::write_contract_fixture(private_file(&fixture_path), fixture, &actors);
     let _ = phase(
-        &owner,
-        &harness,
+        (&owner, &harness, &fixture_path),
         &base,
-        &fixture_path,
         "expired",
         None,
         &resources,

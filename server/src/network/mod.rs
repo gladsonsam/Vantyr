@@ -41,9 +41,6 @@ mod controller_creation;
 pub(crate) mod controller_custody;
 pub(crate) mod controller_db;
 mod controller_dto;
-mod controller_enterprise;
-pub(crate) mod controller_enterprise_runtime;
-mod controller_enterprise_setup;
 mod controller_portal;
 mod controller_service;
 mod controller_setup;
@@ -235,12 +232,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(device_people::routes())
         .merge(people_directory::routes())
         .merge(controller_setup_api::routes())
-        .merge(controller_portal::routes())
-        .merge(controller_creation::routes())
         .merge(controller_access::routes())
-        .merge(controller_enterprise::routes())
-        .merge(controller_enterprise_setup::routes())
-        .merge(controller_enterprise_runtime::parent_routes())
         .merge(family_wifi_access::parent_routes())
         // One-time, admin-only bootstrap and household provisioning.
         .route("/network/bootstrap", post(api::bootstrap))

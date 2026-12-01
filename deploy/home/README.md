@@ -21,11 +21,11 @@ Open the dashboard, create the parent account, then choose protection settings.
 No gateway IDs, service tokens or public domain are needed for the internal
 connection. DNS waits for account/home setup before opening its listener.
 
-In **Network → Router**, connect UniFi and choose an existing Wi-Fi or review a
-new Family Wi-Fi. Creation and activation are separate approvals. The router
-owns DHCP; Vantyr supplies DNS and the family welcome page. Family members use
-the configured identity provider, then follow the phone's certificate and
-connection-app steps. Device-owner approvals still happen on the phone.
+In **Network → Router**, connect UniFi and select existing networks. Your router
+continues providing DHCP; Vantyr manages DNS settings and shows observed devices
+and supported traffic data. Wi-Fi creation, portal setup and RADIUS configuration
+are retired. Ordinary Wi-Fi access does not require a Vantyr member login,
+certificate installation or a connection app.
 
 The app creates the private service credential, scoped to DNS settings,
 reporting and renewal. It never grants proxy access or person identity. DNS
@@ -52,10 +52,9 @@ networks without the family welcome page. The phone owner explicitly approves
 its certificate and maintained sing-box connection.
 A saved, parent-selected Home Wi-Fi scope can select that connection automatically;
 legacy manual mode remains explicit. This is not proof of installed-phone behavior.
-The requested [family portal](../../docs/network-parent-portal.md), existing/new
-network and Wi-Fi creation, and supported mobile installation/traffic acceptance
-remain in progress. Starting this package changes no router, firewall or device
-trust.
+Older installations may retain portal/proxy setup and saved recovery records.
+These are separate from normal router and DNS setup. Upgrading does not remove
+router resources or change device trust automatically.
 
 For an initial99→100 upgrade only, `rollback-0100.sql` can restore the former
 credential CHECK after stopping the newer services. It verifies the exact

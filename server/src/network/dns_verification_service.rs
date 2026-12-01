@@ -351,7 +351,6 @@ pub async fn issue_challenge(
         policy_sha256: report.policy_sha256.clone(),
         qname: qname.clone(),
         proof_hash: None,
-        delivered_at: None,
         created_at,
         expires_at,
     };
@@ -381,12 +380,12 @@ pub async fn complete_challenge(
     pool: &PgPool,
     actor: Uuid,
     dashboard_session_id: Option<i64>,
-    hid: Uuid,
-    gid: Uuid,
+    target: (Uuid, Uuid),
     challenge_id: Uuid,
     body: dto::CompleteChallengeBody,
     now: DateTime<Utc>,
 ) -> ApiResult<dto::CompleteChallengeResponse> {
+    let (hid, gid) = target;
     dto::validate_complete_body(&body)?;
 
     let mut tx = pool.begin().await?;

@@ -380,6 +380,7 @@ pub async fn history_page(
 /// Source retention owners must call this BEFORE their count eviction/erasure.
 /// It removes sensitive history and cascades queued jobs, keeping only minimal
 /// still-eligible admission/evaluation IDs so replay cannot re-alert.
+#[cfg(test)]
 pub async fn erase_source_payload(
     conn: &mut PgConnection,
     hid: Uuid,
@@ -388,6 +389,7 @@ pub async fn erase_source_payload(
     Ok(sqlx::query("DELETE FROM network_alert_history WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
         .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).execute(conn).await?.rows_affected())
 }
+#[cfg(test)]
 pub async fn shorten_source(
     conn: &mut PgConnection,
     hid: Uuid,
@@ -417,15 +419,6 @@ pub async fn prune_sensitive(
         .bind(hid).bind(now).execute(conn).await?.rows_affected())
 }
 
-#[derive(Debug, FromRow)]
-pub struct JobRow {
-    pub id: Uuid,
-    pub history_id: Uuid,
-    pub binding_id: Uuid,
-    pub attempts: i32,
-    pub expires_at: DateTime<Utc>,
-    pub payload: Value,
-}
 /// Called after sorted household/user/origin prefix; no late user locks.
 pub async fn cancel_ineligible_jobs(
     conn: &mut PgConnection,
@@ -438,87 +431,13 @@ pub async fn cancel_ineligible_jobs(
         .bind(hid).bind(now).execute(conn).await?;
     Ok(())
 }
-pub async fn next_job(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    now: DateTime<Utc>,
-) -> sqlx::Result<Option<JobRow>> {
-    sqlx::query_as("SELECT o.id,o.history_id,o.binding_id,o.attempts,LEAST(o.expires_at,h.expires_at) AS expires_at,h.payload FROM network_alert_outbox o JOIN network_alert_history h ON h.household_id=o.household_id AND h.id=o.history_id WHERE o.household_id=$1 AND o.expires_at>$2 AND h.expires_at>$2 AND o.attempts<8 AND ((o.state IN ('pending','retry') AND o.available_at<=$2) OR (o.state='sending' AND o.lease_until<=$2)) ORDER BY o.available_at,o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED")
-        .bind(hid).bind(now).fetch_optional(conn).await
-}
-pub async fn lease_job(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    id: Uuid,
-    lease: Uuid,
-    until: DateTime<Utc>,
-) -> sqlx::Result<()> {
-    sqlx::query("UPDATE network_alert_outbox SET state='sending',attempts=attempts+1,lease_id=$3,lease_until=$4,last_error_code=NULL WHERE household_id=$1 AND id=$2")
-        .bind(hid).bind(id).bind(lease).bind(until).execute(conn).await?;
-    Ok(())
-}
-/// An acknowledgement must own an unexpired lease; a stale runner cannot
-/// overwrite a recovered lease. `state`/error are selected by the typed service.
-pub async fn finish_job(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    id: Uuid,
-    lease: Uuid,
-    now: DateTime<Utc>,
-    attempts: i32,
-    state: &str,
-    retry_at: DateTime<Utc>,
-    error: Option<&str>,
-) -> sqlx::Result<bool> {
-    Ok(sqlx::query("UPDATE network_alert_outbox SET state=$6,available_at=$7,lease_id=NULL,lease_until=NULL,last_error_code=$8 WHERE household_id=$1 AND id=$2 AND lease_id=$3 AND state='sending' AND lease_until>$4 AND expires_at>$4 AND EXISTS(SELECT 1 FROM network_alert_history h WHERE h.household_id=$1 AND h.id=network_alert_outbox.history_id AND h.expires_at>$4) AND attempts=$5")
-        .bind(hid).bind(id).bind(lease).bind(now).bind(attempts)
-        .bind(state).bind(retry_at).bind(error).execute(conn).await?.rows_affected()==1)
-}
 
-/// Pure DB recheck for the future dispatcher immediately before scoped I/O.
-/// Holding these locks across provider I/O is forbidden; lifecycle cancellation
-/// coordination remains necessary to narrow the post-check revocation race.
-pub async fn owns_live_lease(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    job: Uuid,
-    lease: Uuid,
-    attempt: i32,
-    now: DateTime<Utc>,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT o.binding_id FROM network_alert_outbox o JOIN network_alert_history h ON h.household_id=o.household_id AND h.id=o.history_id WHERE o.household_id=$1 AND o.id=$2 AND o.lease_id=$3 AND o.attempts=$4 AND o.state='sending' AND o.lease_until>$5 AND o.expires_at>$5 AND h.expires_at>$5")
-        .bind(hid).bind(job).bind(lease).bind(attempt).bind(now).fetch_optional(conn).await
-}
-
-/// Account-lifecycle discovery query before the conforming lock prefix. Both
-/// recipient and approving-admin coordinates must join discovery/revalidation:
-/// optional global advisory -> sorted households -> users -> sorted origins
-/// -> downstream. Discovery reads themselves do not establish any locks.
-pub async fn households_for_user(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar("SELECT DISTINCT household_id FROM network_alert_bindings WHERE recipient_user_id=$1 OR approved_by=$1 ORDER BY household_id")
-        .bind(user).fetch_all(conn).await
-}
 pub async fn cancel_user_jobs(conn: &mut PgConnection, hid: Uuid, user: Uuid) -> sqlx::Result<u64> {
     let cancelled=sqlx::query("UPDATE network_alert_outbox o SET state='cancelled',lease_id=NULL,lease_until=NULL,last_error_code='revoked' FROM network_alert_bindings b WHERE o.household_id=$1 AND b.household_id=o.household_id AND b.id=o.binding_id AND (b.recipient_user_id=$2 OR b.approved_by=$2) AND o.state IN ('pending','retry','sending')")
         .bind(hid).bind(user).execute(&mut *conn).await?.rows_affected();
     sqlx::query("UPDATE network_alert_push_targets t SET display_revoked=true FROM network_alert_outbox o JOIN network_alert_bindings b ON b.household_id=o.household_id AND b.id=o.binding_id WHERE t.household_id=$1 AND o.household_id=t.household_id AND o.id=t.job_id AND (b.recipient_user_id=$2 OR b.approved_by=$2) AND NOT t.display_revoked")
         .bind(hid).bind(user).execute(conn).await?;
     Ok(cancelled)
-}
-/// Gateway deletion/revocation privacy hook; does not erase replay identities.
-pub async fn erase_gateway_payload(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    gateway: Uuid,
-) -> sqlx::Result<u64> {
-    Ok(
-        sqlx::query("DELETE FROM network_alert_history WHERE household_id=$1 AND gateway_id=$2")
-            .bind(hid)
-            .bind(gateway)
-            .execute(conn)
-            .await?
-            .rows_affected(),
-    )
 }
 
 /// Soft gateway revocation cancels unsent jobs only; source/history are retained

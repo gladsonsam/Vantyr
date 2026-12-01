@@ -182,7 +182,7 @@ async fn preview_row(
         Integration(
             vantyr_network_unifi::ControllerConfig,
             vantyr_network_unifi::ApplicationInfo,
-            vantyr_network_unifi::NetworkObservation,
+            Box<vantyr_network_unifi::NetworkObservation>,
         ),
         Session(
             String,
@@ -216,7 +216,7 @@ async fn preview_row(
             .network_detail(&request.site_id, &request.network_id)
             .await
             .map_err(service::controller_error)?;
-        Observed::Integration(config, info, network)
+        Observed::Integration(config, info, Box::new(network))
     };
     let address = dns_address(state, hid).await?;
     let check = dns_check(address).await;
@@ -248,7 +248,7 @@ async fn preview_row(
                 application_version: Some(info.application_version),
                 api_doc_version: API_DOC_VERSION.to_owned(),
             },
-            networks: vec![network],
+            networks: vec![*network],
             workers: vec![WorkerEndpoint {
                 label: "Home DNS".into(),
                 ipv4: address.is_ipv4().then_some(address.ip()),
@@ -320,22 +320,7 @@ pub(super) async fn expire_owned(
 pub async fn history(state: &AppState, hid: Uuid, uid: Uuid, cid: Uuid) -> ApiResult<Value> {
     history_for(state, hid, uid, cid, None, None).await
 }
-pub(super) async fn portal_history(
-    state: &AppState,
-    hid: Uuid,
-    cid: Uuid,
-    proof: &super::parent_session::ParentSession,
-) -> ApiResult<Value> {
-    history_for(
-        state,
-        hid,
-        proof.user(),
-        cid,
-        Some(vantyr_network_unifi::session_portal::CONTRACT),
-        Some(proof),
-    )
-    .await
-}
+
 async fn history_for(
     state: &AppState,
     hid: Uuid,
@@ -357,7 +342,7 @@ async fn history_for(
     // At most100 bounded plans per connection. Metadata plus the latest
     // operation only, never full controller documents or credentials.
     let plans:Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',p.id,'created_at',p.created_at,'expires_at',p.expires_at,'disposition',p.body->>'disposition','network_ids',p.body->'selected_network_ids','operation',(SELECT jsonb_build_object('id',o.id,'state',o.state,'kind',o.kind,'reason_code',o.reason_code,'finished_at',o.finished_at) FROM network_controller_operations o WHERE o.household_id=p.household_id AND o.connection_id=p.connection_id AND o.plan_id=p.id ORDER BY o.started_at DESC,o.id DESC LIMIT 1)) FROM network_controller_plans p WHERE p.household_id=$1 AND p.connection_id=$2 AND (($3::text IS NOT NULL AND p.body#>>'{identity,api_doc_version}' IN ($3,CASE WHEN $3=$5 THEN $7 ELSE $3 END)) OR ($3::text IS NULL AND COALESCE(p.body#>>'{identity,api_doc_version}','') NOT IN ($4,$5,$6,$7,$8,$9))) ORDER BY p.created_at DESC,p.id DESC LIMIT 100")
-        .bind(hid).bind(cid).bind(contract).bind(vantyr_network_unifi::session_guest_access::CONTRACT).bind(vantyr_network_unifi::session_portal::CONTRACT).bind(vantyr_network_unifi::session_provision_execute::CONTRACT).bind(vantyr_network_unifi::session_portal::CREATED_CONTRACT).bind(vantyr_network_unifi::session_firewall_execute::CONTRACT).bind(vantyr_network_unifi::session_enterprise_execute::CONTRACT).fetch_all(&mut *tx).await?;
+        .bind(hid).bind(cid).bind(contract).bind(vantyr_network_unifi::session_guest_access::CONTRACT).bind(vantyr_network_unifi::session_portal::CONTRACT).bind(vantyr_network_unifi::session_provision_execute::CONTRACT).bind(vantyr_network_unifi::session_portal::CREATED_CONTRACT).bind(vantyr_network_unifi::session_firewall_execute::CONTRACT).bind("session-personal-wifi-v1").fetch_all(&mut *tx).await?;
     if let Some(proof) = proof {
         proof.authorize(&mut tx, hid, false).await?;
     }
@@ -597,7 +582,7 @@ async fn execute_inner(
         },
     )
     .await?;
-    if !matches!(reserved, storage::ReserveOutcome::Reserved(_)) {
+    if !matches!(reserved, storage::ReserveOutcome::Reserved) {
         return Err(ApiError::conflict("Another router change is in progress"));
     }
     tx.commit().await?;
@@ -732,9 +717,7 @@ async fn execute_inner(
     let now = clock(&mut tx).await?;
     if !storage::finalize_operation(
         &mut tx,
-        hid,
-        cid,
-        id,
+        (hid, cid, id),
         action.code(),
         terminal,
         Some(reason),

@@ -5,6 +5,16 @@ use sqlx::PgConnection;
 
 /// Classify one intake observation with the same bounded catalog query used by
 /// Activity pages. Classification is server-owned, never a worker list label.
+type CategoryRow = (
+    i64,
+    i64,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i32>,
+);
+
 pub(super) async fn classify(
     conn: &mut PgConnection,
     host: &str,
@@ -72,7 +82,7 @@ pub(super) async fn classify_many(
         .iter()
         .map(|(host, url)| candidates(host, *url))
         .collect();
-    let rows: Vec<(i64,i64,bool,Option<String>,Option<String>,Option<String>,Option<i32>)> = sqlx::query_as(r"
+    let rows: Vec<CategoryRow> = sqlx::query_as(r"
 WITH inputs AS (
  SELECT i.ordinality::bigint AS input_id,
   ARRAY(SELECT jsonb_array_elements_text(i.value->'suffixes')) AS suffixes,
@@ -104,17 +114,7 @@ SELECT i.input_id,meta.revision,meta.enabled AND NOT EXISTS(SELECT 1 FROM raw WH
     Ok(rows.into_iter().map(category_from_row).collect())
 }
 
-fn category_from_row(
-    row: (
-        i64,
-        i64,
-        bool,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<i32>,
-    ),
-) -> CategoryEvidence {
+fn category_from_row(row: CategoryRow) -> CategoryEvidence {
     if !row.2 || row.1 <= 0 {
         return CategoryEvidence::Unknown;
     }
