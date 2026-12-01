@@ -510,7 +510,8 @@ mod tests {
     }
 
     fn digest() -> String {
-        "a".repeat(64)
+        // Keep the public policy digest distinct from the synthetic secret nonce.
+        "d1".repeat(32)
     }
 
     fn binding() -> PolicyBinding {

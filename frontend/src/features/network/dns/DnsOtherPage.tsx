@@ -1,4 +1,3 @@
-import { DnsLocalRecordsCard } from "./DnsLocalRecordsCard";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import {
@@ -78,15 +77,12 @@ function RuntimeDnsSections() {
 export function DnsOtherPage() {
   return (
     <RequireDnsManagement>
-      {({ desired, editor, supported }) => (
+      {() => (
         <div className="space-y-8">
           <SettingsPageHeader
             title="Other settings"
-            description="Manage local DNS records and inspect other gateway settings."
+            description="Inspect advanced gateway settings."
           />
-          {supported.local_records ? (
-            <DnsLocalRecordsCard desired={desired} editor={editor} />
-          ) : null}
           <RuntimeDnsSections />
           <PendingDnsSection />
         </div>

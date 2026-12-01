@@ -2560,3 +2560,278 @@ async fn local_records_patch_preserves_other_settings_and_enforces_cas(pool: PgP
         "refused"
     );
 }
+
+#[sqlx::test]
+async fn diagnostics_require_admin_delivery_and_the_selected_gateway(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let gid = create_gateway(&http, hid, "dns").await;
+    let other = create_gateway(&http, hid, "dns").await;
+    let commands = Some(vec!["read_dns_management", "report_dns_status"]);
+    let bearer = issue_cred(&http, hid, gid, commands.clone()).await;
+    let other_bearer = issue_cred(&http, hid, other, commands).await;
+    let management = format!("/api/network/households/{hid}/dns/management");
+    assert_eq!(
+        http.patch(
+            &management,
+            patch_with(0, vec![json!({"op":"reset_runtime_settings"})])
+        )
+        .await
+        .0,
+        200
+    );
+    let path = format!("/api/network/households/{hid}/dns/diagnostics");
+    let (code, queued) = http
+        .post(
+            &path,
+            json!({"gateway_id":gid,"name":"example.test","record_type":"A","target":"gateway"}),
+        )
+        .await;
+    assert_eq!(code, 200, "{queued}");
+    let id = queued["id"].as_str().unwrap();
+    let (code, read) = worker_read(&http, &bearer, hid, gid).await;
+    assert_eq!(code, 200, "{read}");
+    assert_eq!(read["pending_probes"][0]["id"], id);
+    let (code, other_read) = worker_read(&http, &other_bearer, hid, other).await;
+    assert_eq!(code, 200, "{other_read}");
+    assert!(other_read.get("pending_probes").is_none());
+    let result = json!({"id":id,"outcome":"answered","response_code":"NoError","answers":["example.test. 60 IN A 192.0.2.1"],"elapsed_ms":5,"bundle_generation":1,"truncated":false});
+    let mut wrong = status_body(
+        hid,
+        other,
+        1,
+        other_read["body_sha256"].as_str().unwrap(),
+        1,
+        Uuid::new_v4(),
+    );
+    wrong["sources"] = json!([]);
+    wrong["probe_results"] = json!([result.clone()]);
+    assert_eq!(
+        worker_status_paced(&http, &other_bearer, wrong).await.0,
+        409
+    );
+    let mut report = status_body(
+        hid,
+        gid,
+        1,
+        read["body_sha256"].as_str().unwrap(),
+        1,
+        Uuid::new_v4(),
+    );
+    report["sources"] = json!([]);
+    report["probe_results"] = json!([result.clone()]);
+    let (code, body) = worker_status_paced(&http, &bearer, report.clone()).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(worker_status_paced(&http, &bearer, report).await.0, 200);
+    let (code, stored) = http.get(&format!("{path}/{id}")).await;
+    assert_eq!(code, 200, "{stored}");
+    assert_eq!(stored["state"], "complete");
+    assert_eq!(stored["result"], result);
+    let viewer = insert_user(&pool, "viewer", "viewer").await;
+    let (token, csrf) = session_for(&pool, viewer, "viewer").await;
+    let viewer = Http::new(&base, token, csrf);
+    assert_eq!(viewer.get(&format!("{path}/{id}")).await.0, 403);
+    assert_eq!(
+        viewer
+            .post(
+                &path,
+                json!({"gateway_id":gid,"name":"private.test","record_type":"A"})
+            )
+            .await
+            .0,
+        403
+    );
+}
+
+#[sqlx::test]
+async fn dns_privacy_is_scoped_versioned_and_prunes_on_save_and_idle_sweep(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let gid = create_gateway(&http, hid, "dns").await;
+    let path = format!("/api/network/households/{hid}/dns/privacy");
+    let (code, initial) = http.get(&path).await;
+    assert_eq!(code, 200, "{initial}");
+    assert_eq!(initial["version"], 0);
+    for age in [1, 2, 3] {
+        sqlx::query("INSERT INTO network_dns_events(household_id,gateway_id,event_id,observed_at,name,query_type,protocol,allow,reason_code,cache_state) VALUES($1,$2,$3,$4,'private.test','A','udp',true,'device_default','miss')")
+            .bind(hid).bind(gid).bind(Uuid::new_v4()).bind(Utc::now()-ChronoDuration::days(age)).execute(&pool).await.unwrap();
+    }
+    let (code, saved) = http
+        .post(
+            &path,
+            json!({"expected_version":0,"keep_days":1,"max_queries":2}),
+        )
+        .await;
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(saved["version"], 1);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_dns_events WHERE household_id=$1")
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(
+        http.post(
+            &path,
+            json!({"expected_version":0,"keep_days":1,"max_queries":2})
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        http.post(
+            &path,
+            json!({"expected_version":1,"keep_days":31,"max_queries":2})
+        )
+        .await
+        .0,
+        400
+    );
+    // Idle pruning must honour the household's tighter policy, too.
+    sqlx::query("INSERT INTO network_dns_events(household_id,gateway_id,event_id,observed_at,name,query_type,protocol,allow,reason_code,cache_state) VALUES($1,$2,$3,$4,'old.test','A','udp',true,'device_default','miss')")
+        .bind(hid).bind(gid).bind(Uuid::new_v4()).bind(Utc::now()-ChronoDuration::days(2)).execute(&pool).await.unwrap();
+    super::prune_dns_events(&pool).await.unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_dns_events WHERE household_id=$1")
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    let viewer = insert_user(&pool, "viewer", "viewer").await;
+    let (token, csrf) = session_for(&pool, viewer, "viewer").await;
+    let viewer = Http::new(&base, token, csrf);
+    assert_eq!(viewer.get(&path).await.0, 403);
+    assert_eq!(
+        viewer
+            .post(
+                &path,
+                json!({"expected_version":1,"keep_days":1,"max_queries":1})
+            )
+            .await
+            .0,
+        403
+    );
+}
+
+#[sqlx::test]
+async fn expanded_dns_management_validates_custom_rules_upstreams_and_access(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let path = format!("/api/network/households/{hid}/dns/management");
+    let operations = vec![
+        json!({"op":"set_custom_rules","rules":"||ads.test^\n@@||allowed.test^"}),
+        json!({"op":"set_upstreams","settings":{"primary":{"mode":"plain","upstreams":["9.9.9.9:53"]},"fallback":null,"routes":[],"strategy":"round_robin","concurrency":1}}),
+        json!({"op":"set_access","settings":{"clients":{"allowed_clients":["192.168.0.0/16"],"blocked_clients":[]},"rate_limit":{"enabled":true,"queries_per_second":20,"burst":40},"limit_exemptions":[],"refuse_any":true}}),
+    ];
+    let (code, saved) = http.patch(&path, patch_with(0, operations)).await;
+    assert_eq!(code, 200, "{saved}");
+    let (code, bad) = http
+        .patch(
+            &path,
+            patch_with(
+                1,
+                vec![json!({"op":"set_custom_rules","rules":"example.test##.advert"})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 400, "{bad}");
+    let (_, view) = http.get(&path).await;
+    assert_eq!(view["desired"]["config_version"], 1);
+    assert_eq!(
+        view["desired"]["config"]["runtime"]["custom_rules"],
+        "||ads.test^\n@@||allowed.test^"
+    );
+    assert_eq!(
+        http.patch(&path, patch_with(0, vec![json!({"op":"reset_access"})]))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        http.patch(
+            &path,
+            patch_with(
+                1,
+                vec![
+                    json!({"op":"reset_custom_rules"}),
+                    json!({"op":"reset_access"}),
+                    json!({"op":"reset_upstreams"})
+                ]
+            )
+        )
+        .await
+        .0,
+        200
+    );
+}
+
+#[sqlx::test]
+async fn device_dns_targets_must_belong_to_the_household_and_narrow_reset_preserves_rules(
+    pool: PgPool,
+) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let (code, device) = http
+        .post(
+            &format!("/api/network/households/{hid}/devices"),
+            json!({"canonical_key":"dns-device-test","label":"Desk","device_type":"computer"}),
+        )
+        .await;
+    assert_eq!(code, 200, "{device}");
+    let id = device["id"].as_str().unwrap();
+    let path = format!("/api/network/households/{hid}/dns/management");
+    let settings = json!({"client_addresses":["192.168.1.25"],"upstream_settings":null,"filtering_enabled":true,"log_queries":false,"safe_search":null});
+    let (code, saved) = http
+        .patch(
+            &path,
+            patch_with(
+                0,
+                vec![
+                    json!({"op":"set_device_dns","device_id":id,"settings":settings}),
+                    json!({"op":"set_custom_rules","rules":"||ads.test^"}),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(code, 200, "{saved}");
+    let (code, unknown) = http
+        .patch(
+            &path,
+            patch_with(
+                1,
+                vec![json!({"op":"set_device_dns","device_id":Uuid::new_v4(),"settings":settings})],
+            ),
+        )
+        .await;
+    assert_eq!(code, 400, "{unknown}");
+    let (code, reset) = http
+        .patch(
+            &path,
+            patch_with(1, vec![json!({"op":"reset_device_dns","device_id":id})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{reset}");
+    let (_, view) = http.get(&path).await;
+    assert!(view["desired"]["config"]["runtime"]
+        .get("device_dns")
+        .is_none());
+    assert_eq!(
+        view["desired"]["config"]["runtime"]["custom_rules"],
+        "||ads.test^"
+    );
+}

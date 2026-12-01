@@ -88,6 +88,12 @@ const DnsServicesPage = lazy(() =>
 const DnsSettingsPage = lazy(() =>
   import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsSettingsPage })),
 );
+const DnsLocalRecordsPage = lazy(() =>
+  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsLocalRecordsPage })),
+);
+const DnsDevicesPage = lazy(() =>
+  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsDevicesPage })),
+);
 const DnsBlockPage = lazy(() =>
   import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsBlockPage })),
 );
@@ -319,6 +325,9 @@ export function AppRoutes() {
               <Route index element={<DnsStatusSubPage />} />
               <Route path="services" element={<DnsServicesPage />} />
               <Route path="settings" element={<DnsSettingsPage />} />
+              <Route path="records" element={<DnsLocalRecordsPage />} />
+              <Route path="devices" element={<DnsDevicesPage />} />
+              <Route path="filters" element={<NetworkBlockingPage />} />
               <Route path="block-page" element={<DnsBlockPage />} />
               <Route path="other" element={<DnsOtherPage />} />
             </Route>

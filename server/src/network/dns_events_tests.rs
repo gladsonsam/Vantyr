@@ -1026,3 +1026,41 @@ async fn retention_prunes_idle_households_by_age_and_count(pool: PgPool) {
     .unwrap();
     assert_eq!(batches, 1);
 }
+
+#[sqlx::test]
+async fn unassigned_owned_devices_can_report_activity_without_inferred_people(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let gid = create_gateway(&http, hid, "dns").await;
+    let cred = issue_cred(&http, hid, gid, vec!["report_dns_events"]).await;
+    let device:Uuid=sqlx::query_scalar("INSERT INTO network_devices(household_id,canonical_key,label,device_type) VALUES($1,'unassigneddnsclient','Desk','computer') RETURNING id").bind(hid).fetch_one(&pool).await.unwrap();
+    let body = batch(
+        Uuid::new_v4(),
+        hid,
+        gid,
+        vec![event(
+            Uuid::new_v4(),
+            "example.test",
+            Utc::now(),
+            true,
+            "device_default",
+            Some(device),
+        )],
+    );
+    let (code, report) = http
+        .worker_paced("/worker/network/dns/events", &cred, body)
+        .await;
+    assert_eq!(code, 200, "{report}");
+    assert_eq!(report["inserted"], 1);
+    let (code, page) = http
+        .get(&format!(
+            "/api/network/households/{hid}/dns/events?device_id={device}"
+        ))
+        .await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(page["total"], 1);
+    assert!(page["rows"][0]["person_label"].is_null());
+}

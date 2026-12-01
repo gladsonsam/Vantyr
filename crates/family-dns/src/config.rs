@@ -863,6 +863,15 @@ pub enum EncryptedUpstreamSpec {
         #[serde(default)]
         ca_pem: Option<String>,
     },
+    H3 {
+        bootstrap: String,
+        #[serde(default)]
+        port: Option<u16>,
+        server_name: String,
+        path: String,
+        #[serde(default)]
+        ca_pem: Option<String>,
+    },
     /// DNS-over-QUIC upstream. It has no HTTP path: the maintained Hickory
     /// QUIC client selects the single `doq` ALPN from the shared rustls config,
     /// and `server_name` is the certificate verification identity. The bootstrap
@@ -883,27 +892,30 @@ impl EncryptedUpstreamSpec {
         match self {
             Self::Dot { bootstrap, .. }
             | Self::Doh { bootstrap, .. }
+            | Self::H3 { bootstrap, .. }
             | Self::Doq { bootstrap, .. } => bootstrap,
         }
     }
     pub fn port(&self) -> u16 {
         match self {
             Self::Dot { port, .. } | Self::Doq { port, .. } => port.unwrap_or(853),
-            Self::Doh { port, .. } => port.unwrap_or(443),
+            Self::Doh { port, .. } | Self::H3 { port, .. } => port.unwrap_or(443),
         }
     }
     pub fn server_name(&self) -> &str {
         match self {
             Self::Dot { server_name, .. }
             | Self::Doh { server_name, .. }
+            | Self::H3 { server_name, .. }
             | Self::Doq { server_name, .. } => server_name,
         }
     }
     pub fn ca_pem(&self) -> Option<&str> {
         match self {
-            Self::Dot { ca_pem, .. } | Self::Doh { ca_pem, .. } | Self::Doq { ca_pem, .. } => {
-                ca_pem.as_deref()
-            }
+            Self::Dot { ca_pem, .. }
+            | Self::Doh { ca_pem, .. }
+            | Self::H3 { ca_pem, .. }
+            | Self::Doq { ca_pem, .. } => ca_pem.as_deref(),
         }
     }
     /// Scheme label used in diagnostics (never echoes the bootstrap value).
@@ -911,6 +923,7 @@ impl EncryptedUpstreamSpec {
         match self {
             Self::Dot { .. } => "dot",
             Self::Doh { .. } => "doh",
+            Self::H3 { .. } => "h3",
             Self::Doq { .. } => "doq",
         }
     }
@@ -1215,7 +1228,9 @@ fn validate_encrypted_upstreams(
         {
             bail!("{what} server_name is invalid");
         }
-        if let EncryptedUpstreamSpec::Doh { path, .. } = spec {
+        if let EncryptedUpstreamSpec::Doh { path, .. } | EncryptedUpstreamSpec::H3 { path, .. } =
+            spec
+        {
             if path.is_empty()
                 || path.len() > MAX_DOH_PATH_LEN
                 || !path.starts_with('/')
@@ -1305,6 +1320,14 @@ pub struct DeviceConfig {
 /// `192.0.2.0/24`. Native IPv6 and deprecated compatible addresses are never
 /// reinterpreted as IPv4; a mapped network whose prefix is shorter than 96
 /// spans outside the mapped block and is rejected as a family mismatch.
+fn parsed_client_binding(raw: &str) -> Result<IpNet> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        Ok(IpNet::from(normalize_ip(ip)))
+    } else {
+        parsed_range(raw)
+    }
+}
+
 pub(crate) fn parsed_range(raw: &str) -> Result<IpNet> {
     let (addr, prefix) = raw.split_once('/').ok_or_else(|| {
         anyhow::anyhow!("source range '{raw}' must be an IP CIDR with a prefix length")
@@ -1463,12 +1486,15 @@ pub enum SourceOrigin {
     #[default]
     Local,
     Subscription,
+    Inline,
 }
 
 /// Small, validated filter *settings*. No bytes and no fetcher live here.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inline_rules: BTreeMap<String, String>,
     #[serde(default)]
     pub sources: Vec<FilterSourceSpec>,
     #[serde(default)]
@@ -1496,6 +1522,7 @@ impl FilterConfig {
                     .map(|source| source.id.clone()),
             )
             .collect();
+        ids.extend(self.inline_rules.keys().cloned());
         ids.sort();
         ids.dedup();
         ids
@@ -1503,6 +1530,9 @@ impl FilterConfig {
 
     /// Maintained parser for one enabled source id.
     pub fn source_format(&self, id: &str) -> Option<ListFormatSpec> {
+        if self.inline_rules.contains_key(id) {
+            return Some(ListFormatSpec::Abp);
+        }
         self.sources
             .iter()
             .find(|source| source.enabled && source.id == id)
@@ -1518,6 +1548,9 @@ impl FilterConfig {
 
     /// Explicit local-vs-subscription provenance for one source id.
     pub fn source_origin(&self, id: &str) -> Option<SourceOrigin> {
+        if self.inline_rules.contains_key(id) {
+            return Some(SourceOrigin::Inline);
+        }
         if self
             .sources
             .iter()
@@ -1545,6 +1578,14 @@ impl FilterConfig {
             bail!("{place} has more than {MAX_FILTER_SOURCES} sources");
         }
         let mut seen = BTreeSet::new();
+        if self.inline_rules.len() > 32 {
+            bail!("At most 32 inline rule sets are allowed");
+        }
+        for (id, rules) in &self.inline_rules {
+            check_filter_field(id, "inline rule id", place)?;
+            vantyr_network_dns_settings::validate_custom_rules(rules)?;
+            seen.insert(id.clone());
+        }
         for source in &self.sources {
             check_filter_field(&source.id, "filter source id", place)?;
             if !seen.insert(source.id.clone()) {
@@ -1684,6 +1725,10 @@ fn check_filter_field(value: &str, what: &str, place: &str) -> Result<()> {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edns_client_subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dnssec: bool,
     /// Disable the response cache entirely. `max_entries = 0` has the same
     /// effect through the maintained resolver cache.
     #[serde(default = "default_true")]
@@ -1716,9 +1761,15 @@ pub struct CacheConfig {
     pub bogus_nxdomain_ips: Vec<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
+            dnssec: false,
+            edns_client_subnet: None,
             enabled: true,
             max_entries: DEFAULT_CACHE_ENTRIES,
             positive_min_ttl_secs: None,
@@ -1793,6 +1844,11 @@ impl CacheConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(subnet) = &self.edns_client_subnet {
+            subnet
+                .parse::<IpNet>()
+                .map_err(|_| anyhow::anyhow!("EDNS client subnet must be an IPv4 or IPv6 CIDR"))?;
+        }
         if self.max_entries > MAX_CACHE_ENTRIES {
             bail!("cache.max_entries must be 0..={MAX_CACHE_ENTRIES} (response count, not bytes)");
         }
@@ -2054,6 +2110,13 @@ impl AdmissionConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_dns: BTreeMap<uuid::Uuid, crate::managed_devices::DeviceSettings>,
+    #[serde(
+        default,
+        skip_serializing_if = "vantyr_network_dns_settings::ClientAccess::is_default"
+    )]
+    pub client_access: vantyr_network_dns_settings::ClientAccess,
     pub household_id: String,
     pub policy_revision: u64,
     /// Explicit publication time for a bootstrap/reload policy. When absent,
@@ -2235,6 +2298,48 @@ impl Config {
 
     /// Re-check every bound. Safe to call again after programmatic mutation.
     pub fn validate(&self) -> Result<()> {
+        if self.device_dns.len() > 32 {
+            bail!("At most 32 device DNS overrides are allowed");
+        }
+        let mut bindings: BTreeMap<String, uuid::Uuid> = BTreeMap::new();
+        for device in &self.devices {
+            let id = uuid::Uuid::parse_str(&device.id)?;
+            if self
+                .device_dns
+                .get(&id)
+                .is_some_and(|settings| settings.client_addresses.is_some())
+            {
+                continue;
+            }
+
+            for address in &device.source_ips {
+                bindings.insert(
+                    ipnet::IpNet::from(parsed_ip(address, "source IP")?).to_string(),
+                    id,
+                );
+            }
+            for address in &device.source_ranges {
+                bindings.insert(parsed_client_binding(address)?.to_string(), id);
+            }
+        }
+        for (id, settings) in &self.device_dns {
+            if id.is_nil() {
+                bail!("Device DNS keys must be non-nil UUIDs");
+            }
+            settings.validate()?;
+            if settings.client_addresses.is_none() && self.configured_device_index(id).is_none() {
+                bail!("Device DNS settings need explicit addresses or an existing device mapping");
+            }
+            for address in settings.client_addresses.iter().flatten() {
+                let range = parsed_client_binding(address)?.to_string();
+                if bindings.get(&range).is_some_and(|owner| owner != id) {
+                    bail!("Client address {range} is already mapped to another device");
+                }
+                bindings.insert(range, *id);
+            }
+        }
+
+        self.client_access.validate()?;
         let household = HouseholdId::from_str(&self.household_id)
             .map_err(|_| anyhow::anyhow!("household_id is not a UUID"))?;
         let _ = household;
@@ -2303,10 +2408,8 @@ impl Config {
             if !self.bind.allow_non_loopback {
                 bail!("non-loopback bind requires bind.allow_non_loopback = true");
             }
-            if bind_ip.is_unspecified() {
-                if !self.bind.allow_wildcard {
-                    bail!("an unspecified bind address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
-                }
+            if bind_ip.is_unspecified() && !self.bind.allow_wildcard {
+                bail!("an unspecified bind address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
             }
             if is_public_address(bind_ip) {
                 bail!("a public bind address is never allowed");
@@ -2851,10 +2954,8 @@ impl Config {
             if !dot.bind.allow_non_loopback {
                 bail!("non-loopback DoT listener requires dot_listener.bind.allow_non_loopback = true");
             }
-            if canonical.is_unspecified() {
-                if !dot.bind.allow_wildcard {
-                    bail!("an unspecified DoT listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
-                }
+            if canonical.is_unspecified() && !dot.bind.allow_wildcard {
+                bail!("an unspecified DoT listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
             }
             if is_public_address(canonical) {
                 bail!("a public DoT listener address is never allowed");
@@ -2966,10 +3067,8 @@ impl Config {
             if !doh.bind.allow_non_loopback {
                 bail!("non-loopback DoH listener requires doh_listener.bind.allow_non_loopback = true");
             }
-            if canonical.is_unspecified() {
-                if !doh.bind.allow_wildcard {
-                    bail!("an unspecified DoH listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
-                }
+            if canonical.is_unspecified() && !doh.bind.allow_wildcard {
+                bail!("an unspecified DoH listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
             }
             if is_public_address(canonical) {
                 bail!("a public DoH listener address is never allowed");
@@ -3051,10 +3150,8 @@ impl Config {
             if !doq.bind.allow_non_loopback {
                 bail!("non-loopback DoQ listener requires doq_listener.bind.allow_non_loopback = true");
             }
-            if canonical.is_unspecified() {
-                if !doq.bind.allow_wildcard {
-                    bail!("an unspecified DoQ listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
-                }
+            if canonical.is_unspecified() && !doq.bind.allow_wildcard {
+                bail!("an unspecified DoQ listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
             }
             if is_public_address(canonical) {
                 bail!("a public DoQ listener address is never allowed");
@@ -3131,10 +3228,8 @@ impl Config {
         }
         let ip = parsed_ip(&page.bind.address, "block page listener address")?;
         let canonical = normalize_ip(ip);
-        if canonical.is_unspecified() {
-            if !page.bind.allow_wildcard {
-                bail!("an unspecified block page listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
-            }
+        if canonical.is_unspecified() && !page.bind.allow_wildcard {
+            bail!("an unspecified block page listener address is never allowed without bind.allow_wildcard = true and bind.allow_non_loopback = true");
         }
         if canonical.is_multicast() {
             bail!("a multicast block page listener address is never allowed");
@@ -3331,6 +3426,15 @@ impl Config {
         // Exact mapping is authoritative even when a narrower range would
         // select another device.
         for configured in &self.devices {
+            let id = uuid::Uuid::parse_str(&configured.id).expect("device id validated");
+            if self
+                .device_dns
+                .get(&id)
+                .is_some_and(|settings| settings.client_addresses.is_some())
+            {
+                continue;
+            }
+
             for raw in &configured.source_ips {
                 if parsed_ip(raw, "source IP").ok() == Some(source) {
                     return Some(configured);
@@ -3341,6 +3445,15 @@ impl Config {
         // owned by different devices, so a tie can only repeat the same device.
         let mut best: Option<(&DeviceConfig, u8)> = None;
         for configured in &self.devices {
+            let id = uuid::Uuid::parse_str(&configured.id).expect("device id validated");
+            if self
+                .device_dns
+                .get(&id)
+                .is_some_and(|settings| settings.client_addresses.is_some())
+            {
+                continue;
+            }
+
             for raw in &configured.source_ranges {
                 let Some(range) = parsed_range(raw).ok() else {
                     continue;
@@ -3361,7 +3474,7 @@ impl Config {
     /// first; otherwise the most specific matching CIDR wins. Unknown sources
     /// get an explicitly restrictive default device; no owner or current-user
     /// inference is performed anywhere in this path.
-    pub fn device_for(&self, source: IpAddr) -> (Option<DeviceId>, Device) {
+    fn original_device_for(&self, source: IpAddr) -> (Option<DeviceId>, Device) {
         match self.matched_device(source) {
             Some(configured) => {
                 let device = self.device_value(configured);
@@ -3385,6 +3498,74 @@ impl Config {
         }
     }
 
+    pub fn device_for(&self, source: IpAddr) -> (Option<DeviceId>, Device) {
+        let source = normalize_ip(source);
+        let original = self.matched_device(source);
+        let mut winner = original.map(|device| {
+            (
+                uuid::Uuid::parse_str(&device.id).expect("device id validated"),
+                if device
+                    .source_ips
+                    .iter()
+                    .any(|a| parsed_ip(a, "source IP").ok() == Some(source))
+                {
+                    if source.is_ipv4() {
+                        32
+                    } else {
+                        128
+                    }
+                } else {
+                    device
+                        .source_ranges
+                        .iter()
+                        .filter_map(|r| parsed_range(r).ok())
+                        .filter(|r| r.contains(&source))
+                        .map(|r| r.prefix_len())
+                        .max()
+                        .unwrap_or(0)
+                },
+            )
+        });
+        for (id, settings) in &self.device_dns {
+            for raw in settings.client_addresses.iter().flatten() {
+                if let Ok(range) = parsed_client_binding(raw) {
+                    if range.contains(&source)
+                        && winner.is_none_or(|(_, prefix)| range.prefix_len() > prefix)
+                    {
+                        winner = Some((*id, range.prefix_len()));
+                    }
+                }
+            }
+        }
+        match winner {
+            Some((id, _)) => {
+                let device = match self.configured_device_index(&id) {
+                    Some(index) => self.device_value(&self.devices[index]),
+                    None => Device {
+                        id,
+                        household_id: HouseholdId::from_str(&self.household_id)
+                            .expect("household validated"),
+                        label: "Configured DNS client".into(),
+                        kind: DeviceKind::Iot,
+                        shared: false,
+                        default_profile: self.default_device_profile.clone(),
+                        capabilities: [Capability::DomainFiltering].into_iter().collect(),
+                    },
+                };
+                (Some(id), device)
+            }
+            None => self.original_device_for(source),
+        }
+    }
+    pub(crate) fn dns_settings_for(
+        &self,
+        source: IpAddr,
+    ) -> Option<&crate::managed_devices::DeviceSettings> {
+        self.device_for(source)
+            .0
+            .and_then(|id| self.device_dns.get(&id))
+    }
+
     /// Effective SafeSearch policy for one source. A configured device with an
     /// explicit override replaces the global policy wholesale; devices without
     /// an override and unrecognized sources inherit the global default. This
@@ -3392,8 +3573,13 @@ impl Config {
     /// decision (baseline, question and canonical-target denies) is unchanged
     /// and remains authoritative.
     pub fn effective_safe_search(&self, source: IpAddr) -> &SafeSearchConfig {
-        self.matched_device(source)
-            .and_then(|configured| configured.safe_search.as_ref())
+        let id = self.device_for(source).0;
+        id.and_then(|id| self.device_dns.get(&id))
+            .and_then(|settings| settings.safe_search.as_ref())
+            .or_else(|| {
+                id.and_then(|id| self.configured_device_index(&id))
+                    .and_then(|index| self.devices[index].safe_search.as_ref())
+            })
             .unwrap_or(&self.safe_search)
     }
 
@@ -3699,6 +3885,42 @@ fn push_wildcard_addr(addrs: &mut Vec<SocketAddr>, bind: &BindConfig) {
     if is_wildcard_bind(ip) {
         addrs.push(SocketAddr::new(normalize_ip(ip), bind.port));
     }
+}
+
+pub(crate) fn validate_rewrite_records(records: &[RecordSpec]) -> Result<()> {
+    if records.len() > MAX_REWRITES {
+        bail!("at most {MAX_REWRITES} exact rewrites are allowed");
+    }
+    // One owner is either canonical (CNAME) or carries address data, never
+    // both. Duplicate values are rejected so the answer set is deterministic.
+    let mut seen_rewrites = BTreeSet::new();
+    let mut cname_owners = BTreeSet::new();
+    let mut address_owners = BTreeSet::new();
+    for record in records {
+        validate_rewrite_record(record)?;
+        let owner = record.name().to_ascii_lowercase();
+        let (kind, value) = match record {
+            RecordSpec::A { addr, .. } => ("a", addr.clone()),
+            RecordSpec::Aaaa { addr, .. } => ("aaaa", addr.clone()),
+            RecordSpec::Cname { target, .. } => ("cname", target.to_ascii_lowercase()),
+        };
+        if !seen_rewrites.insert((owner.clone(), kind, value)) {
+            bail!("duplicate exact rewrite for {owner}");
+        }
+        if matches!(record, RecordSpec::Cname { .. }) {
+            if address_owners.contains(&owner) {
+                bail!("rewrite owner {owner} has both a canonical name and address data");
+            }
+            cname_owners.insert(owner);
+        } else {
+            if cname_owners.contains(&owner) {
+                bail!("rewrite owner {owner} has both a canonical name and address data");
+            }
+            address_owners.insert(owner);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5426,40 +5648,4 @@ mod tests {
         assert_eq!(reparsed.cache.bogus_nxdomain_ips, raws);
         assert_eq!(serde_json::to_vec(&reparsed).unwrap(), bytes);
     }
-}
-
-pub(crate) fn validate_rewrite_records(records: &[RecordSpec]) -> Result<()> {
-    if records.len() > MAX_REWRITES {
-        bail!("at most {MAX_REWRITES} exact rewrites are allowed");
-    }
-    // One owner is either canonical (CNAME) or carries address data, never
-    // both. Duplicate values are rejected so the answer set is deterministic.
-    let mut seen_rewrites = BTreeSet::new();
-    let mut cname_owners = BTreeSet::new();
-    let mut address_owners = BTreeSet::new();
-    for record in records {
-        validate_rewrite_record(record)?;
-        let owner = record.name().to_ascii_lowercase();
-        let (kind, value) = match record {
-            RecordSpec::A { addr, .. } => ("a", addr.clone()),
-            RecordSpec::Aaaa { addr, .. } => ("aaaa", addr.clone()),
-            RecordSpec::Cname { target, .. } => ("cname", target.to_ascii_lowercase()),
-        };
-        if !seen_rewrites.insert((owner.clone(), kind, value)) {
-            bail!("duplicate exact rewrite for {owner}");
-        }
-        if matches!(record, RecordSpec::Cname { .. }) {
-            if address_owners.contains(&owner) {
-                bail!("rewrite owner {owner} has both a canonical name and address data");
-            }
-            cname_owners.insert(owner);
-        } else {
-            if cname_owners.contains(&owner) {
-                bail!("rewrite owner {owner} has both a canonical name and address data");
-            }
-            address_owners.insert(owner);
-        }
-    }
-
-    Ok(())
 }

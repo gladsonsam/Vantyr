@@ -174,24 +174,30 @@ impl PolicyEvaluator {
             filter_rule = evidence.rule.clone();
             filter_note = Some(evidence.note.to_owned());
         }
-        self.observe.push(DecisionObservation {
-            at: now,
-            source_ip: source,
-            name,
-            query_type: qtype,
-            allow,
-            policy_revision: decision.policy_revision,
-            reason_code: decision.reason_code.clone(),
-            source: decision.source,
-            identity: decision.effective_identity.clone(),
-            device_id,
-            denied_alias_target: if allow { None } else { denied_alias_target },
-            filter_blocked,
-            filter_source_id: filter_source_id.clone(),
-            filter_source_kind: filter_source_kind.clone(),
-            filter_rule: filter_rule.clone(),
-            filter_note: filter_note.clone(),
-        });
+        if !self
+            .config
+            .dns_settings_for(source)
+            .is_some_and(|settings| !settings.log_queries)
+        {
+            self.observe.push(DecisionObservation {
+                at: now,
+                source_ip: source,
+                name,
+                query_type: qtype,
+                allow,
+                policy_revision: decision.policy_revision,
+                reason_code: decision.reason_code.clone(),
+                source: decision.source,
+                identity: decision.effective_identity.clone(),
+                device_id,
+                denied_alias_target: if allow { None } else { denied_alias_target },
+                filter_blocked,
+                filter_source_id: filter_source_id.clone(),
+                filter_source_kind: filter_source_kind.clone(),
+                filter_rule: filter_rule.clone(),
+                filter_note: filter_note.clone(),
+            });
+        }
         DecisionView {
             allow,
             reason_code: decision.reason_code,

@@ -1,5 +1,9 @@
 import type {
   DnsManagementConfig,
+  DnsDeviceSettings,
+  DnsUpstreamSettings,
+  DnsUpstreamGroup,
+  DnsAccessSettings,
   DnsLocalRecord,
   DnsRuntimeSettings,
   DnsManagementPatchBody,
@@ -351,6 +355,116 @@ export function validateDnsLocalRecords(
   return errors;
 }
 
+function ipLiteral(value: string): boolean {
+  return IPV4_RE.test(value) || isIpv6Literal(value);
+}
+export function validateDnsUpstreams(
+  settings: DnsUpstreamSettings,
+  path = "upstream_settings",
+): DnsFieldError[] {
+  const errors: DnsFieldError[] = [];
+  const push = (path: string, message: string) => errors.push({ path, message });
+  const group = (value: DnsUpstreamGroup, p: string, allowDefault = false) => {
+    if (value.mode === "default") {
+      if (!allowDefault) push(p, "Choose at least one DNS server");
+      return;
+    }
+    if (value.upstreams.length < 1 || value.upstreams.length > 8) push(p, "Choose 1–8 DNS servers");
+    if (value.mode === "plain") {
+      value.upstreams.forEach((address, i) => {
+        const match = address.match(/^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/);
+        if (
+          !match ||
+          !ipLiteral(match[1] ?? match[2]) ||
+          Number(match[3]) < 1 ||
+          Number(match[3]) > 65535
+        )
+          push(`${p}.upstreams[${i}]`, "Use an IP address and port, such as 192.168.1.1:53");
+      });
+    } else
+      value.upstreams.forEach((server, i) => {
+        const q = `${p}.upstreams[${i}]`;
+        if (!ipLiteral(server.bootstrap)) push(`${q}.bootstrap`, "Enter the server IP address");
+        const name = validateDnsDomain(server.server_name);
+        if (name) push(`${q}.server_name`, name);
+        if (
+          server.port !== null &&
+          (!Number.isInteger(server.port) || server.port < 1 || server.port > 65535)
+        )
+          push(`${q}.port`, "Use a port from 1 to 65535");
+        if (
+          (server.scheme === "doh" || server.scheme === "h3") &&
+          (!server.path.startsWith("/") || server.path.length > 512 || /[?#\s]/.test(server.path))
+        )
+          push(`${q}.path`, "Use an HTTPS path without a query or fragment");
+        if (
+          server.ca_pem !== null &&
+          (utf8Len(server.ca_pem) > 8192 || !server.ca_pem.includes("-----BEGIN CERTIFICATE-----"))
+        )
+          push(`${q}.ca_pem`, "Use a PEM certificate up to 8192 bytes");
+      });
+  };
+  group(settings.primary, `${path}.primary`);
+  if (settings.fallback) {
+    if (settings.primary.mode !== "plain")
+      push(`${path}.fallback`, "Fallbacks currently require plain DNS primary servers");
+    group(settings.fallback, `${path}.fallback`);
+  }
+  if (
+    !Number.isInteger(settings.concurrency) ||
+    settings.concurrency < 1 ||
+    settings.concurrency > 8
+  )
+    push(`${path}.concurrency`, "Use 1–8 concurrent requests");
+  if (settings.routes.length > 16) push(`${path}.routes`, "At most 16 domain routes are allowed");
+  const domains = new Set<string>();
+  settings.routes.forEach((route, i) => {
+    const suffix = route.suffix.replace(/\.$/, "").toLowerCase();
+    const issue = validateDnsDomain(suffix);
+    if (issue) push(`${path}.routes[${i}].suffix`, issue);
+    if (domains.has(suffix)) push(`${path}.routes[${i}].suffix`, "Duplicate domain route");
+    domains.add(suffix);
+    group(route.target, `${path}.routes[${i}].target`, true);
+  });
+  return errors;
+}
+export function validDnsClientNetwork(value: string): boolean {
+  const parts = value.split("/");
+  return (
+    parts.length <= 2 &&
+    ipLiteral(parts[0]) &&
+    (parts.length === 1 ||
+      (/^\d+$/.test(parts[1]) && Number(parts[1]) <= (isIpv6Literal(parts[0]) ? 128 : 32)))
+  );
+}
+export function validateDnsAccess(
+  settings: DnsAccessSettings,
+  path = "access_settings",
+): DnsFieldError[] {
+  const errors: DnsFieldError[] = [];
+  const ranges = (values: string[], p: string) => {
+    if (values.length > 128)
+      errors.push({ path: p, message: "At most 128 client addresses or networks are allowed" });
+    values.forEach((value, i) => {
+      const valid = validDnsClientNetwork(value);
+      if (!valid)
+        errors.push({ path: `${p}[${i}]`, message: "Enter an IP address or CIDR network" });
+    });
+  };
+  ranges(settings.clients.allowed_clients, `${path}.clients.allowed_clients`);
+  ranges(settings.clients.blocked_clients, `${path}.clients.blocked_clients`);
+  ranges(settings.limit_exemptions, `${path}.limit_exemptions`);
+  for (const key of ["queries_per_second", "burst"] as const) {
+    const value = settings.rate_limit[key];
+    if (!Number.isInteger(value) || value < 1 || value > 10000)
+      errors.push({
+        path: `${path}.rate_limit.${key}`,
+        message: "Use a whole number from 1 to 10000",
+      });
+  }
+  return errors;
+}
+
 const SAFE_SEARCH_KEYS = ["enabled", "google", "bing", "youtube"] as const;
 const SAFE_SEARCH_YOUTUBE = ["off", "moderate", "strict"] as const;
 // The server rejects unknown fields on every tagged PatchOperation variant too.
@@ -426,13 +540,81 @@ function checkDeviceUuid(raw: unknown, path: string, errors: DnsFieldError[]): v
 }
 
 /** The server's `validate_runtime_settings`: cache, blocked response and both optional safe searches. */
+export function validateDnsDevice(settings: DnsDeviceSettings, path = "device"): DnsFieldError[] {
+  const errors: DnsFieldError[] = [];
+  if (settings.client_addresses !== null) {
+    if (settings.client_addresses.length < 1 || settings.client_addresses.length > 16)
+      errors.push({
+        path: `${path}.client_addresses`,
+        message: "Enter between 1 and 16 addresses or networks.",
+      });
+    for (const address of settings.client_addresses)
+      if (!validDnsClientNetwork(address))
+        errors.push({
+          path: `${path}.client_addresses`,
+          message: `Invalid IP address or network: ${address}`,
+        });
+  }
+  if (settings.upstream_settings)
+    errors.push(...validateDnsUpstreams(settings.upstream_settings, `${path}.upstream_settings`));
+  if (settings.safe_search)
+    errors.push(...validateDnsSafeSearch(settings.safe_search, `${path}.safe_search`));
+  return errors;
+}
+
 export function validateDnsRuntime(runtime: DnsRuntimeSettings, path = "runtime"): DnsFieldError[] {
   const errors: DnsFieldError[] = [];
   const push = collector(errors);
   const { cache, deny, safe_search, device_safe_search } = runtime;
+  if (
+    runtime.custom_rules !== undefined &&
+    (utf8Len(runtime.custom_rules) > 8192 ||
+      runtime.custom_rules.split("\n").length > 256 ||
+      [...runtime.custom_rules].some((character) => {
+        const code = character.charCodeAt(0);
+        return (code < 32 && ![9, 10, 13].includes(code)) || (code >= 127 && code <= 159);
+      }))
+  )
+    errors.push({
+      path: `${path}.custom_rules`,
+      message: "Use at most 8192 bytes and 256 lines of custom rules.",
+    });
+  if (runtime.answer_settings) {
+    const subnet = runtime.answer_settings.edns_client_subnet;
+    if (subnet && (!subnet.includes("/") || !validDnsClientNetwork(subnet)))
+      errors.push({
+        path: `${path}.answer_settings.edns_client_subnet`,
+        message: "EDNS client subnet must be an IPv4 or IPv6 CIDR.",
+      });
+    if (runtime.answer_settings.bogus_nxdomain_ips.length > 64)
+      errors.push({
+        path: `${path}.answer_settings.bogus_nxdomain_ips`,
+        message: "At most 64 bogus-answer addresses or networks are allowed.",
+      });
+    for (const raw of runtime.answer_settings.bogus_nxdomain_ips)
+      if (!validDnsClientNetwork(raw))
+        errors.push({
+          path: `${path}.answer_settings.bogus_nxdomain_ips`,
+          message: `Invalid IP address or network: ${raw}`,
+        });
+  }
+  const deviceEntries = Object.entries(runtime.device_dns ?? {});
+  if (deviceEntries.length > 32)
+    errors.push({
+      path: `${path}.device_dns`,
+      message: "At most 32 devices can have DNS overrides.",
+    });
+  for (const [id, settings] of deviceEntries) {
+    checkDeviceUuid(id, `${path}.device_dns.${id}`, errors);
+    errors.push(...validateDnsDevice(settings, `${path}.device_dns.${id}`));
+  }
   if (safe_search !== undefined) {
     errors.push(...validateDnsSafeSearch(safe_search, `${path}.safe_search`));
   }
+  if (runtime.upstream_settings !== undefined)
+    errors.push(...validateDnsUpstreams(runtime.upstream_settings, `${path}.upstream_settings`));
+  if (runtime.access_settings !== undefined)
+    errors.push(...validateDnsAccess(runtime.access_settings, `${path}.access_settings`));
   if (runtime.local_records !== undefined)
     errors.push(...validateDnsLocalRecords(runtime.local_records, `${path}.local_records`));
   if (runtime.block_page_html !== undefined) {
@@ -636,6 +818,43 @@ export function applyDnsOperations(
         // stay as they are; no local baseline is invented here.
         delete config.runtime.safe_search;
         break;
+      case "set_answers":
+        config.runtime.answer_settings = structuredClone(op.settings);
+        break;
+      case "reset_answers":
+        delete config.runtime.answer_settings;
+        break;
+      case "set_custom_rules":
+        config.runtime.custom_rules = op.rules;
+        break;
+      case "reset_custom_rules":
+        delete config.runtime.custom_rules;
+        break;
+      case "set_device_dns":
+        config.runtime.device_dns = {
+          ...config.runtime.device_dns,
+          [op.device_id]: structuredClone(op.settings),
+        };
+        break;
+      case "reset_device_dns": {
+        const entries = { ...config.runtime.device_dns };
+        delete entries[op.device_id];
+        if (Object.keys(entries).length) config.runtime.device_dns = entries;
+        else delete config.runtime.device_dns;
+        break;
+      }
+      case "set_access":
+        config.runtime.access_settings = structuredClone(op.settings);
+        break;
+      case "reset_access":
+        delete config.runtime.access_settings;
+        break;
+      case "set_upstreams":
+        config.runtime.upstream_settings = structuredClone(op.settings);
+        break;
+      case "reset_upstreams":
+        delete config.runtime.upstream_settings;
+        break;
       case "set_local_records":
         config.runtime.local_records = structuredClone(op.records);
         break;
@@ -749,6 +968,21 @@ export function validateDnsOperations(
         }
         break;
       }
+      case "set_device_dns":
+        checkDeviceUuid(op.device_id, `${p}.device_id`, errors);
+        errors.push(...validateDnsDevice(op.settings, `${p}.settings`));
+        break;
+      case "reset_device_dns":
+        checkDeviceUuid(op.device_id, `${p}.device_id`, errors);
+        break;
+      case "set_answers":
+      case "reset_answers":
+      case "set_custom_rules":
+      case "reset_custom_rules":
+      case "set_access":
+      case "reset_access":
+      case "set_upstreams":
+      case "reset_upstreams":
       case "set_local_records":
       case "reset_local_records":
         break;

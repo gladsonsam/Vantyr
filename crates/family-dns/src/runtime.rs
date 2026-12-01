@@ -9,7 +9,7 @@
 use crate::upstream_scope::QueryScope;
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -162,8 +162,7 @@ pub(crate) fn resolver_options(
     options.negative_max_ttl = cache
         .negative_max_ttl_secs
         .map(|t| Duration::from_secs(t.into()));
-    // No DNSSEC validator, no AD authentication and no per-query DO/ECS hook:
-    // those rows stay open rather than bypassing the maintained cache path.
+    options.validate = cache.dnssec;
     options
 }
 
@@ -274,7 +273,8 @@ pub(crate) fn build_catalog(
         QueryScope::Public
     } else {
         QueryScope::Unrestricted
-    };
+    }
+    .with_subnet(config.cache.edns_client_subnet.as_deref())?;
     // Authoritative local zones are registered first at their own origins, so
     // Catalog longest-suffix selection keeps every name in them off any
     // upstream. Config validation forbids a route at or below such a zone.
@@ -388,6 +388,8 @@ pub(crate) struct BundleState {
 
 /// Everything a query needs, built together and never mutated.
 pub(crate) struct RuntimeSnapshot {
+    pub(crate) admission: Arc<crate::admission::Admission>,
+    pub(crate) client_access: vantyr_network_dns_settings::CompiledClientAccess,
     pub(crate) revision: u64,
     pub(crate) published_at: DateTime<Utc>,
     pub(crate) config: Config,
@@ -396,6 +398,7 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) policy: Policy,
     pub(crate) deny: DenyConfig,
     pub(crate) catalog: Arc<Catalog>,
+    device_catalogs: BTreeMap<uuid::Uuid, Arc<Catalog>>,
     /// Immutable compiled bogus-answer ranges, built once from the one config
     /// via the fallible collector. The handler matches against these only; it
     /// never parses an operator string or re-derives a range per query.
@@ -418,6 +421,28 @@ pub(crate) struct RuntimeSnapshot {
     /// clones this Arc once per request so Content-Length and body cannot
     /// disagree across a concurrent snapshot commit.
     pub(crate) block_page_body: Arc<[u8]>,
+}
+
+impl RuntimeSnapshot {
+    pub(crate) fn catalog_for(&self, source: IpAddr) -> &Catalog {
+        self.config
+            .device_for(source)
+            .0
+            .and_then(|id| self.device_catalogs.get(&id))
+            .unwrap_or(&self.catalog)
+            .as_ref()
+    }
+    pub(crate) fn filter_for(&self, source: IpAddr) -> Option<&FilterSnapshot> {
+        if self
+            .config
+            .dns_settings_for(source)
+            .is_some_and(|settings| !settings.filtering_enabled)
+        {
+            None
+        } else {
+            Some(self.filter.as_ref())
+        }
+    }
 }
 
 /// Shared handle to the current snapshot. The lock is held only for an `Arc`
@@ -465,7 +490,30 @@ pub(crate) fn build_snapshot_with_hosts(
     // already returns Result, so an invalid rule fails the whole snapshot
     // instead of being silently dropped or parsed on a query.
     let bogus_ranges = config.cache.bogus_ranges()?;
-    let (catalog, cache) = build_catalog(&config, hosts)?;
+    let overrides: Vec<_> = config
+        .device_dns
+        .iter()
+        .filter_map(|(id, settings)| {
+            settings
+                .upstream_settings
+                .as_ref()
+                .map(|upstreams| (*id, upstreams))
+        })
+        .collect();
+    let count = 1 + overrides.len();
+    let mut root_config = config.clone();
+    root_config.cache.max_entries = partition_cache_budget(config.cache.max_entries, 0, count);
+    let (catalog, mut cache) = build_catalog(&root_config, hosts.clone())?;
+    let mut device_catalogs = BTreeMap::new();
+    for (index, (id, upstreams)) in overrides.into_iter().enumerate() {
+        let mut client_config = config.clone();
+        crate::managed_upstreams::apply(&mut client_config, upstreams)?;
+        client_config.cache.max_entries =
+            partition_cache_budget(config.cache.max_entries, index + 1, count);
+        let (client_catalog, client_cache) = build_catalog(&client_config, hosts.clone())?;
+        cache.extend(client_cache);
+        device_catalogs.insert(id, Arc::new(client_catalog));
+    }
     let evaluator = Arc::new(PolicyEvaluator::with_policy(
         config.clone(),
         policy.clone(),
@@ -487,13 +535,18 @@ pub(crate) fn build_snapshot_with_hosts(
         }
         None => crate::sinkhole_page::render_block_page(None),
     };
+    let admission = Arc::new(crate::admission::Admission::new(&config.admission));
+    let client_access = config.client_access.compile()?;
     Ok(Arc::new(RuntimeSnapshot {
+        admission,
+        client_access,
         revision,
         published_at,
         deny: config.deny.clone(),
         config,
         policy,
         catalog: Arc::new(catalog),
+        device_catalogs,
         bogus_ranges,
         cache,
         evaluator,
@@ -683,6 +736,14 @@ pub(crate) fn reject_upstream_self_loop(config: &Config, bound: SocketAddr) -> R
                     &format!("private reverse zone '{origin}'"),
                 )?;
             }
+        }
+    }
+    for settings in config.device_dns.values() {
+        if let Some(upstreams) = &settings.upstream_settings {
+            let mut client = config.clone();
+            client.device_dns.clear();
+            crate::managed_upstreams::apply(&mut client, upstreams)?;
+            reject_upstream_self_loop(&client, bound)?;
         }
     }
     // A wildcard bind has no concrete local address in `bound`, so the literal
@@ -1141,5 +1202,36 @@ mod tests {
         let config: Config =
             serde_json::from_slice(&serde_json::to_vec(&unlisted).unwrap()).unwrap();
         assert!(reject_upstream_self_loop(&config, bound).is_ok());
+    }
+    #[tokio::test]
+    async fn device_catalogs_share_the_global_cache_capacity_and_clear_registry() {
+        let config=Config::parse(br#"{
+            "household_id":"11111111-2222-3333-4444-555555555555","policy_revision":1,
+            "bind":{"address":"127.0.0.1","port":0},"profiles":{"restricted":[]},"default_device_profile":"restricted",
+            "upstreams":["127.0.0.1:5301"],"cache":{"max_entries":17},
+            "device_dns":{"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee":{
+                "client_addresses":["127.0.0.2"],"filtering_enabled":true,"log_queries":true,"safe_search":null,
+                "upstream_settings":{"primary":{"mode":"plain","upstreams":["127.0.0.1:5302"]},"fallback":{"mode":"plain","upstreams":["127.0.0.1:5303"]},"routes":[{"suffix":"other.test","target":{"mode":"plain","upstreams":["127.0.0.1:5304"]}}],"strategy":"round_robin","concurrency":1}
+            }}
+        }"#).unwrap();
+        let snapshot = build_snapshot(
+            config.clone(),
+            config.policy(Utc::now()),
+            ObservationLog::default(),
+            empty_filter(),
+            None,
+            BundleState {
+                generation: 1,
+                policy_highwater: 1,
+                filter_generation: 0,
+                filter_identity: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(snapshot.device_catalogs.len(), 1);
+        assert_eq!(snapshot.cache.len(), 4);
+        assert_eq!(snapshot.cache.configured_cache_entries(), 17);
+        snapshot.cache.clear();
     }
 }

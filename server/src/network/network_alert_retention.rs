@@ -143,8 +143,19 @@ pub(super) async fn sweep(
             sqlx::query("DELETE FROM network_alert_admissions a WHERE a.household_id=$1 AND (a.source,a.source_gateway,a.event_id) IN (SELECT g.source,g.source_gateway,g.event_id FROM network_alert_admissions g WHERE g.household_id=$1 AND g.dedupe_until<=$2 AND NOT EXISTS(SELECT 1 FROM network_alert_history h WHERE h.household_id=g.household_id AND h.source=g.source AND h.source_gateway=g.source_gateway AND h.event_id=g.event_id) ORDER BY g.dedupe_until,g.source,g.source_gateway,g.event_id LIMIT 1024)")
                 .bind(hid).bind(Utc::now()).execute(&mut *tx).await?;
             let now = Utc::now();
+            let (dns_cutoff, dns_event_cap) = if kind == "dns_events" || kind == "dns_batches" {
+                let cfg =
+                    super::dns_events_retention::DnsEventRetention::for_household(&mut tx, hid)
+                        .await?;
+                (
+                    cutoff.max(cfg.cutoff(now)),
+                    event_cap.min(cfg.max_per_household),
+                )
+            } else {
+                (cutoff, event_cap)
+            };
             let dns_days = if kind == "dns_events" {
-                Some((now - cutoff).num_days().clamp(1, 30) as i32)
+                Some((now - dns_cutoff).num_days().clamp(1, 30) as i32)
             } else {
                 None
             };
@@ -156,12 +167,12 @@ pub(super) async fn sweep(
             super::network_alert_db::prune_cooldowns(&mut tx, hid, Utc::now()).await?;
             if kind == "dns_events" {
                 let n=sqlx::query("DELETE FROM network_dns_events WHERE household_id=$1 AND id IN (SELECT id FROM network_dns_events WHERE household_id=$1 AND (observed_at<$2 OR id NOT IN (SELECT id FROM network_dns_events WHERE household_id=$1 ORDER BY observed_at DESC,id DESC LIMIT $3)) ORDER BY observed_at,id LIMIT $4)")
-                    .bind(hid).bind(cutoff).bind(event_cap).bind(events_left).execute(&mut *tx).await?.rows_affected();
+                    .bind(hid).bind(dns_cutoff).bind(dns_event_cap).bind(events_left).execute(&mut *tx).await?.rows_affected();
                 events_left -= n as i64;
                 removed += n;
             } else if kind == "dns_batches" {
                 let n=sqlx::query("DELETE FROM network_dns_event_batches WHERE household_id=$1 AND (gateway_id,batch_id) IN (SELECT gateway_id,batch_id FROM network_dns_event_batches WHERE household_id=$1 AND (received_at<$2 OR (gateway_id,batch_id) NOT IN (SELECT gateway_id,batch_id FROM network_dns_event_batches WHERE household_id=$1 ORDER BY received_at DESC,gateway_id DESC,batch_id DESC LIMIT $3)) ORDER BY received_at,gateway_id,batch_id LIMIT $4)")
-                    .bind(hid).bind(cutoff).bind(batch_cap).bind(batches_left).execute(&mut *tx).await?.rows_affected();
+                    .bind(hid).bind(dns_cutoff).bind(batch_cap).bind(batches_left).execute(&mut *tx).await?.rows_affected();
                 batches_left -= n as i64;
                 removed += n;
             } else {

@@ -201,6 +201,12 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
         },
       ],
       supported: {
+        upstream_settings: true,
+        access_settings: true,
+        device_dns: true,
+        custom_rules: true,
+        answer_settings: true,
+        dnssec: true,
         local_records: true,
         scheduled_fetch: true,
         manual_refresh: true,
@@ -216,7 +222,7 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
         response_mode_controls: true,
         cache_clear: true,
         rate_limit: false,
-        retention_controls: false,
+        retention_controls: true,
         verified: false,
       },
     };
@@ -271,7 +277,40 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
     };
   }
 
+  let privacy = {
+    version: 0,
+    keep_days: 7,
+    max_queries: 5000,
+    max_keep_days: 7,
+    max_query_limit: 5000,
+  };
   return {
+    dnsPrivacy: async () => structuredClone(privacy),
+    dnsPrivacySave: async (_household, body) => {
+      if (body.expected_version !== privacy.version)
+        throw new ApiError("DNS retention changed elsewhere; reload and try again", 409);
+      if (
+        body.keep_days < 1 ||
+        body.keep_days > 7 ||
+        body.max_queries < 1 ||
+        body.max_queries > 5000
+      )
+        throw new ApiError("Choose retention within the server limits", 400);
+      privacy = {
+        ...privacy,
+        version: privacy.version + 1,
+        keep_days: body.keep_days,
+        max_queries: body.max_queries,
+      };
+      return structuredClone(privacy);
+    },
+    dnsDiagnosticCreate: async () => {
+      throw new Error("DNS checks need a connected gateway; this is a demo.");
+    },
+    dnsDiagnostic: async () => {
+      throw new Error("DNS checks need a connected gateway; this is a demo.");
+    },
+
     dnsBlockingCatalog: async (): Promise<DnsBlockingCatalog> => ({
       version: "2026-11-28",
       recommended_ids: ["hagezi-light"],

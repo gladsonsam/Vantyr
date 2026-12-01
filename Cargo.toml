@@ -22,6 +22,7 @@ members  = [
   # Shared, bounded canonicalization policy for optional block-page HTML snippets.
   # No DNS, async runtime, HTTP, database or template-framework dependency.
   "crates/network-block-page",
+  "crates/network-dns-settings",
 ]
 exclude  = ["agent"]   # built separately (cargo xwin for the Windows release); depends on ./protocol by path
 resolver = "2"

@@ -6,6 +6,7 @@ export type DenyMode = "nxdomain" | "refused" | "sinkhole";
 /** Text and flags exactly as typed; turned into the wire object only on save. */
 export interface RuntimeForm {
   cacheEnabled: boolean;
+  dnssec: boolean;
   maxEntries: string;
   positiveMin: string;
   positiveMax: string;
@@ -23,6 +24,7 @@ export function formOf(runtime: DnsRuntimeSettings): RuntimeForm {
   const { cache, deny } = runtime;
   return {
     cacheEnabled: cache.enabled,
+    dnssec: cache.dnssec ?? false,
     maxEntries: String(cache.max_entries),
     positiveMin: text(cache.positive_min_ttl_secs),
     positiveMax: text(cache.positive_max_ttl_secs),
@@ -54,6 +56,7 @@ export function runtimeOf(
   return {
     ...savedRuntime,
     cache: {
+      ...(form.dnssec || savedRuntime?.cache.dnssec !== undefined ? { dnssec: form.dnssec } : {}),
       enabled: form.cacheEnabled,
       max_entries: whole(form.maxEntries),
       positive_min_ttl_secs: optionalWhole(form.positiveMin),

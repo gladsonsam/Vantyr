@@ -9,27 +9,25 @@ interface PendingItem {
 
 const MANAGEMENT: PendingItem[] = [
   {
-    name: "Encrypted upstreams (DoT/DoH)",
-    meaning: "Currently set only in the gateway’s command line or config file, not from here.",
+    name: "Encrypted DNS listener setup",
+    meaning: "Server certificates and listener ports still need gateway configuration.",
   },
-  { name: "Resolve test", meaning: "Test that a name resolves through the gateway." },
-  { name: "CIDR allow list", meaning: "Edit the address ranges (CIDR) that may ask this server." },
-  { name: "Per-device overrides", meaning: "Give one device its own DNS settings." },
-  { name: "Rate limiting", meaning: "Limit how many queries a client can send." },
   {
-    name: "Retention, statistics and query logs",
-    meaning: "Choose how long query data is kept and view statistics and logs.",
+    name: "Built-in DHCP server",
+    meaning: "Address allocation is currently managed on your router.",
   },
+  { name: "DNSCrypt", meaning: "DNSCrypt is not supported by the current resolver." },
 ];
-
 const ADVANCED: PendingItem[] = [
-  { name: "DNSSEC", meaning: "Check that answers are signed by the domain’s owner." },
   {
-    name: "EDNS client subnet (ECS)",
+    name: "Automatic client subnet",
     meaning:
-      "Pass part of a device’s address to upstream servers so they can pick a nearby answer.",
+      "Custom EDNS subnets are available in DNS answer settings. Deriving a subnet automatically from each client is not implemented.",
   },
-  { name: "AAAA handling", meaning: "Choose whether IPv6 answers are returned to devices." },
+  {
+    name: "Optimistic caching",
+    meaning: "Serving expired answers while refreshing is not yet implemented.",
+  },
 ];
 
 function Group({ title, items }: { title: string; items: PendingItem[] }) {

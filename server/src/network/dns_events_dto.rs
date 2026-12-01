@@ -73,6 +73,7 @@ const PRE_POLICY_REASONS: &[&str] = &[
     "malformed",
     "non_query",
     "badvers",
+    "client_access_denied",
     "admission_limited",
     "admission_full",
     "admission_any_guard",

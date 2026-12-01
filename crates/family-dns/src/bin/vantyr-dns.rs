@@ -176,7 +176,7 @@ async fn run() -> Result<()> {
                         result = tokio::signal::ctrl_c() => { result?; return Ok(()); },
                     }
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         };
         #[derive(serde::Deserialize)]

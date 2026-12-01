@@ -70,6 +70,7 @@ export const WITHHELD_QUESTION_REASON = "Question withheld: query stopped before
 
 const DNS_REASON_TEXT: Record<string, string> = {
   badvers: WITHHELD_QUESTION_REASON,
+  client_access_denied: WITHHELD_QUESTION_REASON,
   admission_limited: WITHHELD_QUESTION_REASON,
   admission_full: WITHHELD_QUESTION_REASON,
   admission_any_guard: WITHHELD_QUESTION_REASON,

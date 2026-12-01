@@ -158,6 +158,7 @@ struct ControlState {
     digest: String,
     pending: Vec<Value>,
     pending_clear: Vec<Value>,
+    pending_probes: Vec<vantyr_network_dns_settings::DnsProbeRequest>,
     reports: Vec<WorkerStatusBody>,
     reject_auth: bool,
     reject_digest: bool,
@@ -211,6 +212,7 @@ async fn read_handler(
     let pending = state.pending.clone();
     let raw_config = state.raw_config.clone();
     let response = WorkerReadResponse {
+        pending_probes: state.pending_probes.clone(),
         household_id: Uuid::parse_str(HOUSEHOLD).unwrap(),
         gateway_id: Uuid::parse_str(GATEWAY).unwrap(),
         kind: "dns".to_owned(),
@@ -2025,6 +2027,7 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
 
     let settings = RuntimeSettingsDto {
         cache: CacheSettingsDto {
+            dnssec: false,
             enabled: true,
             max_entries: 64,
             positive_min_ttl_secs: Some(60),
@@ -2037,6 +2040,11 @@ async fn v2_runtime_settings_apply_clear_and_survive_restart() {
         device_safe_search: BTreeMap::new(),
         block_page_html: None,
         local_records: None,
+        upstream_settings: None,
+        access_settings: None,
+        device_dns: BTreeMap::new(),
+        custom_rules: None,
+        answer_settings: None,
     };
     let desired = ManagementConfig {
         sources: Vec::new(),
@@ -4606,6 +4614,836 @@ async fn managed_local_records_apply_edit_delete_restart_and_restore_local_basel
         .unwrap()
         .captured_local_records
         .is_none());
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_upstreams_route_queries_and_restore_original_servers_after_restart() {
+    use vantyr_network_dns_settings::{
+        UpstreamGroup, UpstreamRoute, UpstreamSettings, UpstreamStrategy,
+    };
+    let names = ["external.test.", "service.internal.test."];
+    let origin = |address: &str| {
+        names
+            .iter()
+            .map(|name| (name.to_string(), vec![address.parse::<IpAddr>().unwrap()]))
+            .collect()
+    };
+    let first = counted_upstream(origin("192.0.2.10")).await;
+    let second = counted_upstream(origin("192.0.2.20")).await;
+    let st = fixture("upstream-management");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["upstreams"] = json!([first.addr.to_string()]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    let mut desired = managed_safe_search(None);
+    desired.runtime.upstream_settings = Some(UpstreamSettings {
+        primary: UpstreamGroup::Plain {
+            upstreams: vec![second.addr.to_string()],
+        },
+        fallback: None,
+        routes: vec![UpstreamRoute {
+            suffix: "internal.test".into(),
+            target: UpstreamGroup::Plain {
+                upstreams: vec![first.addr.to_string()],
+            },
+        }],
+        strategy: UpstreamStrategy::RoundRobin,
+        concurrency: 1,
+    });
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    let external = udp_query(mapped(), server.bind_addr(), names[0], RecordType::A).await;
+    assert_eq!(
+        addresses(&external),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    let internal = tcp_query(mapped(), server.bind_addr(), names[1], RecordType::A).await;
+    assert_eq!(
+        addresses(&internal),
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+    let server = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    let worker = local_worker(&st);
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_upstreams
+        .is_some());
+    desired.runtime.upstream_settings = None;
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    let external = udp_query(mapped(), server.bind_addr(), names[0], RecordType::A).await;
+    assert_eq!(
+        addresses(&external),
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    assert!(server
+        .management_state()
+        .unwrap()
+        .captured_upstreams
+        .is_none());
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_access_refuses_disallowed_clients_limits_requests_and_resets_live() {
+    use vantyr_network_dns_settings::{AccessSettings, ClientAccess, RateLimitSettings};
+    let st = fixture("access-management");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["rewrites"] = json!([{"type":"a","name":"managed.test.","ttl":60,"addr":"192.0.2.30"}]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    let mut desired = managed_safe_search(None);
+    desired.runtime.access_settings = Some(AccessSettings {
+        clients: ClientAccess {
+            allowed_clients: vec!["127.0.0.2".into()],
+            blocked_clients: vec![],
+        },
+        rate_limit: RateLimitSettings {
+            enabled: true,
+            queries_per_second: 1,
+            burst: 1,
+        },
+        limit_exemptions: vec![],
+        refuse_any: true,
+    });
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    let first = udp_query(mapped(), server.bind_addr(), "managed.test.", RecordType::A).await;
+    assert_eq!(
+        addresses(&first),
+        vec!["192.0.2.30".parse::<IpAddr>().unwrap()]
+    );
+    let second = udp_query(mapped(), server.bind_addr(), "managed.test.", RecordType::A).await;
+    assert_eq!(second.response_code, ResponseCode::Refused);
+    let blocked = tcp_query(
+        "127.0.0.3".parse().unwrap(),
+        server.bind_addr(),
+        "managed.test.",
+        RecordType::A,
+    )
+    .await;
+    assert_eq!(blocked.response_code, ResponseCode::Refused);
+    // Removing management replaces both the access rules and limiter in one snapshot.
+    desired.runtime.access_settings = None;
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 2);
+    assert!(!server.local_config().admission.enabled);
+    let restored = udp_query(mapped(), server.bind_addr(), "managed.test.", RecordType::A).await;
+    assert_eq!(
+        addresses(&restored),
+        vec!["192.0.2.30".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_diagnostics_use_actual_gateway_and_configured_upstreams() {
+    use vantyr_network_dns_settings::{
+        DnsProbeRequest, ProbeOutcome, ProbeRecordType, ProbeTarget,
+    };
+    let origin = counted_upstream(BTreeMap::from([(
+        "external.test.".into(),
+        vec!["192.0.2.90".parse().unwrap()],
+    )]))
+    .await;
+    let st = fixture("dns-diagnostics");
+    let (mgmt, ca, _control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["default_device_profile"] = json!("adult");
+    local["upstreams"] = json!([origin.addr.to_string()]);
+    local["rewrites"] = json!([{"type":"a","name":"local.test.","ttl":60,"addr":"192.0.2.80"}]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    let mut request = DnsProbeRequest {
+        id: Uuid::new_v4(),
+        name: "local.test".into(),
+        record_type: ProbeRecordType::A,
+        expires_at: Utc::now() + chrono::Duration::seconds(30),
+        target: ProbeTarget::Gateway,
+    };
+    let gateway = family_dns::diagnostics::run(&server, &request).await;
+    assert_eq!(gateway.outcome, ProbeOutcome::Answered);
+    assert_eq!(gateway.response_code.as_deref(), Some("NoError"));
+    assert!(gateway.answers.iter().any(|a| a.contains("192.0.2.80")));
+    gateway.validate().unwrap();
+    request.target = ProbeTarget::Upstream;
+    request.name = "external.test".into();
+    let upstream = family_dns::diagnostics::run(&server, &request).await;
+    assert_eq!(upstream.outcome, ProbeOutcome::Answered);
+    assert!(upstream.answers.iter().any(|a| a.contains("192.0.2.90")));
+    upstream.validate().unwrap();
+    assert!(origin.count("external.test.") > 0);
+    request.expires_at = Utc::now() - chrono::Duration::seconds(1);
+    assert_eq!(
+        family_dns::diagnostics::run(&server, &request)
+            .await
+            .outcome,
+        ProbeOutcome::Failed
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn device_dns_overrides_select_upstreams_keep_policy_and_restore_after_restart() {
+    use vantyr_network_dns_settings::{
+        DeviceDnsSettings, UpstreamGroup, UpstreamSettings, UpstreamStrategy,
+    };
+    let name = "external.test.";
+    let first = counted_upstream(BTreeMap::from([(
+        name.into(),
+        vec!["192.0.2.10".parse().unwrap()],
+    )]))
+    .await;
+    let second = counted_upstream(BTreeMap::from([(
+        name.into(),
+        vec!["192.0.2.20".parse().unwrap()],
+    )]))
+    .await;
+    let st = fixture("device-dns");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["upstreams"] = json!([first.addr.to_string()]);
+    // The broader inventory mapping already exists in the operator configuration.
+    let device: Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    let policy_before = server.local_config().policy_at(Utc::now());
+    let mut desired = managed_safe_search(None);
+    desired.runtime.device_dns.insert(
+        device,
+        DeviceDnsSettings {
+            client_addresses: Some(vec!["127.0.0.2".into()]),
+            upstream_settings: Some(UpstreamSettings {
+                primary: UpstreamGroup::Plain {
+                    upstreams: vec![second.addr.to_string()],
+                },
+                fallback: None,
+                routes: vec![],
+                strategy: UpstreamStrategy::QueryStatistics,
+                concurrency: 1,
+            }),
+            filtering_enabled: false,
+            log_queries: false,
+            safe_search: None,
+        },
+    );
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    assert_eq!(
+        server.local_config().policy_at(policy_before.published_at),
+        policy_before
+    );
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        udp_query(
+            "127.0.0.3".parse().unwrap(),
+            server.bind_addr(),
+            name,
+            RecordType::A
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_eq!(
+        first.count(name),
+        0,
+        "the unrecognized client must not bypass household policy"
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+    let server = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    let worker = local_worker(&st);
+    assert_eq!(
+        addresses(&tcp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    desired.runtime.device_dns.clear();
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 2);
+    assert!(server.local_config().device_dns.is_empty());
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn device_dns_filter_and_activity_settings_apply_without_disabling_household_policy() {
+    use vantyr_network_dns_settings::DeviceDnsSettings;
+    let st = fixture("device-dns-privacy");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let list = st.dir.join("hosts");
+    fs::write(&list, "0.0.0.0 managed.block.test.\n").unwrap();
+    let local = config_with_local(0, 2, &list);
+    let events = Arc::new(EventQueue::new(64));
+    let harness = cidr_harness(&st, &local, &ca, &mgmt, &ca, Some(events.clone())).await;
+    let device: Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
+    let mut desired = managed_safe_search(None);
+    desired.runtime.device_dns.insert(
+        device,
+        DeviceDnsSettings {
+            client_addresses: None,
+            upstream_settings: None,
+            filtering_enabled: false,
+            log_queries: false,
+            safe_search: None,
+        },
+    );
+    set_desired(&control, 1, &desired);
+    harness.sync().await;
+    assert_eq!(harness.server.management_state().unwrap().config_version, 1);
+    let answer = udp_query(
+        mapped(),
+        harness.server.bind_addr(),
+        "managed.block.test.",
+        RecordType::A,
+    )
+    .await;
+    assert_eq!(
+        addresses(&answer),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    assert!(
+        events.is_empty(),
+        "excluded queries must not enter the event queue"
+    );
+    assert!(
+        harness.server.observations().is_empty(),
+        "excluded queries must not enter the decision ring"
+    );
+    desired
+        .runtime
+        .device_dns
+        .get_mut(&device)
+        .unwrap()
+        .filtering_enabled = true;
+    desired
+        .runtime
+        .device_dns
+        .get_mut(&device)
+        .unwrap()
+        .log_queries = true;
+    set_desired(&control, 2, &desired);
+    harness.sync().await;
+    assert_eq!(
+        udp_query(
+            mapped(),
+            harness.server.bind_addr(),
+            "managed.block.test.",
+            RecordType::A
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert!(!events.is_empty());
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn custom_rules_block_except_and_rewrite_with_durable_reset() {
+    let st = fixture("custom-rules");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value(0, 2)).await;
+    let mut desired = managed_safe_search(None);
+    desired.runtime.custom_rules = Some(
+        "||block.test^\n@@||other.block.test^\n||printer.test^$dnsrewrite=NOERROR;A;192.0.2.99"
+            .into(),
+    );
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert!(
+        server.management_state().is_some(),
+        "reports: {:?}",
+        control.0.lock().unwrap().reports
+    );
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    assert_eq!(
+        udp_query(
+            mapped(),
+            server.bind_addr(),
+            "managed.block.test.",
+            RecordType::A
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_eq!(
+        addresses(
+            &tcp_query(
+                mapped(),
+                server.bind_addr(),
+                "other.block.test.",
+                RecordType::A
+            )
+            .await
+        ),
+        vec!["192.0.2.21".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), "printer.test.", RecordType::A).await),
+        vec!["192.0.2.99".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+    let server = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    let worker = local_worker(&st);
+    assert_eq!(
+        udp_query(
+            mapped(),
+            server.bind_addr(),
+            "managed.block.test.",
+            RecordType::A
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
+    desired.runtime.custom_rules = None;
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(
+        addresses(
+            &udp_query(
+                mapped(),
+                server.bind_addr(),
+                "managed.block.test.",
+                RecordType::A
+            )
+            .await
+        ),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn dnssec_validation_rejects_unverifiable_answers_and_keeps_local_records() {
+    let name = "unverifiable.test.";
+    let upstream = counted_upstream(BTreeMap::from([(
+        name.into(),
+        vec!["192.0.2.50".parse().unwrap()],
+    )]))
+    .await;
+    let st = fixture("dnssec-managed");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["upstreams"] = json!([upstream.addr.to_string()]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.50".parse::<IpAddr>().unwrap()]
+    );
+    let mut desired = managed_safe_search(None);
+    desired.runtime.cache.dnssec = true;
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    let answer = udp_query(mapped(), server.bind_addr(), name, RecordType::A).await;
+    assert_eq!(
+        answer.response_code,
+        ResponseCode::ServFail,
+        "an unprovable unsigned upstream answer must fail closed"
+    );
+    assert!(answer.answers.is_empty());
+    assert_eq!(
+        addresses(
+            &udp_query(
+                mapped(),
+                server.bind_addr(),
+                "managed.block.test.",
+                RecordType::A
+            )
+            .await
+        ),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    desired.runtime.cache.dnssec = false;
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.50".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_answer_controls_shape_ipv6_reject_bogus_and_restore_after_restart() {
+    use vantyr_network_dns_settings::AnswerSettings;
+    let upstream = counted_upstream(BTreeMap::from([
+        ("v6.test.".into(), vec!["2001:db8::25".parse().unwrap()]),
+        ("bogus.test.".into(), vec!["192.0.2.25".parse().unwrap()]),
+    ]))
+    .await;
+    let st = fixture("managed-answers");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["upstreams"] = json!([upstream.addr.to_string()]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    let mut desired = managed_safe_search(None);
+    desired.runtime.answer_settings = Some(AnswerSettings {
+        edns_client_subnet: None,
+        disable_ipv6: true,
+        use_hosts_file: false,
+        bogus_nxdomain_ips: vec!["192.0.2.0/24".into()],
+    });
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    let answer = udp_query(mapped(), server.bind_addr(), "v6.test.", RecordType::AAAA).await;
+    assert_eq!(answer.response_code, ResponseCode::NoError);
+    assert!(answer.answers.is_empty());
+    assert!(!answer.metadata.authentic_data);
+    assert_eq!(
+        tcp_query(mapped(), server.bind_addr(), "bogus.test.", RecordType::A)
+            .await
+            .response_code,
+        ResponseCode::NXDomain
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+    let server = Arc::new(
+        DnsServer::start_durable(durable_options(&st))
+            .await
+            .unwrap(),
+    );
+    let worker = local_worker(&st);
+    assert!(server.local_config().cache.disable_ipv6);
+    desired.runtime.answer_settings = None;
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 2);
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), "v6.test.", RecordType::AAAA).await),
+        vec!["2001:db8::25".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        addresses(&tcp_query(mapped(), server.bind_addr(), "bogus.test.", RecordType::A).await),
+        vec!["192.0.2.25".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_global_and_device_upstreams_cannot_forward_to_actual_listener() {
+    use vantyr_network_dns_settings::{
+        DeviceDnsSettings, UpstreamGroup, UpstreamSettings, UpstreamStrategy,
+    };
+    let st = fixture("managed-self-loop");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value(0, 2)).await;
+    let original = server.status();
+    let settings = UpstreamSettings {
+        primary: UpstreamGroup::Plain {
+            upstreams: vec![server.bind_addr().to_string()],
+        },
+        fallback: None,
+        routes: vec![],
+        strategy: UpstreamStrategy::QueryStatistics,
+        concurrency: 1,
+    };
+    let mut desired = managed_safe_search(None);
+    desired.runtime.upstream_settings = Some(settings.clone());
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.status(), original);
+    assert!(server.management_state().is_none());
+    desired.runtime.upstream_settings = None;
+    desired.runtime.device_dns.insert(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap(),
+        DeviceDnsSettings {
+            client_addresses: None,
+            upstream_settings: Some(settings),
+            filtering_enabled: true,
+            log_queries: true,
+            safe_search: None,
+        },
+    );
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.status(), original);
+    assert!(server.management_state().is_none());
+    assert_eq!(
+        addresses(
+            &udp_query(
+                mapped(),
+                server.bind_addr(),
+                "managed.block.test.",
+                RecordType::A
+            )
+            .await
+        ),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn fixed_edns_subnet_is_opt_in_masked_and_isolated_across_cache_generations() {
+    use hickory_server::proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
+    use vantyr_network_dns_settings::AnswerSettings;
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<Option<ClientSubnet>>>> = Default::default();
+    let observed = seen.clone();
+    let _origin = Guard(tokio::spawn(async move {
+        let mut bytes = [0u8; 4096];
+        while let Ok((len, peer)) = origin.recv_from(&mut bytes).await {
+            let request = Message::from_vec(&bytes[..len]).unwrap();
+            let subnet = request
+                .edns
+                .as_ref()
+                .and_then(|edns| edns.options().get(EdnsCode::Subnet))
+                .and_then(|option| match option {
+                    EdnsOption::Subnet(subnet) => Some(*subnet),
+                    _ => None,
+                });
+            observed.lock().unwrap().push(subnet);
+            let octet = match subnet.map(|s| s.source_prefix()) {
+                Some(24) => 20,
+                Some(25) => 30,
+                _ => 10,
+            };
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.metadata.recursion_available = true;
+            response.metadata.recursion_desired = true;
+            response.queries = request.queries.clone();
+            response.answers.push(Record::from_rdata(
+                request.queries[0].name().clone(),
+                60,
+                RData::A(AData(Ipv4Addr::new(192, 0, 2, octet))),
+            ));
+            origin
+                .send_to(&response.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    }));
+    let st = fixture("fixed-ecs");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["upstreams"] = json!([addr.to_string()]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    let name = "location.test.";
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(seen.lock().unwrap().as_slice(), &[None]);
+    let mut desired = managed_safe_search(None);
+    desired.runtime.answer_settings = Some(AnswerSettings {
+        edns_client_subnet: Some("203.0.113.77/24".into()),
+        ..Default::default()
+    });
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    for _ in 0..2 {
+        assert_eq!(
+            addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+            vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+        );
+    }
+    let subnet = seen.lock().unwrap()[1].unwrap();
+    assert_eq!(subnet.addr(), "203.0.113.0".parse::<IpAddr>().unwrap());
+    assert_eq!(subnet.source_prefix(), 24);
+    assert_eq!(subnet.scope_prefix(), 0);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "same-context requests should use the maintained cache"
+    );
+    desired
+        .runtime
+        .answer_settings
+        .as_mut()
+        .unwrap()
+        .edns_client_subnet = Some("203.0.113.77/25".into());
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(
+        addresses(&tcp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.30".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    // A client cannot request a private reverse name through the public subnet pool.
+    udp_query(
+        mapped(),
+        server.bind_addr(),
+        "1.1.168.192.in-addr.arpa.",
+        RecordType::PTR,
+    )
+    .await;
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    desired.runtime.answer_settings = None;
+    set_desired(&control, 3, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(seen.lock().unwrap().as_slice().last(), Some(&None));
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn diagnostics_are_delivered_executed_reported_and_retried_without_duplicate_queries() {
+    use vantyr_network_dns_settings::{
+        DnsProbeRequest, ProbeOutcome, ProbeRecordType, ProbeTarget,
+    };
+    let upstream = counted_upstream(BTreeMap::from([(
+        "probe.test.".into(),
+        vec!["192.0.2.90".parse().unwrap()],
+    )]))
+    .await;
+    let st = fixture("diagnostic-delivery");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let mut local = config_value(0, 2);
+    local["upstreams"] = json!([upstream.addr.to_string()]);
+    let (server, worker) = standalone(&st, &mgmt, &ca, local).await;
+    set_desired(&control, 1, &managed_safe_search(None));
+    let id = Uuid::new_v4();
+    control.0.lock().unwrap().pending_probes = vec![DnsProbeRequest {
+        id,
+        name: "probe.test".into(),
+        record_type: ProbeRecordType::A,
+        target: ProbeTarget::Upstream,
+        expires_at: Utc::now() + chrono::Duration::seconds(30),
+    }];
+    worker.sync_once(&server).await;
+    let report = control.0.lock().unwrap().reports.last().unwrap().clone();
+    assert_eq!(report.probe_results.len(), 1);
+    let result = report.probe_results[0].clone();
+    assert_eq!(result.id, id);
+    assert_eq!(result.outcome, ProbeOutcome::Answered);
+    assert!(result.answers.iter().any(|a| a.contains("192.0.2.90")));
+    assert_eq!(upstream.count("probe.test."), 1);
+    worker.sync_once(&server).await;
+    assert_eq!(
+        control
+            .0
+            .lock()
+            .unwrap()
+            .reports
+            .last()
+            .unwrap()
+            .probe_results,
+        vec![result]
+    );
+    assert_eq!(
+        upstream.count("probe.test."),
+        1,
+        "retrying a delivered result must not re-run the lookup"
+    );
+    control.0.lock().unwrap().pending_probes.clear();
+    worker.sync_once(&server).await;
+    assert!(control
+        .0
+        .lock()
+        .unwrap()
+        .reports
+        .last()
+        .unwrap()
+        .probe_results
+        .is_empty());
+    server.stop_shared().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_client_addresses_replace_old_bindings_and_reset_restores_them() {
+    use vantyr_network_dns_settings::DeviceDnsSettings;
+    let st = fixture("client-address-replacement");
+    let (mgmt, ca, control, _guard) = start_control().await;
+    let (server, worker) = standalone(&st, &mgmt, &ca, config_value(0, 2)).await;
+    let mut desired = managed_safe_search(None);
+    desired.runtime.device_dns.insert(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap(),
+        DeviceDnsSettings {
+            client_addresses: Some(vec!["127.0.0.3".into()]),
+            upstream_settings: None,
+            filtering_enabled: true,
+            log_queries: true,
+            safe_search: None,
+        },
+    );
+    set_desired(&control, 1, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(server.management_state().unwrap().config_version, 1);
+    let name = "managed.block.test.";
+    assert_eq!(
+        udp_query(mapped(), server.bind_addr(), name, RecordType::A)
+            .await
+            .response_code,
+        ResponseCode::NXDomain
+    );
+    assert_eq!(
+        addresses(
+            &tcp_query(
+                "127.0.0.3".parse().unwrap(),
+                server.bind_addr(),
+                name,
+                RecordType::A
+            )
+            .await
+        ),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    desired.runtime.device_dns.clear();
+    set_desired(&control, 2, &desired);
+    worker.sync_once(&server).await;
+    assert_eq!(
+        addresses(&udp_query(mapped(), server.bind_addr(), name, RecordType::A).await),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        tcp_query(
+            "127.0.0.3".parse().unwrap(),
+            server.bind_addr(),
+            name,
+            RecordType::A
+        )
+        .await
+        .response_code,
+        ResponseCode::NXDomain
+    );
     server.stop_shared().await;
     worker.shutdown().await;
 }

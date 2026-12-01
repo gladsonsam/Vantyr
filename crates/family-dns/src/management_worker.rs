@@ -47,6 +47,7 @@ pub struct ManagementWorker {
     /// In-memory cache-clear ack. Deliberately NOT persisted: persisting a
     /// receipt would bump the bundle generation, which a clear must never do.
     clear_ack: Mutex<Option<ClearAckDto>>,
+    probe_results: Mutex<BTreeMap<Uuid, vantyr_network_dns_settings::DnsProbeResult>>,
     last_renewal: Mutex<Option<std::time::Instant>>,
 }
 
@@ -64,6 +65,7 @@ impl ManagementWorker {
             task: Mutex::new(None),
             error: Mutex::new(None),
             clear_ack: Mutex::new(None),
+            probe_results: Mutex::new(BTreeMap::new()),
             last_renewal: Mutex::new(None),
         }
     }
@@ -189,6 +191,23 @@ impl ManagementWorker {
             },
         }
 
+        {
+            let mut results = self.probe_results.lock().unwrap();
+            results.retain(|id, _| {
+                response
+                    .pending_probes
+                    .iter()
+                    .any(|p| p.id == *id && p.expires_at > Utc::now())
+            });
+        }
+        for probe in response.pending_probes.iter().take(2) {
+            let cached = self.probe_results.lock().unwrap().contains_key(&probe.id);
+            if cached || probe.expires_at <= Utc::now() {
+                continue;
+            }
+            let result = crate::diagnostics::run(server, probe).await;
+            self.probe_results.lock().unwrap().insert(probe.id, result);
+        }
         self.handle_manual_tokens(server, &desired, &response.pending_refreshes)
             .await;
         let _ = self
@@ -241,6 +260,35 @@ impl ManagementWorker {
                     ));
                 }
             }
+            let previous_device_dns = applied
+                .as_ref()
+                .map(|s| s.captured_device_dns.clone())
+                .unwrap_or_default();
+            let captured_device_dns = crate::managed_devices::capture(
+                &local,
+                &desired.runtime.device_dns,
+                &previous_device_dns,
+            );
+            let previous_answers = applied
+                .as_ref()
+                .and_then(|state| state.captured_answers.clone());
+            let captured_answers = desired.runtime.answer_settings.as_ref().map(|_| {
+                previous_answers
+                    .clone()
+                    .unwrap_or_else(|| crate::managed_answers::capture(&local))
+            });
+            let previous_access = applied.as_ref().and_then(|s| s.captured_access.clone());
+            let captured_access = desired.runtime.access_settings.as_ref().map(|_| {
+                previous_access
+                    .clone()
+                    .unwrap_or_else(|| crate::managed_access::AccessBaseline::capture(&local))
+            });
+            let previous_upstreams = applied.as_ref().and_then(|s| s.captured_upstreams.clone());
+            let captured_upstreams = desired.runtime.upstream_settings.as_ref().map(|_| {
+                previous_upstreams
+                    .clone()
+                    .unwrap_or_else(|| crate::managed_upstreams::UpstreamBaseline::capture(&local))
+            });
             let previous_records = applied
                 .as_ref()
                 .and_then(|s| s.captured_local_records.clone());
@@ -341,10 +389,47 @@ impl ManagementWorker {
                 Some(records) => records.iter().map(|r| r.to_local()).collect(),
                 None => previous_records.unwrap_or_else(|| local.rewrites.clone()),
             };
+            match &desired.runtime.upstream_settings {
+                Some(settings) => crate::managed_upstreams::apply(&mut candidate, settings)
+                    .map_err(|e| ManagementError::Integrity(e.to_string()))?,
+                None => {
+                    if let Some(original) = previous_upstreams {
+                        original.restore(&mut candidate);
+                    }
+                }
+            }
+            if let Some(settings) = desired
+                .runtime
+                .answer_settings
+                .as_ref()
+                .or(previous_answers.as_ref())
+            {
+                crate::managed_answers::apply(&mut candidate, settings)
+                    .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+            }
+            match &desired.runtime.access_settings {
+                Some(settings) => crate::managed_access::apply(&mut candidate, settings)
+                    .map_err(|e| ManagementError::Integrity(e.to_string()))?,
+                None => {
+                    if let Some(original) = previous_access {
+                        original.restore(&mut candidate);
+                    }
+                }
+            }
             candidate
                 .validate()
                 .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+            crate::managed_devices::apply(
+                &mut candidate,
+                &desired.runtime.device_dns,
+                &previous_device_dns,
+            )
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
             let state = ManagementState {
+                captured_device_dns,
+                captured_answers,
+                captured_access,
+                captured_upstreams,
                 captured_local_records,
                 config_version: version,
                 digest: digest_value.to_owned(),
@@ -668,6 +753,14 @@ impl ManagementWorker {
                 })
                 .unwrap_or_default(),
             clear_ack: clear_ack.into_iter().collect(),
+            probe_results: self
+                .probe_results
+                .lock()
+                .unwrap()
+                .values()
+                .take(2)
+                .cloned()
+                .collect(),
         };
         self.client.report(&body).await
     }
@@ -766,6 +859,7 @@ pub(crate) fn apply_runtime_settings(
     captured_baseline: Option<&crate::config::SafeSearchConfig>,
     device_baselines: &BTreeMap<Uuid, Option<crate::config::SafeSearchConfig>>,
 ) -> Result<(), ManagementError> {
+    config.cache.dnssec = settings.cache.dnssec;
     config.cache.enabled = settings.cache.enabled;
     config.cache.max_entries = settings.cache.max_entries;
     config.cache.positive_min_ttl_secs = settings.cache.positive_min_ttl_secs;
@@ -835,6 +929,25 @@ pub(crate) fn merge_config(
     desired: &ManagementConfig,
 ) -> Result<FilterConfig, ManagementError> {
     let mut combined = local.filter.clone();
+    if let Some(rules) = desired
+        .runtime
+        .custom_rules
+        .as_ref()
+        .filter(|rules| !rules.trim().is_empty())
+    {
+        if combined
+            .enabled_source_ids()
+            .iter()
+            .any(|id| id == "managed-custom-rules")
+        {
+            return Err(ManagementError::Conflict(
+                "Custom rule id collides with a local source".into(),
+            ));
+        }
+        combined
+            .inline_rules
+            .insert("managed-custom-rules".into(), rules.clone());
+    }
     let local_ids: BTreeSet<&str> = combined
         .sources
         .iter()

@@ -16,6 +16,17 @@ network provisioning. Feature rows alone cannot establish that outcome. DNS
 endpoint readiness, device observations and coverage evidence must compose with
 the separate managed inspection and controller-provisioning contracts.
 
+## DNS management UI expansion (2026-12-01)
+
+The [implementation record](network-dns-management-expansion.md) describes the
+new managed settings, simple setup screens, bounded diagnostic flow and
+household query retention. These are source candidates with local tests, not
+an overall AdGuard parity or deployment claim. Standalone DHCP, DNSCrypt,
+listener/certificate setup, optimistic stale serving and additional gaps remain
+open as listed in that record. Earlier engine assessments below describe their
+original seams; the fixed custom ECS implementation adds a typed pre-send
+option per resolver instance without sharing cache contexts across subnets.
+
 ## Current batch
 
 | Work | State | Ownership and acceptance gate |

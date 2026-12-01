@@ -61,6 +61,14 @@ pub struct ManagementState {
     #[serde(default)]
     pub last_error: Option<String>,
     /// Operator rewrite list captured before management; restored on reset.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub captured_device_dns: crate::managed_devices::DeviceBaselines,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_answers: Option<vantyr_network_dns_settings::AnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_access: Option<crate::managed_access::AccessBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_upstreams: Option<crate::managed_upstreams::UpstreamBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_local_records: Option<Vec<crate::config::RecordSpec>>,
     /// Local-state bookkeeping, NOT a desired/wire provider field. The actual
@@ -92,6 +100,38 @@ pub fn receipt_key(id: &str, seq: u64, version: u64) -> String {
 /// trust, upstreams, listener, paths, device mapping and every unsupported
 /// response hint are never part of this value.
 fn validate_runtime(settings: &RuntimeSettingsDto) -> Result<(), ManagementError> {
+    if let Some(answers) = &settings.answer_settings {
+        answers
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if let Some(rules) = &settings.custom_rules {
+        vantyr_network_dns_settings::validate_custom_rules(rules)
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if settings.device_dns.len() > 32 {
+        return Err(ManagementError::Integrity(
+            "Too many device DNS overrides".into(),
+        ));
+    }
+    for (id, device) in &settings.device_dns {
+        if id.is_nil() {
+            return Err(ManagementError::Integrity("Nil device DNS UUID".into()));
+        }
+        device
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if let Some(access) = &settings.access_settings {
+        access
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if let Some(upstreams) = &settings.upstream_settings {
+        upstreams
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
     let invalid = || ManagementError::Integrity("applied runtime settings are invalid".into());
     if settings.cache.max_entries > MAX_CACHE_ENTRIES {
         return Err(invalid());
@@ -155,6 +195,56 @@ fn validate_runtime(settings: &RuntimeSettingsDto) -> Result<(), ManagementError
 
 /// Structural checks used by bundle consistency on load and apply.
 pub fn validate_state(state: &ManagementState) -> Result<(), ManagementError> {
+    for settings in state.captured_device_dns.values().flatten() {
+        settings
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if state.config.runtime.answer_settings.is_some() != state.captured_answers.is_some() {
+        return Err(ManagementError::Integrity(
+            "Missing original answer settings".into(),
+        ));
+    }
+    if let Some(answers) = &state.captured_answers {
+        answers
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if state
+        .config
+        .runtime
+        .device_dns
+        .keys()
+        .collect::<std::collections::BTreeSet<_>>()
+        != state
+            .captured_device_dns
+            .keys()
+            .collect::<std::collections::BTreeSet<_>>()
+    {
+        return Err(ManagementError::Integrity(
+            "Missing original per-device DNS settings".into(),
+        ));
+    }
+    if let Some(original) = &state.captured_access {
+        original
+            .clients
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+        original
+            .admission
+            .validate()
+            .map_err(|e| ManagementError::Integrity(e.to_string()))?;
+    }
+    if state.config.runtime.access_settings.is_some() != state.captured_access.is_some() {
+        return Err(ManagementError::Integrity(
+            "Missing original access settings".into(),
+        ));
+    }
+    if state.config.runtime.upstream_settings.is_some() != state.captured_upstreams.is_some() {
+        return Err(ManagementError::Integrity(
+            "Missing original upstream settings".into(),
+        ));
+    }
     if state.config.runtime.local_records.is_some() != state.captured_local_records.is_some() {
         return Err(ManagementError::Integrity(
             "local record baseline is missing".into(),
@@ -571,10 +661,27 @@ impl ManagementClient {
                 "response names another household, gateway or kind".into(),
             ));
         }
+        if response.pending_probes.len() > 2 {
+            return Err(ManagementError::LimitExceeded);
+        }
+        let mut probes = std::collections::BTreeSet::new();
+        for probe in &response.pending_probes {
+            if probe.id.is_nil()
+                || !probes.insert(probe.id)
+                || vantyr_network_dns_settings::hostname(&probe.name).is_err()
+                || probe.expires_at <= response.server_time
+                || probe.expires_at - response.server_time > chrono::Duration::seconds(60)
+            {
+                return Err(ManagementError::Integrity(
+                    "Invalid DNS diagnostic request".into(),
+                ));
+            }
+        }
         if response.config_version == 0 {
             if response.body_sha256.is_some()
                 || response.config.is_some()
                 || !response.pending_cache_clear.is_empty()
+                || !response.pending_probes.is_empty()
             {
                 return Err(ManagementError::Integrity(
                     "versionless response carried config or command fields".into(),
@@ -742,6 +849,10 @@ mod tests {
             receipt_expiry: BTreeMap::new(),
             applied_at: None,
             last_error: None,
+            captured_device_dns: BTreeMap::new(),
+            captured_answers: None,
+            captured_access: None,
+            captured_upstreams: None,
             captured_local_records: None,
             captured_local_safe_search: None,
             captured_device_safe_search: BTreeMap::new(),

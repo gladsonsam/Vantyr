@@ -166,7 +166,7 @@ pub async fn ingest(
     .await?;
 
     // Hard caps on every write, including concurrent batches in this household.
-    let cfg = DnsEventRetention::from_env().clamped();
+    let cfg = DnsEventRetention::for_household(&mut tx, worker.household_id).await?;
     dns_events_db::prune_household_events(
         &mut tx,
         worker.household_id,
@@ -548,14 +548,14 @@ pub async fn search(
         to,
     };
 
-    let cfg = DnsEventRetention::from_env().clamped();
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
     // Privacy shortening/count eviction and alert payload retirement share H.
     super::db::lock_household(&mut tx, hid).await?;
-    let privacy = super::dns_events_retention::DnsEventRetention::from_env().clamped();
+    let privacy = DnsEventRetention::for_household(&mut tx, hid).await?;
+    let cfg = privacy;
     dns_events_db::prune_household_events(
         &mut tx,
         hid,
@@ -746,7 +746,7 @@ pub async fn stats(
         .await?;
     // Privacy shortening/count eviction and alert payload retirement share H.
     super::db::lock_household(&mut tx, hid).await?;
-    let privacy = super::dns_events_retention::DnsEventRetention::from_env().clamped();
+    let privacy = DnsEventRetention::for_household(&mut tx, hid).await?;
     dns_events_db::prune_household_events(
         &mut tx,
         hid,
@@ -784,7 +784,7 @@ pub async fn stats(
         window.bucket_count(),
     )
     .await?;
-    let cfg = DnsEventRetention::from_env().clamped();
+    let cfg = privacy;
     let scoped = dns_events_db::retention_state(&mut tx, hid, device_id).await?;
     let household = dns_events_db::retention_state(&mut tx, hid, None).await?;
     tx.commit().await?;

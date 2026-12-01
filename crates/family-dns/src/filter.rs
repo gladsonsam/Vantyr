@@ -177,6 +177,20 @@ pub fn prepare(
             .source_origin(id)
             .ok_or_else(|| FilterError::Invalid(format!("source {id} has unknown origin")))?;
         let (bytes, source_url) = match origin {
+            SourceOrigin::Inline => {
+                let bytes = config
+                    .inline_rules
+                    .get(id)
+                    .ok_or_else(|| FilterError::Invalid("Missing inline rules".into()))?
+                    .as_bytes()
+                    .to_vec();
+                if bytes.len() > remaining {
+                    return Err(FilterError::Invalid(
+                        "Inline rules exceed aggregate byte bound".into(),
+                    ));
+                }
+                (bytes, None)
+            }
             SourceOrigin::Local => {
                 let spec = config
                     .sources
@@ -322,6 +336,17 @@ fn checked_recompile(
         let bytes = BASE64.decode(&list.bytes_b64).map_err(|error| {
             FilterError::Invalid(format!("list {} has invalid base64: {error}", list.id))
         })?;
+        if list.origin == SourceOrigin::Inline
+            && config
+                .inline_rules
+                .get(&list.id)
+                .map(|rules| rules.as_bytes())
+                != Some(bytes.as_slice())
+        {
+            return Err(FilterError::Invalid(
+                "Persisted inline rules disagree with configured bytes".into(),
+            ));
+        }
         loaded.push(LoadedList {
             id: list.id.clone(),
             format: list.format,

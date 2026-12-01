@@ -15,6 +15,7 @@ import type {
   DnsBlockingList,
 } from "@/api/types";
 import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
+import { DnsCustomRulesCard } from "@/features/network/dns/DnsCustomRulesCard";
 import { DnsListsCard } from "@/features/network/dns/DnsListsCard";
 import { RequireDnsManagement } from "@/features/network/dns/dnsManagementContext";
 import type { DnsEditor } from "@/features/network/dns/dnsEditor";
@@ -39,10 +40,12 @@ function BlockingControls({
   householdId,
   desired,
   editor,
+  customRules,
 }: {
   householdId: string;
   desired: DnsDesiredView | null;
   editor: DnsEditor;
+  customRules: boolean;
 }) {
   const catalog = useQuery({
     queryKey: [...dnsKeys.root(householdId), "blocking-catalog"],
@@ -351,6 +354,7 @@ function BlockingControls({
           View blocked activity
         </Link>
       </p>
+      {customRules ? <DnsCustomRulesCard desired={desired} editor={editor} /> : null}
       <details className="rounded-xl border border-border px-4 py-3">
         <summary className="cursor-pointer text-sm font-medium">Lists & updates</summary>
         <div className="pt-5">
@@ -368,5 +372,9 @@ function BlockingControls({
 }
 
 export function NetworkBlockingPage() {
-  return <RequireDnsManagement>{(props) => <BlockingControls {...props} />}</RequireDnsManagement>;
+  return (
+    <RequireDnsManagement>
+      {(props) => <BlockingControls {...props} customRules={!!props.supported.custom_rules} />}
+    </RequireDnsManagement>
+  );
 }

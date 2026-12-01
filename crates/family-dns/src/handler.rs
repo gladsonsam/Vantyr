@@ -125,9 +125,6 @@ pub struct FilteringHandler {
     /// Optional opt-in event channel. `None` keeps the resolver exactly as it
     /// was before event reporting existed; `Some` never blocks a query.
     events: Option<Arc<EventQueue>>,
-    /// One admission gate for the listener lifetime, shared by every transport
-    /// registered on this handler. Reloads cannot reset its bounded buckets.
-    admission: Arc<Admission>,
     /// Empty-by-default exact-nonce registry, shared with the DnsServer that
     /// installs challenges through the authenticated management pull.
     challenges: Arc<RwLock<ChallengeRegistry>>,
@@ -141,25 +138,23 @@ impl FilteringHandler {
     pub(crate) fn with_events(
         current: SnapshotHandle,
         events: Option<Arc<EventQueue>>,
-        admission: Arc<Admission>,
         challenges: Arc<RwLock<ChallengeRegistry>>,
     ) -> Self {
         Self {
             current,
             events,
-            admission,
             challenges,
             #[cfg(test)]
             test_admission_check: None,
         }
     }
 
-    fn check_admission(&self, source: IpAddr) -> Option<AdmissionDenial> {
+    fn check_admission(&self, source: IpAddr, admission: &Admission) -> Option<AdmissionDenial> {
         #[cfg(test)]
         if let Some(check) = &self.test_admission_check {
             return check(source);
         }
-        self.admission.check(source)
+        admission.check(source)
     }
 
     /// Current full-policy coordinates from the one frozen snapshot. The
@@ -455,9 +450,12 @@ impl FilteringHandler {
                 // normal forward query for the canonical target takes, so a
                 // route (or an authoritative local zone) is honoured without a
                 // resolver registry, a second suffix walk or a root fallback.
-                for record in
-                    crate::upstream::lookup_target_records(&snapshot.catalog, target, *rtype)
-                        .await?
+                for record in crate::upstream::lookup_target_records(
+                    snapshot.catalog_for(request.src().ip()),
+                    target,
+                    *rtype,
+                )
+                .await?
                 {
                     message.answers.push(record);
                 }
@@ -530,7 +528,7 @@ impl FilteringHandler {
                     source,
                     &target,
                     qtype,
-                    Some(snapshot.filter.as_ref()),
+                    snapshot.filter_for(source),
                 );
                 if !decision.allow {
                     return Some(AliasDenial {
@@ -810,6 +808,15 @@ impl RequestHandler for FilteringHandler {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         };
+        let events = if snapshot
+            .config
+            .dns_settings_for(request.src().ip())
+            .is_some_and(|settings| !settings.log_queries)
+        {
+            None
+        } else {
+            self.events.clone()
+        };
         // Nonce detection runs BEFORE every early branch, including BADVERS,
         // malformed handling and admission. A private verification query is
         // excluded from the journal entirely (no name, no proof, no event);
@@ -829,7 +836,7 @@ impl RequestHandler for FilteringHandler {
             })
             .unwrap_or(false);
         if controlled_before {
-            if let Some(queue) = &self.events {
+            if let Some(queue) = &events {
                 queue.note_nonce_excluded();
             }
         }
@@ -844,7 +851,7 @@ impl RequestHandler for FilteringHandler {
             // fabricated. The actual BADVERS response is still journaled.
             let badvers = Self::withheld_decision(request, "badvers");
             let mut guard = EventGuard {
-                queue: self.events.clone(),
+                queue: events.clone(),
                 decision: Some(badvers),
             };
             return send_error_observed(
@@ -863,11 +870,11 @@ impl RequestHandler for FilteringHandler {
         let Ok(info) = request.request_info() else {
             let decision = Self::withheld_decision(request, "malformed");
             let mut guard = EventGuard {
-                queue: self.events.clone(),
+                queue: events.clone(),
                 decision: Some(decision),
             };
             let response_info = snapshot
-                .catalog
+                .catalog_for(request.src().ip())
                 .handle_request::<R, T>(request, response_handle)
                 .await;
             record_response(&mut guard.decision, &response_info, Some("not_processed"));
@@ -878,11 +885,11 @@ impl RequestHandler for FilteringHandler {
         {
             let decision = Self::withheld_decision(request, "non_query");
             let mut guard = EventGuard {
-                queue: self.events.clone(),
+                queue: events.clone(),
                 decision: Some(decision),
             };
             let response_info = snapshot
-                .catalog
+                .catalog_for(request.src().ip())
                 .handle_request::<R, T>(request, response_handle)
                 .await;
             record_response(&mut guard.decision, &response_info, Some("not_processed"));
@@ -896,14 +903,32 @@ impl RequestHandler for FilteringHandler {
         // Operator-local admission runs before policy. No revision, device or
         // filter conclusion is evaluated here, so the single observation for
         // this refusal carries none of that evidence.
-        if let Some(denial) = self.check_admission(source) {
+        if !snapshot.client_access.permits(source) {
+            if controlled_before {
+                return send_error(request, &mut response_handle, ResponseCode::Refused).await;
+            }
+            let refused = Self::withheld_decision(request, "client_access_denied");
+            let mut guard = EventGuard {
+                queue: events.clone(),
+                decision: Some(refused),
+            };
+            return send_error_observed(
+                request,
+                &mut response_handle,
+                ResponseCode::Refused,
+                &mut guard.decision,
+                None,
+            )
+            .await;
+        }
+        if let Some(denial) = self.check_admission(source, &snapshot.admission) {
             if controlled_before {
                 // Consume the same gate but never export a private nonce.
                 return send_error(request, &mut response_handle, ResponseCode::Refused).await;
             }
             let refused = Self::withheld_decision(request, denial.event_code());
             let mut guard = EventGuard {
-                queue: self.events.clone(),
+                queue: events.clone(),
                 decision: Some(refused),
             };
             return send_error_observed(
@@ -953,7 +978,7 @@ impl RequestHandler for FilteringHandler {
             source,
             &qname,
             qtype,
-            Some(snapshot.filter.as_ref()),
+            snapshot.filter_for(source),
         );
         debug!(
             %qname,
@@ -980,7 +1005,7 @@ impl RequestHandler for FilteringHandler {
         base.filter_source_id = decision.filter_source_id.clone();
         base.filter_source_kind = decision.filter_source_kind.clone();
         let mut guard = EventGuard {
-            queue: self.events.clone(),
+            queue: events.clone(),
             decision: Some(base),
         };
         if !decision.allow {
@@ -1111,7 +1136,7 @@ impl RequestHandler for FilteringHandler {
             // denial. It runs only after policy and synthetic rewrites/suppressions, so list rewrites, suppressions, sinkhole denials and
             // SafeSearch ANY answers keep their existing behaviour. The policy
             // evidence already on the guard was really evaluated and stays.
-            if self.admission.any_guard(source, qtype) {
+            if snapshot.admission.any_guard(source, qtype) {
                 if let Some(final_decision) = guard.decision.as_mut() {
                     final_decision.allow = Some(false);
                     final_decision.reason_code = AdmissionDenial::AnyGuard.event_code().to_owned();
@@ -1127,7 +1152,7 @@ impl RequestHandler for FilteringHandler {
             }
             let capture = CaptureHandler::default();
             let _catalog_info = snapshot
-                .catalog
+                .catalog_for(request.src().ip())
                 .handle_request::<CaptureHandler, T>(request, capture.clone())
                 .await;
             let Some(bytes) = capture
@@ -1212,6 +1237,7 @@ impl RequestHandler for FilteringHandler {
         let mut message = message;
         if cache_settings.disable_ipv6 {
             Self::strip_ipv6_records(&mut message);
+            message.metadata.authentic_data = false; // Shaped answers are not the validated RRset.
         }
 
         send_allowed_observed(request, &mut response_handle, message, &mut guard.decision).await
@@ -1333,7 +1359,7 @@ fn note_coverage(queue: &Option<Arc<EventQueue>>, decision: &FinalDecision) {
         "badvers" => queue.note_badvers(),
         "malformed" => queue.note_malformed(),
         "non_query" => queue.note_non_query(),
-        "admission_limited" | "admission_full" | "admission_any_guard" => {
+        "client_access_denied" | "admission_limited" | "admission_full" | "admission_any_guard" => {
             queue.note_admission_denied()
         }
         _ => {}
@@ -1504,7 +1530,6 @@ mod tests {
                 let mut handler = FilteringHandler::with_events(
                     Arc::new(RwLock::new(snapshot)),
                     None,
-                    Arc::new(Admission::new(&config.admission)),
                     Arc::new(RwLock::new(crate::verification::ChallengeRegistry::new())),
                 );
                 handler.test_admission_check =

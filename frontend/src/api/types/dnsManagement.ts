@@ -51,6 +51,7 @@ export interface DnsServiceCatalog {
  * seconds and a minimum may not exceed its maximum. Defaults: enabled, 4096 entries, every bound null.
  */
 export interface DnsCacheSettings {
+  dnssec?: boolean;
   enabled: boolean;
   max_entries: number;
   positive_min_ttl_secs: number | null;
@@ -89,7 +90,60 @@ export type DnsLocalRecord =
   | { type: "a" | "aaaa"; name: string; ttl: number; addr: string }
   | { type: "cname"; name: string; ttl: number; target: string };
 
+export type DnsEncryptedUpstream =
+  | {
+      scheme: "dot" | "doq";
+      bootstrap: string;
+      port: number | null;
+      server_name: string;
+      ca_pem: string | null;
+    }
+  | {
+      scheme: "doh" | "h3";
+      bootstrap: string;
+      port: number | null;
+      server_name: string;
+      path: string;
+      ca_pem: string | null;
+    };
+export type DnsUpstreamGroup =
+  | { mode: "default" }
+  | { mode: "plain"; upstreams: string[] }
+  | { mode: "encrypted"; upstreams: DnsEncryptedUpstream[] };
+export interface DnsUpstreamSettings {
+  primary: DnsUpstreamGroup;
+  fallback: DnsUpstreamGroup | null;
+  routes: { suffix: string; target: DnsUpstreamGroup }[];
+  strategy: "query_statistics" | "user_provided_order" | "round_robin";
+  concurrency: number;
+}
+
+export interface DnsAccessSettings {
+  clients: { allowed_clients: string[]; blocked_clients: string[] };
+  rate_limit: { enabled: boolean; queries_per_second: number; burst: number };
+  limit_exemptions: string[];
+  refuse_any: boolean;
+}
+
+export interface DnsDeviceSettings {
+  client_addresses: string[] | null;
+  upstream_settings: DnsUpstreamSettings | null;
+  filtering_enabled: boolean;
+  log_queries: boolean;
+  safe_search: DnsSafeSearchSettings | null;
+}
+export interface DnsAnswerSettings {
+  edns_client_subnet?: string | null;
+  disable_ipv6: boolean;
+  use_hosts_file: boolean;
+  bogus_nxdomain_ips: string[];
+}
 export interface DnsRuntimeSettings {
+  answer_settings?: DnsAnswerSettings;
+  custom_rules?: string;
+  device_dns?: Record<string, DnsDeviceSettings>;
+  access_settings?: DnsAccessSettings;
+  upstream_settings?: DnsUpstreamSettings;
   local_records?: DnsLocalRecord[];
   cache: DnsCacheSettings;
   deny: DnsDenySettings;
@@ -141,6 +195,9 @@ export interface DnsDeliveryView {
 
 /** What the server supports. `worker_consumer: "opt_in"` is not evidence of installation or verification. */
 export interface DnsSupportedView {
+  diagnostics?: boolean;
+  access_settings?: boolean;
+  upstream_settings?: boolean;
   local_records?: boolean;
   scheduled_fetch: boolean;
   manual_refresh: boolean;
@@ -152,6 +209,10 @@ export interface DnsSupportedView {
    * adds no per-device control and does not change what `safe_search` means.
    */
   device_safe_search?: boolean;
+  device_dns?: boolean;
+  custom_rules?: boolean;
+  answer_settings?: boolean;
+  dnssec?: boolean;
   statistics: boolean;
   serve_stale: boolean;
   /** Cache enable, size and TTL bounds. */
@@ -215,7 +276,17 @@ export type DnsOperation =
   | { op: "set_block_page_html"; html: string }
   | { op: "reset_block_page_html" }
   | { op: "set_local_records"; records: DnsLocalRecord[] }
-  | { op: "reset_local_records" };
+  | { op: "reset_local_records" }
+  | { op: "set_upstreams"; settings: DnsUpstreamSettings }
+  | { op: "reset_upstreams" }
+  | { op: "set_access"; settings: DnsAccessSettings }
+  | { op: "reset_access" }
+  | { op: "set_device_dns"; device_id: string; settings: DnsDeviceSettings }
+  | { op: "reset_device_dns"; device_id: string }
+  | { op: "set_custom_rules"; rules: string }
+  | { op: "reset_custom_rules" }
+  | { op: "set_answers"; settings: DnsAnswerSettings }
+  | { op: "reset_answers" };
 
 export interface DnsManagementPatchBody {
   /** 0 creates version 1; otherwise must equal the stored version (409 when stale). */
@@ -340,4 +411,31 @@ export interface DnsBlockingCatalog {
   version: string;
   recommended_ids: string[];
   lists: DnsBlockingList[];
+}
+
+export interface DnsDiagnosticResult {
+  id: string;
+  state: "pending" | "complete" | "expired";
+  name?: string;
+  gateway_id?: string;
+  expires_at: string;
+  record_type?: string;
+  target?: "gateway" | "upstream";
+  result?: {
+    id: string;
+    outcome: "answered" | "timed_out" | "failed";
+    response_code: string | null;
+    answers: string[];
+    elapsed_ms: number;
+    bundle_generation: number | null;
+    truncated: boolean;
+  } | null;
+}
+
+export interface DnsPrivacyView {
+  version: number;
+  keep_days: number;
+  max_queries: number;
+  max_keep_days: number;
+  max_query_limit: number;
 }

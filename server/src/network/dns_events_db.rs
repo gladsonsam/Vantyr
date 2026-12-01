@@ -83,16 +83,9 @@ pub async fn device_in_household(
     household_id: Uuid,
     device_id: Uuid,
 ) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(
-        r"SELECT EXISTS (
-            SELECT 1 FROM network_assignments
-            WHERE household_id = $1 AND device_id = $2
-        )",
-    )
-    .bind(household_id)
-    .bind(device_id)
-    .fetch_one(conn)
-    .await
+    // Inventory ownership is the tenant boundary. A newly added device needs
+    // no invented person assignment to receive settings or report DNS activity.
+    super::db::device_in_household_on_conn(conn, household_id, device_id).await
 }
 
 pub async fn batch_receipt(

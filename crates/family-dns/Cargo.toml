@@ -22,6 +22,7 @@ name = "vantyr-dns-private-reverse-recover"
 path = "src/bin/vantyr-dns-private-reverse-recover.rs"
 
 [dependencies]
+vantyr-network-dns-settings = { path = "../network-dns-settings" }
 family-policy          = { path = "../family-policy" }
 vantyr-network-runtime = { path = "../network-runtime" }
 # Accepted bounded filter compiler (Hickory + maintained adblock, default `abp`
@@ -50,12 +51,12 @@ tokio            = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-
 # `https-aws-lc-rs` the maintained DoH/h2 server listener API and
 # `quic-aws-lc-rs` the maintained DoQ server listener API, on the same pinned
 # version already used by the test-only listener below; no new lock version.
-hickory-server   = { version = "=0.26.4", features = ["resolver", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs"] }
+hickory-server   = { version = "=0.26.4", features = ["resolver", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs", "h3-aws-lc-rs"] }
 # Maintained DoT/DoH/DoQ upstream and client transports. `webpki-roots` is
 # mandatory: without a root source Hickory's client config is empty and every
 # verification fails. `quic-aws-lc-rs` also supplies the test-only verifying
 # DoQ client; all are feature edges on the pinned version, no new stack.
-hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "serde", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs", "webpki-roots"] }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "serde", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs", "h3-aws-lc-rs", "dnssec-aws-lc-rs", "webpki-roots"] }
 # Maintained range type for operator-configured CIDR source ranges. Already
 # pinned in the shared workspace lock by the DNS stack; no new version.
 ipnet            = "=2.12.2"
@@ -98,7 +99,7 @@ libc             = "=0.2.191"
 [dev-dependencies]
 # Test-only DoT/DoH/DoQ helpers. Cargo unifies these features with the
 # production hickory-server package while building integration tests.
-hickory-server   = { version = "=0.26.4", features = ["resolver", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs"] }
+hickory-server   = { version = "=0.26.4", features = ["resolver", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs", "h3-aws-lc-rs"] }
 # Already pinned by the Hickory stack; used only to poll the single response
 # stream returned by the test-only DoQ client. No new version or checksum.
 futures-util     = "=0.3.34"

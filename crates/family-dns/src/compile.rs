@@ -186,6 +186,8 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
     }
 
     let candidate = Config {
+        device_dns: base.device_dns.clone(),
+        client_access: base.client_access.clone(),
         household_id: policy.household_id.to_string(),
         policy_revision: policy.revision,
         policy_published_at: Some(policy.published_at),

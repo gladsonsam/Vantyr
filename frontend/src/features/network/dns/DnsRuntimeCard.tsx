@@ -201,7 +201,16 @@ export function DnsRuntimeCard({
     if (ok) setDraft(null);
   };
   const reset = async () => {
-    const ok = await editor.run([{ op: "reset_runtime_settings" }], version);
+    const defaults = defaultDnsRuntime();
+    const ok = await editor.run(
+      [
+        {
+          op: "set_runtime_settings",
+          runtime: { ...saved, cache: defaults.cache, deny: defaults.deny },
+        },
+      ],
+      version,
+    );
     if (ok) setDraft(null);
   };
 
@@ -209,7 +218,7 @@ export function DnsRuntimeCard({
     <SettingsSection
       title="Cache and blocked answers"
       icon={<Database />}
-      help="Only these settings are managed from here. Safe search (the global default) has its own card below, and editing the cache or blocked answers keeps it unchanged. Local records and per-device SafeSearch have their own controls. Upstream servers and listener, trust or path settings stay with the gateway operator. A saved setting is what the gateway should do; the gateway status shows what it reports having applied."
+      help="Remember answers to reduce repeat lookups and choose what devices receive when a name is blocked. Saved changes take effect when your gateway applies them."
     >
       {supported.cache_ttl_controls ? (
         <>
@@ -224,66 +233,71 @@ export function DnsRuntimeCard({
               onCheckedChange={(cacheEnabled) => change({ cacheEnabled })}
             />
           </SettingRow>
-          <SettingRow
-            label="Most answers to keep"
-            help="A limit on the number of cached responses, not on memory. 0 turns the cache off. It is not how many answers are cached right now, which is not reported."
-          >
-            <NumberField
+          <details className="px-5 py-4">
+            <summary className="cursor-pointer text-sm font-medium">
+              Advanced cache settings
+            </summary>
+            <SettingRow
               label="Most answers to keep"
-              value={form.maxEntries}
-              error={err("cache.max_entries")}
-              disabled={locked}
-              onChange={(maxEntries) => change({ maxEntries })}
-            />
-          </SettingRow>
-          <SettingRow
-            label="Keep found answers for"
-            description="Seconds, between the shortest and longest. Empty uses the gateway’s own default."
-          >
-            <div className="flex items-start gap-2">
+              help="A limit on the number of cached responses, not on memory. 0 turns the cache off. It is not how many answers are cached right now, which is not reported."
+            >
               <NumberField
-                label="Shortest time to keep a found answer, seconds"
-                placeholder="Default"
-                value={form.positiveMin}
-                error={err("cache.positive_min_ttl_secs")}
+                label="Most answers to keep"
+                value={form.maxEntries}
+                error={err("cache.max_entries")}
                 disabled={locked}
-                onChange={(positiveMin) => change({ positiveMin })}
+                onChange={(maxEntries) => change({ maxEntries })}
               />
-              <span className="pt-1.5 text-sm text-muted-foreground">to</span>
-              <NumberField
-                label="Longest time to keep a found answer, seconds"
-                placeholder="Default"
-                value={form.positiveMax}
-                error={err("cache.positive_max_ttl_secs")}
-                disabled={locked}
-                onChange={(positiveMax) => change({ positiveMax })}
-              />
-            </div>
-          </SettingRow>
-          <SettingRow
-            label="Keep “no such name” answers for"
-            description="Seconds, between the shortest and longest. Empty uses the gateway’s own default."
-          >
-            <div className="flex items-start gap-2">
-              <NumberField
-                label="Shortest time to keep a no-such-name answer, seconds"
-                placeholder="Default"
-                value={form.negativeMin}
-                error={err("cache.negative_min_ttl_secs")}
-                disabled={locked}
-                onChange={(negativeMin) => change({ negativeMin })}
-              />
-              <span className="pt-1.5 text-sm text-muted-foreground">to</span>
-              <NumberField
-                label="Longest time to keep a no-such-name answer, seconds"
-                placeholder="Default"
-                value={form.negativeMax}
-                error={err("cache.negative_max_ttl_secs")}
-                disabled={locked}
-                onChange={(negativeMax) => change({ negativeMax })}
-              />
-            </div>
-          </SettingRow>
+            </SettingRow>
+            <SettingRow
+              label="Keep found answers for"
+              description="Seconds, between the shortest and longest. Empty uses the gateway’s own default."
+            >
+              <div className="flex items-start gap-2">
+                <NumberField
+                  label="Shortest time to keep a found answer, seconds"
+                  placeholder="Default"
+                  value={form.positiveMin}
+                  error={err("cache.positive_min_ttl_secs")}
+                  disabled={locked}
+                  onChange={(positiveMin) => change({ positiveMin })}
+                />
+                <span className="pt-1.5 text-sm text-muted-foreground">to</span>
+                <NumberField
+                  label="Longest time to keep a found answer, seconds"
+                  placeholder="Default"
+                  value={form.positiveMax}
+                  error={err("cache.positive_max_ttl_secs")}
+                  disabled={locked}
+                  onChange={(positiveMax) => change({ positiveMax })}
+                />
+              </div>
+            </SettingRow>
+            <SettingRow
+              label="Keep “no such name” answers for"
+              description="Seconds, between the shortest and longest. Empty uses the gateway’s own default."
+            >
+              <div className="flex items-start gap-2">
+                <NumberField
+                  label="Shortest time to keep a no-such-name answer, seconds"
+                  placeholder="Default"
+                  value={form.negativeMin}
+                  error={err("cache.negative_min_ttl_secs")}
+                  disabled={locked}
+                  onChange={(negativeMin) => change({ negativeMin })}
+                />
+                <span className="pt-1.5 text-sm text-muted-foreground">to</span>
+                <NumberField
+                  label="Longest time to keep a no-such-name answer, seconds"
+                  placeholder="Default"
+                  value={form.negativeMax}
+                  error={err("cache.negative_max_ttl_secs")}
+                  disabled={locked}
+                  onChange={(negativeMax) => change({ negativeMax })}
+                />
+              </div>
+            </SettingRow>
+          </details>
         </>
       ) : (
         <SettingRow
@@ -293,6 +307,19 @@ export function DnsRuntimeCard({
           {NOT_SUPPORTED}
         </SettingRow>
       )}
+      {supported.dnssec ? (
+        <SettingRow
+          label="Validate DNSSEC"
+          description="Check signed DNS answers. Invalid signatures return an error instead of an answer."
+        >
+          <Switch
+            aria-label="Validate DNSSEC"
+            disabled={locked}
+            checked={form.dnssec}
+            onCheckedChange={(dnssec) => change({ dnssec })}
+          />
+        </SettingRow>
+      ) : null}
       {supported.response_mode_controls ? (
         <>
           <div className="space-y-3 px-5 py-4">
@@ -411,7 +438,7 @@ export function DnsRuntimeCard({
                 title="Reset cache and blocked answers?"
                 confirmLabel="Reset"
                 disabled={locked}
-                body="Restores the cache and blocked-answer defaults and removes managed SafeSearch, global and per device. Gateways then restore their own local baselines."
+                body="Restore the cache and blocked-answer defaults. DNS servers, devices, filtering rules and SafeSearch settings are preserved."
                 onConfirm={() => reset()}
               />
             ) : null

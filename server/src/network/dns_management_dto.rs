@@ -158,6 +158,8 @@ pub struct ServiceCatalogDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSettingsDto {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dnssec: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Cached RESPONSE count bound (not a byte bound). 0 disables the cache.
@@ -176,6 +178,7 @@ pub struct CacheSettingsDto {
 impl Default for CacheSettingsDto {
     fn default() -> Self {
         Self {
+            dnssec: false,
             enabled: true,
             max_entries: DEFAULT_CACHE_ENTRIES,
             positive_min_ttl_secs: None,
@@ -257,6 +260,10 @@ pub enum LocalRecordDto {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_settings: Option<vantyr_network_dns_settings::AnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rules: Option<String>,
     #[serde(default)]
     pub cache: CacheSettingsDto,
     #[serde(default)]
@@ -288,6 +295,12 @@ pub struct RuntimeSettingsDto {
     /// None leaves operator records alone; Some replaces them until reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_records: Option<Vec<LocalRecordDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_settings: Option<vantyr_network_dns_settings::UpstreamSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_settings: Option<vantyr_network_dns_settings::AccessSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_dns: BTreeMap<Uuid, vantyr_network_dns_settings::DeviceDnsSettings>,
 }
 
 /// The ONLY desired config shape. Canonical bytes are `serde_json::to_vec` of
@@ -321,6 +334,29 @@ pub struct PatchBody {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchOperation {
+    SetAnswers {
+        settings: vantyr_network_dns_settings::AnswerSettings,
+    },
+    ResetAnswers {},
+    SetCustomRules {
+        rules: String,
+    },
+    ResetCustomRules {},
+    SetDeviceDns {
+        device_id: Uuid,
+        settings: vantyr_network_dns_settings::DeviceDnsSettings,
+    },
+    ResetDeviceDns {
+        device_id: Uuid,
+    },
+    SetAccess {
+        settings: vantyr_network_dns_settings::AccessSettings,
+    },
+    ResetAccess {},
+    SetUpstreams {
+        settings: vantyr_network_dns_settings::UpstreamSettings,
+    },
+    ResetUpstreams {},
     SetLocalRecords {
         records: Vec<LocalRecordDto>,
     },
@@ -403,6 +439,16 @@ impl PatchOperation {
             Self::ResetSafeSearch {} => "reset_safe_search",
             Self::SetDeviceSafeSearch { .. } => "set_device_safe_search",
             Self::ResetDeviceSafeSearch { .. } => "reset_device_safe_search",
+            Self::SetAnswers { .. } => "set_answers",
+            Self::ResetAnswers { .. } => "reset_answers",
+            Self::SetCustomRules { .. } => "set_custom_rules",
+            Self::ResetCustomRules { .. } => "reset_custom_rules",
+            Self::SetDeviceDns { .. } => "set_device_dns",
+            Self::ResetDeviceDns { .. } => "reset_device_dns",
+            Self::SetAccess { .. } => "set_access",
+            Self::ResetAccess {} => "reset_access",
+            Self::SetUpstreams { .. } => "set_upstreams",
+            Self::ResetUpstreams {} => "reset_upstreams",
             Self::SetLocalRecords { .. } => "set_local_records",
             Self::ResetLocalRecords {} => "reset_local_records",
             Self::SetBlockPageHtml { .. } => "set_block_page_html",
@@ -537,12 +583,21 @@ pub struct WorkerStatusBody {
     /// Empty (and omitted on the wire) when no clear acknowledgement is due.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_ack: Vec<ClearAckDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_results: Vec<vantyr_network_dns_settings::DnsProbeResult>,
 }
 
 // ─── Responses ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
 pub struct SupportedView {
+    pub device_dns: bool,
+    pub custom_rules: bool,
+    pub answer_settings: bool,
+    pub dnssec: bool,
+    pub diagnostics: bool,
+    pub upstream_settings: bool,
+    pub access_settings: bool,
     pub local_records: bool,
     pub scheduled_fetch: bool,
     pub manual_refresh: bool,
@@ -576,6 +631,13 @@ pub struct SupportedView {
 impl Default for SupportedView {
     fn default() -> Self {
         Self {
+            upstream_settings: true,
+            access_settings: true,
+            diagnostics: true,
+            device_dns: true,
+            custom_rules: true,
+            answer_settings: true,
+            dnssec: true,
             local_records: true,
             scheduled_fetch: true,
             manual_refresh: true,
@@ -588,8 +650,8 @@ impl Default for SupportedView {
             cache_ttl_controls: true,
             response_mode_controls: true,
             cache_clear: true,
-            rate_limit: false,
-            retention_controls: false,
+            rate_limit: true,
+            retention_controls: true,
             verified: false,
         }
     }
@@ -700,6 +762,8 @@ pub struct WorkerReadResponse {
     /// Current cache-clear command; omitted when none is pending.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_cache_clear: Vec<PendingCacheClearView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_probes: Vec<vantyr_network_dns_settings::DnsProbeRequest>,
     pub server_time: DateTime<Utc>,
 }
 
@@ -1092,6 +1156,46 @@ fn validate_record_name(name: &str) -> ApiResult<()> {
 }
 
 pub fn validate_runtime_settings(settings: &RuntimeSettingsDto) -> ApiResult<()> {
+    if let Some(answers) = &settings.answer_settings {
+        answers
+            .validate()
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    if let Some(rules) = &settings.custom_rules {
+        vantyr_network_dns_settings::validate_custom_rules(rules)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        if !rules.trim().is_empty() {
+            let source = vantyr_network_filter::ListSource {
+                id: "managed-custom-rules".into(),
+                format: vantyr_network_filter::ListFormat::Abp,
+                bytes: rules.as_bytes(),
+                source_url: None,
+            };
+            vantyr_network_filter::compile(0, &[source], None, &[])
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        }
+    }
+    if settings.device_dns.len() > 32 {
+        return Err(bad("At most 32 device DNS overrides are allowed"));
+    }
+    for (id, device) in &settings.device_dns {
+        if id.is_nil() {
+            return Err(bad("Device must have a valid UUID"));
+        }
+        device
+            .validate()
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    if let Some(access) = &settings.access_settings {
+        access
+            .validate()
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    if let Some(upstreams) = &settings.upstream_settings {
+        upstreams
+            .validate()
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
     if let Some(records) = &settings.local_records {
         validate_local_records(records)?;
     }
@@ -1229,6 +1333,15 @@ fn observed_time(
 /// Validate the whole worker status body before any database work. Every
 /// timestamp is bounded and every untrusted string is sanitized.
 pub fn validate_worker_status(body: &WorkerStatusBody, now: DateTime<Utc>) -> ApiResult<()> {
+    if body.probe_results.len() > 2 {
+        return Err(bad("Too many DNS diagnostic results"));
+    }
+    for result in &body.probe_results {
+        result
+            .validate()
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+
     if body.config_version == 0 || body.config_version > i64::MAX as u64 {
         return Err(bad("config_version is outside the storage bound"));
     }
@@ -1402,6 +1515,7 @@ mod tests {
             "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
         );
         let response = WorkerReadResponse {
+            pending_probes: Vec::new(),
             household_id: read["household_id"].as_str().unwrap().parse().unwrap(),
             gateway_id: read["gateway_id"].as_str().unwrap().parse().unwrap(),
             kind: "dns",
@@ -1741,4 +1855,8 @@ mod local_record_tests {
         )
         .is_err());
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

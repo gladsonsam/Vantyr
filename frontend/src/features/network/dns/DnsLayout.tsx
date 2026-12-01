@@ -16,21 +16,21 @@ import { useNetworkRuntime } from "@/features/network/runtime/NetworkRuntimeSour
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { DnsManagementProvider } from "./dnsManagementContext";
 
-const STATUS = { id: "status", to: "/dns", label: "Status", icon: Activity } as const;
+const STATUS = { id: "status", to: "/network/dns", label: "Overview", icon: Activity } as const;
 /** The existing Activity page, opened on DNS lookups. It lives under Network, not under DNS. */
 const QUERY_LOG = {
   id: "query-log",
   to: "/network/activity",
-  label: "Reported lookups",
+  label: "Query log",
   icon: History,
 } as const;
 /** Administrators only: these edit the saved DNS configuration. */
 const MANAGE = [
-  { id: "lists", to: "/dns/lists", label: "Filter lists", icon: Filter },
-  { id: "services", to: "/dns/services", label: "Blocked services", icon: Globe },
-  { id: "settings", to: "/dns/settings", label: "Cache and answers", icon: Database },
-  { id: "block-page", to: "/dns/block-page", label: "Block page", icon: PanelTop },
-  { id: "other", to: "/dns/other", label: "Other settings", icon: SlidersHorizontal },
+  { id: "lists", to: "/network/dns/filters", label: "Filter lists", icon: Filter },
+  { id: "services", to: "/network/dns/services", label: "Blocked services", icon: Globe },
+  { id: "settings", to: "/network/dns/settings", label: "DNS settings", icon: Database },
+  { id: "block-page", to: "/network/dns/block-page", label: "Block page", icon: PanelTop },
+  { id: "other", to: "/network/dns/other", label: "Other settings", icon: SlidersHorizontal },
 ] as const;
 
 function DnsNav() {
@@ -95,11 +95,12 @@ export function DnsSettingsOutlet() {
         className="flex flex-wrap gap-x-5 gap-y-2 border-b border-border pb-3 text-sm"
       >
         {[
-          ["", "Status"],
-          ["settings", "Resolver"],
+          ["", "Overview"],
+          ["filters", "Filters"],
+          ["settings", "DNS settings"],
+          ["devices", "Devices"],
+          ["records", "Local records"],
           ["services", "Blocked services"],
-          ["block-page", "Block page"],
-          ["other", "Advanced"],
         ].map(([path, label]) => (
           <NavLink
             key={path}
@@ -114,6 +115,12 @@ export function DnsSettingsOutlet() {
             {label}
           </NavLink>
         ))}
+        <NavLink
+          to="/network/activity?source=dns"
+          className="text-muted-foreground hover:text-foreground"
+        >
+          Query log
+        </NavLink>
       </nav>
       <Outlet />
     </div>

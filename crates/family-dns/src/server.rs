@@ -32,7 +32,6 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vantyr_network_runtime::{LkgError, WriteHooks};
 
-use crate::admission::Admission;
 use crate::bundle::{Bundle, BundleStore, BundleValidator};
 use crate::compile::compile;
 use crate::config::{read_config_bounded, Config};
@@ -485,17 +484,10 @@ impl DnsServer {
         // and could let a bad certificate fail after state was persisted.
         let tls_manager = tls.manager.clone();
         let current: SnapshotHandle = Arc::new(RwLock::new(snapshot));
-        // One gate for the whole listener lifetime, owned by this handler and
-        // therefore shared by UDP, TCP and every registered encrypted socket.
-        let admission = Arc::new(Admission::new(&config.admission));
         let boot_id = Uuid::new_v4();
         let challenges = Arc::new(RwLock::new(ChallengeRegistry::new()));
-        let handler = FilteringHandler::with_events(
-            current.clone(),
-            events,
-            admission,
-            Arc::clone(&challenges),
-        );
+        let handler =
+            FilteringHandler::with_events(current.clone(), events, Arc::clone(&challenges));
         let mut endpoint_entries: Vec<ActualEndpoint> = Vec::new();
         let mut server = Server::new(handler);
         let mut attempts = 0;
@@ -799,6 +791,35 @@ impl DnsServer {
             .as_ref()
             .is_some_and(|state| state.config.runtime.safe_search.is_some());
         if let Some(state) = management.as_mut() {
+            let originals = crate::managed_devices::capture(
+                config,
+                &state.config.runtime.device_dns,
+                &Default::default(),
+            );
+            crate::managed_devices::apply(
+                config,
+                &state.config.runtime.device_dns,
+                &state.captured_device_dns,
+            )
+            .map_err(|e| ReloadError::InvalidConfig(e.to_string()))?;
+            state.captured_device_dns = originals;
+            if let Some(settings) = &state.config.runtime.answer_settings {
+                state.captured_answers = Some(crate::managed_answers::capture(config));
+                crate::managed_answers::apply(config, settings)
+                    .map_err(|e| ReloadError::InvalidConfig(e.to_string()))?;
+            }
+            if let Some(settings) = &state.config.runtime.access_settings {
+                state.captured_access =
+                    Some(crate::managed_access::AccessBaseline::capture(config));
+                crate::managed_access::apply(config, settings)
+                    .map_err(|e| ReloadError::InvalidConfig(e.to_string()))?;
+            }
+            if let Some(settings) = &state.config.runtime.upstream_settings {
+                state.captured_upstreams =
+                    Some(crate::managed_upstreams::UpstreamBaseline::capture(config));
+                crate::managed_upstreams::apply(config, settings)
+                    .map_err(|e| ReloadError::InvalidConfig(e.to_string()))?;
+            }
             if let Some(records) = &state.config.runtime.local_records {
                 state.captured_local_records = Some(config.rewrites.clone());
                 config.rewrites = records.iter().map(|r| r.to_local()).collect();
@@ -933,6 +954,21 @@ impl DnsServer {
         identity: String,
     ) -> Result<ReloadOutcome, ReloadError> {
         use ReloadError::*;
+        let active = self.active_snapshot();
+        if !same_transport(&bundle.config, &active.config) {
+            return Err(TransportChange(
+                "listener changes require a gateway restart".into(),
+            ));
+        }
+        if bundle.config.household_id != active.config.household_id {
+            return Err(InvalidConfig(
+                "candidate belongs to another household".into(),
+            ));
+        }
+        for &bound in &self.bound_addrs {
+            reject_upstream_self_loop(&bundle.config, bound)
+                .map_err(|e| InvalidConfig(e.to_string()))?;
+        }
         let revision = bundle.revision();
         let generation = bundle.generation();
         let filter_generation = bundle.filter_generation();
@@ -943,7 +979,7 @@ impl DnsServer {
             filter_generation,
             filter_identity: identity,
         };
-        let snapshot = build_snapshot(
+        let mut snapshot = build_snapshot(
             bundle.config.clone(),
             bundle.policy.clone(),
             self.observations.clone(),
@@ -953,6 +989,14 @@ impl DnsServer {
             bundle.management.clone(),
         )
         .map_err(|e| BuildFailed(e.to_string()))?;
+
+        let previous = self.active_snapshot();
+        if same_admission(&snapshot.config, &previous.config) {
+            // The newly built snapshot has exactly one owner until publication.
+            Arc::get_mut(&mut snapshot)
+                .expect("unpublished snapshot has one owner")
+                .admission = Arc::clone(&previous.admission);
+        }
 
         if let Some(store) = &self.store {
             store

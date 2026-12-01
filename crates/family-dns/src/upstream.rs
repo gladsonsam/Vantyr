@@ -47,6 +47,9 @@ pub(crate) struct CacheControl {
 }
 
 impl CacheControl {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.resolvers.extend(other.resolvers);
+    }
     pub(crate) fn register(&mut self, resolver: &Resolver<ScopedProvider>) {
         self.resolvers.push(resolver.clone());
     }
@@ -465,6 +468,9 @@ impl EncryptedZoneHandler {
                 }
                 // Thin maintained mapping only: Hickory's QUIC client uses the
                 // shared rustls verifier and selects the `doq` ALPN itself.
+                EncryptedUpstreamSpec::H3 { path, .. } => {
+                    NameServerConfig::h3(ip, name, Some(Arc::from(path.as_str())))
+                }
                 EncryptedUpstreamSpec::Doq { .. } => NameServerConfig::quic(ip, name),
             };
             server.connections[0].port = spec.port();

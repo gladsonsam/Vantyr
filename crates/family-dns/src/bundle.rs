@@ -235,6 +235,46 @@ fn consistency(
         ));
     }
     if let Some(state) = management {
+        if let Some(settings) = &state.config.runtime.answer_settings {
+            if crate::managed_answers::capture(config) != *settings {
+                return Err(LkgError::Malformed(
+                    "Managed answer settings disagree with effective configuration".into(),
+                ));
+            }
+        }
+        for (id, settings) in &state.config.runtime.device_dns {
+            let expected = crate::managed_devices::DeviceSettings::from_shared(settings)
+                .map_err(|e| LkgError::Malformed(e.to_string()))?;
+            if config.device_dns.get(id) != Some(&expected) {
+                return Err(LkgError::Malformed(
+                    "Managed device DNS disagrees with effective configuration".into(),
+                ));
+            }
+        }
+        if let Some(settings) = &state.config.runtime.access_settings {
+            let mut expected = config.clone();
+            crate::managed_access::apply(&mut expected, settings)
+                .map_err(|e| LkgError::Malformed(e.to_string()))?;
+            if crate::managed_access::AccessBaseline::capture(&expected)
+                != crate::managed_access::AccessBaseline::capture(config)
+            {
+                return Err(LkgError::Malformed(
+                    "Managed access settings disagree with effective configuration".into(),
+                ));
+            }
+        }
+        if let Some(settings) = &state.config.runtime.upstream_settings {
+            let mut expected = config.clone();
+            crate::managed_upstreams::apply(&mut expected, settings)
+                .map_err(|e| LkgError::Malformed(e.to_string()))?;
+            if crate::managed_upstreams::UpstreamBaseline::capture(&expected)
+                != crate::managed_upstreams::UpstreamBaseline::capture(config)
+            {
+                return Err(LkgError::Malformed(
+                    "Managed upstreams disagree with effective configuration".into(),
+                ));
+            }
+        }
         if let Some(records) = &state.config.runtime.local_records {
             let expected: Vec<_> = records.iter().map(|r| r.to_local()).collect();
             if config.rewrites != expected {
@@ -272,23 +312,13 @@ fn check_filter_consistency(
     filter: Option<&FilterMaterial>,
     management: Option<&ManagementState>,
 ) -> std::result::Result<(), LkgError> {
-    let mut enabled = config.filter.enabled_source_ids();
-    let mut selected = config.filter.selected_service_ids();
-    if let Some(state) = management {
-        enabled.extend(
-            state
-                .config
-                .sources
-                .iter()
-                .filter(|source| source.enabled)
-                .map(|source| source.id.clone()),
-        );
-        selected.extend(state.config.selected_services.iter().cloned());
-        enabled.sort();
-        enabled.dedup();
-        selected.sort();
-        selected.dedup();
-    }
+    let effective = match management {
+        Some(state) => crate::management_worker::merge_config(config, &state.config)
+            .map_err(|e| LkgError::Malformed(e.to_string()))?,
+        None => config.filter.clone(),
+    };
+    let enabled = effective.enabled_source_ids();
+    let selected = effective.selected_service_ids();
     match filter {
         None => {
             if !enabled.is_empty() || !selected.is_empty() {

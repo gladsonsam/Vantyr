@@ -49,7 +49,7 @@ export function DnsLocalRecordsCard({
             ? "Records are currently controlled by the gateway configuration. Saving here takes over its rewrite list."
             : "These saved records replace the gateway’s rewrite list. Check gateway delivery status to see whether they have been applied."}
         </p>
-        <Link to="/dns" className="text-sm underline">
+        <Link to="/network/dns" className="text-sm underline">
           View gateway delivery and applied status
         </Link>
         {records.length === 0 ? (

@@ -17,11 +17,11 @@ attempt are original observations, not report freshness. These fixtures check
 the wire contract; authenticated server/worker, download, durable-publication
 and origin-hit tests provide the behavioral evidence.
 
-Local record client-contract checks:
+Local record and DNS settings client-contract checks:
 
 ```sh
 cd tests/network-contracts/dns-management
-bun test local-records.test.ts
+bun test local-records.test.ts settings.test.ts
 ```
 
 The resolver lifecycle regression uses real UDP/TCP, a verified local HTTPS

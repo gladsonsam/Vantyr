@@ -90,6 +90,8 @@ pub struct ServiceCatalogDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSettingsDto {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dnssec: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_cache_entries")]
@@ -107,6 +109,7 @@ pub struct CacheSettingsDto {
 impl Default for CacheSettingsDto {
     fn default() -> Self {
         Self {
+            dnssec: false,
             enabled: true,
             max_entries: 4096,
             positive_min_ttl_secs: None,
@@ -201,6 +204,10 @@ pub enum LocalRecordDto {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_settings: Option<vantyr_network_dns_settings::AnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rules: Option<String>,
     #[serde(default)]
     pub cache: CacheSettingsDto,
     #[serde(default)]
@@ -229,6 +236,12 @@ pub struct RuntimeSettingsDto {
     /// None leaves operator records alone; Some replaces them until reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_records: Option<Vec<LocalRecordDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_settings: Option<vantyr_network_dns_settings::UpstreamSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_settings: Option<vantyr_network_dns_settings::AccessSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_dns: BTreeMap<Uuid, vantyr_network_dns_settings::DeviceDnsSettings>,
 }
 
 /// The ONLY desired config shape. `runtime` is required: an older body that
@@ -388,6 +401,8 @@ pub struct WorkerReadResponse {
     /// Current cache-clear command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_cache_clear: Vec<PendingCacheClearView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_probes: Vec<vantyr_network_dns_settings::DnsProbeRequest>,
     pub server_time: DateTime<Utc>,
 }
 
@@ -412,6 +427,8 @@ pub struct WorkerStatusBody {
     /// Current cache-clear acknowledgements; omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_ack: Vec<ClearAckDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_results: Vec<vantyr_network_dns_settings::DnsProbeResult>,
 }
 
 /// Canonical bytes and digest, matching the server's ordered struct layout.
@@ -431,6 +448,32 @@ pub fn is_digest(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl LocalRecordDto {
+    pub fn to_local(&self) -> crate::config::RecordSpec {
+        match self {
+            Self::A { name, ttl, addr } => crate::config::RecordSpec::A {
+                name: name.clone(),
+                ttl: *ttl,
+                addr: addr.clone(),
+            },
+            Self::Aaaa { name, ttl, addr } => crate::config::RecordSpec::Aaaa {
+                name: name.clone(),
+                ttl: *ttl,
+                addr: addr.clone(),
+            },
+            Self::Cname { name, ttl, target } => crate::config::RecordSpec::Cname {
+                name: name.clone(),
+                ttl: *ttl,
+                target: target.clone(),
+            },
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -499,27 +542,5 @@ mod tests {
         let mut unsupported = current["config"].clone();
         unsupported["runtime"]["cache"]["serve_expired"] = json!(true);
         assert!(serde_json::from_value::<ManagementConfig>(unsupported).is_err());
-    }
-}
-
-impl LocalRecordDto {
-    pub fn to_local(&self) -> crate::config::RecordSpec {
-        match self {
-            Self::A { name, ttl, addr } => crate::config::RecordSpec::A {
-                name: name.clone(),
-                ttl: *ttl,
-                addr: addr.clone(),
-            },
-            Self::Aaaa { name, ttl, addr } => crate::config::RecordSpec::Aaaa {
-                name: name.clone(),
-                ttl: *ttl,
-                addr: addr.clone(),
-            },
-            Self::Cname { name, ttl, target } => crate::config::RecordSpec::Cname {
-                name: name.clone(),
-                ttl: *ttl,
-                target: target.clone(),
-            },
-        }
     }
 }

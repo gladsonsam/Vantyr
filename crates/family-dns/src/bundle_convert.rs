@@ -159,6 +159,7 @@ fn runtime_from_local(config: &Config) -> RuntimeSettingsDto {
     };
     RuntimeSettingsDto {
         cache: CacheSettingsDto {
+            dnssec: cache.dnssec,
             enabled: cache.enabled,
             max_entries: cache.max_entries,
             positive_min_ttl_secs: cache.positive_min_ttl_secs,
@@ -171,6 +172,11 @@ fn runtime_from_local(config: &Config) -> RuntimeSettingsDto {
         device_safe_search: BTreeMap::new(),
         block_page_html: None,
         local_records: None,
+        upstream_settings: None,
+        access_settings: None,
+        device_dns: BTreeMap::new(),
+        custom_rules: None,
+        answer_settings: None,
     }
 }
 
@@ -239,6 +245,10 @@ fn convert_management(
         receipt_expiry: prior.receipt_expiry.clone(),
         applied_at: prior.applied_at,
         last_error: prior.last_error.clone(),
+        captured_device_dns: BTreeMap::new(),
+        captured_answers: None,
+        captured_access: None,
+        captured_upstreams: None,
         captured_local_records: None,
         captured_local_safe_search: None,
         captured_device_safe_search: BTreeMap::new(),
@@ -570,6 +580,7 @@ mod tests {
         let config = sample_config();
         let runtime = RuntimeSettingsDto {
             cache: CacheSettingsDto {
+                dnssec: false,
                 enabled: true,
                 max_entries: 9000,
                 positive_min_ttl_secs: Some(15),
@@ -582,6 +593,11 @@ mod tests {
             device_safe_search: BTreeMap::new(),
             block_page_html: None,
             local_records: None,
+            upstream_settings: None,
+            access_settings: None,
+            device_dns: BTreeMap::new(),
+            custom_rules: None,
+            answer_settings: None,
         };
         let state = prior_state(&config, 2, Some(runtime.clone()));
         let expected_digest = state.digest.clone();

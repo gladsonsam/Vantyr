@@ -72,6 +72,19 @@ pub fn parse_max_batches(raw: &str) -> Result<i64, String> {
 }
 
 impl DnsEventRetention {
+    pub async fn for_household(
+        conn: &mut sqlx::PgConnection,
+        hid: uuid::Uuid,
+    ) -> sqlx::Result<Self> {
+        let mut cfg = Self::from_env().clamped();
+        let settings:Option<(i64,i64)>=sqlx::query_as("SELECT keep_days,max_queries FROM network_dns_retention_settings WHERE household_id=$1").bind(hid).fetch_optional(conn).await?;
+        if let Some((days, count)) = settings {
+            cfg.max_age_days = days.min(cfg.max_age_days);
+            cfg.max_per_household = count.min(cfg.max_per_household);
+        }
+        Ok(cfg.clamped())
+    }
+
     pub fn from_env() -> Self {
         let defaults = Self::default();
         let read = |key: &str, parser: fn(&str) -> Result<i64, String>, fallback: i64| {

@@ -127,6 +127,51 @@ pub async fn patch(
 
     for operation in body.operations {
         match operation {
+            dto::PatchOperation::SetAnswers { settings } => {
+                config.runtime.answer_settings = Some(settings);
+            }
+            dto::PatchOperation::ResetAnswers {} => {
+                config.runtime.answer_settings = None;
+            }
+            dto::PatchOperation::SetCustomRules { rules } => {
+                config.runtime.custom_rules = Some(rules);
+            }
+            dto::PatchOperation::ResetCustomRules {} => {
+                config.runtime.custom_rules = None;
+            }
+            dto::PatchOperation::SetDeviceDns {
+                device_id,
+                settings,
+            } => {
+                settings
+                    .validate()
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                config.runtime.device_dns.insert(device_id, settings);
+            }
+            dto::PatchOperation::ResetDeviceDns { device_id } => {
+                config.runtime.device_dns.remove(&device_id);
+            }
+
+            dto::PatchOperation::SetAccess { settings } => {
+                settings
+                    .validate()
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                config.runtime.access_settings = Some(settings);
+            }
+            dto::PatchOperation::ResetAccess {} => {
+                config.runtime.access_settings = None;
+            }
+
+            dto::PatchOperation::SetUpstreams { settings } => {
+                settings
+                    .validate()
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                config.runtime.upstream_settings = Some(settings);
+            }
+            dto::PatchOperation::ResetUpstreams {} => {
+                config.runtime.upstream_settings = None;
+            }
+
             dto::PatchOperation::SetLocalRecords { records } => {
                 dto::validate_local_records(&records)?;
                 config.runtime.local_records = Some(records);
@@ -252,10 +297,15 @@ pub async fn patch(
     // version bump, no audit row and no byte change (the transaction rolls
     // back). Validating the final remaining map is what lets a reset remove a
     // stale target after its inventory assignment was deleted.
-    for device_id in config.runtime.device_safe_search.keys() {
+    for device_id in config
+        .runtime
+        .device_safe_search
+        .keys()
+        .chain(config.runtime.device_dns.keys())
+    {
         if !dns_events_db::device_in_household(&mut tx, household_id, *device_id).await? {
             return Err(ApiError::bad_request(
-                "device_safe_search target is not assigned in this household",
+                "DNS device target is not owned by this household",
             ));
         }
     }
@@ -537,6 +587,9 @@ pub async fn worker_read(
     } else {
         Vec::new()
     };
+    let pending_probes =
+        super::dns_diagnostics::pending(&mut tx, worker.household_id, worker.gateway_id, now)
+            .await?;
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;
     tx.commit().await?;
 
@@ -548,6 +601,7 @@ pub async fn worker_read(
         body_sha256,
         config,
         pending_refreshes,
+        pending_probes,
         pending_cache_clear: pending_clear,
         server_time: now,
     })
@@ -756,6 +810,14 @@ pub async fn worker_status(
         worker.gateway_id,
         DELIVERY_HISTORY as i64,
         &pins,
+    )
+    .await?;
+    super::dns_diagnostics::accept(
+        &mut tx,
+        worker.household_id,
+        worker.gateway_id,
+        &body.probe_results,
+        now,
     )
     .await?;
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;

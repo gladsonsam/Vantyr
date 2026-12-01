@@ -76,6 +76,7 @@ const PRE_POLICY_REASONS: &[&str] = &[
     "malformed",
     "non_query",
     "badvers",
+    "client_access_denied",
     "admission_limited",
     "admission_full",
     "admission_any_guard",
@@ -1388,7 +1389,7 @@ impl EventWorker {
         let acked = report_counter(metrics.acked, &mut saturated);
         let rejected = report_counter(metrics.rejected, &mut saturated);
         let dropped_retry = report_counter(metrics.dropped_retry, &mut saturated);
-        let lost_queue = report_counter(metrics.lost_queue as u64, &mut saturated);
+        let lost_queue = report_counter(metrics.lost_queue, &mut saturated);
         let invalid = report_counter(metrics.invalid, &mut saturated);
         let body = ReporterStatusBody {
             audience: CONTROLLER_AUDIENCE.to_owned(),

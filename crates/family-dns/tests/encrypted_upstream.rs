@@ -1000,3 +1000,60 @@ async fn doq_malformed_fields_and_mapped_self_loop_are_rejected() {
     });
     assert!(Config::parse(serde_json::to_vec(&self_loop).unwrap().as_slice()).is_err());
 }
+
+#[tokio::test]
+async fn h3_upstream_verifies_ca_and_hostname_and_answers_real_queries() {
+    let name = "dns.example.test";
+    let cert = cert_for(&[name]);
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let mut upstream = Server::new(mock_catalog().await);
+    upstream
+        .register_h3_listener_with_tls_config(
+            socket,
+            Duration::from_secs(5),
+            tls_config(&cert, &["h3"]),
+            Some(name.into()),
+        )
+        .unwrap();
+    let _guard = Guard(tokio::spawn(async move {
+        let _ = upstream.block_until_done().await;
+    }));
+    let spec = |hostname: &str| json!({"scheme":"h3","bootstrap":"127.0.0.1","port":port,"server_name":hostname,"path":"/dns-query","ca_pem":cert.ca_pem});
+    let worker = DnsServer::start(Config::parse(&config(0, 2, spec(name))).unwrap())
+        .await
+        .unwrap();
+    for answer in [
+        udp_query(
+            "127.0.0.2".parse().unwrap(),
+            worker.bind_addr(),
+            "app.secure.example.",
+            RecordType::A,
+        )
+        .await,
+        tcp_query(
+            "127.0.0.2".parse().unwrap(),
+            worker.bind_addr(),
+            "app.secure.example.",
+            RecordType::A,
+        )
+        .await,
+    ] {
+        assert_eq!(
+            answer.response_code,
+            hickory_server::proto::op::ResponseCode::NoError
+        );
+        assert!(support::addresses(&answer).contains(&ANSWER.parse().unwrap()));
+    }
+    worker.stop().await;
+    let bad = DnsServer::start(Config::parse(&config(0, 2, spec("wrong.example.test"))).unwrap())
+        .await
+        .unwrap();
+    let answer = answer_after_quic_handshake_deadline(&bad).await;
+    assert_eq!(
+        answer.response_code,
+        hickory_server::proto::op::ResponseCode::ServFail
+    );
+    assert!(answer.answers.is_empty());
+    bad.stop().await;
+}

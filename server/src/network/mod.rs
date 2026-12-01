@@ -56,6 +56,7 @@ mod device_people;
 mod device_visibility;
 mod dns_blocking_catalog;
 mod dns_client_names;
+mod dns_diagnostics;
 mod dns_endpoint_api;
 mod dns_endpoint_db;
 mod dns_endpoint_dto;
@@ -73,6 +74,7 @@ mod dns_management_api;
 mod dns_management_db;
 mod dns_management_dto;
 mod dns_management_service;
+mod dns_privacy;
 mod dns_verification_api;
 mod dns_verification_db;
 mod dns_verification_dto;
@@ -388,6 +390,18 @@ fn dns_management_routes() -> Router<Arc<AppState>> {
         .route(
             "/network/households/{hid}/dns/lists/{source_id}/refresh",
             post(dns_management_api::refresh),
+        )
+        .route(
+            "/network/households/{hid}/dns/privacy",
+            get(dns_privacy::get).post(dns_privacy::save),
+        )
+        .route(
+            "/network/households/{hid}/dns/diagnostics",
+            post(dns_diagnostics::create),
+        )
+        .route(
+            "/network/households/{hid}/dns/diagnostics/{id}",
+            get(dns_diagnostics::get),
         )
         .route(
             "/network/households/{hid}/dns/cache/clear",

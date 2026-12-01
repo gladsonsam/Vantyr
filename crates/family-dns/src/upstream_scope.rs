@@ -14,6 +14,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, DnsResponseStream, FirstAnswer};
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::{DnsRequest, ResponseCode};
+use hickory_resolver::proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_resolver::proto::rr::Name;
 use hickory_resolver::{ConnectionProvider, PoolContext};
 
@@ -23,11 +24,29 @@ pub(crate) enum QueryScope {
     Unrestricted,
     Public,
     Private(Arc<[Name]>),
+    FixedSubnet(Box<QueryScope>, ClientSubnet),
 }
 
 impl QueryScope {
+    /// One explicit subnet per resolver instance. Caches can never mix caller-selected contexts.
+    pub(crate) fn with_subnet(self, raw: Option<&str>) -> anyhow::Result<Self> {
+        let Some(raw) = raw else { return Ok(self) };
+        let subnet = raw.parse::<ipnet::IpNet>()?.trunc();
+        Ok(Self::FixedSubnet(
+            Box::new(self),
+            ClientSubnet::new(subnet.addr(), subnet.prefix_len(), 0),
+        ))
+    }
+    fn subnet(&self) -> Option<ClientSubnet> {
+        match self {
+            Self::FixedSubnet(_, subnet) => Some(*subnet),
+            _ => None,
+        }
+    }
+
     fn allows(&self, name: &Name) -> bool {
         match self {
+            Self::FixedSubnet(scope, _) => scope.allows(name),
             Self::Unrestricted => true,
             Self::Public => !crate::private_reverse::contains_guarded_name(name),
             Self::Private(origins) => origins.iter().any(|origin| origin.zone_of(name)),
@@ -102,7 +121,7 @@ impl DnsHandle for ScopedConnection {
         self.inner.is_using_edns()
     }
 
-    fn send(&self, request: DnsRequest) -> Self::Response {
+    fn send(&self, mut request: DnsRequest) -> Self::Response {
         if request
             .queries
             .iter()
@@ -113,6 +132,13 @@ impl DnsHandle for ScopedConnection {
             // RetryDnsHandle may repeat the local refusal within its existing
             // retry bound; each attempt is rejected before inner.send.
             return NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)).into();
+        }
+        if let Some(subnet) = self.scope.subnet() {
+            request
+                .edns
+                .get_or_insert_with(Default::default)
+                .options_mut()
+                .insert(EdnsOption::Subnet(subnet));
         }
         let response = self.inner.send(request);
         DnsResponseStream::from(Box::pin(async move { response.first_answer().await }))

@@ -41,6 +41,17 @@ are shown as plain module paths and labelled `InProgress`. Acceptance tests are
 the minimum meaningful check for each contract, not a promise that it is already
 written for a `Missing` row.
 
+## Current source candidate (2026-12-01)
+
+The [DNS management expansion record](network-dns-management-expansion.md)
+describes new settings UI, managed upstream/access/device/answer controls,
+custom filtering rules, DNSSEC, fixed custom ECS, HTTP/3 upstreams, diagnostics
+and household retention. These additions are `InProgress` source candidates,
+with local validation recorded there. The accepted rows below keep their
+existing evidence and independent-review gates; this is not an overall parity
+or deployment claim. Standalone DHCP, DNSCrypt, listener certificate setup,
+optimistic cache serving and other named gaps remain open.
+
 ## A. Listener and server transports
 
 | ID | Behavior contract | Status | Local code | Acceptance test |

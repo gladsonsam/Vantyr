@@ -36,7 +36,7 @@ import { errorAt, formatSecs, type DnsEditor } from "./dnsEditor";
 const FORMAT_LABEL: Record<DnsListFormat, string> = { hosts: "Hosts", abp: "Adblock (ABP)" };
 
 const FORMAT_HELP =
-  "Supported: hosts files, bare-domain and wildcard lists, and Adblock-style domain anchors (||example.com^) with @@ exceptions and $important. Not supported: regular expressions, and context, path or cosmetic rules. Rules this server cannot read are ignored, so a list is not guaranteed to be enforced in full.";
+  "Supported: hosts files, domains, wildcards, Adblock domain rules, exceptions, bounded hostname regular expressions, and supported $dnsrewrite rules. Browser context, URL paths and cosmetic rules are not supported. An unsupported rule rejects the update and keeps the last working list.";
 
 const PROVENANCE_HELP =
   "Declared by you. Vantyr does not verify the publisher or licence, and a declaration is not a compliance check. Choose Unspecified when you do not know.";

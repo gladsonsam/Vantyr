@@ -19,6 +19,7 @@ default = ["network-alert-push"]
 network-alert-push = []
 
 [dependencies]
+vantyr-network-dns-settings = { path = "../crates/network-dns-settings" }
 
 # ── Async runtime ─────────────────────────────────────────────────────────────
 tokio        = { version = "1.54.1", features = ["full"] }
