@@ -15,7 +15,7 @@ this README.
 1. **In-container wildcard bind needs two distinct opt-ins; one loop-guard
    blocker remains (do not patch the guard).** `BindConfig` has a separate
    `allow_wildcard` (default `false`), distinct from `allow_non_loopback`. The
-   validation in `crates/family-dns/src/config.rs` rejects a non-loopback bind
+   validation in `crates/network-dns/src/config.rs` rejects a non-loopback bind
    unless `bind.allow_non_loopback = true`, and rejects an unspecified/wildcard
    bind unless `bind.allow_wildcard = true` as well — **both** are required.
    Public addresses, privileged ports, loopback defaults and the self-forward
@@ -40,7 +40,7 @@ this README.
 
    **Closed with the maintained `if-addrs` dependency:** with a wildcard bind
    the literal configured address alone cannot see a self-forward aimed at a
-   *concrete local address on the same listening port*. `family-dns` now
+   *concrete local address on the same listening port*. `vantyr-network-dns` now
    declares the exact pinned `if-addrs = "=0.15.0"` (already resolved in the
    shared lock), and for opted-in wildcard listeners only it treats every
    discovered local interface as a self endpoint at the actual listening port.
@@ -108,7 +108,7 @@ The VM has no Rust cache or toolchain. On an off-box builder at this source
 checkpoint:
 
 ```
-cargo build --release --locked -p family-dns --bin vantyr-dns
+cargo build --release --locked -p vantyr-network-dns --bin vantyr-dns
 # Stage ONLY this Dockerfile and the built binary in a clean context dir:
 docker build -f Dockerfile -t vantyr-dns-pilot:local \
   --build-arg VANTYR_DNS_BINARY=vantyr-dns .

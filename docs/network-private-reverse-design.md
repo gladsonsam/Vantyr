@@ -136,14 +136,14 @@ Do not treat the failure as a completed recovery.
 ## Candidate validation
 
 On 2026-11-27, the complete component command `cargo test --locked -p
-family-dns --tests` passed 426 tests with zero failures or ignored tests across
+vantyr-network-dns --tests` passed 426 tests with zero failures or ignored tests across
 all 32 discovered targets. This includes 18 private-reverse real-wire tests and
 11 explicit recovery tests, including negative cases and durable restart. Four
 binary unit-test targets contain zero tests; CLI recovery behavior is exercised
 by the recovery integration target.
 
 After that run, three mechanical test-only borrow/dereference cleanups were
-applied. Strict `cargo clippy --locked -p family-dns --all-targets -- -D warnings`
+applied. Strict `cargo clippy --locked -p vantyr-network-dns --all-targets -- -D warnings`
 passed on the resulting source. The complete tests were not rerun after those
 nonsemantic cleanups. Independent review remains required before acceptance;
 the loopback forwarding limitation above remains open.

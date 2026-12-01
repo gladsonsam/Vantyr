@@ -216,7 +216,7 @@ device_id=$2 FOR UPDATE
         let active: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM network_home_proxy_devices WHERE household_id=$1 AND revoked_at IS NULL AND issued_at<=$2 AND expires_at>$2"
         ).bind(hid).bind(now).fetch_one(&mut *tx).await?;
-        if active >= family_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS as i64 {
+        if active >= vantyr_network_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS as i64 {
             return Err(ApiError::conflict(
                 "Remove an old web-protection setup before adding another",
             ));

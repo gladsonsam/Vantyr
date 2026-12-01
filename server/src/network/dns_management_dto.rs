@@ -1824,9 +1824,10 @@ mod local_record_tests {
         validate_config(&config).unwrap();
         let changed = canonical_bytes(&config).unwrap();
         assert_ne!(digest(&old), digest(&changed));
-        let worker: family_dns::ManagementConfig = serde_json::from_slice(&changed).unwrap();
+        let worker: vantyr_network_dns::ManagementConfig =
+            serde_json::from_slice(&changed).unwrap();
         assert_eq!(
-            family_dns::management_dto::canonical_bytes(&worker).unwrap(),
+            vantyr_network_dns::management_dto::canonical_bytes(&worker).unwrap(),
             changed
         );
         config.runtime.local_records = None;

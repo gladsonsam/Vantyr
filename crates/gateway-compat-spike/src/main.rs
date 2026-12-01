@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
-use family_policy::{
+use vantyr_network_policy::{
     evaluate, Action, DecisionSource, Device, DeviceKind, Effect, EvaluationContext, Policy, Rule,
     RuleMatcher,
 };
-use family_proxy::DestinationPolicy;
+use vantyr_network_proxy::DestinationPolicy;
 
 fn main() {
     let now = chrono::Utc::now();
@@ -22,7 +22,7 @@ fn main() {
         kind: DeviceKind::Tv,
         shared: true,
         default_profile: "household_tv".into(),
-        capabilities: [family_policy::Capability::DomainFiltering]
+        capabilities: [vantyr_network_policy::Capability::DomainFiltering]
             .into_iter()
             .collect(),
     };
@@ -70,7 +70,7 @@ fn main() {
     assert_eq!(decision.source, DecisionSource::DeviceDefault);
     assert_eq!(
         decision.effective_identity,
-        family_policy::EffectiveIdentity::SharedDevice
+        vantyr_network_policy::EffectiveIdentity::SharedDevice
     );
 
     let destination = DestinationPolicy {
@@ -87,10 +87,10 @@ fn main() {
     ))));
 
     println!(
-        "family-policy: TV decision={} source={:?}",
+        "vantyr-network-policy: TV decision={} source={:?}",
         decision.reason_code, decision.source
     );
     println!("rama destination policy: hostname allowed, metadata/private literals denied");
-    println!("hickory: DNS worker tests run with `cargo test -p family-dns`");
-    println!("rama: CONNECT/egress tests run with `cargo test -p family-proxy`");
+    println!("hickory: DNS worker tests run with `cargo test -p vantyr-network-dns`");
+    println!("rama: CONNECT/egress tests run with `cargo test -p vantyr-network-proxy`");
 }

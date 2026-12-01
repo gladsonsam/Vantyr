@@ -55,9 +55,9 @@ manual IDs, cache startup); those fixes are owned by the DNS implementer and
 are deliberately neither adopted nor exercised here. A scheduled-fetch smoke
 comes only after a fresh acceptance and a rebased source basis.
 
-The Vantyr DNS worker is a real binary (`crates/family-dns/src/bin/vantyr-dns.rs`)
+The Vantyr DNS worker is a real binary (`crates/network-dns/src/bin/vantyr-dns.rs`)
 with its own accepted real-process and socket tests; its validated configuration
-schema lives in `crates/family-dns/src/config.rs`. No integration hook template
+schema lives in `crates/network-dns/src/config.rs`. No integration hook template
 is needed any more — `compose.vantyr.example.yml` and `compose.vantyr-durable.yml`
 are working opt-in overrides.
 
@@ -85,9 +85,10 @@ DHCP server nor changes routes.
 Digests were read from the registry tag listings before pinning. The client
 image is built locally from the digest-pinned base with a pinned package
 version. The worker image build context defaults to the repository root but copies only
-`tests/network-lab/build/Cargo.toml`, the root `Cargo.lock`, the four required
-crate trees (`family-policy`, `vantyr-network-runtime`, `vantyr-network-filter`,
-`vantyr-network-subscriptions`, `family-dns`) and the lab-owned
+`tests/network-lab/build/Cargo.toml`, the root `Cargo.lock`, the seven required
+crate trees (`vantyr-network-policy`, `vantyr-network-runtime`, `vantyr-network-filter`,
+`vantyr-network-subscriptions`, `vantyr-network-block-page`,
+`vantyr-network-dns-settings`, `vantyr-network-dns`) and the lab-owned
 `THIRD_PARTY_NOTICES.md` attribution file.
 `vantyr-network-runtime` is needed by the durable worker;
 `vantyr-network-filter` is needed since c21 for the bounded hosts/ABP and

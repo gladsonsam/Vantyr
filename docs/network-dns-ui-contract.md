@@ -4,10 +4,10 @@ Accepted backend: `b41ceb3b` on `feat/network-hermes-continuation`.
 Managed device SafeSearch passed independent review on source `86525383`:
 32 server management tests, 73 worker/integration tests and strict clippy.
 Managed global SafeSearch passed independent review on source `13c17587`: 30 server
-tests, 63 library tests, 36 worker tests and strict family-dns clippy.
+tests, 63 library tests, 36 worker tests and strict vantyr-network-dns clippy.
 The earlier integrated settings/cache-clear validation remains recorded below.
 Combined validation: 28 server tests, 70 worker/listener/SafeSearch tests,
-five converter tests, then strict family-dns/network-runtime all-target clippy.
+five converter tests, then strict vantyr-network-dns/network-runtime all-target clippy.
 This accepts HTTP settings/cache-clear integration, not household deployment or
 an already validated frontend. All paths below include the existing `/api` prefix.
 

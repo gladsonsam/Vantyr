@@ -114,13 +114,13 @@ and remains future work; none of it overrides Vantyr's scope/OIDC boundaries.
 
 ## Historical step-1 foundation checkpoint
 
-1. A pure policy crate (`family-policy`) with the shared data contracts and a
+1. A pure policy crate (`vantyr-network-policy`) with the shared data contracts and a
    deterministic evaluator, including 16 passing tests.
-2. A Hickory DNS worker crate (`family-dns`) with 3 passing loopback tests:
+2. A Hickory DNS worker crate (`vantyr-network-dns`) with 3 passing loopback tests:
    UDP+TCP A/AAAA/CNAME/NXDOMAIN/TTL, caller-supplied sinkhole zone revisions,
    and forwarding to a loopback upstream. Policy evaluation is not yet wired
    into this worker.
-3. A Rama 0.4 proxy compatibility crate (`family-proxy`) with 5 passing
+3. A Rama 0.4 proxy compatibility crate (`vantyr-network-proxy`) with 5 passing
    service-level tests: egress-before-CONNECT-ack, denial of metadata/private/
    literal destinations without dialling, malformed CONNECT rejection,
    `Proxy-Authorization` stripping, unique CA custody.
@@ -136,14 +136,14 @@ capability set and the independently managed frontend remain unfinished.
 ## Reproducible commands (run from repo root)
 
 ```
-cargo test -p family-policy
-cargo test -p family-dns
-cargo test -p family-proxy
+cargo test -p vantyr-network-policy
+cargo test -p vantyr-network-dns
+cargo test -p vantyr-network-proxy
 cargo run  -p gateway-compat-spike
 ```
 
-Recorded results in this checkout: `family-policy` 16 passed / 0 failed;
-`family-dns` 3 passed / 0 failed; `family-proxy` 5 passed / 0 failed; spike
+Recorded results in this checkout: `vantyr-network-policy` 16 passed / 0 failed;
+`vantyr-network-dns` 3 passed / 0 failed; `vantyr-network-proxy` 5 passed / 0 failed; spike
 binary exits 0 and prints `device_profile_deny` for the TV example. All
 listeners used in tests are `127.0.0.1:0` ephemeral sockets; no privileged
 ports, no host resolver/DHCP changes.
@@ -164,7 +164,7 @@ Versions are pinned exactly in each crate manifest:
 `time` remains at `0.3.47` rather than the previous `0.3.55`: pinned Rama
 0.4.0 requires `time = "=0.3.47"`, so the older version is unavoidable for
 this backend. `tokio-util` was returned to the pre-existing `0.7.20` by
-dropping an unnecessary exact pin in `family-dns`.
+dropping an unnecessary exact pin in `vantyr-network-dns`.
 
 Source roots under `~/.cargo/registry/src/index.crates.io-<hash>/`:
 
@@ -253,7 +253,7 @@ termination remains future work.
 
 ## Concrete contracts
 
-All records are owned by `family-policy/src/model.rs`; identities are UUIDs
+All records are owned by `crates/network-policy/src/model.rs`; identities are UUIDs
 and timestamps are `DateTime<Utc>`.
 
 - **Household** `{id, name, timezone}`. One household first; no global record

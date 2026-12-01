@@ -1,0 +1,50 @@
+[package]
+name = "vantyr-network-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Vantyr Proxy: bounded HTTP/CONNECT forward proxy worker for Vantyr Network"
+publish = false
+
+[[bin]]
+name = "vantyr-proxy"
+path = "src/bin/vantyr-proxy.rs"
+
+[features]
+default = []
+# Explicit integration-test trust roots; normal constructors retain platform roots.
+test-support = ["dep:rustls", "dep:time"]
+
+[dependencies]
+rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["std"] }
+time = { version = "=0.3.47", optional = true }
+vantyr-network-policy      = { path = "../network-policy" }
+vantyr-network-filter = { path = "../network-filter" }
+vantyr-network-pki = { path = "../network-pki" }
+anyhow        = "=1.0.105"
+serde         = { version = "=1.0.229", features = ["derive"] }
+serde_json    = "=1.0.154"
+tokio         = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "io-util"] }
+tracing       = "=0.1.44"
+uuid          = { version = "=1.29.3", features = ["v4"] }
+chrono        = { version = "=0.4.45", features = ["clock"] }
+ipnet = "=2.12.2"
+
+# One maintained HTTP engine. Rama 0.4 gives us the HTTP/1 parser, the eager
+# CONNECT upgrade (egress before 200), a resolver-aware TCP connector, and a
+# bounded relay. No custom HTTP/DNS parser. `tls`/`rustls` add Rama's maintained
+# rustls client connector and TLS server acceptor for the OPTIONAL inspection
+# path; `aws-lc` selects the aws-lc-rs crypto provider (no `ring` feature).
+# Hudsucker was evaluated and rejected because its CONNECT fallback uses
+# system DNS outside the validated destination path.
+rama = { version = "=0.4.0", features = [
+  "std", "net", "tcp", "dns", "dns-hickory", "http-full", "proxy",
+  "tls", "rustls", "aws-lc",
+] }
+
+[dev-dependencies]
+# Real loopback TLS tests: build a test origin CA/leaf via the accepted PKI
+# crate, drive a verifying rustls client, and generate in-memory test CAs.
+# All are already pinned in the shared lock; no new versions are introduced.
+rustls       = "=0.23.46"
+tokio-rustls = "=0.26.6"
+time         = "=0.3.47"

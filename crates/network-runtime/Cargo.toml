@@ -7,10 +7,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# Temporary alias: the shared policy crate is still published as
-# `family-policy` until the coordinated rename; Vantyr Network code uses the
-# new name so only this manifest needs updating later.
-vantyr-network-policy = { package = "family-policy", path = "../family-policy" }
+# Shared policy contracts and evaluation for Vantyr Network workers.
+vantyr-network-policy = { path = "../network-policy" }
 serde       = { version = "=1.0.229", features = ["derive"] }
 serde_json  = "=1.0.154"
 tempfile    = "=3.27.0"

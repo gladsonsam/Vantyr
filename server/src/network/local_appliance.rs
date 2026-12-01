@@ -71,7 +71,7 @@ impl LocalAppliance {
         &self,
         home: Uuid,
         expected_worker: &str,
-    ) -> ApiResult<family_dns::bundle::Bundle> {
+    ) -> ApiResult<vantyr_network_dns::bundle::Bundle> {
         let intent = self
             .intent()
             .map_err(|_| ApiError::conflict("DNS connection needs attention"))?
@@ -94,13 +94,13 @@ impl LocalAppliance {
             .as_ref()
             .map(|existing| existing.config_file.clone())
             .unwrap_or_else(|| self.directory.join("config.json"));
-        let config = family_dns::Config::load(&bootstrap)
+        let config = vantyr_network_dns::Config::load(&bootstrap)
             .map_err(|_| ApiError::conflict("Saved DNS configuration is unavailable"))?;
         let namespace = config
             .household_id
             .parse::<Uuid>()
             .map_err(|_| ApiError::conflict("Saved DNS namespace is invalid"))?;
-        let store = family_dns::bundle::BundleStore::open_with_limit(
+        let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
             self.directory.join(if self.existing.is_some() {
                 "state.json"
             } else {
@@ -108,8 +108,8 @@ impl LocalAppliance {
             }),
             namespace,
             &worker,
-            family_dns::bundle::BundleValidator,
-            family_dns::MAX_FILTER_BUNDLE_BYTES,
+            vantyr_network_dns::bundle::BundleValidator,
+            vantyr_network_dns::MAX_FILTER_BUNDLE_BYTES,
         )
         .map_err(|_| ApiError::conflict("Accepted DNS settings are unavailable"))?;
         store
@@ -609,8 +609,8 @@ pub async fn provision(_state: &AppState, _user: &AuthUser, _hid: Uuid) -> ApiRe
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use family_dns::{ManagementClient, ManagementOptions};
     use std::os::unix::fs::PermissionsExt;
+    use vantyr_network_dns::{ManagementClient, ManagementOptions};
 
     #[cfg(target_os = "linux")]
     #[sqlx::test]
@@ -768,7 +768,7 @@ mod tests {
                 rules.push(json!({"effect":"deny","match":{"type":"suffix","value":"second.test"},"reason":"Parent block"}));
             }
             rules.push(json!({"effect":"allow","match":{"type":"any"},"reason":"Home settings"}));
-            family_dns::Config::parse(&serde_json::to_vec(&json!({"household_id":home,"policy_revision":revision,"timezone":"UTC","stale_after_secs":0,
+            vantyr_network_dns::Config::parse(&serde_json::to_vec(&json!({"household_id":home,"policy_revision":revision,"timezone":"UTC","stale_after_secs":0,
                 "bind":{"address":"127.0.0.1","port":0},"upstreams":["127.0.0.1:9"],"profiles":{"home":rules},"default_device_profile":"home",
                 "filter":{"sources":[{"id":"home-list","format":"hosts","path":list_path,"enabled":true}]}})).unwrap()).unwrap()
         };
@@ -776,22 +776,26 @@ mod tests {
         local
             .publish("config.json", &serde_json::to_vec(&config).unwrap())
             .unwrap();
-        let store = family_dns::bundle::BundleStore::open_with_limit(
+        let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
             local.directory.join("bundle.json"),
             home,
             &local.intent().unwrap().unwrap().gateway_id.to_string(),
-            family_dns::bundle::BundleValidator,
-            family_dns::MAX_FILTER_BUNDLE_BYTES,
+            vantyr_network_dns::bundle::BundleValidator,
+            vantyr_network_dns::MAX_FILTER_BUNDLE_BYTES,
         )
         .unwrap();
         store
             .apply(
-                family_dns::bundle::Bundle::build_with_filter(
+                vantyr_network_dns::bundle::Bundle::build_with_filter(
                     &config,
                     Utc::now(),
-                    family_dns::prepare_filter_material(&config.filter, 1, &family_dns::no_remote)
-                        .unwrap()
-                        .map(|v| v.0),
+                    vantyr_network_dns::prepare_filter_material(
+                        &config.filter,
+                        1,
+                        &vantyr_network_dns::no_remote,
+                    )
+                    .unwrap()
+                    .map(|v| v.0),
                 )
                 .unwrap(),
                 Utc::now(),
@@ -1308,12 +1312,16 @@ mod tests {
         let changed = make_config(2, true);
         store
             .apply(
-                family_dns::bundle::Bundle::build_with_filter(
+                vantyr_network_dns::bundle::Bundle::build_with_filter(
                     &changed,
                     Utc::now(),
-                    family_dns::prepare_filter_material(&changed.filter, 2, &family_dns::no_remote)
-                        .unwrap()
-                        .map(|v| v.0),
+                    vantyr_network_dns::prepare_filter_material(
+                        &changed.filter,
+                        2,
+                        &vantyr_network_dns::no_remote,
+                    )
+                    .unwrap()
+                    .map(|v| v.0),
                 )
                 .unwrap(),
                 Utc::now(),
@@ -1501,7 +1509,8 @@ mod tests {
         assert!(!local.directory.join("installation.json").exists());
         assert!(!local.directory.join("service.credential").exists());
         let config_bytes = std::fs::read(local.directory.join("config.json")).unwrap();
-        let config = family_dns::Config::load(&local.directory.join("config.json")).unwrap();
+        let config =
+            vantyr_network_dns::Config::load(&local.directory.join("config.json")).unwrap();
         assert_eq!(config.household_id, hid.to_string());
         assert_eq!(config.stale_after_secs, 0);
         assert_eq!(config.timezone, "Australia/Perth");
@@ -1569,7 +1578,7 @@ mod tests {
         );
         assert!(matches!(
             client.read().await,
-            Err(family_dns::management::ManagementError::AuthDenied)
+            Err(vantyr_network_dns::management::ManagementError::AuthDenied)
         ));
         assert!(provision(&state, &parent, hid).await.is_ok());
         let repaired = local.intent().unwrap().unwrap();
@@ -1669,7 +1678,7 @@ mod tests {
         );
         assert!(matches!(
             client.read().await,
-            Err(family_dns::ManagementError::AuthDenied)
+            Err(vantyr_network_dns::ManagementError::AuthDenied)
         ));
         let adopted_options =
             ManagementOptions::load(&legacy_directory.join("management.options.json")).unwrap();

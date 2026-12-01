@@ -93,7 +93,7 @@ One affected invocation on base `3770e69c` passed 299 tests, zero failures or
 ignored tests: library 104, admission 4, binary smoke 2, cache runtime 14,
 controller 8, DNS management 46, EDNS wire 6, encrypted upstream 17, filter
 runtime 25, functional 16, generation migration 5, SafeSearch 27, SVCB/HTTPS 8,
-upstream routing 14 and upstream selection 3. Strict family-dns all-target
+upstream routing 14 and upstream selection 3. Strict vantyr-network-dns all-target
 clippy passed. This was not a full workspace test run. No frontend, server DB,
 host network or controller provisioning validation is included.
 

@@ -1795,7 +1795,7 @@ async fn parent_preview_apply_recovery_and_rollback_use_saved_state(pool: PgPool
     let fake = FakeController::start(FakeControllerOptions::default()).await;
     let custody = PrivateCustody::new();
     let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
-    let dns=family_dns::DnsServer::start(family_dns::Config::parse(json!({
+    let dns=vantyr_network_dns::DnsServer::start(vantyr_network_dns::Config::parse(json!({
         "household_id":Uuid::new_v4(),"policy_revision":1,"bind":{"address":"127.0.0.1","port":0},
         "local_zones":{"example.org.":[{"type":"a","name":"example.org.","ttl":30,"addr":"192.0.2.10"}]},
         "profiles":{"restricted":[{"effect":"allow","match":{"type":"exact","value":"example.org"},"reason":"owned fixture"}]},
@@ -2229,7 +2229,7 @@ async fn parent_session_preview_apply_and_restore_are_scoped(pool: PgPool) {
     .await;
     let custody = PrivateCustody::new();
     let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
-    let dns = family_dns::DnsServer::start(family_dns::Config::parse(json!({
+    let dns = vantyr_network_dns::DnsServer::start(vantyr_network_dns::Config::parse(json!({
         "household_id":Uuid::new_v4(),"policy_revision":1,"bind":{"address":"127.0.0.1","port":0},
         "local_zones":{"example.org.":[{"type":"a","name":"example.org.","ttl":30,"addr":"192.0.2.10"}]},
         "profiles":{"restricted":[{"effect":"allow","match":{"type":"exact","value":"example.org"},"reason":"fixture"}]},
@@ -2760,7 +2760,7 @@ async fn parent_prepared_wifi_selection_keeps_keys_private_and_recovers_exact_id
             _ => None,
         })
         .expect("owned DNS fixture needs a local private IPv4 interface");
-    let dns = family_dns::DnsServer::start(family_dns::Config::parse(json!({
+    let dns = vantyr_network_dns::DnsServer::start(vantyr_network_dns::Config::parse(json!({
         "household_id":Uuid::new_v4(),"policy_revision":1,
         "bind":{"address":address,"port":0,"allow_non_loopback":true},
         "local_zones":{"example.org.":[{"type":"a","name":"example.org.","ttl":30,"addr":"192.0.2.10"}]},
@@ -2978,8 +2978,8 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
         "profiles":{"fixture":[{"effect":"allow","match":{"type":"suffix","value":"example.test"},"reason":"owned fixture"}]},
         "default_device_profile":"fixture","devices":[]
     });
-    let dns = family_dns::DnsServer::start(
-        family_dns::Config::parse(dns_config.to_string().as_bytes()).unwrap(),
+    let dns = vantyr_network_dns::DnsServer::start(
+        vantyr_network_dns::Config::parse(dns_config.to_string().as_bytes()).unwrap(),
     )
     .await
     .unwrap();

@@ -241,7 +241,7 @@ async fn create(
     Ok(private(Json(created).into_response()))
 }
 
-fn basic(headers: &HeaderMap) -> Option<family_proxy::PresentedCredential> {
+fn basic(headers: &HeaderMap) -> Option<vantyr_network_proxy::PresentedCredential> {
     if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return None;
     }
@@ -252,11 +252,11 @@ fn basic(headers: &HeaderMap) -> Option<family_proxy::PresentedCredential> {
     }
     let decoded = String::from_utf8(STANDARD.decode(encoded).ok()?).ok()?;
     let (id, secret) = decoded.split_once(':')?;
-    family_proxy::PresentedCredential::from_parts(id.parse().ok()?, secret)
+    vantyr_network_proxy::PresentedCredential::from_parts(id.parse().ok()?, secret)
 }
 async fn authenticate(
     state: &AppState,
-    credential: &family_proxy::PresentedCredential,
+    credential: &vantyr_network_proxy::PresentedCredential,
 ) -> ApiResult<home_proxy::Renewed> {
     home_proxy::renew(
         &state.db,
@@ -271,8 +271,8 @@ async fn authenticate(
 fn profile(
     state: &AppState,
     connection: &Connection,
-    credential: &family_proxy::PresentedCredential,
-    scope: Option<&family_proxy::connection_profile::HomeNetwork>,
+    credential: &vantyr_network_proxy::PresentedCredential,
+    scope: Option<&vantyr_network_proxy::connection_profile::HomeNetwork>,
 ) -> ApiResult<Value> {
     let origin = origin(state)?;
     let control_host = match origin.host().expect("validated origin") {
@@ -281,7 +281,7 @@ fn profile(
         url::Host::Ipv6(ip) => ip.to_string(),
     };
     let server_name = connection.endpoint.ip().to_string();
-    let outbound = family_proxy::connection_profile::HttpOutbound::new(
+    let outbound = vantyr_network_proxy::connection_profile::HttpOutbound::new(
         connection.endpoint,
         &server_name,
         Some(&connection.certificate.public_cert_pem),
@@ -291,7 +291,7 @@ fn profile(
     .map_err(|_| ApiError::conflict("Device connection settings need attention"))?;
     // Only a parent-selected, controller-observed scope enables automatic
     // Home matching. Existing explicit manual profiles remain distinguishable.
-    let profile = family_proxy::connection_profile::MobileProfile::new(
+    let profile = vantyr_network_proxy::connection_profile::MobileProfile::new(
         outbound,
         connection.dns_server,
         &control_host,
@@ -379,7 +379,7 @@ async fn certificate(
         .home_web_setup
         .peek(&request.token)
         .ok_or_else(denied)?;
-    let credential = family_proxy::PresentedCredential::from_parts(
+    let credential = vantyr_network_proxy::PresentedCredential::from_parts(
         pending.credential,
         pending.secret.expose_secret(),
     )
@@ -437,7 +437,7 @@ async fn handoff(
         .home_web_setup
         .peek(&request.token)
         .ok_or_else(denied)?;
-    let credential = family_proxy::PresentedCredential::from_parts(
+    let credential = vantyr_network_proxy::PresentedCredential::from_parts(
         pending.credential,
         pending.secret.expose_secret(),
     )

@@ -7,11 +7,11 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use family_proxy::observations::{HttpVisibility, ProxyObservations};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sqlx::PgPool;
 use uuid::Uuid;
+use vantyr_network_proxy::observations::{HttpVisibility, ProxyObservations};
 
 use super::{
     db, gateway_auth, gateway_db,
@@ -83,7 +83,7 @@ impl Reporter {
             "Activity connection belongs to another Home"
         );
         ensure!(
-            family_proxy::PresentedCredential::from_parts(
+            vantyr_network_proxy::PresentedCredential::from_parts(
                 identity.credential,
                 identity.secret.expose_secret()
             )

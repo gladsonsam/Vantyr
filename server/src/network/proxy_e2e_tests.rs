@@ -1,7 +1,7 @@
 //! Real server + real worker integration for proxy sign-in credentials.
 //!
 //! A fresh migrated PostgreSQL backs the real router. The real worker library
-//! (`family-proxy`) syncs hash-only credentials and introspects evidence over
+//! (`vantyr-network-proxy`) syncs hash-only credentials and introspects evidence over
 //! loopback HTTP against that router, then serves real HTTP GET and CONNECT
 //! requests to local origins. No mocked authority, no mocked extractor and no
 //! DTO-only proof: every accept/deny is enforced against authoritative rows.
@@ -16,14 +16,14 @@ use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{Duration as ChronoDuration, Utc};
-use family_proxy::server_authority::{HttpEvidenceVerifier, RemoteCredentialStore};
-use family_proxy::{Config, ProxyServer};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use vantyr_network_proxy::server_authority::{HttpEvidenceVerifier, RemoteCredentialStore};
+use vantyr_network_proxy::{Config, ProxyServer};
 
 use super::gateway_auth;
 
@@ -911,7 +911,7 @@ async fn case_home_device(pool: PgPool) {
     .unwrap();
     assert_eq!(authority.sync().await.unwrap(), 1);
     let source_namespace = Uuid::new_v4();
-    let dns_config = family_dns::Config::parse(&serde_json::to_vec(&json!({
+    let dns_config = vantyr_network_dns::Config::parse(&serde_json::to_vec(&json!({
         "household_id":source_namespace,"policy_revision":17,"timezone":"UTC",
         "stale_after_secs":0,"bind":{"address":"127.0.0.1","port":0},
         "upstreams":["127.0.0.1:9"],
@@ -920,11 +920,13 @@ async fn case_home_device(pool: PgPool) {
             {"effect":"allow","match":{"type":"any"},"reason":"Home settings"}
         ]},"default_device_profile":"restricted"
     })).unwrap()).unwrap();
-    let source =
-        family_dns::bundle::Bundle::build(&dns_config, Utc::now() - ChronoDuration::days(60))
-            .unwrap();
+    let source = vantyr_network_dns::bundle::Bundle::build(
+        &dns_config,
+        Utc::now() - ChronoDuration::days(60),
+    )
+    .unwrap();
     let transport = super::home_proxy_state::Transport {
-        bind: family_proxy::BindConfig {
+        bind: vantyr_network_proxy::BindConfig {
             address: "127.0.0.1".into(),
             port: 0,
             allow_non_loopback: false,
@@ -943,9 +945,9 @@ async fn case_home_device(pool: PgPool) {
     assert_eq!(prepared.source_household_id, source_namespace);
     // A settings/list overlay advances independently of the parental policy
     // revision and compiled material. It must still replace the generation.
-    let mut overlay: family_dns::management::ManagementState = serde_json::from_value(json!({
+    let mut overlay: vantyr_network_dns::management::ManagementState = serde_json::from_value(json!({
         "config_version":1,"digest":"a".repeat(64),
-        "config":family_dns::management_dto::ManagementConfig::default(),"filter_identity":""
+        "config":vantyr_network_dns::management_dto::ManagementConfig::default(),"filter_identity":""
     }))
     .unwrap();
     let first_overlay = source
@@ -984,17 +986,19 @@ async fn case_home_device(pool: PgPool) {
     );
     // The same namespace bridge must reject scoped settings rather than drop them.
     let mut scoped = dns_config.clone();
-    scoped.devices.push(family_dns::config::DeviceConfig {
-        id: f.device_id.to_string(),
-        label: None,
-        kind: vantyr_network_policy::DeviceKind::Phone,
-        shared: false,
-        default_profile: "restricted".into(),
-        source_ips: vec![],
-        source_ranges: vec![],
-        safe_search: None,
-    });
-    let scoped = family_dns::bundle::Bundle::build(&scoped, source.published_at()).unwrap();
+    scoped
+        .devices
+        .push(vantyr_network_dns::config::DeviceConfig {
+            id: f.device_id.to_string(),
+            label: None,
+            kind: vantyr_network_policy::DeviceKind::Phone,
+            shared: false,
+            default_profile: "restricted".into(),
+            source_ips: vec![],
+            source_ranges: vec![],
+            safe_search: None,
+        });
+    let scoped = vantyr_network_dns::bundle::Bundle::build(&scoped, source.published_at()).unwrap();
     assert!(
         super::home_proxy_state::prepare(&pool, f.hid, &scoped, &transport)
             .await
@@ -1014,7 +1018,7 @@ async fn case_home_device(pool: PgPool) {
         config,
         resolver,
         Arc::new(move || current_source.lock().unwrap().clone()),
-        Arc::new(family_proxy::session_evidence::NoEvidenceVerifier),
+        Arc::new(vantyr_network_proxy::session_evidence::NoEvidenceVerifier),
         prepared.filter,
     )
     .await

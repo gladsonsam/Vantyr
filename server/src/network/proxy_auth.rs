@@ -7,7 +7,7 @@
 //! redacted `Debug` and no `Display`/serialization so an incidental log cannot
 //! leak it.
 //!
-//! The audience/kind/command vocabulary mirrors `crates/family-proxy` exactly;
+//! The audience/kind/command vocabulary mirrors `crates/network-proxy` exactly;
 //! a gateway Bearer, BYOD grant, dashboard cookie or inspection CA trust never
 //! carries it.
 

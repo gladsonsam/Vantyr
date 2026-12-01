@@ -1343,7 +1343,7 @@ async fn case_family_phone(pool: PgPool) {
             StatusCode::CONFLICT,
             "replacement must be explicit"
         );
-        family_proxy_denies_saved_domain(endpoint, &first).await;
+        vantyr_network_proxy_denies_saved_domain(endpoint, &first).await;
         let renew = |handoff: &Value| {
             fixture
                 .client
@@ -1485,23 +1485,23 @@ impl Fixture {
         .unwrap();
         // Save an owned accepted bundle through the maintained store. No DNS
         // listener, external lookup, public list download or router is involved.
-        let config=family_dns::Config::parse(&serde_json::to_vec(&json!({
+        let config=vantyr_network_dns::Config::parse(&serde_json::to_vec(&json!({
             "household_id":home,"policy_revision":1,"timezone":"UTC","stale_after_secs":0,
             "bind":{"address":"127.0.0.1","port":0},"upstreams":["127.0.0.1:9"],
             "profiles":{"home":[{"effect":"deny","match":{"type":"suffix","value":"blocked.family.test"},"reason":"Family block"},
                 {"effect":"allow","match":{"type":"any"},"reason":"Home"}]},"default_device_profile":"home"
         })).unwrap()).unwrap();
-        let store = family_dns::bundle::BundleStore::open_with_limit(
+        let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
             root.join("dns/bundle.json"),
             home,
             &gateway.to_string(),
-            family_dns::bundle::BundleValidator,
-            family_dns::MAX_FILTER_BUNDLE_BYTES,
+            vantyr_network_dns::bundle::BundleValidator,
+            vantyr_network_dns::MAX_FILTER_BUNDLE_BYTES,
         )
         .unwrap();
         store
             .apply(
-                family_dns::bundle::Bundle::build(&config, Utc::now()).unwrap(),
+                vantyr_network_dns::bundle::Bundle::build(&config, Utc::now()).unwrap(),
                 Utc::now(),
             )
             .unwrap();
@@ -1595,7 +1595,7 @@ impl Fixture {
 }
 
 #[cfg(target_os = "linux")]
-async fn family_proxy_denies_saved_domain(endpoint: SocketAddr, handoff: &Value) {
+async fn vantyr_network_proxy_denies_saved_domain(endpoint: SocketAddr, handoff: &Value) {
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let cert = base64::engine::general_purpose::STANDARD

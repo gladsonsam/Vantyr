@@ -10,9 +10,9 @@ name = "gateway-compat-spike"
 path = "src/main.rs"
 
 [dependencies]
-family-policy = { path = "../family-policy" }
-family-dns    = { path = "../family-dns" }
-family-proxy  = { path = "../family-proxy" }
+vantyr-network-policy = { path = "../network-policy" }
+vantyr-network-dns    = { path = "../network-dns" }
+vantyr-network-proxy  = { path = "../network-proxy" }
 anyhow        = "=1.0.105"
 tokio         = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
 chrono        = { version = "=0.4.45", features = ["clock"] }

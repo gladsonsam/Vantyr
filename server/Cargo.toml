@@ -41,11 +41,11 @@ chrono = { version = "0.4.45", features = ["serde"] }
 # ── Wire protocol shared with the agent ───────────────────────────────────────
 vantyr-protocol = { path = "../protocol", features = ["ts"] }
 
-# ── Pure typed family-network policy core (reused, not duplicated) ────────────
-vantyr-network-policy = { package = "family-policy", path = "../crates/family-policy" }
+# ── Pure typed network policy core (reused, not duplicated) ────────────
+vantyr-network-policy = { path = "../crates/network-policy" }
 # Home composition reuses accepted worker state, policy and list compilation.
-family-proxy = { path = "../crates/family-proxy" }
-family-dns = { path = "../crates/family-dns" }
+vantyr-network-proxy = { path = "../crates/network-proxy" }
+vantyr-network-dns = { path = "../crates/network-dns" }
 vantyr-network-filter = { path = "../crates/network-filter" }
 vantyr-network-subscriptions = { path = "../crates/network-subscriptions" }
 vantyr-network-runtime = { path = "../crates/network-runtime" }
@@ -124,7 +124,7 @@ web-push-native = "0.5.0"
 [dev-dependencies]
 httparse = "=1.10.1" # Existing locked HTTP parser for bounded real-wire fixtures.
 # Tests also exercise the explicit loopback authority seam; normal builds do not.
-family-proxy   = { path = "../crates/family-proxy", features = ["test-support"] }
+vantyr-network-proxy   = { path = "../crates/network-proxy", features = ["test-support"] }
 # Test-only: real-server / real-worker Stage B integration test. Every version
 # below is already pinned in the shared workspace Cargo.lock; no registry
 # version or checksum changes. Production server behaviour is untouched.

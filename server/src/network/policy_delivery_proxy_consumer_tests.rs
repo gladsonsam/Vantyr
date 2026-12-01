@@ -18,17 +18,17 @@
 //!   * an explicit admin pin plus a real bearer worker HTTP read returns the
 //!     WHOLE typed policy;
 //!   * a conservative empty-local-projection JSON carrying that exact policy is
-//!     accepted by `family_proxy::Config::parse`, re-checked by `validate`, and
+//!     accepted by `vantyr_network_proxy::Config::parse`, re-checked by `validate`, and
 //!     `policy_at` returns the whole policy verbatim (original published_at,
 //!     baseline/person/profile layers, managed map and the immutable exception);
 //!   * the exception is the exact immutable payload decoded from the ledger by
 //!     the maintained `policy_approval_payload::decode`.
 
 use chrono::{Duration, Utc};
-use family_proxy::Config;
 use serde_json::json;
 use sqlx::PgPool;
 use vantyr_network_policy::Policy;
+use vantyr_network_proxy::Config;
 
 use super::policy_delivery_tests::{approve, fixture, pin, read};
 

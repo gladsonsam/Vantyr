@@ -121,7 +121,7 @@ No browser automation or production traffic changes are included in this record.
 
 ### Validation results
 
-- Full family-dns library and integration run: **553 passed**, no failures or
+- Full vantyr-network-dns library and integration run: **553 passed**, no failures or
   ignored tests. After the final address-binding and diagnostic-retry fixes,
   the affected library/management run passed **154 + 65 tests**. The two added
   cases bring unique worker coverage in this batch to 555 cases across runs.
@@ -155,7 +155,7 @@ The router DHCP choice is reflected in Overview setup guidance; built-in DHCP
 is no longer presented as a pending feature for this setup. No address server
 was enabled or disabled on the live network.
 
-After the HTTP/3 listener addition, a fresh complete family-dns library and
+After the HTTP/3 listener addition, a fresh complete vantyr-network-dns library and
 integration run passed **561 tests across 39 targets**, with no failures or
 ignored tests. Six HTTP/3 tests exercise real local QUIC connections, GET/POST,
 policy reload, failed and successful certificate rotation, trust and SNI,

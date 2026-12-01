@@ -3,25 +3,27 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crate::error::{ApiError, ApiResult};
-use family_dns::bundle::Bundle;
-use family_proxy::{AuthoritativeCredential, AuthoritySnapshot, CredentialStore, HouseholdKind};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
+use vantyr_network_dns::bundle::Bundle;
 use vantyr_network_policy::Policy;
+use vantyr_network_proxy::{
+    AuthoritativeCredential, AuthoritySnapshot, CredentialStore, HouseholdKind,
+};
 use vantyr_network_runtime::Persistable;
 
 pub(super) struct Transport {
-    pub bind: family_proxy::BindConfig,
-    pub tls: Option<family_proxy::ingress_tls::ListenerTlsConfig>,
+    pub bind: vantyr_network_proxy::BindConfig,
+    pub tls: Option<vantyr_network_proxy::ingress_tls::ListenerTlsConfig>,
     pub dns_server: std::net::SocketAddr,
 }
 
 pub(super) struct Prepared {
     /// Settings and exact credential cohort, excluding rolling receipt clocks.
     pub fingerprint: [u8; 32],
-    pub config: family_proxy::Config,
+    pub config: vantyr_network_proxy::Config,
     pub filter: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
     pub authority: AuthoritySnapshot,
     pub source_generation: u64,
@@ -73,17 +75,17 @@ pub(super) async fn prepare(
     let rows = super::home_proxy::worker_credentials(
         &mut tx,
         home,
-        family_proxy::config::MAX_DEVICES as i64,
+        vantyr_network_proxy::config::MAX_DEVICES as i64,
     )
     .await?;
-    if rows.len() > family_proxy::config::MAX_DEVICES {
+    if rows.len() > vantyr_network_proxy::config::MAX_DEVICES {
         return Err(ApiError::conflict("Too many protected devices"));
     }
     if rows.is_empty() {
         tx.commit().await?;
         return Ok(None);
     }
-    if rows.len() > family_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS {
+    if rows.len() > vantyr_network_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS {
         return Err(ApiError::conflict("Too many devices for web inspection"));
     }
     let cohort: Vec<_> = rows
@@ -124,7 +126,7 @@ pub(super) async fn prepare(
         configured.push(json!({"id":device.id,"label":device.label,"kind":kind,
             "shared":device.shared,"default_profile":default_profile}));
     }
-    let profiles: BTreeMap<_, Vec<family_proxy::RuleSpec>> = policy
+    let profiles: BTreeMap<_, Vec<vantyr_network_proxy::RuleSpec>> = policy
         .device_profiles
         .keys()
         .map(|key| (key.clone(), Vec::new()))
@@ -152,7 +154,7 @@ pub(super) async fn prepare(
         .map_err(|_| ApiError::conflict("Saved web settings cannot be compared"))?,
     )
     .into();
-    let config: family_proxy::Config = serde_json::from_value(config_value)
+    let config: vantyr_network_proxy::Config = serde_json::from_value(config_value)
         .map_err(|_| ApiError::conflict("Saved web settings cannot be composed"))?;
     let config = config
         .with_saved_policy(policy)

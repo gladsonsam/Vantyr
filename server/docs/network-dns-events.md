@@ -1,6 +1,6 @@
 # Durable DNS events and statistics (server foundation)
 
-Status: **server foundation and production worker integration independently reviewed; parent cancellation-accounting fix verified.** Migrations `0081` and `0084` are additive; migrations `0073`–`0080` and their checksums are untouched. This slice stores worker-reported DNS observations and serves bounded query-log/stats reads. It does **not** configure a worker, publish policy, change management revisions, claim enforcement, or verify coverage. The worker integration is in `family-dns`; no proxy, runtime, filter, frontend, lab or host-network changes are implied.
+Status: **server foundation and production worker integration independently reviewed; parent cancellation-accounting fix verified.** Migrations `0081` and `0084` are additive; migrations `0073`–`0080` and their checksums are untouched. This slice stores worker-reported DNS observations and serves bounded query-log/stats reads. It does **not** configure a worker, publish policy, change management revisions, claim enforcement, or verify coverage. The worker integration is in `vantyr-network-dns`; no proxy, runtime, filter, frontend, lab or host-network changes are implied.
 
 ## Routes and grants
 
@@ -70,7 +70,7 @@ Response fields include the frontend integration shape: `event_id`, `time`/`obse
 
 ## Gaps (explicit)
 
-- The `family-dns` worker now has an opt-in producer for this route and a real server↔worker E2E test; see `crates/family-dns/docs/network-dns-event-reporting.md` and `server/src/network/dns_events_worker_e2e_tests.rs`. CLI wiring is `--dns-events <FILE>` (default off), and migration `0084` adds the explicit `cache_state: "unknown"` value. The worker never fabricates a hit/miss or upstream identity.
+- The `vantyr-network-dns` worker now has an opt-in producer for this route and a real server↔worker E2E test; see `crates/network-dns/docs/network-dns-event-reporting.md` and `server/src/network/dns_events_worker_e2e_tests.rs`. CLI wiring is `--dns-events <FILE>` (default off), and migration `0084` adds the explicit `cache_state: "unknown"` value. The worker never fabricates a hit/miss or upstream identity.
 - No proxy or agent observation ingestion, no inspected/traffic-count synthesis, no `by_host` grouping, no verified-person attribution, no canary/coverage signal, no policy management/history change and no UI work.
 - Read/ingest semantics are DNS-observation-only; the 30-day maximum age is a storage bound, not a coverage promise.
 

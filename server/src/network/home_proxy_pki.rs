@@ -108,7 +108,7 @@ impl HomeCertificates {
         &mut self,
         server_name: &str,
         now: OffsetDateTime,
-    ) -> Result<family_proxy::ingress_tls::ListenerTlsConfig> {
+    ) -> Result<vantyr_network_proxy::ingress_tls::ListenerTlsConfig> {
         let leaf = self.transport_leaf(server_name, now)?;
         let certificate = self.directory.join("listener.cert.pem");
         let key = self.directory.join("listener.key.pem");
@@ -117,7 +117,7 @@ impl HomeCertificates {
             &certificate,
             format!("{}{}", leaf.cert_pem, self.signer.public_cert_pem()).as_bytes(),
         )?;
-        let config = family_proxy::ingress_tls::ListenerTlsConfig {
+        let config = vantyr_network_proxy::ingress_tls::ListenerTlsConfig {
             certificate_file: certificate.to_string_lossy().into_owned(),
             private_key_file: key.to_string_lossy().into_owned(),
             handshake_timeout_secs: 10,
@@ -147,8 +147,11 @@ impl HomeCertificates {
         })?)
     }
 
-    pub fn inspection_config(&self, device_ids: Vec<String>) -> family_proxy::InspectionConfig {
-        family_proxy::InspectionConfig {
+    pub fn inspection_config(
+        &self,
+        device_ids: Vec<String>,
+    ) -> vantyr_network_proxy::InspectionConfig {
+        vantyr_network_proxy::InspectionConfig {
             enabled: true,
             ca_dir: self.directory.to_string_lossy().into_owned(),
             ca_name: "home-inspection".to_owned(),

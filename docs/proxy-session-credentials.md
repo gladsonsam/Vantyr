@@ -7,13 +7,13 @@ Frontend delivery, routing, trust installation and household coverage are not
 claimed. The sections below retain the original worker-foundation design and
 its limits; statements about server work being future work are historical.
 
-Scope ownership: `crates/family-proxy/**` and this document only. No server,
+Scope ownership: `crates/network-proxy/**` and this document only. No server,
 DNS, network-runtime, PKI, frontend, root manifest or lock-file changes were
 made. No trust, household, host, CA or network state was touched.
 
 ## 1. What the gap is
 
-The accepted proxy worker (`crates/family-proxy`) authenticates static, private
+The accepted proxy worker (`crates/network-proxy`) authenticates static, private
 config bootstrap tokens and always evaluates with `session: None`. The accepted
 server BYOD enrollment service (`server/src/network/enroll_service.rs`) issues
 single-use setup grants and time-bounded **session receipts** and states
@@ -27,18 +27,18 @@ supplies the real authority without changing credential-family separation.
 
 ## 2. Implemented worker foundation
 
-- `crates/family-proxy/src/credentials.rs` — hash-only centrally scoped proxy
+- `crates/network-proxy/src/credentials.rs` — hash-only centrally scoped proxy
   credential lifecycle: `issue`, `verify`, `rotate`, `revoke`, `prune`. Only a
   SHA-256 hex digest is retained; verification is a fixed-width constant-time
   comparison (Rama `ct_eq_bytes`) for known **and** unknown credential ids.
   Checks: malformed shape, unknown id, wrong secret, expiry, revocation,
   household, configured device binding, worker kind, audience and per-command
   scope, and binding generation (rotation invalidates old secrets).
-- `crates/family-proxy/src/session_evidence.rs` — typed
+- `crates/network-proxy/src/session_evidence.rs` — typed
   `SessionEvidenceVerifier` interface, a working `LocalEvidenceVerifier`
   authority with digest registration, scope checks and single-use nonce replay
   protection, and a `NoEvidenceVerifier` that denies all evidence by default.
-  Successful verification yields a `family_policy::Session` with
+  Successful verification yields a `vantyr_network_policy::Session` with
   `Assurance::Verified`, `SessionSource::ProxyCredential`, the verified person
   and **only** active assignments that actually bind that person to that device.
   A shared-household-kind credential can never attribute a person. Identity is
@@ -222,7 +222,7 @@ authority is a test and foundation seam, not a durable production database.
 
 ## 8. Test evidence
 
-`cargo test --locked --offline -p family-proxy` — 82 tests: 43 library (credential lifecycle,
+`cargo test --locked --offline -p vantyr-network-proxy` — 82 tests: 43 library (credential lifecycle,
 evidence scope/replay/revocation/expiry, bounds, Debug redaction), 2 binary,
 10 inspection, 17 integration, and 10 real-loopback session-auth HTTP/CONNECT
 tests (valid credential + evidence to origin with both headers stripped,
@@ -230,7 +230,7 @@ revoked credential 407 before egress, revoked/replayed evidence 403 before
 egress, CONNECT with matching command and command-mismatch denial, person rules
 requiring evidence, concurrent replay yielding exactly one success, revocation
 visible to all subsequent verifications, and bootstrap-only worker rejecting a
-centrally issued credential). `cargo check --locked --offline -p family-proxy`
+centrally issued credential). `cargo check --locked --offline -p vantyr-network-proxy`
 passes with no new dependencies.
 
 Independent re-review of `60294671` + `29f21ed3` confirmed all 82 tests and

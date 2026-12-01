@@ -36,7 +36,7 @@ COPY server/ server/
 ENV SQLX_OFFLINE=true CARGO_INCREMENTAL=0
 RUN find server/migrations -name '*.sql' -exec sed -i 's/\r$//' {} +
 RUN cargo build --release --locked \
-    --package vantyr-server --package family-dns --package family-proxy \
+    --package vantyr-server --package vantyr-network-dns --package vantyr-network-proxy \
     --package vantyr-network-pki \
     --bin vantyr-server --bin vantyr-dns --bin vantyr-proxy --bin vantyr-network-ca
 

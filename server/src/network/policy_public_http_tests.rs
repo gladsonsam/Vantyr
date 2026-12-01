@@ -337,7 +337,7 @@ async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(po
 
     // DNS worker: compile the carried authority into a minimal config, parse it
     // back and require exact policy_at equality and original publication time.
-    let dns_base = family_dns::Config::parse(
+    let dns_base = vantyr_network_dns::Config::parse(
         &serde_json::to_vec(&json!({
             "household_id": f.hid,
             "policy_revision": 1,
@@ -346,10 +346,10 @@ async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(po
         .unwrap(),
     )
     .unwrap();
-    let dns_compiled = family_dns::compile(&dns_base, &read_policy).unwrap();
+    let dns_compiled = vantyr_network_dns::compile(&dns_base, &read_policy).unwrap();
     assert_eq!(dns_compiled.published_policy.as_ref(), Some(&read_policy));
     let dns_restored =
-        family_dns::Config::parse(&serde_json::to_vec(&dns_compiled).unwrap()).unwrap();
+        vantyr_network_dns::Config::parse(&serde_json::to_vec(&dns_compiled).unwrap()).unwrap();
     assert_eq!(
         dns_restored.policy_at(Utc::now() + ChronoDuration::days(30)),
         read_policy,
@@ -386,7 +386,8 @@ async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(po
         }]
     });
     proxy_wire["published_policy"] = policy_value.clone();
-    let proxy = family_proxy::Config::parse(&serde_json::to_vec(&proxy_wire).unwrap()).unwrap();
+    let proxy =
+        vantyr_network_proxy::Config::parse(&serde_json::to_vec(&proxy_wire).unwrap()).unwrap();
     assert_eq!(proxy.published_policy.as_ref(), Some(&read_policy));
     proxy.validate().unwrap();
     let carried = proxy.policy_at(Utc::now() + ChronoDuration::days(30));

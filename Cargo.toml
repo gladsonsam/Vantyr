@@ -3,11 +3,11 @@ members  = [
   "server",
   "protocol",
   "server/patches/web-push-native",
-  # Family network layer (step 1 compatibility spike). Kept as small, independent
+  # Vantyr Network layer. Kept as small, independent
   # crates: a pure policy engine plus separate DNS and proxy protocol workers.
-  "crates/family-policy",
-  "crates/family-dns",
-  "crates/family-proxy",
+  "crates/network-policy",
+  "crates/network-dns",
+  "crates/network-proxy",
   "crates/gateway-compat-spike",
   # Vantyr Network worker runtime: worker-local LKG + bounded events.
   "crates/network-runtime",

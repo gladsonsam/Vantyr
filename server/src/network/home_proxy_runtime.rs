@@ -12,12 +12,14 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use family_proxy::{AuthoritySnapshot, AuthoritySnapshotSource, NoEvidenceVerifier, ProxyServer};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use time::OffsetDateTime;
 use tokio::{sync::oneshot, task::JoinHandle};
 use uuid::Uuid;
+use vantyr_network_proxy::{
+    AuthoritySnapshot, AuthoritySnapshotSource, NoEvidenceVerifier, ProxyServer,
+};
 
 use super::{
     home_proxy_activity,
@@ -82,13 +84,13 @@ impl Options {
 
     fn transport(&self) -> Transport {
         Transport {
-            bind: family_proxy::BindConfig {
+            bind: vantyr_network_proxy::BindConfig {
                 address: self.bind_address.to_string(),
                 port: self.endpoint.port(),
                 allow_non_loopback: !self.bind_address.is_loopback(),
                 allow_wildcard: self.bind_address.is_unspecified(),
             },
-            tls: Some(family_proxy::ingress_tls::ListenerTlsConfig {
+            tls: Some(vantyr_network_proxy::ingress_tls::ListenerTlsConfig {
                 certificate_file: self
                     .directory
                     .join("listener.cert.pem")
@@ -122,7 +124,7 @@ struct Current {
     public_certificate: Option<vantyr_network_pki::CaMetadata>,
     public_certificate_der: Option<Vec<u8>>,
     dns_server: Option<SocketAddr>,
-    observations: Option<family_proxy::observations::ProxyObservations>,
+    observations: Option<vantyr_network_proxy::observations::ProxyObservations>,
 }
 
 pub(crate) struct Shared {
@@ -177,7 +179,7 @@ impl Shared {
         &self,
         home: Uuid,
         device: Uuid,
-        credential: &family_proxy::PresentedCredential,
+        credential: &vantyr_network_proxy::PresentedCredential,
     ) -> crate::error::ApiResult<Connection> {
         use crate::error::ApiError;
         let unavailable = || ApiError::conflict("The device connection is not ready yet");
@@ -201,10 +203,10 @@ impl Shared {
             .credentials
             .verify(
                 credential,
-                &family_proxy::CredentialScope {
+                &vantyr_network_proxy::CredentialScope {
                     household_id: home,
                     allowed_devices: &std::collections::BTreeSet::from([device]),
-                    command: family_proxy::COMMAND_PROXY_HTTP,
+                    command: vantyr_network_proxy::COMMAND_PROXY_HTTP,
                 },
                 Utc::now(),
             )
@@ -230,7 +232,8 @@ impl Shared {
             last_proxy_at: matching.clone().map(|event| event.at).max(),
             last_inspected_at: matching
                 .filter(|event| {
-                    event.visibility == family_proxy::observations::HttpVisibility::InspectedHttps
+                    event.visibility
+                        == vantyr_network_proxy::observations::HttpVisibility::InspectedHttps
                 })
                 .map(|event| event.at)
                 .max(),

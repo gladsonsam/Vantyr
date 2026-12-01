@@ -13,7 +13,7 @@ and CONNECT gateway. Installing a binary does not configure client routing or
 trust. The server lifecycle contract is in
 [proxy-management-integration.md](proxy-management-integration.md); worker
 configuration and inspection boundaries are in
-[the worker README](../crates/family-proxy/README.md).
+[the worker README](../crates/network-proxy/README.md).
 
 States distinguish **bounded** (implemented under the stated restrictions),
 **partial** (related machinery exists but the whole requirement is missing),
@@ -274,7 +274,7 @@ foundation; the component batch below closes that inner-request gap. Shared PKI
 recovery consistency is owned and validated separately. Default device policy and explicit authority remain
 unchanged by this register.
 
-The first protocol/process batch passed `cargo test -p family-proxy --locked`:
+The first protocol/process batch passed `cargo test -p vantyr-network-proxy --locked`:
 65 library, five binary smoke, seven forwarding, 16 inspection, 17 integration
 and 11 session-auth tests, 121 total, zero failed or ignored. Strict all-target
 clippy and scoped rustfmt checks passed on the same source. Three HY4 workers

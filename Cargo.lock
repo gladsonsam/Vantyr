@@ -1652,88 +1652,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "family-dns"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "family-policy",
- "futures-util",
- "h3",
- "h3-quinn",
- "hickory-resolver",
- "hickory-server",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "if-addrs",
- "ipnet",
- "libc",
- "pem",
- "quinn",
- "ratelimit",
- "rcgen",
- "reqwest",
- "rustls",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 1.0.69",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
- "vantyr-network-block-page",
- "vantyr-network-dns-settings",
- "vantyr-network-filter",
- "vantyr-network-runtime",
- "vantyr-network-subscriptions",
- "webpki-roots",
- "x509-parser",
-]
-
-[[package]]
-name = "family-policy"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "serde",
- "url",
- "urlencoding",
- "uuid",
-]
-
-[[package]]
-name = "family-proxy"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "family-policy",
- "ipnet",
- "rama",
- "rustls",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tokio-rustls",
- "tracing",
- "uuid",
- "vantyr-network-filter",
- "vantyr-network-pki",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2075,11 +1993,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
- "family-dns",
- "family-policy",
- "family-proxy",
  "tokio",
  "uuid",
+ "vantyr-network-dns",
+ "vantyr-network-policy",
+ "vantyr-network-proxy",
 ]
 
 [[package]]
@@ -7412,6 +7330,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "vantyr-network-dns"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "h3",
+ "h3-quinn",
+ "hickory-resolver",
+ "hickory-server",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "if-addrs",
+ "ipnet",
+ "libc",
+ "pem",
+ "quinn",
+ "ratelimit",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "vantyr-network-block-page",
+ "vantyr-network-dns-settings",
+ "vantyr-network-filter",
+ "vantyr-network-policy",
+ "vantyr-network-runtime",
+ "vantyr-network-subscriptions",
+ "webpki-roots",
+ "x509-parser",
+]
+
+[[package]]
 name = "vantyr-network-dns-settings"
 version = "0.1.0"
 dependencies = [
@@ -7454,16 +7421,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "vantyr-network-policy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "serde",
+ "url",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "vantyr-network-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "ipnet",
+ "rama",
+ "rustls",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "vantyr-network-filter",
+ "vantyr-network-pki",
+ "vantyr-network-policy",
+]
+
+[[package]]
 name = "vantyr-network-runtime"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "family-policy",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
  "uuid",
+ "vantyr-network-policy",
 ]
 
 [[package]]
@@ -7535,9 +7535,6 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
- "family-dns",
- "family-policy",
- "family-proxy",
  "flate2",
  "futures-util",
  "hickory-resolver",
@@ -7583,9 +7580,12 @@ dependencies = [
  "urlencoding",
  "uuid",
  "vantyr-network-block-page",
+ "vantyr-network-dns",
  "vantyr-network-dns-settings",
  "vantyr-network-filter",
  "vantyr-network-pki",
+ "vantyr-network-policy",
+ "vantyr-network-proxy",
  "vantyr-network-runtime",
  "vantyr-network-subscriptions",
  "vantyr-network-unifi",

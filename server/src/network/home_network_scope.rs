@@ -42,7 +42,9 @@ pub(super) struct Saved {
     pub network: Candidate,
 }
 impl Saved {
-    pub(super) fn profile_scope(&self) -> ApiResult<family_proxy::connection_profile::HomeNetwork> {
+    pub(super) fn profile_scope(
+        &self,
+    ) -> ApiResult<vantyr_network_proxy::connection_profile::HomeNetwork> {
         if self.version != 1
             || self.revision <= 0
             || self.connection_revision <= 0
@@ -53,7 +55,7 @@ impl Saved {
         vantyr_network_unifi::config::validate_resource_id(&self.site_id)
             .map_err(|_| unavailable())?;
         validate(&self.network)?;
-        family_proxy::connection_profile::HomeNetwork::for_wifi(
+        vantyr_network_proxy::connection_profile::HomeNetwork::for_wifi(
             &self.network.ranges,
             &self.network.wifi_ssids,
         )
@@ -76,7 +78,7 @@ fn validate(c: &Candidate) -> ApiResult<()> {
     {
         return Err(unavailable());
     }
-    family_proxy::connection_profile::HomeNetwork::for_wifi(&c.ranges, &c.wifi_ssids)
+    vantyr_network_proxy::connection_profile::HomeNetwork::for_wifi(&c.ranges, &c.wifi_ssids)
         .map_err(|_| unavailable())?;
     Ok(())
 }

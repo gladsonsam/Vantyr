@@ -28,7 +28,7 @@ The resolver lifecycle regression uses real UDP/TCP, a verified local HTTPS
 management service, and durable restart:
 
 ```sh
-cargo test -p family-dns --test dns_management managed_local_records
+cargo test -p vantyr-network-dns --test dns_management managed_local_records
 ```
 
 Server shape/wire checks: `SQLX_OFFLINE=true cargo test -p vantyr-server local_record_tests`.

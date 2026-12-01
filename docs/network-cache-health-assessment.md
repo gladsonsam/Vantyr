@@ -63,7 +63,7 @@ bound positive record TTLs and derived positive/negative cache lifetimes
 Raising a minimum lengthens how long the entry is considered current; it never
 causes an expired entry to be returned. The local worker maps its configured
 bounds onto exactly these fields
-([../crates/family-dns/src/runtime.rs:132-143](../crates/family-dns/src/runtime.rs#L132)).
+([../crates/network-dns/src/runtime.rs:132-143](../crates/network-dns/src/runtime.rs#L132)).
 
 **Conclusion for CAC-02.** There is no maintained public `Resolver`
 stale-return/refresh API at this pin, and no custom cache, expiry scheduler or
@@ -123,7 +123,7 @@ The per-request retry interval is likewise `1.2 x decayed_srtt`
 The local worker sets `timeout = 2s`, `attempts = 1`,
 `num_concurrent_reqs = 2` and `max_active_requests = 256`, but **never sets
 `server_ordering_strategy`**, so the maintained `QueryStatistics` default is in
-force today ([../crates/family-dns/src/runtime.rs:39-46,113-147](../crates/family-dns/src/runtime.rs#L39)).
+force today ([../crates/network-dns/src/runtime.rs:39-46,113-147](../crates/network-dns/src/runtime.rs#L39)).
 There is no operator-local desired field, no HTTP DTO and no runtime selection
 of "parallel / fastest / load-balanced" modes.
 
@@ -139,12 +139,12 @@ weighted SRTT ordering with failure penalties and read-time decay, and
 
 - One Catalog/Resolver pipeline only: the worker builds one `Catalog` and the
   same configured `ResolverOpts` value for plaintext and encrypted forwarders
-  ([runtime.rs:111-147,238-239](../crates/family-dns/src/runtime.rs#L111)).
+  ([runtime.rs:111-147,238-239](../crates/network-dns/src/runtime.rs#L111)).
 - One configured response-count cache budget, deterministically partitioned
   among root/route pools, with a single `CacheControl` clear handle over every
   actual resolver; in-flight lookups may repopulate after clear. Eviction remains eventual, not an instantaneous byte bound
-  ([runtime.rs:149-155](../crates/family-dns/src/runtime.rs#L149),
-  [upstream.rs:42-79](../crates/family-dns/src/upstream.rs#L42)).
+  ([runtime.rs:149-155](../crates/network-dns/src/runtime.rs#L149),
+  [upstream.rs:42-79](../crates/network-dns/src/upstream.rs#L42)).
 - Existing TLS validation and certificate custody are untouched; no blanket
   verification skip or raw-request/cache bypass is proposed.
 - Explicit fallback provenance restriction is unchanged: the maintained pool
@@ -152,7 +152,7 @@ weighted SRTT ordering with failure penalties and read-time decay, and
   errors cannot prove which peer failed authentication. The allowlist stays
   narrow and only a plaintext primary may use it; encrypted-primary fallback
   stays unsupported
-  ([upstream.rs:154-178](../crates/family-dns/src/upstream.rs#L154)).
+  ([upstream.rs:154-178](../crates/network-dns/src/upstream.rs#L154)).
 - No new dependency, custom resolver, custom cache or background refresh task
   is introduced by this document.
 

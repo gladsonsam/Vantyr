@@ -36,7 +36,7 @@ pub const MAX_REASON_LEN: usize = 64;
 pub const MAX_FUTURE_SKEW: ChronoDuration = ChronoDuration::seconds(60);
 
 /// Static reason identifiers actually emitted for HTTP request decisions by
-/// `family_policy::evaluate` (the policy engine on the proxy's decision path).
+/// `vantyr_network_policy::evaluate` (the policy engine on the proxy's decision path).
 ///
 /// Person rule codes describe the worker's decision; they do not upgrade
 /// `worker_session` assertions into independently validated server identity.

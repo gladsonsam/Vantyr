@@ -1736,7 +1736,7 @@ async fn home_device_parent_authority_renewal_rotation_and_removal(pool: PgPool)
     );
     // Reaching the inspection bound must reject a new setup without taking
     // existing devices down; rotating an existing device remains possible.
-    let maximum = family_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS as i32;
+    let maximum = vantyr_network_proxy::inspection::config::MAX_ENABLED_CLIENT_IDS as i32;
     sqlx::query("WITH devices AS (INSERT INTO network_devices(household_id,canonical_key,label,device_type) SELECT $1,lpad(to_hex(n),12,'0'),'Capacity phone','phone' FROM generate_series(1,$2::int) n RETURNING id) INSERT INTO network_home_proxy_devices(household_id,device_id,credential_id,generation,secret_hash,issued_at,expires_at,authorized_by) SELECT $1,id,gen_random_uuid(),1,$3,clock_timestamp(),clock_timestamp()+INTERVAL '1 day',$4 FROM devices")
         .bind(hid).bind(maximum).bind("0".repeat(64)).bind(parent).execute(&pool).await.unwrap();
     assert_eq!(http.post(&path, json!({})).await.0, 409);

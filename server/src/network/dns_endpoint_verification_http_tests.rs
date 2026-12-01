@@ -33,10 +33,6 @@ use axum::middleware::from_fn_with_state;
 use axum::serve::{Listener, ListenerExt};
 use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use family_dns::{
-    controlled_txt_query, sync_once, ControllerClient, ControllerOptions, DnsServer,
-    ManagementClient, ManagementOptions, Transport as DnsTransport,
-};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
@@ -46,6 +42,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+use vantyr_network_dns::{
+    controlled_txt_query, sync_once, ControllerClient, ControllerOptions, DnsServer,
+    ManagementClient, ManagementOptions, Transport as DnsTransport,
+};
 
 use super::{
     authz, db, dns_endpoint_dto as endpoint_dto, dns_verification_dto as verification_dto,
@@ -554,7 +554,7 @@ async fn bound_server(fx: &Fx) -> DnsServer {
         "bind": { "address": "127.0.0.1", "port": 0 }
     }))
     .unwrap();
-    let config = family_dns::Config::parse(&raw).unwrap();
+    let config = vantyr_network_dns::Config::parse(&raw).unwrap();
     let server = DnsServer::start(config).await.unwrap();
     sync_once(&server, &controller_client(fx), Utc::now())
         .await

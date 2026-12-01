@@ -32,10 +32,6 @@ use axum::middleware::from_fn_with_state;
 use axum::serve::{Listener, ListenerExt};
 use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use family_dns::{
-    Config, DnsServer, DurableOptions, EventBatchBody, EventClient, EventOptions, EventQueue,
-    EventWorker, EVENT_COMMAND, EVENT_KIND, MAX_EVENTS_PER_BATCH,
-};
 use hickory_server::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_server::proto::rr::{Name as DnsName, RecordType};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
@@ -49,6 +45,10 @@ use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+use vantyr_network_dns::{
+    Config, DnsServer, DurableOptions, EventBatchBody, EventClient, EventOptions, EventQueue,
+    EventWorker, EVENT_COMMAND, EVENT_KIND, MAX_EVENTS_PER_BATCH,
+};
 
 /// Exact device UUID configured in the worker. It must match an inventory row
 /// and assignment in the household or the server refuses to store the id.
@@ -555,8 +555,8 @@ use std::future::Future;
 
 /// One locally-built, valid observation used only by the negative test. It
 /// carries no secret, URL or person identity.
-fn synthetic_event(name: &str) -> family_dns::DnsEventDto {
-    use family_dns::{FinalDecision, FlagsDto};
+fn synthetic_event(name: &str) -> vantyr_network_dns::DnsEventDto {
+    use vantyr_network_dns::{FinalDecision, FlagsDto};
     FinalDecision {
         event_id: Uuid::new_v4(),
         observed_at: Utc::now(),

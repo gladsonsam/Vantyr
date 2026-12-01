@@ -25,7 +25,7 @@ async fn retrieved_protected_policy_survives_dns_config_compile_and_parse_exactl
     assert!(policy.device_profile_assignments.is_some());
     assert_eq!(policy.exceptions.len(), 1);
     let original_time = policy.published_at;
-    let base = family_dns::Config::parse(
+    let base = vantyr_network_dns::Config::parse(
         &serde_json::to_vec(&json!({
             "household_id": f.hid,
             "policy_revision": 1,
@@ -34,10 +34,10 @@ async fn retrieved_protected_policy_survives_dns_config_compile_and_parse_exactl
         .unwrap(),
     )
     .unwrap();
-    let compiled = family_dns::compile(&base, &policy).unwrap();
+    let compiled = vantyr_network_dns::compile(&base, &policy).unwrap();
     assert_eq!(compiled.published_policy.as_ref(), Some(&policy));
     let encoded = serde_json::to_vec(&compiled).unwrap();
-    let restored = family_dns::Config::parse(&encoded).unwrap();
+    let restored = vantyr_network_dns::Config::parse(&encoded).unwrap();
     assert_eq!(restored.policy_at(Utc::now() + Duration::days(30)), policy);
     assert_eq!(
         restored.policy_at(original_time).published_at,

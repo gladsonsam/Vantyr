@@ -43,11 +43,6 @@ use axum::routing::get;
 use axum::serve::{Listener, ListenerExt};
 use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use family_dns::{
-    config_digest, single_source_config, Config, DnsServer, DurableOptions, FormatValidator,
-    ManagementClient, ManagementConfig, ManagementOptions, ManagementWorker, SubscriptionRuntime,
-    SubscriptionSettings,
-};
 use hickory_server::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_server::proto::rr::rdata::A as AData;
 use hickory_server::proto::rr::{Name as DnsName, RData, Record, RecordType};
@@ -62,6 +57,11 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+use vantyr_network_dns::{
+    config_digest, single_source_config, Config, DnsServer, DurableOptions, FormatValidator,
+    ManagementClient, ManagementConfig, ManagementOptions, ManagementWorker, SubscriptionRuntime,
+    SubscriptionSettings,
+};
 use vantyr_network_subscriptions::error::Error as SubscriptionError;
 use vantyr_network_subscriptions::fetcher::Fetcher;
 use vantyr_network_subscriptions::transport::{HttpTransport, ReqwestTransport};
@@ -2249,7 +2249,7 @@ async fn full_upgrade_0085_0086_preserves_evidence_and_applies_once(pool: PgPool
 
     // Offline converter: check is read-only; apply keeps an exact private backup.
     let backup = st.state.with_extension("bak");
-    family_dns::bundle_convert::check_file(&st.state)
+    vantyr_network_dns::bundle_convert::check_file(&st.state)
         .expect("prior bundle must be convertible in a dry run");
     assert_eq!(
         fs::read(&st.state).unwrap(),
@@ -2257,8 +2257,8 @@ async fn full_upgrade_0085_0086_preserves_evidence_and_applies_once(pool: PgPool
         "check_file mutated source"
     );
     assert!(!backup.exists(), "check_file created a backup");
-    let converted =
-        family_dns::bundle_convert::apply_file(&st.state).expect("prior bundle must apply offline");
+    let converted = vantyr_network_dns::bundle_convert::apply_file(&st.state)
+        .expect("prior bundle must apply offline");
     assert_eq!(converted.source_schema, 1);
     assert_eq!(converted.source_config_version, UPGRADE_VERSION as u64);
     assert_eq!(
@@ -2283,7 +2283,7 @@ async fn full_upgrade_0085_0086_preserves_evidence_and_applies_once(pool: PgPool
         }
     }
     assert!(
-        family_dns::bundle_convert::check_file(&st.state).is_err(),
+        vantyr_network_dns::bundle_convert::check_file(&st.state).is_err(),
         "conversion is not one-shot"
     );
 

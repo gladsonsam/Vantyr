@@ -256,7 +256,7 @@ worker crate has unrelated in-flight work).
 that runs the server and worker together, on a fresh migrated database in a
 dedicated throwaway PostgreSQL only (`vantyr-netinv-test-8bdde55a`,
 `127.0.0.1:58743`); no household database, no live provider and no real
-credential is read or printed. Final run basis: worker/family-dns fix
+credential is read or printed. Final run basis: worker/vantyr-network-dns fix
 `4fcac75506760d5cbff27a3e857a682cb8bccbaa`; harness commits `e6db26b0`,
 `a1b7b3e5` and `561d8248` (test file + cfg(test) wiring + six test-only
 dependency edges). The throwaway database password is read from the local
