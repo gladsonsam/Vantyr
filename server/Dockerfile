@@ -23,6 +23,10 @@ RUN npm run build --workspace frontend
 
 FROM rust:1-trixie AS builder
 
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake clang libclang-dev \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workspace
 
 # All path dependencies are workspace members. Copy the real sources before
