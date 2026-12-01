@@ -179,11 +179,7 @@ pub struct DnsServer {
     /// Actual addresses acquired at startup, retained for candidate self-loop
     /// checks even when operator configuration requested ephemeral ports.
     bound_addrs: Vec<SocketAddr>,
-    /// The OS-assigned address of the DoQ UDP socket, captured from
-    /// `UdpSocket::local_addr()` at the moment of a successful bind. Never a
-    /// caller-supplied address. Used only by `stop_and_wait` to verify that
-    /// the exact owned port has been released before a same-port restart.
-    doq_bound: Option<SocketAddr>,
+    tls_listeners: tokio::sync::Mutex<crate::tls_runtime::TlsListeners>,
     /// Owned page worker. Its accept task holds every connection task; stopping
     /// or dropping this handle cancels and joins them all.
     sinkhole_page: Option<SinkholePageListener>,
@@ -486,6 +482,11 @@ impl DnsServer {
         let current: SnapshotHandle = Arc::new(RwLock::new(snapshot));
         let boot_id = Uuid::new_v4();
         let challenges = Arc::new(RwLock::new(ChallengeRegistry::new()));
+        let tls_context = crate::tls_runtime::TlsContext {
+            current: current.clone(),
+            events: events.clone(),
+            challenges: challenges.clone(),
+        };
         let handler =
             FilteringHandler::with_events(current.clone(), events, Arc::clone(&challenges));
         let mut endpoint_entries: Vec<ActualEndpoint> = Vec::new();
@@ -549,78 +550,12 @@ impl DnsServer {
         // immutable policy and source-IP device mapping.
         server.register_socket(udp);
         server.register_listener(tcp, Duration::from_secs(TCP_TIMEOUT_SECS), TCP_MAX_BYTES);
-        // Optional DoT listener: ALPN "dot", TLS on its own port.
-        if let (Some(spec), Some(cfg)) = (config.dot_listener.as_ref(), tls.dot) {
-            let dot = TcpListener::bind(spec.bind.configured_addr()).await?;
-            let dot_bound = dot.local_addr()?;
-            reject_upstream_self_loop(&config, dot_bound)?;
-            reject_duplicate_bind(&bound_addrs, dot_bound)?;
-            bound_addrs.push(dot_bound);
-            server.register_tls_listener_with_tls_config(
-                dot,
-                Duration::from_secs(TCP_TIMEOUT_SECS),
-                cfg,
-            )?;
-            endpoint_entries.push(ActualEndpoint {
-                transport: Transport::Dot,
-                local_addr: dot_bound,
-                server_name: None,
-                path: None,
-            });
-        }
-        // Optional DoH listener: ALPN "h2" only, one hostname and one path.
-        // Hickory's maintained h2 handler takes the client source from the
-        // accepted socket; untrusted forwarding headers are never consulted.
-        if let (Some(spec), Some(cfg)) = (config.doh_listener.as_ref(), tls.doh) {
-            let doh = TcpListener::bind(spec.bind.configured_addr()).await?;
-            let doh_bound = doh.local_addr()?;
-            reject_upstream_self_loop(&config, doh_bound)?;
-            reject_duplicate_bind(&bound_addrs, doh_bound)?;
-            bound_addrs.push(doh_bound);
-            server.register_https_listener_with_tls_config(
-                doh,
-                Duration::from_secs(TCP_TIMEOUT_SECS),
-                cfg,
-                Some(spec.hostname.clone()),
-                spec.path.clone(),
-            )?;
-            // Name and path come only from this already-validated DoH config;
-            // no certificate or private key byte is ever reported.
-            endpoint_entries.push(ActualEndpoint {
-                transport: Transport::Doh,
-                local_addr: doh_bound,
-                server_name: Some(spec.hostname.clone()),
-                path: Some(spec.path.clone()),
-            });
-        }
-        // Optional DoQ listener: UDP on its own port, TLS 1.3 with the single
-        // `doq` ALPN. Hickory's maintained QUIC handler takes the client source
-        // from the accepted connection address; no identity is inferred from it.
-        // It is registered last, so any failure here drops the already-registered
-        // sockets and tasks before the serving task is started.
-        let mut doq_bound_addr = None;
-        if let (Some(spec), Some(cfg)) = (config.doq_listener.as_ref(), tls.doq) {
-            let doq = UdpSocket::bind(spec.bind.configured_addr()).await?;
-            let doq_bound = doq.local_addr()?;
-            reject_upstream_self_loop(&config, doq_bound)?;
-            reject_duplicate_bind(&bound_addrs, doq_bound)?;
-            bound_addrs.push(doq_bound);
-            server.register_quic_listener_and_tls_config(
-                doq,
-                Duration::from_secs(TCP_TIMEOUT_SECS),
-                cfg,
-            )?;
-            // Retain the address the OS actually assigned at a successful
-            // bind (it may be an ephemeral port). This is the only address
-            // `stop_and_wait` is allowed to verify.
-            doq_bound_addr = Some(doq_bound);
-            endpoint_entries.push(ActualEndpoint {
-                transport: Transport::Doq,
-                local_addr: doq_bound,
-                server_name: None,
-                path: None,
-            });
-        }
+        let tls_listeners =
+            crate::tls_runtime::TlsListeners::start(&config, &tls, &tls_context, &bound_addrs)
+                .await?;
+        let tls_endpoints = tls_listeners.endpoints();
+        bound_addrs.extend(tls_endpoints.iter().map(|endpoint| endpoint.local_addr));
+        endpoint_entries.extend(tls_endpoints);
         // Only now, after every bind succeeded, publish the already-bound page
         // socket as a task. No earlier `?` can leave a page task behind: the
         // socket simply drops with this function on a rejected startup.
@@ -645,7 +580,7 @@ impl DnsServer {
             shutdown,
             bind_addr: bound,
             bound_addrs,
-            doq_bound: doq_bound_addr,
+            tls_listeners: tokio::sync::Mutex::new(tls_listeners),
             sinkhole_page,
             task: Mutex::new(Some(task)),
             observations,
@@ -1595,6 +1530,7 @@ impl DnsServer {
             runtime.shutdown().await;
         }
         self.shutdown.cancel();
+        self.tls_listeners.lock().await.stop().await;
         let task = self.task.lock().unwrap().take();
         if let Some(task) = task {
             let _ = task.await;
@@ -1631,17 +1567,17 @@ impl DnsServer {
         self.stop_inner().await;
     }
 
-    /// Stop, then verify the owned DoQ UDP port is observably released.
+    /// Stop, then verify the owned DoQ and HTTP/3 UDP ports are released.
     ///
     /// This performs the same shutdown and task join as [`Self::stop`], then
-    /// repeatedly rebinds the exact OS-assigned DoQ address captured at
+    /// repeatedly rebinds the exact OS-assigned QUIC addresses captured at
     /// startup until the bind succeeds or `timeout` elapses. The successful
     /// probe socket is dropped immediately: the guarantee is that release was
     /// *observed* at completion, not that the port is reserved for a later
     /// caller (another process may claim it between the probe and its bind).
     ///
     /// Only `AddrInUse` is retried, with a small backoff bounded by the
-    /// deadline; any other bind error is returned. When no DoQ listener was
+    /// deadline; any other bind error is returned. When no QUIC listener was
     /// enabled this is just the existing shutdown. Repeated calls are
     /// idempotent, and `&self` works for both owned and `Arc<DnsServer>`
     /// callers. Operationally the timeout is an upper bound on waiting for
@@ -1650,28 +1586,34 @@ impl DnsServer {
     /// than proceeding with an unproven release.
     pub async fn stop_and_wait(&self, timeout: Duration) -> Result<()> {
         self.stop_inner().await;
-        let Some(addr) = self.doq_bound else {
-            return Ok(());
-        };
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            match UdpSocket::bind(addr).await {
-                Ok(probe) => {
-                    // Release is proven by the bind; never hold a reservation.
-                    drop(probe);
-                    return Ok(());
-                }
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        anyhow::bail!("DoQ UDP port {addr} was not released within {:?}", timeout);
+        for addr in self
+            .actual_endpoints()
+            .into_iter()
+            .filter(|endpoint| matches!(endpoint.transport, Transport::Doq | Transport::H3))
+            .map(|endpoint| endpoint.local_addr)
+        {
+            loop {
+                match UdpSocket::bind(addr).await {
+                    Ok(probe) => {
+                        drop(probe);
+                        break;
                     }
-                    let remaining = deadline - now;
-                    tokio::time::sleep(remaining.min(RELEASE_PROBE_BACKOFF)).await;
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            anyhow::bail!(
+                                "QUIC UDP port {addr} was not released within {:?}",
+                                timeout
+                            );
+                        }
+                        tokio::time::sleep((deadline - now).min(RELEASE_PROBE_BACKOFF)).await;
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             }
         }
+        Ok(())
     }
 }
 

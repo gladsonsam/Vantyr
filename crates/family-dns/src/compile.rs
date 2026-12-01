@@ -208,6 +208,7 @@ pub fn compile(base: &Config, policy: &Policy) -> Result<Config, CompileError> {
         // never something a controller policy pull may add, drop or rewrite.
         dot_listener: base.dot_listener.clone(),
         doh_listener: base.doh_listener.clone(),
+        h3_listener: base.h3_listener.clone(),
         doq_listener: base.doq_listener.clone(),
         // The fixed block page is operator-local transport config. A controller
         // pull may not add, drop, move or re-permission it, and may not couple

@@ -10,8 +10,7 @@
 //! Every object on the wire is closed (`deny_unknown_fields`). The transport
 //! mapping is the one pinned by Hickory 0.26.4: `Udp`/`Tcp` are the plaintext
 //! listeners, `Protocol::Tls` is DoT, `Protocol::Https` is DoH and
-//! `Protocol::Quic` is DoQ. `Protocol::H3` and any future variant have no
-//! registered listener and therefore no transport here.
+//! `Protocol::Quic` is DoQ and `Protocol::H3` is HTTP/3.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -30,9 +29,9 @@ pub const ENDPOINT_REPORT_PATH: &str = "/worker/network/dns/endpoints/report";
 /// Reuses the existing scoped report command; this is an observation only.
 pub const ENDPOINT_REPORT_COMMAND: &str = COMMAND_STATUS;
 pub const ENDPOINT_KIND: &str = "dns";
-/// One actual listener per transport (UDP and TCP share an address), so five
+/// One actual listener per transport (UDP and TCP share an address), so six
 /// is the hard ceiling and no block-page listener is counted.
-pub const MAX_ACTUAL_ENDPOINTS: usize = 5;
+pub const MAX_ACTUAL_ENDPOINTS: usize = 6;
 /// A receipt may not outlive this bound, even when the server offers more.
 pub const MAX_RECEIPT_LIFETIME: Duration = Duration::from_secs(120);
 /// Freshness window applied to the observation timestamp.
@@ -46,6 +45,7 @@ pub const TRANSPORT_ORDER: [Transport; MAX_ACTUAL_ENDPOINTS] = [
     Transport::Dot,
     Transport::Doh,
     Transport::Doq,
+    Transport::H3,
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -56,6 +56,7 @@ pub enum Transport {
     Dot,
     Doh,
     Doq,
+    H3,
 }
 
 impl Transport {
@@ -66,12 +67,13 @@ impl Transport {
             Self::Dot => "dot",
             Self::Doh => "doh",
             Self::Doq => "doq",
+            Self::H3 => "h3",
         }
     }
 
     /// Map the ACTUAL protocol Hickory attached to a request. Encrypted
     /// listeners are pinned by the server to `Tls`/`Https`/`Quic`; there is no
-    /// custom codec or guessed transport here. Anything else (including H3) is
+    /// custom codec or guessed transport here. Any other protocol is
     /// not a registered canary endpoint.
     pub const fn from_hickory(protocol: Protocol) -> Option<Self> {
         match protocol {
@@ -80,6 +82,7 @@ impl Transport {
             Protocol::Tls => Some(Self::Dot),
             Protocol::Https => Some(Self::Doh),
             Protocol::Quic => Some(Self::Doq),
+            Protocol::H3 => Some(Self::H3),
             _ => None,
         }
     }
@@ -92,6 +95,7 @@ impl Transport {
             Self::Dot => 2,
             Self::Doh => 3,
             Self::Doq => 4,
+            Self::H3 => 5,
         }
     }
 }
@@ -207,7 +211,7 @@ impl EndpointReportReceipt {
 
 /// Validate a set of descriptors: closed shape, bounded, unique and sorted by
 /// the fixed transport order. UDP/TCP share one address; encrypted metadata is
-/// restricted to DoH's validated config name/path; no wildcard is rewritten.
+/// restricted to the HTTPS listeners' validated config name/path; no wildcard is rewritten.
 pub fn validate_endpoints(endpoints: &[ActualEndpoint]) -> Result<(), EndpointError> {
     if endpoints.is_empty() || endpoints.len() > MAX_ACTUAL_ENDPOINTS {
         return Err(EndpointError::TooMany);
@@ -230,7 +234,7 @@ pub fn validate_endpoints(endpoints: &[ActualEndpoint]) -> Result<(), EndpointEr
             return Err(EndpointError::InvalidReceipt("bound_port"));
         }
         match endpoint.transport {
-            Transport::Doh => {
+            Transport::Doh | Transport::H3 => {
                 if endpoint.server_name.is_none() || endpoint.path.is_none() {
                     return Err(EndpointError::EncryptedMetadataMissing);
                 }

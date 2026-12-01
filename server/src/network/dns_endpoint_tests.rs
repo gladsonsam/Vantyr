@@ -46,7 +46,7 @@ fn report(
 
 #[test]
 fn transport_is_a_closed_snake_case_set_with_fixed_order() {
-    assert_eq!(dto::Transport::ALL.len(), 5);
+    assert_eq!(dto::Transport::ALL.len(), 6);
     for (index, transport) in dto::Transport::ALL.iter().enumerate() {
         assert_eq!(transport.order() as usize, index);
         assert_eq!(dto::Transport::parse(transport.as_str()), Some(*transport));
@@ -138,7 +138,13 @@ fn endpoint_cap_duplicate_transport_and_canonical_sort() {
         Some("/dns-query"),
     );
     let doq = endpoint(dto::Transport::Doq, "127.0.0.1:784", None, None);
-    let mut reversed = vec![doq, doh.clone(), dot, tcp, udp.clone()];
+    let h3 = endpoint(
+        dto::Transport::H3,
+        "127.0.0.1:443",
+        Some("dns.example.com"),
+        Some("/dns-query"),
+    );
+    let mut reversed = vec![h3, doq, doh.clone(), dot, tcp, udp.clone()];
     dto::canonicalize_endpoints(&mut reversed).unwrap();
     assert_eq!(
         reversed.iter().map(|e| e.transport).collect::<Vec<_>>(),
@@ -148,13 +154,14 @@ fn endpoint_cap_duplicate_transport_and_canonical_sort() {
             dto::Transport::Dot,
             dto::Transport::Doh,
             dto::Transport::Doq,
+            dto::Transport::H3,
         ]
     );
     assert!(dto::canonicalize_endpoints(&mut vec![udp.clone(), udp.clone()]).is_err());
     reversed.push(udp);
     assert!(
         dto::canonicalize_endpoints(&mut reversed).is_err(),
-        "cap is five"
+        "cap is six"
     );
 }
 

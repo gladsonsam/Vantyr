@@ -12,10 +12,6 @@ const MANAGEMENT: PendingItem[] = [
     name: "Encrypted DNS listener setup",
     meaning: "Server certificates and listener ports still need gateway configuration.",
   },
-  {
-    name: "Built-in DHCP server",
-    meaning: "Address allocation is currently managed on your router.",
-  },
   { name: "DNSCrypt", meaning: "DNSCrypt is not supported by the current resolver." },
 ];
 const ADVANCED: PendingItem[] = [

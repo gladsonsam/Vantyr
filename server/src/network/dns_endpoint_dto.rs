@@ -19,9 +19,9 @@ use uuid::Uuid;
 use super::gateway_auth;
 use crate::error::{ApiError, ApiResult};
 
-/// One actual listener per transport; the vector is capped at five and sorted
+/// One actual listener per transport; the vector is capped at six and sorted
 /// by this fixed order before it is hashed into report identity.
-pub const MAX_ENDPOINTS: usize = 5;
+pub const MAX_ENDPOINTS: usize = 6;
 pub const RECEIPT_TTL_SECS: i64 = 120;
 /// A reported observation may be at most this old / this far in the future.
 pub const MAX_OBSERVED_AGE: ChronoDuration = ChronoDuration::seconds(60);
@@ -44,15 +44,17 @@ pub enum Transport {
     Dot,
     Doh,
     Doq,
+    H3,
 }
 
 impl Transport {
-    pub const ALL: [Transport; 5] = [
+    pub const ALL: [Transport; 6] = [
         Transport::Udp,
         Transport::Tcp,
         Transport::Dot,
         Transport::Doh,
         Transport::Doq,
+        Transport::H3,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -62,6 +64,7 @@ impl Transport {
             Transport::Dot => "dot",
             Transport::Doh => "doh",
             Transport::Doq => "doq",
+            Transport::H3 => "h3",
         }
     }
 
@@ -73,6 +76,7 @@ impl Transport {
             Transport::Dot => 2,
             Transport::Doh => 3,
             Transport::Doq => 4,
+            Transport::H3 => 5,
         }
     }
 
@@ -81,7 +85,10 @@ impl Transport {
     }
 
     pub const fn is_encrypted(self) -> bool {
-        matches!(self, Transport::Dot | Transport::Doh | Transport::Doq)
+        matches!(
+            self,
+            Transport::Dot | Transport::Doh | Transport::Doq | Transport::H3
+        )
     }
 }
 
@@ -285,12 +292,12 @@ pub fn validate_endpoint(endpoint: &ActualEndpoint) -> ApiResult<()> {
                 return Err(bad("DoT/DoQ reports carry no configured server name"));
             }
             if endpoint.path.is_some() {
-                return Err(bad("only a DoH listener may carry a path"));
+                return Err(bad("only an HTTPS listener may carry a path"));
             }
         }
-        Transport::Doh => {
+        Transport::Doh | Transport::H3 => {
             let Some(path) = endpoint.path.as_deref() else {
-                return Err(bad("a DoH listener requires a path"));
+                return Err(bad("an HTTPS listener requires a path"));
             };
             validate_path(path)?;
             // The worker only binds DoH from a validated config with a single

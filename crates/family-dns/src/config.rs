@@ -2165,6 +2165,9 @@ pub struct Config {
     /// implicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doh_listener: Option<DohListenerConfig>,
+    /// HTTP/3 uses the same public hostname and protected certificate shape; its path is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h3_listener: Option<DohListenerConfig>,
     /// Optional, explicit DoQ server listener. Omitted or `enabled = false`
     /// means no QUIC listener is created; nothing enables it implicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2417,6 +2420,7 @@ impl Config {
         }
         self.validate_dot_listener(&self_loop_denylist)?;
         self.validate_doh_listener(&self_loop_denylist)?;
+        self.validate_h3_listener(&self_loop_denylist)?;
         self.validate_doq_listener(&self_loop_denylist)?;
         self.validate_sinkhole_page_listener(&self_loop_denylist)?;
 
@@ -3115,6 +3119,22 @@ impl Config {
         Ok(())
     }
 
+    /// HTTP/3 reuses the protected HTTPS configuration shape and checks.
+    fn validate_h3_listener(&self, denied: &[SocketAddr]) -> Result<()> {
+        let Some(spec) = self.h3_listener.as_ref().filter(|spec| spec.enabled) else {
+            return Ok(());
+        };
+        if spec.path != "/dns-query" {
+            bail!("HTTP/3 listener requires the maintained /dns-query path");
+        }
+        // Reuse the accepted hostname, custody, port and self-forward checks.
+        // DoH runs on TCP, so it may share an address with this UDP listener.
+        let mut selected = self.clone();
+        selected.h3_listener = None;
+        selected.doh_listener = Some(spec.clone());
+        selected.validate_doh_listener(denied)
+    }
+
     /// Validate the optional DoQ (UDP/QUIC) listener block without reading a
     /// file or opening a socket. Bounded certificate paths, public bind,
     /// privileged port, distinct-port and self-loop checks all run before any
@@ -3671,6 +3691,10 @@ impl Config {
                 .filter(|l| l.enabled)
                 .map(|l| &l.bind),
             self.doq_listener
+                .as_ref()
+                .filter(|l| l.enabled)
+                .map(|l| &l.bind),
+            self.h3_listener
                 .as_ref()
                 .filter(|l| l.enabled)
                 .map(|l| &l.bind),

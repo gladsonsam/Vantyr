@@ -143,7 +143,7 @@ export type PolicyEdit =
 
 export interface DnsUpstream {
   address: string;
-  protocol: "udp" | "tcp" | "dot" | "doh";
+  protocol: "udp" | "tcp" | "dot" | "doh" | "doq" | "h3";
   healthy: boolean;
 }
 
@@ -208,7 +208,11 @@ export interface DnsView {
   cache: Availability<{ entries: number; serveStale: boolean }>;
   access: Availability<{ rateLimitPerSecond: number | null; allowedClients: string[] }>;
   encrypted: Availability<
-    { transport: "doh" | "dot" | "doq"; coverage: Coverage; certificateExpiresAt: string | null }[]
+    {
+      transport: "doh" | "dot" | "doq" | "h3";
+      coverage: Coverage;
+      certificateExpiresAt: string | null;
+    }[]
   >;
   logging: Availability<{ retentionDays: number; keepClientAddress: boolean }>;
   services: Availability<{ blockedServices: string[]; safeSearch: boolean; categories: string[] }>;

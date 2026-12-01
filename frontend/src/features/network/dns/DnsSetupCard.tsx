@@ -33,7 +33,7 @@ export function DnsSetupCard({ desired }: { desired: DnsDesiredView | null }) {
     {
       to: "/network/router",
       label: "Connect your network",
-      description: "Configure your router to give devices the Vantyr DNS address",
+      description: "Keep router DHCP on and give devices the Vantyr DNS address",
     },
   ];
   return (
@@ -43,6 +43,10 @@ export function DnsSetupCard({ desired }: { desired: DnsDesiredView | null }) {
       help="Save your preferences here, then check the gateway status below to see when they have been applied."
     >
       <div className="divide-y divide-border/60">
+        <p className="px-5 py-4 text-sm text-muted-foreground">
+          Your router assigns network addresses using DHCP. Keep that enabled and set its DNS server
+          to Vantyr. Devices may need to reconnect or renew their lease to pick up the change.
+        </p>
         {rows.map((row) => (
           <Link
             key={row.to}

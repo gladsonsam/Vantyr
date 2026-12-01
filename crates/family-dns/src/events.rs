@@ -522,6 +522,7 @@ pub fn protocol_label(protocol: Protocol) -> &'static str {
         Protocol::Tls => "dot",
         Protocol::Https => "doh",
         Protocol::Quic => "doq",
+        Protocol::H3 => "h3",
         _ => "unknown",
     }
 }

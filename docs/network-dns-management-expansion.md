@@ -1,7 +1,8 @@
 # DNS settings expansion
 
 This is a source implementation and validation record, not a deployment record.
-The existing router remains the DHCP server. No live LAN, router, DNS listener,
+The user chose to retain DHCP on the existing router; a standalone DHCP server
+is excluded from the requested setup. No live LAN, router, DNS listener,
 certificate, or gateway was changed by this work.
 
 ## Setup screens
@@ -9,7 +10,9 @@ certificate, or gateway was changed by this work.
 DNS lives at `/network/dns`. Overview links to filter selection, DNS servers,
 devices, local records, and the existing router connection flow. The other tabs
 are Filters, DNS settings, Devices, Local records, Blocked services, and Query
-log. Block-page customization is under Advanced settings. The existing separate
+log. Setup explicitly keeps router DHCP enabled and asks the router to advertise
+Vantyr as DNS; devices may need to reconnect or renew their lease.
+Block-page customization is under Advanced settings. The existing separate
 block-page and gateway-details URLs continue to work.
 
 - **Filters:** existing curated ads/threats, adult and gambling feeds; existing
@@ -23,6 +26,15 @@ block-page and gateway-details URLs continue to work.
   concurrency under Advanced. The current engine permits a fallback only for
   a plaintext primary. A primary group cannot mix plaintext and encrypted
   servers. Each group has at most eight servers; at most sixteen domain routes.
+- **HTTP/3 listener:** optional operator `h3_listener`, using the protected
+  HTTPS certificate/hostname configuration shape with `/dns-query`. The adapter
+  uses maintained QUIC/TLS and Hickory's HTTP verifier, enforces SNI and HTTP
+  authority/path/method/content type, and supports bounded GET and POST queries.
+  It shares policy, access buckets, cache, events and certificate rotation with
+  the other listeners. Connection count, per-connection requests, message size
+  and request time are bounded. HTTP/2 and HTTP/3 may share a TCP/UDP address.
+  Actual endpoint reports include `h3`. Listener changes still need operator
+  configuration and restart; automatic transport fallback is not implemented.
 - **Access:** allowed/blocked IPs and CIDRs, per-address query rate/burst,
   limiter exemptions and ANY refusal. A block wins over an allow. Unrelated
   configuration updates reuse the same limiter buckets.
@@ -76,15 +88,17 @@ before durable publication, including ephemeral and wildcard listener binds.
 
 Migrations `0116_network_dns_diagnostics.sql` and
 `0117_network_dns_retention_settings.sql` add bounded diagnostics and household
-retention choices. They do not change listener or router configuration. Deploy
+retention choices. `0118_network_dns_http3_endpoints.sql` extends the endpoint
+transport constraints. These migrations do not change listeners or the router. Deploy
 server migrations/backend, matching gateway binaries, and frontend together.
 An older gateway rejects fields it does not understand and keeps its last good
 configuration; saving desired settings is not evidence that it applied them.
 
 ## Remaining parity work
 
-This batch does **not** implement a standalone DHCP server or lease/reservation
-management, DNSCrypt, encrypted-listener certificate/port setup from the UI,
+Standalone DHCP and lease/reservation management are excluded by the user
+choice above. This batch does **not** implement DNSCrypt, encrypted-listener
+certificate/port setup from the UI,
 optimistic stale-answer serving, automatic per-request ECS, DNS64, every AdGuard
 filter modifier/record type, or all per-client encrypted-DNS identifiers.
 The current resolver has no public stale-return/refresh seam. Adding optimistic
@@ -134,3 +148,26 @@ No browser automation or production traffic changes are included in this record.
 
 These counts combine named runs; they are not one workspace-wide test run.
 There was no browser verification, release publication or live deployment.
+
+### Router DHCP and HTTP/3 follow-up
+
+The router DHCP choice is reflected in Overview setup guidance; built-in DHCP
+is no longer presented as a pending feature for this setup. No address server
+was enabled or disabled on the live network.
+
+After the HTTP/3 listener addition, a fresh complete family-dns library and
+integration run passed **561 tests across 39 targets**, with no failures or
+ignored tests. Six HTTP/3 tests exercise real local QUIC connections, GET/POST,
+policy reload, failed and successful certificate rotation, trust and SNI,
+authority/path/method/content-type rejection, invalid/duplicate GET parameters,
+GET bodies, oversized messages, disabled state, bind failure, shutdown and H2
+address sharing while plaintext DNS remains available.
+
+A disposable PostgreSQL check applied migration 0118 to the previous transport
+constraints: every table retained its five existing transports, accepted `h3`,
+and rejected an unknown transport. The scratch container was removed. This was
+a constraint migration check, not a rerun of all database-backed tests.
+The dashboard production build, final TypeScript check and scoped lint passed.
+All seven server endpoint unit tests and strict Clippy for the DNS library and
+HTTP/3 integration target passed. Workspace Rust formatting passed.
+The earlier three endpoint HTTP integration failures above remain unresolved.

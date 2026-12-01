@@ -1,12 +1,12 @@
 //! Protected certificate custody, one-shot TLS preparation and bounded
 //! operator-triggered rotation for the explicit DNS-over-TLS, DNS-over-HTTPS
-//! (HTTP/2) and DNS-over-QUIC server listeners.
+//! (HTTP/2), HTTP/3 and DNS-over-QUIC server listeners.
 //!
 //! This module only turns operator-supplied certificate/key *paths* into
 //! maintained rustls identities and `ServerConfig`s. It never generates
 //! material, never installs a host CA, never installs a custom/insecure
-//! verifier and never writes to disk. All three listeners are registered in
-//! `server::serve` on the *same* `FilteringHandler` as the plaintext sockets, so
+//! verifier and never writes to disk. All listeners share the
+//! same immutable `FilteringHandler` state as the plaintext sockets, so
 //! decrypted queries receive the identical immutable policy and source-IP
 //! device mapping.
 //!
@@ -28,8 +28,7 @@
 //! checked here with maintained parsers. Changing any listener transport field
 //! (bind, path, enabled) is still a transport change rejected by config reload;
 //! rotation only replaces key material at the already selected paths.
-//! DNSCrypt/H3 server listeners and per-client DoH path identities are out of
-//! scope.
+//! DNSCrypt server listeners and per-client DoH path identities are out of scope.
 
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -58,6 +57,7 @@ pub(crate) enum ListenerRole {
     Dot,
     Doh,
     Doq,
+    H3,
 }
 
 /// ONE immutable certificate set. A publish replaces the whole value under a
@@ -68,6 +68,8 @@ pub(crate) struct CertificateSet {
     dot: Option<Arc<CertifiedKey>>,
     doh: Option<Arc<CertifiedKey>>,
     doq: Option<Arc<CertifiedKey>>,
+    h3: Option<Arc<CertifiedKey>>,
+    h3_hostname: Option<String>,
 }
 
 /// Shared thin adapter held by `DnsServer` and referenced by every registered
@@ -117,7 +119,7 @@ struct RoleResolver {
 }
 
 impl ResolvesServerCert for RoleResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let guard = self
             .shared
             .read()
@@ -126,6 +128,14 @@ impl ResolvesServerCert for RoleResolver {
             ListenerRole::Dot => guard.dot.clone(),
             ListenerRole::Doh => guard.doh.clone(),
             ListenerRole::Doq => guard.doq.clone(),
+            ListenerRole::H3 => {
+                let expected = guard.h3_hostname.as_deref()?;
+                let actual = client_hello.server_name()?;
+                if !expected.eq_ignore_ascii_case(actual) {
+                    return None;
+                }
+                guard.h3.clone()
+            }
         }
     }
 }
@@ -139,6 +149,7 @@ pub(crate) struct PreparedTls {
     pub(crate) dot: Option<Arc<ServerConfig>>,
     pub(crate) doh: Option<Arc<ServerConfig>>,
     pub(crate) doq: Option<Arc<ServerConfig>>,
+    pub(crate) h3: Option<Arc<ServerConfig>>,
 }
 
 impl PreparedTls {
@@ -176,7 +187,16 @@ impl PreparedTls {
             )?),
             _ => None,
         };
+        let h3 = match &config.h3_listener {
+            Some(spec) if spec.enabled => Some(server_config(
+                b"h3",
+                true,
+                manager.resolver(ListenerRole::H3),
+            )?),
+            _ => None,
+        };
         Ok(Self {
+            h3,
             manager,
             dot,
             doh,
@@ -214,7 +234,25 @@ pub(crate) fn load_identities(config: &Config) -> Result<CertificateSet> {
         )?)),
         _ => None,
     };
-    Ok(CertificateSet { dot, doh, doq })
+    let h3 = match &config.h3_listener {
+        Some(spec) if spec.enabled => Some(Arc::new(load_certified_key(
+            &spec.cert_path,
+            &spec.key_path,
+            "HTTP/3",
+        )?)),
+        _ => None,
+    };
+    Ok(CertificateSet {
+        dot,
+        doh,
+        doq,
+        h3,
+        h3_hostname: config
+            .h3_listener
+            .as_ref()
+            .filter(|spec| spec.enabled)
+            .map(|spec| spec.hostname.clone()),
+    })
 }
 
 /// Read one bounded PEM file with protected custody:

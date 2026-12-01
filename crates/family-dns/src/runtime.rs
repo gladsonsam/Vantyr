@@ -567,6 +567,7 @@ pub(crate) fn same_transport(a: &Config, b: &Config) -> bool {
         && a.bind.allow_wildcard == b.bind.allow_wildcard
         && same_dot_listener(a.dot_listener.as_ref(), b.dot_listener.as_ref())
         && same_doh_listener(a.doh_listener.as_ref(), b.doh_listener.as_ref())
+        && same_doh_listener(a.h3_listener.as_ref(), b.h3_listener.as_ref())
         && same_doq_listener(a.doq_listener.as_ref(), b.doq_listener.as_ref())
         && same_sinkhole_page_listener(
             a.sinkhole_page_listener.as_ref(),
