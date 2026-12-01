@@ -187,9 +187,9 @@ export function LandingPage() {
                 glareOpacity={0.18}
               >
                 <img
-                  src="/landing/live-demo.svg"
+                  src="/landing/live.webp"
                   loading="lazy"
-                  alt="Illustration of a remote desktop with fictional demo data"
+                  alt="Live desktop dashboard using fictional demo data"
                   className="block w-full"
                 />
               </GlareHover>
