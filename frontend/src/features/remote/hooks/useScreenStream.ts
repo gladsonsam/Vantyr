@@ -45,6 +45,7 @@ export function useScreenStream({
   const [aspectRatio, setAspectRatio] = useState<string | null>(null);
   const [stalled, setStalled] = useState(false);
   const lastFrameAtMsRef = useRef<number | null>(null);
+  const recovery = useRef({ attempts: 0, healthySince: 0 });
   /** Latest abort — avoids effect cleanups tied to `abort` identity (session changes) clearing `<img src>`. */
   const abortRef = useRef<() => void>(() => {});
 
@@ -153,6 +154,42 @@ export function useScreenStream({
     metrics: controller,
   });
 
+  useEffect(() => {
+    recovery.current = { attempts: 0, healthySince: 0 };
+  }, [agentId, streamEnabled, online, blockedByRole, monitorIndex]);
+
+  // A fetch or decoder can stop producing frames without closing its connection.
+  // Rotate the capture identity to recover the transport, including first-frame
+  // hangs. Bound retries so permission errors and unavailable captures stay quiet.
+  useEffect(() => {
+    if (!streamEnabled || !online || blockedByRole || !frames.detectsStalls) return;
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      const now = Date.now();
+      const state = recovery.current;
+      const frozen = now - (lastFrameAtMsRef.current ?? started) >= STALL_AFTER_MS;
+      if (!frames.failed && !frozen) {
+        state.healthySince ||= now;
+        if (now - state.healthySince >= 30_000) state.attempts = 0;
+        return;
+      }
+      state.healthySince = 0;
+      if (state.attempts >= 3 || now - started < 1000 * 2 ** state.attempts) return;
+      state.attempts++;
+      setSession(crypto.randomUUID());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [
+    session,
+    streamEnabled,
+    online,
+    blockedByRole,
+    frames.detectsStalls,
+    frames.failed,
+    setSession,
+  ]);
+
   useStreamStall(streamEnabled, frames.detectsStalls, lastFrameAtMsRef, setStalled);
 
   // Reset status when stream toggles or agent changes. The flags derive during
@@ -201,7 +238,10 @@ export function useScreenStream({
   useEffect(() => () => abortRef.current(), []);
 
   /** Start a fresh capture session (the server rejects a reused session id). */
-  const restart = useCallback(() => setSession(crypto.randomUUID()), [setSession]);
+  const restart = useCallback(() => {
+    recovery.current = { attempts: 0, healthySince: 0 };
+    setSession(crypto.randomUUID());
+  }, [setSession]);
 
   const changePreset = useCallback((next: StreamPreset) => {
     setPreset(next);

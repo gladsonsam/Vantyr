@@ -176,11 +176,11 @@ export function ScreenTab({
   const { abort: abortStream, changePreset, changeMonitor } = stream;
   const applyStreamPreset = useCallback(
     (next: StreamPreset) => {
-      abortStream();
-      releaseLease();
+      // Tuning updates the running capture through POST. Stopping here leaves
+      // the same session URL mounted with a cancelled transport forever.
       changePreset(next);
     },
-    [abortStream, releaseLease, changePreset],
+    [changePreset],
   );
   const applyMonitor = useCallback(
     (next: number) => {
