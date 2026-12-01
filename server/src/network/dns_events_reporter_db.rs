@@ -93,7 +93,7 @@ pub struct LatestReporterRow {
     pub credential_id: Uuid,
     pub boot_id: Uuid,
     pub observed_at: DateTime<Utc>,
-    pub received_at: DateTime<Utc>,
+
     pub emitted: i64,
     pub sent: i64,
     pub acked: i64,

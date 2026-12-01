@@ -17,7 +17,7 @@ import {
 } from "@/features/network/runtime/useRuntimeQueries";
 import { cn } from "@/lib/utils";
 import { IssueCredentialDialog } from "./IssueCredentialDialog";
-import { credentialStatus, PROXY_CREDENTIAL_HELP, STATUS_TEXT } from "./proxyAccessLib";
+import { credentialStatus, PROXY_SIGNIN_GUIDANCE, STATUS_TEXT } from "./proxyAccessLib";
 
 function CredentialMenu({
   label,
@@ -119,7 +119,7 @@ export function SignInCredentialsCard({
         title="Sign-in credentials"
         icon={<KeyRound />}
         description="Let a person sign in through the proxy. Signing in is evidence of who is using a device, not proof."
-        help={PROXY_CREDENTIAL_HELP}
+        help={PROXY_SIGNIN_GUIDANCE}
         action={
           isAdmin && access.enrollment.available ? (
             <IssueCredentialDialog household={household} />

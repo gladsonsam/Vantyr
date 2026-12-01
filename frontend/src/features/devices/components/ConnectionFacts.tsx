@@ -39,6 +39,7 @@ export function ConnectionFacts({
       <DetailMetaStrip
         items={[
           {
+            id: "status",
             label: title,
             value: (
               <span className="inline-flex items-center gap-1">
@@ -54,7 +55,7 @@ export function ConnectionFacts({
               </span>
             ),
           },
-          { label: seenLabel, value: <TimeAgo iso={connection.lastSeenAt} /> },
+          { id: "seen", label: seenLabel, value: <TimeAgo iso={connection.lastSeenAt} /> },
         ]}
       />
     );
@@ -63,8 +64,8 @@ export function ConnectionFacts({
     <>
       <DetailMetaStrip
         items={[
-          { label: title, value: <ConnectionStatus state={connection.state} /> },
-          { label: seenLabel, value: <TimeAgo iso={connection.lastSeenAt} /> },
+          { id: "status", label: title, value: <ConnectionStatus state={connection.state} /> },
+          { id: "seen", label: seenLabel, value: <TimeAgo iso={connection.lastSeenAt} /> },
         ]}
       />
       <DetailSection title="About this connection" icon={Info}>

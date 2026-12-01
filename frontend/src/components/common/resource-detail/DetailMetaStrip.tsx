@@ -2,6 +2,7 @@ import type { ComponentType, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export interface DetailMetaItem {
+  id: string;
   icon?: ComponentType<{ className?: string }>;
   label?: string;
   value: ReactNode;
@@ -25,8 +26,8 @@ export function DetailMetaStrip({
         className,
       )}
     >
-      {items.map((item, index) => (
-        <div key={index} className="flex items-center gap-1.5 text-sm text-muted-foreground">
+      {items.map((item) => (
+        <div key={item.id} className="flex items-center gap-1.5 text-sm text-muted-foreground">
           {item.icon ? <item.icon className="size-4 shrink-0" /> : null}
           {item.label ? <span className="text-xs font-medium">{item.label}</span> : null}
           <span className={cn(item.mono && "font-mono break-all select-all")}>{item.value}</span>

@@ -239,7 +239,7 @@ impl Shared {
                 .max(),
         })
     }
-    pub(super) fn status_for(&self, home: Uuid) -> Status {
+    pub(crate) fn status_for(&self, home: Uuid) -> Status {
         let current = self.current.lock();
         if current.home != Some(home) {
             return Status {
@@ -482,6 +482,7 @@ impl Owner {
 }
 
 // Retain the public wrapper for installations/tests with web protection.
+#[cfg(test)]
 pub fn start(state: Weak<AppState>, shared: Arc<Shared>, options: Options) -> Handle {
     start_optional(state, shared, Some(options))
 }

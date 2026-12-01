@@ -34,7 +34,30 @@ export function ResourceCard({
     <div
       data-slot="resource-card"
       data-state={selected ? "selected" : undefined}
-      onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={
+        onClick
+          ? (event) => {
+              if (event.target instanceof Element && event.target.closest("[data-card-actions]"))
+                return;
+              onClick(event);
+            }
+          : undefined
+      }
+      onKeyDown={
+        onClick
+          ? (event) => {
+              if (
+                event.target !== event.currentTarget ||
+                (event.key !== "Enter" && event.key !== " ")
+              )
+                return;
+              event.preventDefault();
+              event.currentTarget.click();
+            }
+          : undefined
+      }
       className={cn(
         "flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/10 text-sm transition-colors hover:border-foreground/25",
         onClick && "cursor-pointer",
@@ -46,14 +69,14 @@ export function ResourceCard({
         <header className="flex min-w-0 flex-col gap-2 py-3">
           <div className="flex min-w-0 items-start gap-3">
             {select ? (
-              <div className="flex h-10 shrink-0 items-center" onClick={stop}>
+              <div className="flex h-10 shrink-0 items-center" data-card-actions>
                 {select}
               </div>
             ) : null}
             {icon ? <div className="shrink-0">{icon}</div> : null}
             <div className="min-w-0 flex-1">{title}</div>
             {actions ? (
-              <div className="-mr-2 flex shrink-0 items-center" onClick={stop}>
+              <div className="-mr-2 flex shrink-0 items-center" data-card-actions>
                 {actions}
               </div>
             ) : null}
@@ -69,7 +92,7 @@ export function ResourceCard({
         {footer ? (
           <footer
             className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-2 text-xs text-muted-foreground tabular-nums"
-            onClick={stop}
+            data-card-actions
           >
             {footer}
           </footer>
@@ -77,10 +100,6 @@ export function ResourceCard({
       </div>
     </div>
   );
-}
-
-function stop(event: { stopPropagation: () => void }) {
-  event.stopPropagation();
 }
 
 /** Labelled values in a two-column meta list (label over value), as on Arcane's cards. */

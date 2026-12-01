@@ -38,21 +38,6 @@ pub const TARGET_MAX_OPERATIONS_PER_CONNECTION: i64 = 100;
 /// reads one extra row so a caller can detect and refuse an over-cap set.
 pub const MAX_REQUIRED_KEY_IDS: usize = 64;
 
-pub const OP_KIND_APPLY: &str = "apply";
-pub const OP_KIND_VERIFY: &str = "verify";
-pub const OP_KIND_ROLLBACK: &str = "rollback";
-
-pub const OP_STATE_RUNNING: &str = "running";
-pub const OP_STATE_APPLIED_VERIFIED: &str = "applied_verified";
-pub const OP_STATE_ALREADY_APPLIED: &str = "already_applied";
-pub const OP_STATE_RESTORED_VERIFIED: &str = "restored_verified";
-pub const OP_STATE_ALREADY_RESTORED: &str = "already_restored";
-pub const OP_STATE_UNCERTAIN: &str = "uncertain";
-pub const OP_STATE_REJECTED: &str = "rejected";
-
-/// Reason code written by `mark_expired_running_uncertain`. Bounded to 64.
-pub const REASON_LEASE_EXPIRED: &str = "lease_expired";
-
 // ─── Row shapes ───────────────────────────────────────────────────────────────
 
 /// Full stored connection, including opaque credential ciphertext.
@@ -75,9 +60,7 @@ pub struct ConnectionRow {
     pub credential_key_id: Uuid,
     pub credential_version: i64,
     pub revision: i64,
-    pub created_by: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+
     pub last_checked_at: Option<DateTime<Utc>>,
     pub last_check_code: Option<String>,
 }
@@ -94,12 +77,10 @@ pub struct ConnectionMeta {
     pub connect_ip: Option<String>,
     pub site_allowlist: Value,
     pub has_trusted_ca: bool,
-    pub credential_key_id: Uuid,
+
     pub credential_version: i64,
     pub revision: i64,
-    pub created_by: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+
     pub last_checked_at: Option<DateTime<Utc>>,
     pub last_check_code: Option<String>,
 }
@@ -108,31 +89,25 @@ pub struct ConnectionMeta {
 #[derive(Debug, Clone, FromRow)]
 pub struct PlanRow {
     pub id: Uuid,
-    pub household_id: Uuid,
-    pub connection_id: Uuid,
+
     pub connection_revision: i64,
     pub body: Value,
     pub fingerprint: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub created_by: Option<Uuid>,
 }
 
 /// Durable operation record. Metadata only; no secret material.
 #[derive(Debug, Clone, FromRow)]
 pub struct OperationRow {
     pub id: Uuid,
-    pub household_id: Uuid,
-    pub connection_id: Uuid,
+
     pub plan_id: Uuid,
     pub kind: String,
-    pub request_id: Uuid,
+
     pub request_sha256: String,
     pub state: String,
     pub reason_code: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
-    pub lease_expires_at: DateTime<Utc>,
 }
 
 // ─── Inputs and outcomes ──────────────────────────────────────────────────────
@@ -156,13 +131,13 @@ pub struct NewOperation<'a> {
 #[derive(Debug)]
 pub enum ReserveOutcome {
     /// A new running row was inserted.
-    Reserved(OperationRow),
+    Reserved,
     /// Same request id and same digest: the prior record is returned.
-    AlreadyRecorded(OperationRow),
+    AlreadyRecorded,
     /// Same request id but a DIFFERENT digest: conflict, never a retry.
-    DigestMismatch(OperationRow),
+    DigestMismatch,
     /// This connection already has a live running operation (durable lease).
-    RunningOperation(OperationRow),
+    RunningOperation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,34 +545,6 @@ pub async fn prune_expired_plans_on_conn(
     Ok(res.rows_affected())
 }
 
-/// Bounded global sweep for a retention task. Also reference-guarded.
-pub async fn prune_expired_plans(
-    conn: &mut PgConnection,
-    now: DateTime<Utc>,
-    max_rows: i64,
-) -> sqlx::Result<u64> {
-    let res = sqlx::query(
-        r"
-        DELETE FROM network_controller_plans p
-        WHERE p.id IN (
-            SELECT p2.id FROM network_controller_plans p2
-            WHERE p2.expires_at <= $1
-              AND NOT EXISTS (
-                  SELECT 1 FROM network_controller_operations o
-                  WHERE o.household_id = p2.household_id AND o.plan_id = p2.id
-              )
-            ORDER BY p2.expires_at
-            LIMIT $2
-        )
-        ",
-    )
-    .bind(now)
-    .bind(max_rows)
-    .execute(conn)
-    .await?;
-    Ok(res.rows_affected())
-}
-
 // ─── Operations ───────────────────────────────────────────────────────────────
 
 /// Exact operation read by its own id, scoped to household.
@@ -667,9 +614,9 @@ pub async fn running_operation_on_conn(
 
 fn classify_prior(row: OperationRow, digest: &str) -> ReserveOutcome {
     if row.request_sha256 == digest {
-        ReserveOutcome::AlreadyRecorded(row)
+        ReserveOutcome::AlreadyRecorded
     } else {
-        ReserveOutcome::DigestMismatch(row)
+        ReserveOutcome::DigestMismatch
     }
 }
 
@@ -692,10 +639,11 @@ pub async fn reserve_operation(
         return Ok(classify_prior(prior, new.request_sha256));
     }
 
-    if let Some(running) =
-        running_operation_on_conn(&mut *conn, new.household_id, new.connection_id).await?
+    if running_operation_on_conn(&mut *conn, new.household_id, new.connection_id)
+        .await?
+        .is_some()
     {
-        return Ok(ReserveOutcome::RunningOperation(running));
+        return Ok(ReserveOutcome::RunningOperation);
     }
 
     let inserted = sqlx::query_as::<_, OperationRow>(
@@ -722,7 +670,7 @@ pub async fn reserve_operation(
     .await?;
 
     match inserted {
-        Some(row) => Ok(ReserveOutcome::Reserved(row)),
+        Some(_) => Ok(ReserveOutcome::Reserved),
         None => {
             // A concurrent writer won a unique index. Under the caller's locks
             // this is either the idempotent twin or the live lease. Re-read and
@@ -737,10 +685,11 @@ pub async fn reserve_operation(
             {
                 return Ok(classify_prior(prior, new.request_sha256));
             }
-            if let Some(running) =
-                running_operation_on_conn(&mut *conn, new.household_id, new.connection_id).await?
+            if running_operation_on_conn(&mut *conn, new.household_id, new.connection_id)
+                .await?
+                .is_some()
             {
-                return Ok(ReserveOutcome::RunningOperation(running));
+                return Ok(ReserveOutcome::RunningOperation);
             }
             Err(sqlx::Error::Protocol(
                 "controller operation reservation conflict".into(),
@@ -755,14 +704,13 @@ pub async fn reserve_operation(
 /// only when the guarded row was actually transitioned.
 pub async fn finalize_operation(
     conn: &mut PgConnection,
-    household_id: Uuid,
-    connection_id: Uuid,
-    operation_id: Uuid,
+    target: (Uuid, Uuid, Uuid),
     expected_kind: &str,
     terminal_state: &str,
     reason_code: Option<&str>,
     finished_at: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
+    let (household_id, connection_id, operation_id) = target;
     let res = sqlx::query(
         r"
         UPDATE network_controller_operations
@@ -784,37 +732,6 @@ pub async fn finalize_operation(
     .execute(conn)
     .await?;
     Ok(res.rows_affected() == 1)
-}
-
-/// Startup/recovery metadata sweep: mark stale RUNNING leases as `uncertain`.
-/// This NEVER issues an HTTP request, never applies, verifies, rolls back or
-/// writes to a controller, and never touches a plan or credential. The bounded
-/// row set uses `FOR UPDATE SKIP LOCKED` so a live finalizer wins.
-pub async fn mark_expired_running_uncertain(
-    conn: &mut PgConnection,
-    now: DateTime<Utc>,
-    max_rows: i64,
-) -> sqlx::Result<u64> {
-    let res = sqlx::query(
-        r"
-        WITH doomed AS (
-            SELECT id FROM network_controller_operations
-            WHERE state = 'running' AND lease_expires_at <= $1
-            ORDER BY lease_expires_at
-            LIMIT $2
-            FOR UPDATE SKIP LOCKED
-        )
-        UPDATE network_controller_operations o
-        SET state = 'uncertain', reason_code = 'lease_expired', finished_at = $1
-        FROM doomed
-        WHERE o.id = doomed.id
-        ",
-    )
-    .bind(now)
-    .bind(max_rows)
-    .execute(conn)
-    .await?;
-    Ok(res.rows_affected())
 }
 
 /// Exposed for service-side cap checks.

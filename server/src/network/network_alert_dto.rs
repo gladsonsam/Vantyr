@@ -119,6 +119,7 @@ impl ValidatedNetworkRule {
     }
 }
 
+#[cfg(test)]
 pub fn parse_rule(bytes: &[u8]) -> Result<ValidatedNetworkRule, &'static str> {
     if bytes.len() > MAX_RULE_BODY_BYTES {
         return Err("rule body exceeds 64 KiB");
@@ -371,29 +372,6 @@ pub enum RetainedObservation {
     },
 }
 
-/// Read contract only; authorization, retention and durable delivery are future
-/// DB/service work. No inferred person, agent id, keys or screenshot fields.
-#[derive(Clone, Debug, Serialize)]
-pub struct NetworkAlertHistory {
-    pub family: AlertFamily,
-    pub id: Uuid,
-    pub household_id: Uuid,
-    pub rule_id: Option<Uuid>,
-    pub rule_revision: u64,
-    pub rule_name: String,
-    pub source_key: NetworkSourceKey,
-    pub device_id: Option<Uuid>,
-    pub observation: RetainedObservation,
-    pub decision: ObservedDecision,
-    pub category: CategoryEvidence,
-    pub matched: HistoryMatch,
-    pub observed_at: DateTime<Utc>,
-    pub received_at: DateTime<Utc>,
-    pub matched_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub delivery: DeliverySummary,
-}
-
 /// Describes what the retained observation matched, never page contents or a
 /// claim that a classification caused the worker's blocking decision.
 #[derive(Clone, Debug, Serialize)]
@@ -411,22 +389,10 @@ pub enum HistoryMatch {
     },
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct DeliverySummary {
-    pub pending: u32,
-    pub delivered: u32,
-    pub retryable: u32,
-    pub terminal: u32,
-    pub cancelled: u32,
-    pub expired: u32,
-}
-
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportingAvailability {
     Unknown,
-    Unavailable,
-    ReceivingObservations,
 }
 
 /// Empty retained history never means no browsing or complete monitoring.

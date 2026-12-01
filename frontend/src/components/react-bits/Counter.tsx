@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import {
   useEffect,
   useId,
@@ -125,11 +126,13 @@ const stepBetween = (from: number, to: number, direction: string) => {
   return up > 5 ? up - 10 : up;
 };
 
+const fallbackFormatter = new Intl.NumberFormat("en-US");
+
 const createFormatter = (locale: string | string[], options: Intl.NumberFormatOptions) => {
   try {
     return new Intl.NumberFormat(locale, options);
   } catch {
-    return new Intl.NumberFormat("en-US");
+    return fallbackFormatter;
   }
 };
 
@@ -279,7 +282,7 @@ function Counter({
     tabular,
   };
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  useCommittedRef(settingsRef, settings);
 
   const paint = (item: Item) => {
     const el = item.el;
@@ -381,7 +384,8 @@ function Counter({
     });
     if (done.length) {
       done.forEach((key) => e.items.delete(key));
-      setList((previous) => previous.filter((slot) => !done.includes(slot.key)));
+      const finished = new Set(done);
+      setList((previous) => previous.filter((slot) => !finished.has(slot.key)));
     }
     if (busy) e.raf = requestAnimationFrame(frame);
   };
@@ -394,7 +398,7 @@ function Counter({
   };
 
   const kickRef = useRef(kick);
-  kickRef.current = kick;
+  useCommittedRef(kickRef, kick);
 
   useIsoLayoutEffect(() => {
     const e = engine.current;

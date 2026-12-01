@@ -47,53 +47,20 @@ export function DeviceRules({
   const proposal = query.data.data.proposal;
   const waiting = proposal && proposal.revision > applied.revision ? proposal : null;
   if (summary) {
+    const people = new Set(personIds);
     const personCount = applied.personRules
-      .filter((s) => personIds.includes(s.scopeId))
+      .filter((s) => people.has(s.scopeId))
       .reduce((n, s) => n + s.rules.length, 0);
     return (
-      <OverviewCard
-        title="Rules in effect"
-        help={
-          <HelpTip label="About rules">
-            Anything else is {applied.defaultEffect === "allow" ? "allowed" : "blocked"} by the
-            household default. A person’s own rules apply only once they are verified on the device.
-          </HelpTip>
-        }
+      <DeviceRulesSummary
+        applied={applied}
         className={className}
-      >
-        <p className="text-base">
-          {applied.baseline.length} baseline / {deviceRules.length} device / {personCount} person
-        </p>
-        {waiting ? (
-          <p className="flex items-center gap-2 text-base text-muted-foreground">
-            <StatusMark status="pending" size={16} color="var(--muted-foreground)" />
-            Revision {waiting.revision} is saved but not applied.
-          </p>
-        ) : null}
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          className="inline-flex h-9 w-fit items-center gap-1 rounded-md text-base text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
-        >
-          {open ? "Hide rules" : "Show rules"}
-          <ChevronDown className={open ? "size-4 rotate-180" : "size-4"} />
-        </button>
-        {open ? (
-          <div className="space-y-6">
-            <RuleGroup
-              title="Household baseline"
-              rules={applied.baseline}
-              empty="No baseline rules."
-            />
-            <RuleGroup
-              title="This device’s defaults"
-              rules={deviceRules}
-              empty="No rules of its own."
-            />
-          </div>
-        ) : null}
-      </OverviewCard>
+        deviceRules={deviceRules}
+        personCount={personCount}
+        waiting={waiting}
+        open={open}
+        setOpen={setOpen}
+      />
     );
   }
   return (
@@ -124,5 +91,69 @@ export function DeviceRules({
         household default. A person’s own rules apply only once they are verified on the device.
       </p>
     </DetailSection>
+  );
+}
+
+function DeviceRulesSummary({
+  applied,
+  className,
+  deviceRules,
+  personCount,
+  waiting,
+  open,
+  setOpen,
+}: {
+  applied: import("../../network/runtime/types").PolicySnapshot;
+  className: string | undefined;
+  deviceRules: import("../../network/runtime/types").PolicyRule[];
+  personCount: number;
+  waiting: import("../../network/runtime/types").PolicySnapshot | null;
+  open: boolean;
+  setOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+}) {
+  return (
+    <OverviewCard
+      title="Rules in effect"
+      help={
+        <HelpTip label="About rules">
+          Anything else is {applied.defaultEffect === "allow" ? "allowed" : "blocked"} by the
+          household default. A person’s own rules apply only once they are verified on the device.
+        </HelpTip>
+      }
+      className={className}
+    >
+      <p className="text-base">
+        {applied.baseline.length} baseline / {deviceRules.length} device / {personCount} person
+      </p>
+      {waiting ? (
+        <p className="flex items-center gap-2 text-base text-muted-foreground">
+          <StatusMark status="pending" size={16} color="var(--muted-foreground)" />
+          Revision {waiting.revision} is saved but not applied.
+        </p>
+      ) : null}
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex h-9 w-fit items-center gap-1 rounded-md text-base text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        {open ? "Hide rules" : "Show rules"}
+        <ChevronDown className={open ? "size-4 rotate-180" : "size-4"} />
+      </button>
+      {open ? (
+        <div className="space-y-6">
+          <RuleGroup
+            title="Household baseline"
+            rules={applied.baseline}
+            empty="No baseline rules."
+          />
+          <RuleGroup
+            title="This device’s defaults"
+            rules={deviceRules}
+            empty="No rules of its own."
+          />
+        </div>
+      ) : null}
+    </OverviewCard>
   );
 }

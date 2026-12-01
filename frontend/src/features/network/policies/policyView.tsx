@@ -395,8 +395,10 @@ function SettingLine({ change }: { change: NetworkPolicySettingChange }) {
   if (change.field === "device_profile_ids") {
     const before = asNames(change.before);
     const after = asNames(change.after);
-    const added = after.filter((n) => !before.includes(n));
-    const removed = before.filter((n) => !after.includes(n));
+    const beforeNames = new Set(before);
+    const afterNames = new Set(after);
+    const added = after.filter((n) => !beforeNames.has(n));
+    const removed = before.filter((n) => !afterNames.has(n));
     return (
       <li className="flex items-start gap-3 text-sm">
         <Dot className="bg-warning" />
@@ -524,8 +526,8 @@ export function PolicyDiffView({ diff }: { diff: NetworkPolicyDiff }) {
             <div className="space-y-2">
               <h4 className="text-sm font-medium">Settings</h4>
               <ul className="space-y-1.5">
-                {diff.settings.map((change, i) => (
-                  <SettingLine key={`${change.field}-${i}`} change={change} />
+                {diff.settings.map((change) => (
+                  <SettingLine key={change.field} change={change} />
                 ))}
               </ul>
             </div>
@@ -535,8 +537,8 @@ export function PolicyDiffView({ diff }: { diff: NetworkPolicyDiff }) {
             <div key={scope} className="space-y-2">
               <h4 className="text-sm font-medium">{scopeLabel(scope)}</h4>
               <ul className="space-y-1.5">
-                {changes.map((change, i) => (
-                  <RuleChangeLine key={`${change.id}-${change.change}-${i}`} change={change} />
+                {changes.map((change) => (
+                  <RuleChangeLine key={`${change.id}-${change.change}`} change={change} />
                 ))}
               </ul>
             </div>

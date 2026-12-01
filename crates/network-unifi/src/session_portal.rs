@@ -72,8 +72,7 @@ pub fn matches_prepared_wifi(
         && ownership_pin(p).is_ok_and(|pin| {
             pin.is_some_and(|pin| {
                 pin.network_fingerprint == owned.network_fingerprint
-                    && (pin.wifi_fingerprint == owned.wifi_fingerprint
-                        || owned.original_wifi_fingerprint.as_ref() == Some(&pin.wifi_fingerprint))
+                    && pin.wifi_fingerprint == owned.wifi_fingerprint
                     && pin.source_fingerprint == owned.source_fingerprint
             })
         })
@@ -301,18 +300,32 @@ pub async fn preview(
     ready: PortalReadiness,
     now: DateTime<Utc>,
 ) -> Result<SetupPlan, Error> {
-    preview_base(client, site, network, wifi, target, ready, None, now).await
+    preview_base(
+        client,
+        site,
+        network,
+        wifi,
+        crate::session_portal::PortalSetup { target, ready },
+        None,
+        now,
+    )
+    .await
+}
+/// A portal target and the readiness evidence reviewed with it.
+pub struct PortalSetup<'a> {
+    pub target: &'a PortalTarget,
+    pub ready: PortalReadiness,
 }
 async fn preview_base(
     client: &SessionClient,
     site: &str,
     network: &str,
     wifi: &str,
-    target: &PortalTarget,
-    ready: PortalReadiness,
+    setup: PortalSetup<'_>,
     owner: Option<OwnershipPin>,
     now: DateTime<Utc>,
 ) -> Result<SetupPlan, Error> {
+    let PortalSetup { target, ready } = setup;
     let application_version = client.application_version_for_site(site).await?;
     let current = observe(client, site, network, wifi, owner.as_ref()).await?;
     let mut site_after =
@@ -548,7 +561,7 @@ impl<'a> PortalExecutor<'a> {
     ) -> Result<(), Error> {
         self.validate(p, now, recovery).map(|_| ())
     }
-    /// Read-only composition with freshly verified creation/enterprise evidence.
+    /// Read-only composition with freshly verified creation evidence.
     /// Stored reviews remain unchanged and this view is never used for writes.
     pub async fn verify_with_prepared(
         &self,
@@ -906,11 +919,11 @@ pub async fn preview_with_preauthorization(
     site: &str,
     network: &str,
     wifi: &str,
-    target: &PortalTarget,
-    ready: PortalReadiness,
+    setup: PortalSetup<'_>,
     addresses: &[std::net::IpAddr],
     now: DateTime<Utc>,
 ) -> Result<SetupPlan, Error> {
+    let PortalSetup { target, ready } = setup;
     let plan = preview(client, site, network, wifi, target, ready, now).await?;
     add_preauthorization(client, plan, addresses).await
 }
@@ -937,8 +950,7 @@ pub async fn preview_created_with_preauthorization(
         &owned.site,
         &owned.network,
         &owned.wifi,
-        target,
-        ready,
+        crate::session_portal::PortalSetup { target, ready },
         Some(pin),
         now,
     )

@@ -703,7 +703,7 @@ pub(super) async fn require_wifi_recovered(
 ) -> ApiResult<()> {
     if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM network_controller_enterprise_changes WHERE household_id=$1 AND connection_id=$2 AND has_effects AND NOT recovered)")
         .bind(hid).bind(cid).fetch_one(&mut *conn).await? {
-        return Err(ApiError::conflict("Restore personal Wi-Fi before changing this router setup"));
+        return Err(ApiError::conflict("Reconcile retired Wi-Fi changes before changing this router setup"));
     }
 
     if super::family_wifi_access_db::unrecovered(conn, hid, cid).await? {

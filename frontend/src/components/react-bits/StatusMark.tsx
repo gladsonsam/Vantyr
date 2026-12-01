@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, {
   useEffect,
   useLayoutEffect,
@@ -72,18 +73,18 @@ const StatusMark: React.FC<StatusMarkProps> = ({
   const r = 10 - strokeWidth / 2;
   const C = 2 * Math.PI * r;
   const P = C / Math.max(1, dashes);
-  const determinate =
-    status === "running" && typeof progress === "number" && Number.isFinite(progress);
-  const indeterminate = status === "running" && !determinate;
-  const solid = status === "running" || status === "done" || status === "failed";
-  const targetArc = indeterminate ? arcLength : determinate ? clamp01(progress as number) : 1;
+  const { determinate, indeterminate, solid, targetArc } = ringProgress(
+    status,
+    progress,
+    arcLength,
+  );
 
   const mode = useMotionValue(solid ? 1 : 0);
   const arc = useMotionValue(targetArc);
   const travel = useMotionValue(0);
   const ringRef = useRef<SVGCircleElement>(null);
   const geo = useRef({ C, P });
-  geo.current = { C, P };
+  useCommittedRef(geo, { C, P });
   const gen = useRef(0);
 
   const writeDash = () => {
@@ -100,15 +101,15 @@ const StatusMark: React.FC<StatusMarkProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [C, P]);
   useEffect(() => {
-    const offs = [
-      mode.on("change", writeDash),
-      arc.on("change", writeDash),
-      travel.on("change", (v: number) =>
-        ringRef.current?.setAttribute("stroke-dashoffset", String(v)),
-      ),
-    ];
+    const stopMode = mode.on("change", writeDash);
+    const stopArc = arc.on("change", writeDash);
+    const stopTravel = travel.on("change", (value: number) =>
+      ringRef.current?.setAttribute("stroke-dashoffset", String(value)),
+    );
     return () => {
-      offs.forEach((off) => off());
+      stopMode();
+      stopArc();
+      stopTravel();
       mode.stop();
       arc.stop();
       travel.stop();
@@ -171,41 +172,7 @@ const StatusMark: React.FC<StatusMarkProps> = ({
       }
     >
       <style>{STYLE}</style>
-      <svg
-        className="shrink-0 overflow-visible [color:var(--sm-color)] [transition:color_200ms_ease] group-data-[status=done]:[color:var(--sm-done)] group-data-[status=failed]:[color:var(--sm-error)]"
-        viewBox="0 0 24 24"
-        width={size}
-        height={size}
-        role={hasLabel ? undefined : "img"}
-        aria-label={hasLabel ? undefined : spoken}
-        aria-hidden={hasLabel || undefined}
-      >
-        <circle
-          className="[fill:currentColor] [stroke:currentColor] [stroke-width:var(--sm-stroke)] [fill-opacity:0] [stroke-opacity:0] [transition:fill-opacity_180ms_ease,stroke-opacity_200ms_ease] group-data-[status=running]:[stroke-opacity:0.2] group-data-[status=done]:[fill-opacity:var(--sm-fill)] group-data-[status=failed]:[fill-opacity:var(--sm-fill)]"
-          cx="12"
-          cy="12"
-          r={r}
-          transform="rotate(-90 12 12)"
-        />
-        <circle
-          ref={ringRef}
-          className="fill-none [stroke:currentColor] [stroke-width:var(--sm-stroke)] [stroke-linecap:round] opacity-[0.55] [transition:opacity_200ms_ease] group-data-[status=running]:opacity-100 group-data-[status=done]:opacity-100 group-data-[status=failed]:opacity-100 motion-reduce:group-data-[indeterminate]:animate-[sm-breathe_1400ms_cubic-bezier(0.77,0,0.175,1)_infinite]"
-          cx="12"
-          cy="12"
-          r={r}
-          transform="rotate(-90 12 12)"
-        />
-        <path
-          className="fill-none [stroke:currentColor] [stroke-width:var(--sm-stroke)] [stroke-linecap:round] [stroke-linejoin:round] [stroke-dasharray:1_2] [stroke-dashoffset:1.05] opacity-0 [transition:stroke-dashoffset_160ms_cubic-bezier(0.23,1,0.32,1),opacity_0ms_linear_160ms] group-data-[status=done]:[stroke-dashoffset:0] group-data-[status=done]:opacity-100 group-data-[status=done]:[transition:stroke-dashoffset_var(--sm-draw)_cubic-bezier(0.23,1,0.32,1)_var(--sm-check-delay),opacity_0ms_linear_var(--sm-check-delay)] motion-reduce:[stroke-dashoffset:0] motion-reduce:[transition:opacity_200ms_ease] motion-reduce:group-data-[status=done]:[transition:opacity_200ms_ease]"
-          d={CHECK}
-          pathLength="1"
-        />
-        <path
-          className="fill-none [stroke:currentColor] [stroke-width:var(--sm-stroke)] [stroke-linecap:round] [stroke-linejoin:round] [stroke-dasharray:1_2] [stroke-dashoffset:1.05] opacity-0 [transition:stroke-dashoffset_160ms_cubic-bezier(0.23,1,0.32,1),opacity_0ms_linear_160ms] group-data-[status=failed]:[stroke-dashoffset:0] group-data-[status=failed]:opacity-100 group-data-[status=failed]:[transition:stroke-dashoffset_var(--sm-draw)_cubic-bezier(0.23,1,0.32,1)_var(--sm-check-delay),opacity_0ms_linear_var(--sm-check-delay)] group-data-[status=cancelled]:[stroke-dashoffset:0] group-data-[status=cancelled]:opacity-100 group-data-[status=cancelled]:[transition:stroke-dashoffset_var(--sm-draw)_cubic-bezier(0.23,1,0.32,1)_var(--sm-check-delay),opacity_0ms_linear_var(--sm-check-delay)] motion-reduce:[stroke-dashoffset:0] motion-reduce:[transition:opacity_200ms_ease] motion-reduce:group-data-[status=failed]:[transition:opacity_200ms_ease] motion-reduce:group-data-[status=cancelled]:[transition:opacity_200ms_ease]"
-          d={CROSS}
-          pathLength="1"
-        />
-      </svg>
+      <StatusMarkRing size={size} hasLabel={hasLabel} spoken={spoken} r={r} ringRef={ringRef} />
       {hasLabel ? <span className="sr-only">{spoken}: </span> : null}
       {hasLabel ? (
         <span className="relative leading-[1.25] opacity-[0.65] [color:var(--sm-color)] [font-size:var(--sm-font)] [transition:opacity_200ms_ease] group-data-[status=running]:opacity-100 group-data-[status=done]:opacity-60 group-data-[status=failed]:opacity-100 group-data-[status=cancelled]:opacity-[0.55]">
@@ -221,3 +188,65 @@ const StatusMark: React.FC<StatusMarkProps> = ({
 };
 
 export default StatusMark;
+
+function StatusMarkRing({
+  size,
+  hasLabel,
+  spoken,
+  r,
+  ringRef,
+}: {
+  size: number;
+  hasLabel: boolean;
+  spoken: string;
+  r: number;
+  ringRef: React.RefObject<SVGCircleElement | null>;
+}) {
+  return (
+    <svg
+      className="shrink-0 overflow-visible [color:var(--sm-color)] [transition:color_200ms_ease] group-data-[status=done]:[color:var(--sm-done)] group-data-[status=failed]:[color:var(--sm-error)]"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      role={hasLabel ? undefined : "img"}
+      aria-label={hasLabel ? undefined : spoken}
+      aria-hidden={hasLabel || undefined}
+    >
+      <circle
+        className="[fill:currentColor] [stroke:currentColor] [stroke-width:var(--sm-stroke)] [fill-opacity:0] [stroke-opacity:0] [transition:fill-opacity_180ms_ease,stroke-opacity_200ms_ease] group-data-[status=running]:[stroke-opacity:0.2] group-data-[status=done]:[fill-opacity:var(--sm-fill)] group-data-[status=failed]:[fill-opacity:var(--sm-fill)]"
+        cx="12"
+        cy="12"
+        r={r}
+        transform="rotate(-90 12 12)"
+      />
+      <circle
+        ref={ringRef}
+        className="fill-none [stroke:currentColor] [stroke-width:var(--sm-stroke)] [stroke-linecap:round] opacity-[0.55] [transition:opacity_200ms_ease] group-data-[status=running]:opacity-100 group-data-[status=done]:opacity-100 group-data-[status=failed]:opacity-100 motion-reduce:group-data-[indeterminate]:animate-[sm-breathe_1400ms_cubic-bezier(0.77,0,0.175,1)_infinite]"
+        cx="12"
+        cy="12"
+        r={r}
+        transform="rotate(-90 12 12)"
+      />
+      <path
+        className="fill-none [stroke:currentColor] [stroke-width:var(--sm-stroke)] [stroke-linecap:round] [stroke-linejoin:round] [stroke-dasharray:1_2] [stroke-dashoffset:1.05] opacity-0 [transition:stroke-dashoffset_160ms_cubic-bezier(0.23,1,0.32,1),opacity_0ms_linear_160ms] group-data-[status=done]:[stroke-dashoffset:0] group-data-[status=done]:opacity-100 group-data-[status=done]:[transition:stroke-dashoffset_var(--sm-draw)_cubic-bezier(0.23,1,0.32,1)_var(--sm-check-delay),opacity_0ms_linear_var(--sm-check-delay)] motion-reduce:[stroke-dashoffset:0] motion-reduce:[transition:opacity_200ms_ease] motion-reduce:group-data-[status=done]:[transition:opacity_200ms_ease]"
+        d={CHECK}
+        pathLength="1"
+      />
+      <path
+        className="fill-none [stroke:currentColor] [stroke-width:var(--sm-stroke)] [stroke-linecap:round] [stroke-linejoin:round] [stroke-dasharray:1_2] [stroke-dashoffset:1.05] opacity-0 [transition:stroke-dashoffset_160ms_cubic-bezier(0.23,1,0.32,1),opacity_0ms_linear_160ms] group-data-[status=failed]:[stroke-dashoffset:0] group-data-[status=failed]:opacity-100 group-data-[status=failed]:[transition:stroke-dashoffset_var(--sm-draw)_cubic-bezier(0.23,1,0.32,1)_var(--sm-check-delay),opacity_0ms_linear_var(--sm-check-delay)] group-data-[status=cancelled]:[stroke-dashoffset:0] group-data-[status=cancelled]:opacity-100 group-data-[status=cancelled]:[transition:stroke-dashoffset_var(--sm-draw)_cubic-bezier(0.23,1,0.32,1)_var(--sm-check-delay),opacity_0ms_linear_var(--sm-check-delay)] motion-reduce:[stroke-dashoffset:0] motion-reduce:[transition:opacity_200ms_ease] motion-reduce:group-data-[status=failed]:[transition:opacity_200ms_ease] motion-reduce:group-data-[status=cancelled]:[transition:opacity_200ms_ease]"
+        d={CROSS}
+        pathLength="1"
+      />
+    </svg>
+  );
+}
+
+function ringProgress(status: StatusMarkStatus, progress: number | undefined, arcLength: number) {
+  const determinate =
+    status === "running" && typeof progress === "number" && Number.isFinite(progress);
+  const indeterminate = status === "running" && !determinate;
+  const solid = status === "running" || status === "done" || status === "failed";
+  const targetArc = indeterminate ? arcLength : determinate ? clamp01(progress as number) : 1;
+
+  return { determinate, indeterminate, solid, targetArc };
+}

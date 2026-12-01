@@ -779,7 +779,7 @@ mod tests {
         let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
             local.directory.join("bundle.json"),
             home,
-            &local.intent().unwrap().unwrap().gateway_id.to_string(),
+            local.intent().unwrap().unwrap().gateway_id.to_string(),
             vantyr_network_dns::bundle::BundleValidator,
             vantyr_network_dns::MAX_FILTER_BUNDLE_BYTES,
         )

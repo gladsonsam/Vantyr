@@ -14,7 +14,6 @@
 use reqwest::Certificate;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use uuid::Uuid;
 use vantyr_network_unifi::config::validate_resource_id;
 use vantyr_network_unifi::{ApiKey, ControllerConfig};
 
@@ -143,15 +142,6 @@ pub struct CreateConnectionBody {
     pub allow_hostname: bool,
 }
 
-/// Idempotency and plan binding for an operation. There is no plan body here:
-/// plans are server-built only.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationRequest {
-    pub plan_id: Uuid,
-    pub request_id: Uuid,
-}
-
 /// Bounded cursor for ciphertext-free connection listings.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,17 +216,12 @@ pub(crate) struct ValidatedConnection {
     pub(crate) allow_hostname: bool,
     pub(crate) material: TransientSecret,
     pub(crate) auth_kind: String,
-    #[allow(dead_code)]
     _sealed: (),
 }
 
 impl ValidatedConnection {
     pub(crate) fn label(&self) -> &str {
         &self.label
-    }
-
-    pub(crate) fn base_url(&self) -> &str {
-        &self.base_url
     }
 
     pub(crate) fn site_allowlist(&self) -> &[String] {
@@ -313,7 +298,6 @@ pub(crate) struct ValidatedCredential {
     pub(crate) expected_revision: i64,
     pub(crate) material: TransientSecret,
     pub(crate) auth_kind: String,
-    #[allow(dead_code)]
     _sealed: (),
 }
 
@@ -363,17 +347,6 @@ pub(crate) fn validate_create_connection(
         let _ = validated.session_config()?;
     }
     Ok(validated)
-}
-
-/// Validate an operation request. Plans remain server-built.
-pub(crate) fn validate_operation_request(request: &OperationRequest) -> ApiResult<()> {
-    if request.plan_id.is_nil() {
-        return Err(ApiError::bad_request("plan_id must not be nil"));
-    }
-    if request.request_id.is_nil() {
-        return Err(ApiError::bad_request("request_id must not be nil"));
-    }
-    Ok(())
 }
 
 /// Return `(limit, offset)` as bounded `i64` values for the storage seam.
@@ -528,13 +501,6 @@ mod tests {
         let mut value = valid_json();
         value["unexpected"] = serde_json::json!(1);
         assert!(serde_json::from_value::<CreateConnectionBody>(value).is_err());
-
-        let operation = serde_json::json!({
-            "plan_id": Uuid::new_v4(),
-            "request_id": Uuid::new_v4(),
-            "unexpected": true
-        });
-        assert!(serde_json::from_value::<OperationRequest>(operation).is_err());
 
         let query = serde_json::json!({ "limit": 1, "offset": 0, "unexpected": true });
         assert!(serde_json::from_value::<ConnectionQuery>(query).is_err());
@@ -701,26 +667,6 @@ mod tests {
             .unwrap(),
             (32, 32)
         );
-    }
-
-    #[test]
-    fn operation_request_rejects_nil_ids() {
-        let valid = OperationRequest {
-            plan_id: Uuid::new_v4(),
-            request_id: Uuid::new_v4(),
-        };
-        assert!(validate_operation_request(&valid).is_ok());
-        let nil = Uuid::nil();
-        assert!(validate_operation_request(&OperationRequest {
-            plan_id: nil,
-            request_id: Uuid::new_v4()
-        })
-        .is_err());
-        assert!(validate_operation_request(&OperationRequest {
-            plan_id: Uuid::new_v4(),
-            request_id: nil
-        })
-        .is_err());
     }
 
     #[test]

@@ -186,44 +186,71 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
             </Field>
           )}
 
-          <div className="flex flex-col gap-3">
-            <Button
-              type="submit"
-              size="lg"
-              disabled={
-                loading ||
-                !username.trim() ||
-                !password.trim() ||
-                (totpRequired && !totpCode.trim())
-              }
-            >
-              {loading && <Spinner />} {loading ? "Signing in…" : "Sign in"}
-            </Button>
-            {oidcEnabled && (
-              <>
-                <div
-                  role="presentation"
-                  className="flex items-center gap-3 text-xs text-muted-foreground"
-                >
-                  <Separator className="flex-1" />
-                  or
-                  <Separator className="flex-1" />
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="lg"
-                  className="hover:bg-muted/40"
-                  onClick={goToSso}
-                  disabled={loading}
-                >
-                  Sign in with Authentik
-                </Button>
-              </>
-            )}
-          </div>
+          <LoginActions
+            loading={loading}
+            username={username}
+            password={password}
+            totpRequired={totpRequired}
+            totpCode={totpCode}
+            oidcEnabled={oidcEnabled}
+            goToSso={goToSso}
+          />
         </div>
       </form>
     </AuthLayout>
+  );
+}
+
+function LoginActions({
+  loading,
+  username,
+  password,
+  totpRequired,
+  totpCode,
+  oidcEnabled,
+  goToSso,
+}: {
+  loading: boolean;
+  username: string;
+  password: string;
+  totpRequired: boolean;
+  totpCode: string;
+  oidcEnabled: boolean;
+  goToSso: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      <Button
+        type="submit"
+        size="lg"
+        disabled={
+          loading || !username.trim() || !password.trim() || (totpRequired && !totpCode.trim())
+        }
+      >
+        {loading && <Spinner />} {loading ? "Signing in…" : "Sign in"}
+      </Button>
+      {oidcEnabled && (
+        <>
+          <div
+            role="presentation"
+            className="flex items-center gap-3 text-xs text-muted-foreground"
+          >
+            <Separator className="flex-1" />
+            or
+            <Separator className="flex-1" />
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="lg"
+            className="hover:bg-muted/40"
+            onClick={goToSso}
+            disabled={loading}
+          >
+            Sign in with Authentik
+          </Button>
+        </>
+      )}
+    </div>
   );
 }

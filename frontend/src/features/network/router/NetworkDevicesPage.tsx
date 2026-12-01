@@ -1,3 +1,4 @@
+import { forEachConcurrent } from "@/lib/forEachConcurrent";
 import {
   ApplicationTraffic,
   AddressDnsActivity,
@@ -50,10 +51,11 @@ export function NetworkDevicesPage() {
           .parse(await get(`/network/households/${home.id}/controllers`));
         ids.push(...r.connections.map((c) => c.id));
       }
-      for (const id of ids)
-        await postJsonRes(`/network/households/${home.id}/controllers/${id}/observe`, {});
+      await forEachConcurrent(ids, (id) =>
+        postJsonRes(`/network/households/${home.id}/controllers/${id}/observe`, {}),
+      );
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["network", home.id] }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["network", home.id] }),
   });
   const selectedSite = selected
     ? q.data?.sites.find((s) =>
@@ -112,131 +114,197 @@ export function NetworkDevicesPage() {
           <p className="text-sm text-muted-foreground">Connect UniFi under Router, then refresh.</p>
         </div>
       ) : (
-        <>
-          {q.data && q.data.sites.length > 1 ? (
-            <select
-              aria-label="Router site"
-              className="h-10 rounded-md border border-input bg-background px-3 text-sm"
-              value={site ? q.data.sites.indexOf(site) : 0}
-              onChange={(e) => {
-                setSiteIndex(Number(e.target.value));
-                setParams({});
-              }}
-            >
-              {q.data.sites.map((s, i) => (
-                <option key={`${s.connection_id}:${s.site_id}`} value={i}>
-                  {s.router_label} / {s.site_id}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
-            <span>
-              {site.stale ? "Router data is stale / " : ""}Updated{" "}
-              {new Date(site.observed_at).toLocaleTimeString()}
-            </span>
-            <span>
-              Traffic: {new Date(site.snapshot.window_start).toLocaleString()}–
-              {new Date(site.snapshot.window_end).toLocaleTimeString()}
-            </span>
-          </div>
-          {site.snapshot.traffic_status !== "available" ? (
-            <p role="status" className="text-sm text-muted-foreground">
-              {site.snapshot.traffic_status === "no_data"
-                ? "UniFi has no application traffic for this period."
-                : "Application traffic is unavailable from this router. Device discovery remains available."}
-            </p>
-          ) : null}
-          {tab === "apps" ? (
-            <ApplicationTraffic apps={site.snapshot.applications} />
-          ) : device ? (
-            <div className="space-y-6">
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setParams({});
-                }}
-              >
-                Back to devices
-              </Button>
-              <div>
-                <h2 className="text-lg font-semibold">{device.label}</h2>
-                <p className="text-sm text-muted-foreground">
-                  {device.address ?? "Address not reported"}
-                </p>
-              </div>
-              <section>
-                <h3 className="mb-2 font-medium">Application traffic</h3>
-                <ApplicationTraffic apps={device.applications} />
-              </section>
-              <AddressDnsActivity home={home.id} device={device} />
-            </div>
-          ) : (
-            <>
-              <label className="flex h-10 items-center gap-2 rounded-md border border-input px-3">
-                <Search className="size-4 text-muted-foreground" aria-hidden="true" />
-                <input
-                  aria-label="Find a device"
-                  placeholder="Find a device"
-                  className="min-w-0 flex-1 bg-transparent text-sm outline-none"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                />
-              </label>
-              <div className="divide-y divide-border">
-                {clients.map((c) => {
-                  const Icon = devicePresentation("other", c.label).icon;
-                  return (
-                    <button
-                      key={c.canonical_key}
-                      onClick={() => {
-                        if (c.device_id) {
-                          navigate(`/devices/${c.device_id}`);
-                          return;
-                        }
-                        const id = c.canonical_key;
-                        setParams({ device: id });
-                      }}
-                      className="flex min-h-16 w-full items-center gap-3 py-3 text-left hover:bg-muted/30 focus-visible:outline-2 focus-visible:outline-ring"
-                    >
-                      <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{c.label}</span>
-                        <span className="block text-xs tabular-nums text-muted-foreground">
-                          {c.address ?? "Address not reported"}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                        {c.applications.length
-                          ? bytes(
-                              c.applications.reduce(
-                                (n, a) => n + a.received_bytes + a.transmitted_bytes,
-                                0,
-                              ),
-                            )
-                          : "—"}
-                      </span>
-                      <ChevronRight className="size-4 text-muted-foreground" aria-hidden="true" />
-                    </button>
-                  );
-                })}
-              </div>
-              {!clients.length ? (
-                <p className="text-sm text-muted-foreground">No matching devices.</p>
-              ) : null}
-            </>
-          )}
-          {q.data?.truncated ? (
-            <p className="text-xs text-muted-foreground">
-              Some sites were omitted. Narrow the router selection.
-            </p>
-          ) : null}
-          <p className="text-xs text-muted-foreground">
-            UniFi traffic identification describes network activity, not decrypted page contents or
-            time spent using an app.
-          </p>
-        </>
+        <RouterObservations
+          q={q}
+          site={site}
+          setSiteIndex={setSiteIndex}
+          setParams={setParams}
+          tab={tab}
+          device={device}
+          home={home}
+          filter={filter}
+          setFilter={setFilter}
+          clients={clients}
+          navigate={navigate}
+        />
       )}
     </div>
+  );
+}
+
+function RouterClientList({
+  filter,
+  setFilter,
+  clients,
+  navigate,
+  setParams,
+}: {
+  filter: string;
+  setFilter: import("react").Dispatch<import("react").SetStateAction<string>>;
+  clients: import("@/api/endpoints/routerObservations").RouterObservedClient[];
+  navigate: import("react-router").NavigateFunction;
+  setParams: import("react-router").SetURLSearchParams;
+}) {
+  return (
+    <>
+      <label className="flex h-10 items-center gap-2 rounded-md border border-input px-3">
+        <Search className="size-4 text-muted-foreground" aria-hidden="true" />
+        <input
+          aria-label="Find a device"
+          placeholder="Find a device"
+          className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      </label>
+      <div className="divide-y divide-border">
+        {clients.map((c) => {
+          const Icon = devicePresentation("other", c.label).icon;
+          return (
+            <button
+              key={c.canonical_key}
+              onClick={() => {
+                if (c.device_id) {
+                  navigate(`/devices/${c.device_id}`);
+                  return;
+                }
+                const id = c.canonical_key;
+                setParams({ device: id });
+              }}
+              className="flex min-h-16 w-full items-center gap-3 py-3 text-left hover:bg-muted/30 focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium">{c.label}</span>
+                <span className="block text-xs tabular-nums text-muted-foreground">
+                  {c.address ?? "Address not reported"}
+                </span>
+              </span>
+              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                {c.applications.length
+                  ? bytes(
+                      c.applications.reduce(
+                        (n, a) => n + a.received_bytes + a.transmitted_bytes,
+                        0,
+                      ),
+                    )
+                  : "—"}
+              </span>
+              <ChevronRight className="size-4 text-muted-foreground" aria-hidden="true" />
+            </button>
+          );
+        })}
+      </div>
+      {!clients.length ? (
+        <p className="text-sm text-muted-foreground">No matching devices.</p>
+      ) : null}
+    </>
+  );
+}
+
+function RouterObservations({
+  q,
+  site,
+  setSiteIndex,
+  setParams,
+  tab,
+  device,
+  home,
+  filter,
+  setFilter,
+  clients,
+  navigate,
+}: {
+  q: import("@tanstack/react-query").UseQueryResult<z.infer<typeof schema>>;
+  site: z.infer<typeof schema>["sites"][number];
+  setSiteIndex: import("react").Dispatch<import("react").SetStateAction<number>>;
+  setParams: import("react-router").SetURLSearchParams;
+  tab: "devices" | "apps";
+  device: import("@/api/endpoints/routerObservations").RouterObservedClient | undefined;
+  home: import("../../../api/types").NetworkHousehold;
+  filter: string;
+  setFilter: import("react").Dispatch<import("react").SetStateAction<string>>;
+  clients: import("@/api/endpoints/routerObservations").RouterObservedClient[];
+  navigate: import("react-router").NavigateFunction;
+}) {
+  return (
+    <>
+      {q.data && q.data.sites.length > 1 ? (
+        <select
+          aria-label="Router site"
+          className="h-10 rounded-md border border-input bg-background px-3 text-sm"
+          value={site ? q.data.sites.indexOf(site) : 0}
+          onChange={(e) => {
+            setSiteIndex(Number(e.target.value));
+            setParams({});
+          }}
+        >
+          {q.data.sites.map((s, i) => (
+            <option key={`${s.connection_id}:${s.site_id}`} value={i}>
+              {s.router_label} / {s.site_id}
+            </option>
+          ))}
+        </select>
+      ) : null}
+      <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+        <span>
+          {site.stale ? "Router data is stale / " : ""}Updated{" "}
+          {new Date(site.observed_at).toLocaleTimeString()}
+        </span>
+        <span>
+          Traffic: {new Date(site.snapshot.window_start).toLocaleString()}–
+          {new Date(site.snapshot.window_end).toLocaleTimeString()}
+        </span>
+      </div>
+      {site.snapshot.traffic_status !== "available" ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {site.snapshot.traffic_status === "no_data"
+            ? "UniFi has no application traffic for this period."
+            : "Application traffic is unavailable from this router. Device discovery remains available."}
+        </p>
+      ) : null}
+      {tab === "apps" ? (
+        <ApplicationTraffic apps={site.snapshot.applications} />
+      ) : device ? (
+        <div className="space-y-6">
+          <Button
+            variant="ghost"
+            onClick={() => {
+              setParams({});
+            }}
+          >
+            Back to devices
+          </Button>
+          <div>
+            <h2 className="text-lg font-semibold">{device.label}</h2>
+            <p className="text-sm text-muted-foreground">
+              {device.address ?? "Address not reported"}
+            </p>
+          </div>
+          <section>
+            <h3 className="mb-2 font-medium">Application traffic</h3>
+            <ApplicationTraffic apps={device.applications} />
+          </section>
+          <AddressDnsActivity home={home.id} device={device} />
+        </div>
+      ) : (
+        <RouterClientList
+          filter={filter}
+          setFilter={setFilter}
+          clients={clients}
+          navigate={navigate}
+          setParams={setParams}
+        />
+      )}
+      {q.data?.truncated ? (
+        <p className="text-xs text-muted-foreground">
+          Some sites were omitted. Narrow the router selection.
+        </p>
+      ) : null}
+      <p className="text-xs text-muted-foreground">
+        UniFi traffic identification describes network activity, not decrypted page contents or time
+        spent using an app.
+      </p>
+    </>
   );
 }

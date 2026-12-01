@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, { useEffect, useRef } from "react";
 
 export type SpotlightShape = "circle" | "beam";
@@ -127,7 +128,7 @@ const SpotlightCard = ({
     grain: clamp(grain, 0, 1),
   };
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  useCommittedRef(settingsRef, settings);
 
   useEffect(() => {
     wakeRef.current?.();

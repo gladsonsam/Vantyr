@@ -200,11 +200,14 @@ const BorderGlow: React.FC<BorderGlowProps> = ({
     if (!animated) return;
     const angleStart = 110;
     const angleEnd = 465;
-    setSweepActive(true);
-    setCursorAngle(angleStart);
-
     const animations = [
-      animateValue({ duration: 500, onUpdate: (v) => setEdgeProximity(v / 100) }),
+      animateValue({
+        duration: 500,
+        onUpdate: (v) => {
+          setSweepActive(true);
+          setEdgeProximity(v / 100);
+        },
+      }),
       animateValue({
         ease: easeInCubic,
         duration: 1500,

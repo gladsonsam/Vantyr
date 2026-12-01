@@ -1394,16 +1394,16 @@ export function demoNetworkApi(): Partial<ApiClient> {
     },
     policyApprovalsDetach: async (_household, body) => {
       const head = headOrConflict(body.expected_revision);
+      const approvalIds = new Set(body.approval_ids);
       const usable = head.exceptions.filter(
-        (e) =>
-          body.approval_ids.includes(e.id) && !e.revoked_at && new Date(e.expires_at) > new Date(),
+        (e) => approvalIds.has(e.id) && !e.revoked_at && new Date(e.expires_at) > new Date(),
       );
       if (usable.length > 0) {
         throw new ApiError("a usable approval must be revoked, not detached", 409);
       }
       const saved = saveFromHead(head, (b) => ({
         ...b,
-        exceptions: b.exceptions.filter((e) => !body.approval_ids.includes(e.id)),
+        exceptions: b.exceptions.filter((e) => !approvalIds.has(e.id)),
       }));
       return { ...saved, detached_ids: body.approval_ids, policy_changed: true };
     },

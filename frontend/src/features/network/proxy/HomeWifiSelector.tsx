@@ -109,137 +109,287 @@ export function HomeWifiSelector({ home }: { home: string }) {
         </HelpTip>
       </div>
       <p className="text-sm text-muted-foreground">Choose the Wi-Fi your phones use.</p>
-      {routers.isPending ? (
-        <Spinner />
-      ) : routers.isError ? (
-        <LoadFailedCard message="Couldn’t load routers." onRetry={() => void routers.refetch()} />
-      ) : !available.length ? (
-        <Link to="/network/router" className="text-sm text-primary underline underline-offset-4">
-          Connect a router
-        </Link>
-      ) : (
-        <>
-          {available.length > 1 && (
-            <label className="block space-y-1 text-sm" htmlFor={`${id}-router`}>
-              <span>Router</span>
-              <select
-                id={`${id}-router`}
-                className={field}
-                value={router?.id ?? ""}
-                onChange={(e) => {
-                  setRouterId(e.target.value);
-                  setSiteId("");
-                  setNetworkId("");
-                  choose.reset();
-                }}
-              >
-                <option value="">Choose router</option>
-                {available.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {router && router.site_allowlist.length > 1 && (
-            <label className="block space-y-1 text-sm" htmlFor={`${id}-site`}>
-              <span>Location</span>
-              <select
-                id={`${id}-site`}
-                className={field}
-                value={site}
-                onChange={(e) => {
-                  setSiteId(e.target.value);
-                  setNetworkId("");
-                  choose.reset();
-                }}
-              >
-                <option value="">Choose location</option>
-                {router.site_allowlist.map((s, index) => (
-                  <option key={s} value={s}>
-                    {locations.data?.sites.find((location) => location.id === s)?.name ??
-                      `Location ${index + 1}`}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {router && !router.site_allowlist.length && (
-            <Link
-              to="/network/router"
-              className="text-sm text-primary underline underline-offset-4"
-            >
-              Choose a location on your router
-            </Link>
-          )}
-          {networks.isFetching ? (
-            <Spinner />
-          ) : networks.isError ? (
-            <LoadFailedCard
-              message="Couldn’t read supported Wi-Fi networks. Check the router connection."
-              onRetry={() => void networks.refetch()}
-            />
-          ) : (
-            networks.data &&
-            (networks.data.networks.length ? (
-              <label className="block space-y-1 text-sm" htmlFor={`${id}-wifi`}>
-                <span>Wi-Fi</span>
-                <select
-                  id={`${id}-wifi`}
-                  className={field}
-                  value={selected?.network_id ?? ""}
-                  onChange={(e) => {
-                    setNetworkId(e.target.value);
-                    choose.reset();
-                  }}
-                >
-                  <option value="">Choose Home Wi-Fi</option>
-                  {networks.data.networks.map((n) => (
-                    <option key={n.network_id} value={n.network_id}>
-                      {n.wifi_ssids.join(" / ")} — {n.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                No supported Wi-Fi networks found here.
-              </p>
-            ))
-          )}
-          {selected && (
-            <div className="flex flex-wrap gap-2">
-              {selected.wifi_ssids.map((name) => (
-                <span
-                  key={name}
-                  className="rounded-md bg-muted px-2 py-1 text-sm whitespace-pre-wrap"
-                >
-                  {name}
-                </span>
-              ))}
-            </div>
-          )}
-          {choose.isError && (
-            <p role="alert" className="text-sm text-destructive">
-              {errorText(choose.error)}
-            </p>
-          )}
-          <div className="flex gap-2">
-            <Button
-              disabled={!selected || choose.isPending || networks.isFetching}
-              onClick={() => choose.mutate()}
-            >
-              {choose.isPending && <Spinner />} Use this Wi-Fi
-            </Button>
-            {saved.data.scope && (
-              <Button variant="ghost" disabled={choose.isPending} onClick={() => setEditing(false)}>
-                Cancel
-              </Button>
-            )}
-          </div>
-        </>
-      )}
+      {
+        <WifiNetworkChoices
+          routers={routers}
+          available={available}
+          id={id}
+          router={router}
+          setRouterId={setRouterId}
+          setSiteId={setSiteId}
+          setNetworkId={setNetworkId}
+          choose={choose}
+          site={site}
+          locations={locations}
+          networks={networks}
+          selected={selected}
+          saved={saved}
+          setEditing={setEditing}
+        />
+      }
     </section>
+  );
+}
+
+function WifiSelectionActions({
+  selected,
+  choose,
+  networks,
+  saved,
+  setEditing,
+}: {
+  selected: import("@/api/endpoints/homeWebProtection").HomeWifiCandidate | undefined;
+  choose: import("@tanstack/react-query").UseMutationResult<
+    { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope },
+    Error,
+    void,
+    unknown
+  >;
+  networks: import("@tanstack/react-query").UseQueryResult<
+    {
+      connection_revision: number;
+      networks: import("@/api/endpoints/homeWebProtection").HomeWifiCandidate[];
+    },
+    Error
+  >;
+  saved:
+    | import("@tanstack/query-core").QueryObserverSuccessResult<
+        { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope | null },
+        Error
+      >
+    | import("@tanstack/query-core").QueryObserverPlaceholderResult<
+        { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope | null },
+        Error
+      >;
+  setEditing: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+}) {
+  return (
+    <div className="flex gap-2">
+      <Button
+        disabled={!selected || choose.isPending || networks.isFetching}
+        onClick={() => choose.mutate()}
+      >
+        {choose.isPending && <Spinner />} Use this Wi-Fi
+      </Button>
+      {saved.data.scope && (
+        <Button variant="ghost" disabled={choose.isPending} onClick={() => setEditing(false)}>
+          Cancel
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function WifiNetworkChoices({
+  routers,
+  available,
+  id,
+  router,
+  setRouterId,
+  setSiteId,
+  setNetworkId,
+  choose,
+  site,
+  locations,
+  networks,
+  selected,
+  saved,
+  setEditing,
+}: {
+  routers: import("@tanstack/react-query").UseQueryResult<
+    { connections: import("../../../api/endpoints/routers").RouterConnection[] },
+    Error
+  >;
+  available: import("../../../api/endpoints/routers").RouterConnection[];
+  id: string;
+  router: import("../../../api/endpoints/routers").RouterConnection | undefined;
+  setRouterId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  setSiteId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  setNetworkId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  choose: import("@tanstack/react-query").UseMutationResult<
+    { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope },
+    Error,
+    void,
+    unknown
+  >;
+  site: string;
+  locations: import("@tanstack/react-query").UseQueryResult<
+    { sites: import("../../../api/endpoints/routers").RouterSite[] },
+    Error
+  >;
+  networks: import("@tanstack/react-query").UseQueryResult<
+    {
+      connection_revision: number;
+      networks: import("@/api/endpoints/homeWebProtection").HomeWifiCandidate[];
+    },
+    Error
+  >;
+  selected: import("@/api/endpoints/homeWebProtection").HomeWifiCandidate | undefined;
+  saved:
+    | import("@tanstack/query-core").QueryObserverSuccessResult<
+        { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope | null },
+        Error
+      >
+    | import("@tanstack/query-core").QueryObserverPlaceholderResult<
+        { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope | null },
+        Error
+      >;
+  setEditing: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+}) {
+  if (routers.isPending) return <Spinner />;
+  if (routers.isError)
+    return (
+      <LoadFailedCard message="Couldn’t load routers." onRetry={() => void routers.refetch()} />
+    );
+  if (!available.length)
+    return (
+      <Link to="/network/router" className="text-sm text-primary underline underline-offset-4">
+        Connect a router
+      </Link>
+    );
+  return (
+    <>
+      {available.length > 1 && (
+        <label className="block space-y-1 text-sm" htmlFor={`${id}-router`}>
+          <span>Router</span>
+          <select
+            id={`${id}-router`}
+            className={field}
+            value={router?.id ?? ""}
+            onChange={(e) => {
+              setRouterId(e.target.value);
+              setSiteId("");
+              setNetworkId("");
+              choose.reset();
+            }}
+          >
+            <option value="">Choose router</option>
+            {available.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {router && router.site_allowlist.length > 1 && (
+        <label className="block space-y-1 text-sm" htmlFor={`${id}-site`}>
+          <span>Location</span>
+          <select
+            id={`${id}-site`}
+            className={field}
+            value={site}
+            onChange={(e) => {
+              setSiteId(e.target.value);
+              setNetworkId("");
+              choose.reset();
+            }}
+          >
+            <option value="">Choose location</option>
+            {router.site_allowlist.map((s, index) => (
+              <option key={s} value={s}>
+                {locations.data?.sites.find((location) => location.id === s)?.name ??
+                  `Location ${index + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {router && !router.site_allowlist.length && (
+        <Link to="/network/router" className="text-sm text-primary underline underline-offset-4">
+          Choose a location on your router
+        </Link>
+      )}
+      {
+        <WifiSsidChoices
+          networks={networks}
+          id={id}
+          selected={selected}
+          setNetworkId={setNetworkId}
+          choose={choose}
+        />
+      }
+      {selected && (
+        <div className="flex flex-wrap gap-2">
+          {selected.wifi_ssids.map((name) => (
+            <span key={name} className="rounded-md bg-muted px-2 py-1 text-sm whitespace-pre-wrap">
+              {name}
+            </span>
+          ))}
+        </div>
+      )}
+      {choose.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          {errorText(choose.error)}
+        </p>
+      )}
+      <WifiSelectionActions
+        selected={selected}
+        choose={choose}
+        networks={networks}
+        saved={saved}
+        setEditing={setEditing}
+      />
+    </>
+  );
+}
+
+function WifiSsidChoices({
+  networks,
+  id,
+  selected,
+  setNetworkId,
+  choose,
+}: {
+  networks: import("@tanstack/react-query").UseQueryResult<
+    {
+      connection_revision: number;
+      networks: import("@/api/endpoints/homeWebProtection").HomeWifiCandidate[];
+    },
+    Error
+  >;
+  id: string;
+  selected: import("@/api/endpoints/homeWebProtection").HomeWifiCandidate | undefined;
+  setNetworkId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  choose: import("@tanstack/react-query").UseMutationResult<
+    { scope: import("@/api/endpoints/homeWebProtection").HomeWifiScope },
+    Error,
+    void,
+    unknown
+  >;
+}) {
+  if (networks.isFetching) return <Spinner />;
+  if (networks.isError)
+    return (
+      <LoadFailedCard
+        message="Couldn’t read supported Wi-Fi networks. Check the router connection."
+        onRetry={() => void networks.refetch()}
+      />
+    );
+  return (
+    networks.data &&
+    (networks.data.networks.length ? (
+      <label className="block space-y-1 text-sm" htmlFor={`${id}-wifi`}>
+        <span>Wi-Fi</span>
+        <select
+          id={`${id}-wifi`}
+          className={field}
+          value={selected?.network_id ?? ""}
+          onChange={(e) => {
+            setNetworkId(e.target.value);
+            choose.reset();
+          }}
+        >
+          <option value="">Choose Home Wi-Fi</option>
+          {networks.data.networks.map((n) => (
+            <option key={n.network_id} value={n.network_id}>
+              {n.wifi_ssids.join(" / ")} — {n.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    ) : (
+      <p className="text-sm text-muted-foreground">No supported Wi-Fi networks found here.</p>
+    ))
   );
 }

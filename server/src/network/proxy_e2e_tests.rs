@@ -939,10 +939,6 @@ async fn case_home_device(pool: PgPool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(prepared.source_generation, source.generation());
-    assert_eq!(prepared.filter_generation, source.filter_generation());
-    assert_eq!(prepared.source_config_version, None);
-    assert_eq!(prepared.source_household_id, source_namespace);
     // A settings/list overlay advances independently of the parental policy
     // revision and compiled material. It must still replace the generation.
     let mut overlay: vantyr_network_dns::management::ManagementState = serde_json::from_value(json!({

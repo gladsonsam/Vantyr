@@ -1,3 +1,4 @@
+import { useRowKeys } from "@/hooks/useRowKeys";
 import { Link } from "react-router-dom";
 import { useState } from "react";
 import { Tags } from "lucide-react";
@@ -20,6 +21,7 @@ export function DnsLocalRecordsCard({
   const version = editor.expectedVersion;
   const [draft, setDraft] = useState<{ records: DnsLocalRecord[]; basis: number } | null>(null);
   const records = draft?.records ?? saved ?? [];
+  const recordKeys = useRowKeys(records);
   const locked = editor.busy || editor.conflict;
   const moved = draft !== null && draft.basis !== version;
   const change = (next: DnsLocalRecord[]) =>
@@ -57,7 +59,7 @@ export function DnsLocalRecordsCard({
         ) : null}
         {records.map((record, index) => (
           <div
-            key={index}
+            key={recordKeys[index]}
             className="grid gap-2 rounded-lg border border-border p-3 sm:grid-cols-5"
           >
             <label className="text-sm">

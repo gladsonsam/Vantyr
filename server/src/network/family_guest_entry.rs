@@ -54,9 +54,7 @@ fn canonical_mac(value: &str) -> ApiResult<String> {
     }
     Ok(value.to_ascii_lowercase())
 }
-fn origin(s: &AppState) -> ApiResult<url::Url> {
-    bootstrap_origin(s.settings.public_base_url.as_deref())
-}
+
 pub(super) fn bootstrap_origin(value: Option<&str>) -> ApiResult<url::Url> {
     let url = url::Url::parse(value.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
     if url.scheme() != "https"
@@ -281,10 +279,10 @@ pub(super) async fn resolve(
     peer: SocketAddr,
     write: bool,
 ) -> ApiResult<Bound> {
-    home_proxy_api::require_https(&s, &headers, peer)?;
+    home_proxy_api::require_https(s, headers, peer)?;
     let proof = FamilySession::read(s, headers, write).await?;
-    let browser = family_portal::cookie(&headers, COOKIE)?;
-    let session = family_portal::cookie(&headers, family_portal::SESSION_COOKIE)?;
+    let browser = family_portal::cookie(headers, COOKIE)?;
+    let session = family_portal::cookie(headers, family_portal::SESSION_COOKIE)?;
     let hash = enroll_auth::hash_secret(&browser);
     let session_hash = enroll_auth::hash_secret(&session);
     let initial: Entry = sqlx::query_as("SELECT household_id,connection_id,connection_revision,scope_revision,site_id,network_id,wifi_id,client_mac,association_hash,family_session_hash,expires_at FROM network_family_guest_entries WHERE browser_hash=$1 AND household_id=$2 AND expires_at>clock_timestamp()")
@@ -353,7 +351,7 @@ pub(super) async fn resolve(
     let device: Option<(Uuid,String)> = sqlx::query_as("SELECT d.id,d.label FROM network_devices d JOIN network_family_device_assignments a ON a.device_id=d.id WHERE a.household_id=$1 AND d.canonical_key=$2 AND a.member_id=(SELECT member_id FROM network_family_sessions WHERE token_hash=$3 AND household_id=$1) ORDER BY d.id LIMIT 1")
         .bind(entry.household_id).bind(entry.client_mac.replace(':',""))
         .bind(&session_hash).fetch_optional(&mut *tx).await?;
-    let (device, label) = device.ok_or_else(|| ApiError::forbidden())?;
+    let (device, label) = device.ok_or_else(ApiError::forbidden)?;
     let grant = proof.authorize(&mut tx, entry.household_id, device).await?;
     sqlx::query(
         "UPDATE network_family_guest_entries SET family_session_hash=$2 WHERE browser_hash=$1",

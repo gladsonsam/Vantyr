@@ -47,20 +47,7 @@ export function NetworkOverviewPage() {
     <div className="space-y-6">
       <SettingsPageHeader title="Your home" />
       {isAdmin ? <LocalDnsSetup household={household.id} /> : null}
-      <div role="status" className="flex items-center gap-2 text-sm">
-        {status.isPending ? <Spinner /> : active ? <Check className="size-4 text-success" /> : null}
-        <span className={active ? "text-success" : "text-muted-foreground"}>
-          {status.isPending
-            ? "Checking protection…"
-            : status.isError
-              ? "Status unavailable"
-              : active
-                ? "Blocking active"
-                : version
-                  ? "Waiting for protection status"
-                  : "Choose your protection"}
-        </span>
-      </div>
+      <NetworkPolicyStatus status={status} active={active} version={version} />
       <div className="divide-y divide-border rounded-xl border border-border">
         {links.map(({ to, label, icon: Icon }) => (
           <Link
@@ -97,6 +84,36 @@ export function NetworkOverviewPage() {
           <CoverageLimits />
         </div>
       </details>
+    </div>
+  );
+}
+
+function NetworkPolicyStatus({
+  status,
+  active,
+  version,
+}: {
+  status: import("@tanstack/react-query").UseQueryResult<
+    import("../../../api/types").DnsStatusView,
+    Error
+  >;
+  active: boolean | undefined;
+  version: number | null | undefined;
+}) {
+  return (
+    <div role="status" className="flex items-center gap-2 text-sm">
+      {status.isPending ? <Spinner /> : active ? <Check className="size-4 text-success" /> : null}
+      <span className={active ? "text-success" : "text-muted-foreground"}>
+        {status.isPending
+          ? "Checking protection…"
+          : status.isError
+            ? "Status unavailable"
+            : active
+              ? "Blocking active"
+              : version
+                ? "Waiting for protection status"
+                : "Choose your protection"}
+      </span>
     </div>
   );
 }

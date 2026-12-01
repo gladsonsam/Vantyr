@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useId, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
 import { Check, Download, ExternalLink, ShieldCheck, Smartphone } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
@@ -39,10 +40,13 @@ const statusSchema = z.object({
   last_inspected_at: z.string().nullable(),
 });
 
-/** This page deliberately has no dashboard session, analytics, persistent secret store or query cache. */
+/** Requests omit dashboard cookies. Capability secrets never enter query keys or persistent storage. */
 async function deviceRequest(path: "setup" | "status", init: RequestInit) {
   const response = await fetch(`/device/network/web-protection/${path}`, {
     ...init,
+    signal: init.signal
+      ? AbortSignal.any([init.signal, AbortSignal.timeout(15000)])
+      : AbortSignal.timeout(15000),
     credentials: "omit",
     cache: "no-store",
     referrerPolicy: "no-referrer",
@@ -66,44 +70,37 @@ export function PhoneSetupPage() {
   const [phone, setPhone] = useState<"apple" | "android">(() =>
     /Android/i.test(navigator.userAgent) ? "android" : "apple",
   );
-  const [ready, setReady] = useState(false);
   const [handoff, setHandoff] = useState<Handoff | null>(null);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
+  const [actionError, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [step, setStep] = useState<"certificate" | "connection" | "check">("certificate");
 
-  useEffect(() => {
-    if (!token || handoff || import.meta.env.VITE_VANTYR_DEMO_MODE === "true") return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const body = await deviceRequest("setup", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token }),
-          signal: controller.signal,
-        });
-        const parsed = z.object({ ready: z.boolean() }).safeParse(body);
-        if (!parsed.success)
-          throw new Error("The app could not read this setup. Ask a parent to check for updates.");
-        const preview = parsed.data;
-        if (controller.signal.aborted) return;
-        setReady(preview.ready);
-        setError("");
-        if (!preview.ready) timer = setTimeout(() => void poll(), 5000);
-      } catch (cause) {
-        if (!controller.signal.aborted)
-          setError(cause instanceof Error ? cause.message : "Couldn’t open this setup.");
-      }
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [token, handoff, retry]);
+  const requestId = useId();
+  const preview = useQuery({
+    queryKey: ["phone-setup", requestId, retry],
+    queryFn: async ({ signal }) => {
+      const body = await deviceRequest("setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+        signal,
+      });
+      const parsed = z.object({ ready: z.boolean() }).safeParse(body);
+      if (!parsed.success)
+        throw new Error("The app could not read this setup. Ask a parent to check for updates.");
+      return parsed.data;
+    },
+    enabled: Boolean(token) && !handoff && import.meta.env.VITE_VANTYR_DEMO_MODE !== "true",
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: (query) =>
+      !query.state.error && query.state.data?.ready === false ? 5000 : false,
+  });
+  const ready = preview.data?.ready ?? false;
+  const error = actionError || (preview.error instanceof Error ? preview.error.message : "");
 
   async function continueSetup() {
     setPending(true);
@@ -177,57 +174,14 @@ export function PhoneSetupPage() {
             Open the private setup link from a parent’s Network → Web protection page.
           </p>
         ) : !handoff ? (
-          <>
-            <div className="space-y-3">
-              <Smartphone className="size-7 text-primary" aria-hidden="true" />
-              <h2 className="text-lg font-medium">Web protection at home</h2>
-              <p className="text-sm text-muted-foreground">
-                Vantyr can read supported website traffic to filter it. You choose whether to
-                install and trust your home certificate.
-              </p>
-            </div>
-            <Button
-              className="w-full"
-              disabled={!ready || pending}
-              onClick={() => void continueSetup()}
-            >
-              {pending || (!ready && !error) ? <Spinner /> : null}
-              {ready ? "Continue" : "Preparing connection…"}
-            </Button>
-          </>
+          <PhoneSetupIntroduction
+            ready={ready}
+            pending={pending}
+            continueSetup={continueSetup}
+            error={error}
+          />
         ) : (
-          <>
-            <ol aria-label="Setup progress" className="flex gap-2 text-xs text-muted-foreground">
-              {(["certificate", "connection", "check"] as const).map((item, index) => (
-                <li key={item} className="flex-1">
-                  <button
-                    type="button"
-                    aria-current={step === item ? "step" : undefined}
-                    onClick={() => setStep(item)}
-                    className={`w-full border-b-2 pb-2 text-left ${step === item ? "border-primary font-medium text-foreground" : "border-border hover:text-foreground"}`}
-                  >
-                    {index + 1}.{" "}
-                    {item === "certificate"
-                      ? "Approve"
-                      : item === "connection"
-                        ? "Connect"
-                        : "Check"}
-                  </button>
-                </li>
-              ))}
-            </ol>
-            {step === "certificate" ? (
-              <CertificateStep
-                phone={phone}
-                handoff={handoff}
-                onNext={() => setStep("connection")}
-              />
-            ) : step === "connection" ? (
-              <ConnectionStep phone={phone} handoff={handoff} onNext={() => setStep("check")} />
-            ) : (
-              <BrowsingCheck handoff={handoff} />
-            )}
-          </>
+          <PhoneSetupSteps step={step} setStep={setStep} phone={phone} handoff={handoff} />
         )}
         {error ? (
           <div className="space-y-3">
@@ -365,41 +319,38 @@ function ConnectionStep({
 }
 
 function BrowsingCheck({ handoff }: { handoff: Handoff }) {
-  const [checking, setChecking] = useState(false);
-  const [result, setResult] = useState<z.infer<typeof statusSchema> | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (!checking) return;
-    const controller = new AbortController();
-    const deadline = Date.now() + 120000;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const value = statusSchema.parse(
-          await deviceRequest("status", {
-            headers: {
-              Authorization: `Basic ${btoa(`${handoff.credential_id}:${handoff.secret}`)}`,
-            },
-            signal: controller.signal,
-          }),
-        );
-        if (controller.signal.aborted) return;
-        setResult(value);
-        if (value.last_inspected_at || Date.now() >= deadline) setChecking(false);
-        else timer = setTimeout(() => void poll(), 5000);
-      } catch (cause) {
-        if (!controller.signal.aborted) {
-          setChecking(false);
-          setError(cause instanceof Error ? cause.message : "Couldn’t check browsing.");
-        }
-      }
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [checking, handoff]);
+  const requestId = useId();
+  const [attempt, setAttempt] = useState({ id: 0, deadline: 0 });
+  const query = useQuery({
+    queryKey: ["phone-browsing-check", requestId, attempt.id],
+    queryFn: async ({ signal }) => {
+      const result = statusSchema.parse(
+        await deviceRequest("status", {
+          headers: { Authorization: `Basic ${btoa(`${handoff.credential_id}:${handoff.secret}`)}` },
+          signal,
+        }),
+      );
+      return { result, checkedAt: Date.now() };
+    },
+    enabled: attempt.id > 0,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: (current) =>
+      current.state.error ||
+      current.state.data?.result.last_inspected_at ||
+      (current.state.data?.checkedAt ?? 0) >= attempt.deadline
+        ? false
+        : 5000,
+  });
+  const result = query.data?.result;
+  const checking =
+    attempt.id > 0 &&
+    !query.isError &&
+    !result?.last_inspected_at &&
+    (query.data?.checkedAt ?? 0) < attempt.deadline;
+  const error = query.error instanceof Error ? query.error.message : "";
   const inspected =
     result?.last_inspected_at && Number.isFinite(Date.parse(result.last_inspected_at));
   return (
@@ -412,8 +363,7 @@ function BrowsingCheck({ handoff }: { handoff: Handoff }) {
         className="w-full"
         onClick={() => {
           window.open("https://example.org", "_blank", "noopener,noreferrer");
-          setError("");
-          setChecking(true);
+          setAttempt((current) => ({ id: current.id + 1, deadline: Date.now() + 120000 }));
         }}
       >
         <ExternalLink aria-hidden="true" />
@@ -450,5 +400,87 @@ function BrowsingCheck({ handoff }: { handoff: Handoff }) {
         </p>
       </details>
     </section>
+  );
+}
+
+function PhoneSetupSteps({
+  step,
+  setStep,
+  phone,
+  handoff,
+}: {
+  step: "connection" | "check" | "certificate";
+  setStep: import("react").Dispatch<
+    import("react").SetStateAction<"connection" | "check" | "certificate">
+  >;
+  phone: "apple" | "android";
+  handoff: {
+    import_url: string;
+    credential_id: string;
+    secret: string;
+    continuation_token: string;
+    certificate_der_base64: string;
+    apple_profile: string;
+    certificate_fingerprint: string;
+    certificate_subject: string;
+    mode: "manual_home" | "home_wifi";
+    coverage: "unverified";
+    home_wifi?: { label: string; wifi_ssids: string[] } | null | undefined;
+  };
+}) {
+  return (
+    <>
+      <ol aria-label="Setup progress" className="flex gap-2 text-xs text-muted-foreground">
+        {(["certificate", "connection", "check"] as const).map((item, index) => (
+          <li key={item} className="flex-1">
+            <button
+              type="button"
+              aria-current={step === item ? "step" : undefined}
+              onClick={() => setStep(item)}
+              className={`w-full border-b-2 pb-2 text-left ${step === item ? "border-primary font-medium text-foreground" : "border-border hover:text-foreground"}`}
+            >
+              {index + 1}.{" "}
+              {item === "certificate" ? "Approve" : item === "connection" ? "Connect" : "Check"}
+            </button>
+          </li>
+        ))}
+      </ol>
+      {step === "certificate" ? (
+        <CertificateStep phone={phone} handoff={handoff} onNext={() => setStep("connection")} />
+      ) : step === "connection" ? (
+        <ConnectionStep phone={phone} handoff={handoff} onNext={() => setStep("check")} />
+      ) : (
+        <BrowsingCheck handoff={handoff} />
+      )}
+    </>
+  );
+}
+
+function PhoneSetupIntroduction({
+  ready,
+  pending,
+  continueSetup,
+  error,
+}: {
+  ready: boolean;
+  pending: boolean;
+  continueSetup: () => Promise<void>;
+  error: string;
+}) {
+  return (
+    <>
+      <div className="space-y-3">
+        <Smartphone className="size-7 text-primary" aria-hidden="true" />
+        <h2 className="text-lg font-medium">Web protection at home</h2>
+        <p className="text-sm text-muted-foreground">
+          Vantyr can read supported website traffic to filter it. You choose whether to install and
+          trust your home certificate.
+        </p>
+      </div>
+      <Button className="w-full" disabled={!ready || pending} onClick={() => void continueSetup()}>
+        {pending || (!ready && !error) ? <Spinner /> : null}
+        {ready ? "Continue" : "Preparing connection…"}
+      </Button>
+    </>
   );
 }

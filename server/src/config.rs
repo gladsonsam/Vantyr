@@ -59,7 +59,6 @@ impl LogConfig {
 pub struct ServerConfig {
     /// Server-only private storage for router credentials; never mounted in DNS.
     pub controller_key_dir: Option<std::path::PathBuf>,
-    pub personal_wifi_config: Option<std::path::PathBuf>,
     /// Optional owner-only Unix transport for bundled services. Remote workers
     /// continue using verified HTTPS and the same scoped authentication.
     pub local_control_dir: Option<std::path::PathBuf>,
@@ -417,8 +416,6 @@ impl ServerConfig {
         let local_control_dir = read_env("VANTYR_LOCAL_CONTROL_DIR").map(std::path::PathBuf::from);
         let controller_key_dir =
             read_env("VANTYR_CONTROLLER_KEY_DIR").map(std::path::PathBuf::from);
-        let personal_wifi_config =
-            read_env("VANTYR_PERSONAL_WIFI_CONFIG").map(std::path::PathBuf::from);
         let local_dns_dir = read_env("VANTYR_LOCAL_DNS_DIR").map(std::path::PathBuf::from);
         let local_dns_address = read_env("VANTYR_LOCAL_DNS_ADDRESS")
             .map(|value| value.parse::<std::net::IpAddr>())
@@ -497,7 +494,6 @@ impl ServerConfig {
         };
         Ok(Self {
             controller_key_dir,
-            personal_wifi_config,
             local_control_dir,
             local_dns_dir,
             local_dns_address,

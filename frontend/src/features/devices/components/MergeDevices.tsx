@@ -1,3 +1,5 @@
+import type { Dispatch, SetStateAction } from "react";
+import type { UseMutationResult } from "@tanstack/react-query";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
@@ -21,7 +23,7 @@ const reviewSchema = z.object({
 });
 function addressLabel(key?: string): string {
   return key?.match(/^[0-9a-f]{12}$/i)
-    ? key.match(/.{2}/g)!.join(":")
+    ? (key.match(/.{2}/g) ?? []).join(":")
     : (key ?? "No current address");
 }
 type Review = z.infer<typeof reviewSchema>;
@@ -130,52 +132,14 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
             </ul>
           ) : null}
           {review ? (
-            <>
-              <ul className="space-y-2">
-                {review.devices.map((item) => (
-                  <li key={item.id} className="rounded-lg border p-3">
-                    <p className="font-medium">
-                      {item.label}
-                      {item.id === device.deviceId ? " / Main device" : ""}
-                    </p>
-                    <p className="font-mono text-xs text-muted-foreground">
-                      {item.canonical_key.match(/^[0-9a-f]{12}$/i)
-                        ? item.canonical_key.match(/.{2}/g)?.join(":")
-                        : item.canonical_key}
-                    </p>
-                  </li>
-                ))}
-              </ul>
-              <p className="text-xs text-muted-foreground">
-                Keeps {device.label} as the name. Saved rules and sign-ins stay with their original
-                connections.
-              </p>
-              {review.blockers.map((message) => (
-                <p key={message} role="alert" className="text-sm text-destructive">
-                  {message}
-                </p>
-              ))}
-              <div className="flex justify-end gap-2">
-                <Button
-                  variant="ghost"
-                  disabled={mutation.isPending}
-                  onClick={() => {
-                    setReview(null);
-                    setSelected(null);
-                    mutation.reset();
-                  }}
-                >
-                  Back
-                </Button>
-                <Button
-                  disabled={mutation.isPending || review.blockers.length > 0 || !selected}
-                  onClick={() => selected && mutation.mutate({ kind: "merge", id: selected })}
-                >
-                  <Check className="size-4" aria-hidden="true" />
-                  {mutation.isPending ? "Merging…" : "Merge devices"}
-                </Button>
-              </div>
-            </>
+            <MergeReview
+              review={review}
+              device={device}
+              mutation={mutation}
+              setReview={setReview}
+              setSelected={setSelected}
+              selected={selected}
+            />
           ) : (
             <>
               <label className="space-y-1 text-sm">
@@ -226,6 +190,90 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
           ) : null}
         </DialogContent>
       </Dialog>
+    </>
+  );
+}
+
+function MergeReview({
+  review,
+  device,
+  mutation,
+  setReview,
+  setSelected,
+  selected,
+}: {
+  review: {
+    review: string;
+    blockers: string[];
+    devices: { id: string; label: string; canonical_key: string }[];
+  };
+  device: DeviceRow;
+  mutation: UseMutationResult<
+    {
+      review: string;
+      blockers: string[];
+      devices: { id: string; label: string; canonical_key: string }[];
+    } | null,
+    Error,
+    { kind: "review" | "merge" | "separate"; id: string },
+    unknown
+  >;
+  setReview: Dispatch<
+    SetStateAction<{
+      review: string;
+      blockers: string[];
+      devices: { id: string; label: string; canonical_key: string }[];
+    } | null>
+  >;
+  setSelected: Dispatch<SetStateAction<string | null>>;
+  selected: string | null;
+}) {
+  return (
+    <>
+      <ul className="space-y-2">
+        {review.devices.map((item) => (
+          <li key={item.id} className="rounded-lg border p-3">
+            <p className="font-medium">
+              {item.label}
+              {item.id === device.deviceId ? " / Main device" : ""}
+            </p>
+            <p className="font-mono text-xs text-muted-foreground">
+              {item.canonical_key.match(/^[0-9a-f]{12}$/i)
+                ? item.canonical_key.match(/.{2}/g)?.join(":")
+                : item.canonical_key}
+            </p>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-muted-foreground">
+        Keeps {device.label} as the name. Saved rules and sign-ins stay with their original
+        connections.
+      </p>
+      {review.blockers.map((message) => (
+        <p key={message} role="alert" className="text-sm text-destructive">
+          {message}
+        </p>
+      ))}
+      <div className="flex justify-end gap-2">
+        <Button
+          variant="ghost"
+          disabled={mutation.isPending}
+          onClick={() => {
+            setReview(null);
+            setSelected(null);
+            mutation.reset();
+          }}
+        >
+          Back
+        </Button>
+        <Button
+          disabled={mutation.isPending || review.blockers.length > 0 || !selected}
+          onClick={() => selected && mutation.mutate({ kind: "merge", id: selected })}
+        >
+          <Check className="size-4" aria-hidden="true" />
+          {mutation.isPending ? "Merging…" : "Merge devices"}
+        </Button>
+      </div>
     </>
   );
 }

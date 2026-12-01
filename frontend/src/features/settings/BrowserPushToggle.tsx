@@ -165,37 +165,7 @@ function PushSwitch({ toggle, data }: { toggle: PushToggle; data: PushStatus }) 
           </AlertDescription>
         </Alert>
       )}
-      <SettingsRow
-        layout="switch"
-        label="Alert notifications on this browser"
-        description={
-          <span className={data.subscribed ? "font-medium text-success" : "font-medium"}>
-            {state}
-          </span>
-        }
-        className="px-0 py-0"
-      >
-        <div className="flex items-center gap-3">
-          {busy && <Spinner />}
-          {data.needsReconnect ? (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy || data.permission === "denied"}
-              onClick={() => toggle.toggle(true)}
-            >
-              Reconnect
-            </Button>
-          ) : (
-            <Switch
-              checked={data.subscribed}
-              disabled={busy || (data.permission === "denied" && !data.subscribed)}
-              onCheckedChange={toggle.toggle}
-              aria-label="Alert notifications on this browser"
-            />
-          )}
-        </div>
-      </SettingsRow>
+      <BrowserNotificationSetting data={data} state={state} busy={busy} toggle={toggle} />
       {data.permission === "denied" && (
         <p className="text-sm text-muted-foreground">
           Notifications are blocked for this site. Allow them in your browser&apos;s site settings
@@ -282,5 +252,63 @@ export function BrowserPushToggle() {
         )}
       </SettingsCardBody>
     </SettingsSection>
+  );
+}
+
+function BrowserNotificationSetting({
+  data,
+  state,
+  busy,
+  toggle,
+}: {
+  data: PushStatus;
+  state: "Turning on…" | "Turning off…" | "Needs reconnection" | "On" | "Off";
+  busy: boolean;
+  toggle: {
+    status: import("@tanstack/react-query").UseQueryResult<PushStatus, Error>;
+    notice: string | null;
+    enable: import("@tanstack/react-query").UseMutationResult<
+      "denied" | "default" | "granted",
+      Error,
+      void,
+      unknown
+    >;
+    disable: import("@tanstack/react-query").UseMutationResult<void, Error, void, unknown>;
+    busy: boolean;
+    toggle: (checked: boolean) => void;
+  };
+}) {
+  return (
+    <SettingsRow
+      layout="switch"
+      label="Alert notifications on this browser"
+      description={
+        <span className={data.subscribed ? "font-medium text-success" : "font-medium"}>
+          {state}
+        </span>
+      }
+      className="px-0 py-0"
+    >
+      <div className="flex items-center gap-3">
+        {busy && <Spinner />}
+        {data.needsReconnect ? (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || data.permission === "denied"}
+            onClick={() => toggle.toggle(true)}
+          >
+            Reconnect
+          </Button>
+        ) : (
+          <Switch
+            checked={data.subscribed}
+            disabled={busy || (data.permission === "denied" && !data.subscribed)}
+            onCheckedChange={toggle.toggle}
+            aria-label="Alert notifications on this browser"
+          />
+        )}
+      </div>
+    </SettingsRow>
   );
 }

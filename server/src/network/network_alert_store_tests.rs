@@ -586,104 +586,18 @@ async fn tombstones_thirty_day_boundary_and_hard_cap_backpressure(pool: PgPool) 
 }
 
 #[sqlx::test]
-async fn leases_recover_stale_acks_conflict_and_retry_is_bounded(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.configured(0).await;
-    f.admit(id(100), clock()).await;
-    let (mut tx, ctx) = f.locked(f.hid).await;
-    let first = claim_delivery(&mut tx, &ctx, clock())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(claim_delivery(&mut tx, &ctx, clock())
-        .await
-        .unwrap()
-        .is_none());
-    let second = claim_delivery(&mut tx, &ctx, clock() + Duration::seconds(LEASE_SECS))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.envelope.delivery_id, second.envelope.delivery_id);
-    assert_ne!(first.lease_id, second.lease_id);
-    assert!(matches!(
-        complete_delivery(
-            &mut tx,
-            &ctx,
-            &first,
-            DeliveryResult::Accepted,
-            clock() + Duration::seconds(LEASE_SECS + 1)
-        )
-        .await,
-        Err(StoreError::Conflict(_))
-    ));
-    recheck_delivery_authorization(
-        &mut tx,
-        &ctx,
-        &second,
-        clock() + Duration::seconds(LEASE_SECS + 1),
-    )
-    .await
-    .unwrap();
-    complete_delivery(
-        &mut tx,
-        &ctx,
-        &second,
-        DeliveryResult::Retryable,
-        clock() + Duration::seconds(LEASE_SECS + 1),
-    )
-    .await
-    .unwrap();
-    assert!(
-        claim_delivery(&mut tx, &ctx, clock() + Duration::seconds(LEASE_SECS + 1))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let mut at = clock() + Duration::seconds(400);
-    let mut lease = claim_delivery(&mut tx, &ctx, at).await.unwrap().unwrap();
-    while lease.attempt < MAX_ATTEMPTS {
-        complete_delivery(
-            &mut tx,
-            &ctx,
-            &lease,
-            DeliveryResult::Retryable,
-            at + Duration::seconds(1),
-        )
-        .await
-        .unwrap();
-        at += Duration::seconds(400);
-        lease = claim_delivery(&mut tx, &ctx, at).await.unwrap().unwrap();
-    }
-    complete_delivery(
-        &mut tx,
-        &ctx,
-        &lease,
-        DeliveryResult::Retryable,
-        at + Duration::seconds(1),
-    )
-    .await
-    .unwrap();
-    assert!(claim_delivery(&mut tx, &ctx, at + Duration::seconds(400))
-        .await
-        .unwrap()
-        .is_none());
-    assert!(matches!(
-        external_dispatch_disabled(),
-        Err(StoreError::DeliveryDisabled)
-    ));
-}
-
-#[sqlx::test]
 async fn rule_delete_and_grant_revocation_cancel_pending_delivery(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let (rule, _) = f.configured(0).await;
     f.admit(id(100), clock()).await;
     let (mut tx, ctx) = f.locked(f.hid).await;
     delete_rule(&mut tx, &ctx, f.admin, rule, 1).await.unwrap();
-    assert!(claim_delivery(&mut tx, &ctx, clock())
+    db::cancel_ineligible_jobs(&mut tx, f.hid, clock())
         .await
-        .unwrap()
-        .is_none());
+        .unwrap();
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM network_alert_outbox WHERE household_id=$1 AND state IN ('pending','retry','sending')")
+        .bind(f.hid).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(active, 0);
     let state: String =
         sqlx::query_scalar("SELECT state FROM network_alert_outbox WHERE household_id=$1")
             .bind(f.hid)
@@ -695,17 +609,19 @@ async fn rule_delete_and_grant_revocation_cancel_pending_delivery(pool: PgPool) 
     tx.commit().await.unwrap();
     let (_, binding) = f.configured(0).await;
     f.admit(id(101), clock()).await;
-    let (mut tx, ctx) = f.locked(f.hid).await;
+    let (mut tx, _) = f.locked(f.hid).await;
     sqlx::query("DELETE FROM network_grants WHERE household_id=$1 AND user_id=$2")
         .bind(f.hid)
         .bind(f.recipient)
         .execute(&mut *tx)
         .await
         .unwrap();
-    assert!(claim_delivery(&mut tx, &ctx, clock())
+    db::cancel_ineligible_jobs(&mut tx, f.hid, clock())
         .await
-        .unwrap()
-        .is_none());
+        .unwrap();
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM network_alert_outbox WHERE household_id=$1 AND state IN ('pending','retry','sending')")
+        .bind(f.hid).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(active, 0);
     let state: String = sqlx::query_scalar(
         "SELECT state FROM network_alert_outbox WHERE household_id=$1 AND binding_id=$2",
     )
@@ -991,17 +907,15 @@ async fn lifecycle_coordinates_include_global_approver_and_cancel_without_late_l
         vec![f.admin, f.recipient]
     );
     assert_eq!(
-        db::households_for_user(&mut tx, f.admin).await.unwrap(),
-        vec![f.hid]
-    );
-    assert_eq!(
         db::cancel_user_jobs(&mut tx, f.hid, f.admin).await.unwrap(),
         1
     );
-    assert!(claim_delivery(&mut tx, &ctx, clock())
+    db::cancel_ineligible_jobs(&mut tx, f.hid, clock())
         .await
-        .unwrap()
-        .is_none());
+        .unwrap();
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM network_alert_outbox WHERE household_id=$1 AND state IN ('pending','retry','sending')")
+        .bind(f.hid).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(active, 0);
     // Read-only discovery helpers do not acquire locks themselves; lifecycle
     // callers discover/revalidate before the conforming prefix: optional
     // advisory -> sorted households -> users -> sorted origins -> downstream.
@@ -1160,7 +1074,7 @@ async fn immutable_typed_match_snapshots_survive_rule_edit_and_deletion(pool: Pg
             category_key: "adult".into(),
         },
     ];
-    let expected_matched = vec![
+    let expected_matched = [
         json!({"kind":"keyword","target":"host","pattern":"example"}),
         json!({"kind":"keyword","target":"observable_path","pattern":"feed"}),
         json!({"kind":"domain"}),

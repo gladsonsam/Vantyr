@@ -1,3 +1,6 @@
+import type { AgentInfo } from "@/api/types";
+import type { SessionUser } from "@/api/types/generated/SessionUser";
+import type { AgentOverview } from "@/api/types/generated/AgentOverview";
 import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import { AppWindow, ArrowUpRight } from "lucide-react";
@@ -91,28 +94,8 @@ export function OverviewAgent({
   const online = agent.online;
   const status = statusFor(agent, live);
   const tone = statusTone(status.status);
-  const exe = live?.app;
-  const app = exe ? prettyAppLabel({ exeName: exe }) : "";
-  const title = windowTitle(live?.window, app);
   const liveHref = `${base}/agent?tab=live`;
-
-  // Time on the current app: the newest session, while it is still the app in focus.
-  const latest = today.reduce<Session | null>(
-    (best, s) => (!best || s.endTime > best.endTime ? s : best),
-    null,
-  );
-  const onApp =
-    online && latest && live?.app && latest.appName.toLowerCase() === live.app.toLowerCase()
-      ? latest.duration
-      : null;
-  const stateLabel =
-    status.status === "afk"
-      ? (live?.idleSecs ?? 0) >= 600
-        ? "Away"
-        : "Idle"
-      : status.status === "offline"
-        ? "Offline"
-        : "Active";
+  const { exe, app, title, onApp, stateLabel } = currentAgentActivity(live, online, today, status);
   const topApps = stats.apps.filter((a) => a.secs >= 60).slice(0, 4);
   const maxSecs = topApps[0]?.secs ?? 1;
 
@@ -137,106 +120,30 @@ export function OverviewAgent({
   return (
     <>
       <div className="grid gap-5 lg:grid-cols-5">
-        <OverviewCard
-          title="Live screen"
-          className="lg:col-span-3"
-          action={
-            <div className="flex items-center gap-4">
-              <span
-                className={`flex items-center gap-2 text-sm font-medium ${online ? "text-success" : "text-muted-foreground"}`}
-              >
-                <span
-                  aria-hidden="true"
-                  className="size-2 rounded-full"
-                  style={{ background: online ? "var(--success)" : "var(--muted-foreground)" }}
-                />
-                {online ? "Live" : "Offline"}
-              </span>
-              <Button size="sm" nativeButton={false} render={<Link to={liveHref} />}>
-                Open live view
-                <ArrowUpRight className="size-4" aria-hidden="true" />
-              </Button>
-            </div>
-          }
-        >
-          <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border/70 bg-[#0a0b0d]">
-            <LiveScreenPreview
-              agentId={agentId}
-              online={online}
-              agentInfo={resolvedInfo}
-              dashboardRole={user?.role ?? null}
-              offline={`Offline / last seen ${formatLastSeen(agent.last_seen)}`}
-            />
-            {online && (app || title) ? (
-              <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-black/70 px-4 py-2 text-sm text-white">
-                <span className="shrink-0 font-medium">{app}</span>
-                {title ? <span className="min-w-0 truncate text-white/70">{title}</span> : null}
-              </div>
-            ) : null}
-          </div>
-        </OverviewCard>
+        <AgentLiveScreenCard
+          online={online}
+          liveHref={liveHref}
+          agentId={agentId}
+          resolvedInfo={resolvedInfo}
+          user={user}
+          agent={agent}
+          app={app}
+          title={title}
+        />
 
-        <OverviewCard title="Activity now" className="lg:col-span-2">
-          <div className="flex min-w-0 items-center gap-4">
-            <div className="flex size-12 shrink-0 items-center justify-center rounded-lg bg-muted/40">
-              <AppIcon
-                agentId={agentId}
-                exeName={exe}
-                size={28}
-                fallback={<AppWindow className="size-6 text-muted-foreground" aria-hidden="true" />}
-              />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-lg font-semibold">
-                {app || (online ? "Nothing reported yet" : "No recent activity")}
-              </div>
-              <div className="truncate text-sm text-muted-foreground" title={live?.window}>
-                {title || (live?.window ? live.window : "No window title")}
-              </div>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
-            <span className={`flex items-center gap-2 font-medium ${tone.text}`}>
-              <span
-                aria-hidden="true"
-                className="size-2 rounded-full"
-                style={{ background: tone.dot }}
-              />
-              {stateLabel}
-            </span>
-            {onApp !== null ? (
-              <span className="text-muted-foreground">{formatDuration(onApp)} on this app</span>
-            ) : null}
-          </div>
-          {topApps.length > 0 ? (
-            <div className="space-y-3 border-t border-border/70 pt-5">
-              <div className="text-sm font-medium text-muted-foreground">Today</div>
-              <ul className="m-0 list-none space-y-3 p-0">
-                {topApps.map((a) => (
-                  <li key={a.exe} className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-3 text-sm">
-                      <span className="min-w-0 truncate">
-                        {prettyAppLabel({ exeName: a.exe, appDisplay: a.name })}
-                      </span>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {formatDuration(Math.round(a.secs))}
-                      </span>
-                    </div>
-                    <div className="h-1 overflow-hidden rounded-full bg-muted/50">
-                      <div
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${Math.max(4, (a.secs / maxSecs) * 100)}%`,
-                          background: appColor(a.exe),
-                        }}
-                      />
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-        </OverviewCard>
+        <CurrentAgentActivityCard
+          agentId={agentId}
+          exe={exe}
+          app={app}
+          online={online}
+          live={live}
+          title={title}
+          tone={tone}
+          stateLabel={stateLabel}
+          onApp={onApp}
+          topApps={topApps}
+          maxSecs={maxSecs}
+        />
       </div>
       {dnsDeviceId ? (
         <OverviewDnsStats deviceId={dnsDeviceId} leading={cards} />
@@ -245,4 +152,186 @@ export function OverviewAgent({
       )}
     </>
   );
+}
+
+function AgentLiveScreenCard({
+  online,
+  liveHref,
+  agentId,
+  resolvedInfo,
+  user,
+  agent,
+  app,
+  title,
+}: {
+  online: boolean;
+  liveHref: string;
+  agentId: string;
+  resolvedInfo: AgentInfo | null;
+  user: SessionUser | null;
+  agent: AgentOverview;
+  app: string;
+  title: string;
+}) {
+  return (
+    <OverviewCard
+      title="Live screen"
+      className="lg:col-span-3"
+      action={
+        <div className="flex items-center gap-4">
+          <span
+            className={`flex items-center gap-2 text-sm font-medium ${online ? "text-success" : "text-muted-foreground"}`}
+          >
+            <span
+              aria-hidden="true"
+              className="size-2 rounded-full"
+              style={{ background: online ? "var(--success)" : "var(--muted-foreground)" }}
+            />
+            {online ? "Live" : "Offline"}
+          </span>
+          <Button size="sm" nativeButton={false} render={<Link to={liveHref} />}>
+            Open live view
+            <ArrowUpRight className="size-4" aria-hidden="true" />
+          </Button>
+        </div>
+      }
+    >
+      <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border/70 bg-[#0a0b0d]">
+        <LiveScreenPreview
+          agentId={agentId}
+          online={online}
+          agentInfo={resolvedInfo}
+          dashboardRole={user?.role ?? null}
+          offline={`Offline / last seen ${formatLastSeen(agent.last_seen)}`}
+        />
+        {online && (app || title) ? (
+          <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-black/70 px-4 py-2 text-sm text-white">
+            <span className="shrink-0 font-medium">{app}</span>
+            {title ? <span className="min-w-0 truncate text-white/70">{title}</span> : null}
+          </div>
+        ) : null}
+      </div>
+    </OverviewCard>
+  );
+}
+
+function CurrentAgentActivityCard({
+  agentId,
+  exe,
+  app,
+  online,
+  live,
+  title,
+  tone,
+  stateLabel,
+  onApp,
+  topApps,
+  maxSecs,
+}: {
+  agentId: string;
+  exe: string | undefined;
+  app: string;
+  online: boolean;
+  live: import("@/api/types").AgentLiveStatus;
+  title: string;
+  tone: { text: string; dot: string };
+  stateLabel: "Away" | "Idle" | "Offline" | "Active";
+  onApp: number | null;
+  topApps: { exe: string; name: string; secs: number }[];
+  maxSecs: number;
+}) {
+  return (
+    <OverviewCard title="Activity now" className="lg:col-span-2">
+      <div className="flex min-w-0 items-center gap-4">
+        <div className="flex size-12 shrink-0 items-center justify-center rounded-lg bg-muted/40">
+          <AppIcon
+            agentId={agentId}
+            exeName={exe}
+            size={28}
+            fallback={<AppWindow className="size-6 text-muted-foreground" aria-hidden="true" />}
+          />
+        </div>
+        <div className="min-w-0">
+          <div className="truncate text-lg font-semibold">
+            {app || (online ? "Nothing reported yet" : "No recent activity")}
+          </div>
+          <div className="truncate text-sm text-muted-foreground" title={live?.window}>
+            {title || (live?.window ? live.window : "No window title")}
+          </div>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+        <span className={`flex items-center gap-2 font-medium ${tone.text}`}>
+          <span
+            aria-hidden="true"
+            className="size-2 rounded-full"
+            style={{ background: tone.dot }}
+          />
+          {stateLabel}
+        </span>
+        {onApp !== null ? (
+          <span className="text-muted-foreground">{formatDuration(onApp)} on this app</span>
+        ) : null}
+      </div>
+      {topApps.length > 0 ? (
+        <div className="space-y-3 border-t border-border/70 pt-5">
+          <div className="text-sm font-medium text-muted-foreground">Today</div>
+          <ul className="m-0 list-none space-y-3 p-0">
+            {topApps.map((a) => (
+              <li key={a.exe} className="space-y-1.5">
+                <div className="flex items-center justify-between gap-3 text-sm">
+                  <span className="min-w-0 truncate">
+                    {prettyAppLabel({ exeName: a.exe, appDisplay: a.name })}
+                  </span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {formatDuration(Math.round(a.secs))}
+                  </span>
+                </div>
+                <div className="h-1 overflow-hidden rounded-full bg-muted/50">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.max(4, (a.secs / maxSecs) * 100)}%`,
+                      background: appColor(a.exe),
+                    }}
+                  />
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </OverviewCard>
+  );
+}
+
+function currentAgentActivity(
+  live: ReturnType<typeof useAgents>["liveStatus"][string] | undefined,
+  online: boolean,
+  today: Session[],
+  status: ReturnType<typeof statusFor>,
+) {
+  const exe = live?.app;
+  const app = exe ? prettyAppLabel({ exeName: exe }) : "";
+  const title = windowTitle(live?.window, app);
+
+  // Time on the current app: the newest session, while it is still the app in focus.
+  const latest = today.reduce<Session | null>(
+    (best, s) => (!best || s.endTime > best.endTime ? s : best),
+    null,
+  );
+  const onApp =
+    online && latest && live?.app && latest.appName.toLowerCase() === live.app.toLowerCase()
+      ? latest.duration
+      : null;
+  const stateLabel: "Offline" | "Away" | "Active" | "Idle" =
+    status.status === "afk"
+      ? (live?.idleSecs ?? 0) >= 600
+        ? "Away"
+        : "Idle"
+      : status.status === "offline"
+        ? "Offline"
+        : "Active";
+
+  return { exe, app, title, onApp, stateLabel };
 }

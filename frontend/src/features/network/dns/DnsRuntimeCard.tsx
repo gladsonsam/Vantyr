@@ -339,50 +339,7 @@ export function DnsRuntimeCard({
           </div>
           {form.mode === "sinkhole" ? (
             <>
-              <SettingRow
-                label="Sinkhole addresses"
-                description="At least one. An IPv4 address answers A questions and an IPv6 address answers AAAA."
-              >
-                <div className="flex flex-wrap items-start justify-end gap-2">
-                  <div className="space-y-1">
-                    <Input
-                      aria-label="Sinkhole IPv4 address"
-                      aria-invalid={err("deny.ipv4") ? true : undefined}
-                      className="h-8 w-40 font-mono text-[0.8125rem]"
-                      placeholder="IPv4, e.g. 0.0.0.0"
-                      value={form.ipv4}
-                      disabled={locked}
-                      onChange={(e) => change({ ipv4: e.target.value })}
-                    />
-                    {err("deny.ipv4") ? (
-                      <p role="alert" className="max-w-48 text-xs text-destructive">
-                        {err("deny.ipv4")}
-                      </p>
-                    ) : null}
-                  </div>
-                  <div className="space-y-1">
-                    <Input
-                      aria-label="Sinkhole IPv6 address"
-                      aria-invalid={err("deny.ipv6") ? true : undefined}
-                      className="h-8 w-48 font-mono text-[0.8125rem]"
-                      placeholder="IPv6, e.g. ::"
-                      value={form.ipv6}
-                      disabled={locked}
-                      onChange={(e) => change({ ipv6: e.target.value })}
-                    />
-                    {err("deny.ipv6") ? (
-                      <p role="alert" className="max-w-48 text-xs text-destructive">
-                        {err("deny.ipv6")}
-                      </p>
-                    ) : null}
-                  </div>
-                </div>
-                {err("deny") ? (
-                  <p role="alert" className="text-right text-xs text-destructive">
-                    {err("deny")}
-                  </p>
-                ) : null}
-              </SettingRow>
+              <SinkholeAddressFields err={err} form={form} locked={locked} change={change} />
               <SettingRow
                 label="Blocked answer lifetime"
                 description="Seconds a blocked answer may be remembered."
@@ -414,37 +371,140 @@ export function DnsRuntimeCard({
         </SettingRow>
       )}
       {supported.cache_ttl_controls || supported.response_mode_controls ? (
-        <SettingsActionBar
+        <DnsRuntimeActions
           dirty={dirty}
-          warning={
-            moved
-              ? `The saved settings changed to v${version} after you started editing (from v${draft.basis}). Your edits are kept; saving replaces the saved cache and blocked-answer settings.`
-              : undefined
-          }
-          note={
-            desired
-              ? `Saved as version ${desired.config_version}.`
-              : "Nothing is saved yet. Saving creates the first configuration."
-          }
-          onDiscard={() => setDraft(null)}
-          onSave={() => void save()}
-          saveLabel={moved ? `Save over v${version}` : "Save"}
-          saveDisabled={(!dirty && !firstSave) || errors.length > 0}
-          busy={locked}
-          secondary={
-            desired ? (
-              <ConfirmButton
-                label="Reset to defaults"
-                title="Reset cache and blocked answers?"
-                confirmLabel="Reset"
-                disabled={locked}
-                body="Restore the cache and blocked-answer defaults. DNS servers, devices, filtering rules and SafeSearch settings are preserved."
-                onConfirm={() => reset()}
-              />
-            ) : null
-          }
+          moved={moved}
+          version={version}
+          draftBasis={draft?.basis}
+          desired={desired}
+          setDraft={setDraft}
+          save={save}
+          firstSave={firstSave}
+          errors={errors}
+          locked={locked}
+          reset={reset}
         />
       ) : null}
     </SettingsSection>
+  );
+}
+
+function SinkholeAddressFields({
+  err,
+  form,
+  locked,
+  change,
+}: {
+  err: (path: string) => string | null;
+  form: RuntimeForm;
+  locked: boolean;
+  change: (patch: Partial<RuntimeForm>) => void;
+}) {
+  return (
+    <SettingRow
+      label="Sinkhole addresses"
+      description="At least one. An IPv4 address answers A questions and an IPv6 address answers AAAA."
+    >
+      <div className="flex flex-wrap items-start justify-end gap-2">
+        <div className="space-y-1">
+          <Input
+            aria-label="Sinkhole IPv4 address"
+            aria-invalid={err("deny.ipv4") ? true : undefined}
+            className="h-8 w-40 font-mono text-[0.8125rem]"
+            placeholder="IPv4, e.g. 0.0.0.0"
+            value={form.ipv4}
+            disabled={locked}
+            onChange={(e) => change({ ipv4: e.target.value })}
+          />
+          {err("deny.ipv4") ? (
+            <p role="alert" className="max-w-48 text-xs text-destructive">
+              {err("deny.ipv4")}
+            </p>
+          ) : null}
+        </div>
+        <div className="space-y-1">
+          <Input
+            aria-label="Sinkhole IPv6 address"
+            aria-invalid={err("deny.ipv6") ? true : undefined}
+            className="h-8 w-48 font-mono text-[0.8125rem]"
+            placeholder="IPv6, e.g. ::"
+            value={form.ipv6}
+            disabled={locked}
+            onChange={(e) => change({ ipv6: e.target.value })}
+          />
+          {err("deny.ipv6") ? (
+            <p role="alert" className="max-w-48 text-xs text-destructive">
+              {err("deny.ipv6")}
+            </p>
+          ) : null}
+        </div>
+      </div>
+      {err("deny") ? (
+        <p role="alert" className="text-right text-xs text-destructive">
+          {err("deny")}
+        </p>
+      ) : null}
+    </SettingRow>
+  );
+}
+
+function DnsRuntimeActions({
+  dirty,
+  moved,
+  version,
+  draftBasis,
+  desired,
+  setDraft,
+  save,
+  firstSave,
+  errors,
+  locked,
+  reset,
+}: {
+  dirty: boolean;
+  moved: boolean;
+  version: number;
+  draftBasis: number | undefined;
+  desired: DnsDesiredView | null;
+  setDraft: import("react").Dispatch<
+    import("react").SetStateAction<{ form: RuntimeForm; basis: number } | null>
+  >;
+  save: () => Promise<void>;
+  firstSave: boolean;
+  errors: import("@/api/dnsManagementValidation").DnsFieldError[];
+  locked: boolean;
+  reset: () => Promise<void>;
+}) {
+  return (
+    <SettingsActionBar
+      dirty={dirty}
+      warning={
+        moved
+          ? `The saved settings changed to v${version} after you started editing (from v${draftBasis}). Your edits are kept; saving replaces the saved cache and blocked-answer settings.`
+          : undefined
+      }
+      note={
+        desired
+          ? `Saved as version ${desired.config_version}.`
+          : "Nothing is saved yet. Saving creates the first configuration."
+      }
+      onDiscard={() => setDraft(null)}
+      onSave={() => void save()}
+      saveLabel={moved ? `Save over v${version}` : "Save"}
+      saveDisabled={(!dirty && !firstSave) || errors.length > 0}
+      busy={locked}
+      secondary={
+        desired ? (
+          <ConfirmButton
+            label="Reset to defaults"
+            title="Reset cache and blocked answers?"
+            confirmLabel="Reset"
+            disabled={locked}
+            body="Restore the cache and blocked-answer defaults. DNS servers, devices, filtering rules and SafeSearch settings are preserved."
+            onConfirm={() => reset()}
+          />
+        ) : null
+      }
+    />
   );
 }

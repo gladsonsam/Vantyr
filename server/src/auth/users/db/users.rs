@@ -26,23 +26,6 @@ pub async fn dashboard_user_count(pool: &PgPool) -> Result<i64> {
     Ok(n)
 }
 
-pub async fn dashboard_admin_count(pool: &PgPool) -> Result<i64> {
-    let n: i64 = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "count!" FROM dashboard_users WHERE role = 'admin'"#
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(n)
-}
-
-pub async fn dashboard_user_is_admin(pool: &PgPool, user_id: Uuid) -> Result<bool> {
-    let v: Option<String> =
-        sqlx::query_scalar!("SELECT role FROM dashboard_users WHERE id = $1", user_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(v.as_deref() == Some("admin"))
-}
-
 /// Retain the exact live publisher until the caller's transaction completes.
 /// Call after ALL household locks and BEFORE any dashboard-origin or downstream
 /// locks. `None` is an authorization denial, never permission to publish with a
@@ -119,25 +102,6 @@ pub async fn dashboard_user_list(pool: &PgPool) -> Result<Vec<DashboardUserRow>>
     .await?)
 }
 
-pub async fn dashboard_user_create(
-    pool: &PgPool,
-    username: &str,
-    password_hash: &str,
-    role: &str,
-    display_name: &str,
-) -> Result<Uuid> {
-    let id: Uuid = sqlx::query_scalar!(
-        "INSERT INTO dashboard_users (username, password_hash, role, display_name) VALUES ($1, $2, $3, $4) RETURNING id",
-        username,
-        password_hash,
-        role,
-        display_name
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(id)
-}
-
 pub async fn dashboard_user_set_password(
     pool: &PgPool,
     user_id: Uuid,
@@ -150,24 +114,6 @@ pub async fn dashboard_user_set_password(
     )
     .execute(pool)
     .await?;
-    Ok(())
-}
-
-pub async fn dashboard_user_set_role(pool: &PgPool, user_id: Uuid, role: &str) -> Result<()> {
-    sqlx::query!(
-        "UPDATE dashboard_users SET role = $2 WHERE id = $1",
-        user_id,
-        role
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn dashboard_user_delete(pool: &PgPool, user_id: Uuid) -> Result<()> {
-    sqlx::query!("DELETE FROM dashboard_users WHERE id = $1", user_id)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 

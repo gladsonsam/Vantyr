@@ -157,7 +157,7 @@ fn endpoint_cap_duplicate_transport_and_canonical_sort() {
             dto::Transport::H3,
         ]
     );
-    assert!(dto::canonicalize_endpoints(&mut vec![udp.clone(), udp.clone()]).is_err());
+    assert!(dto::canonicalize_endpoints(&mut [udp.clone(), udp.clone()]).is_err());
     reversed.push(udp);
     assert!(
         dto::canonicalize_endpoints(&mut reversed).is_err(),

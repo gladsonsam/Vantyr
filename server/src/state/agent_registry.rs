@@ -24,7 +24,6 @@ pub enum AgentControl {
         conn_id: Uuid,
         command: serde_json::Value,
     },
-    Close,
 }
 
 /// Bounded sender for control messages to the agent WebSocket task.
@@ -147,17 +146,5 @@ impl AgentRegistry {
     /// [`AgentRegistry::send_command`], reporting only whether it was queued.
     pub fn try_send_command(&self, agent_id: Uuid, command: &ServerCommand) -> bool {
         self.send_command(agent_id, command).is_ok()
-    }
-
-    /// Best-effort: ask a connected agent to close its WebSocket.
-    ///
-    /// Lifecycle changes use [`AppState::invalidate_agent_connection`](super::AppState::invalidate_agent_connection) under the
-    /// device's write gate instead of relying on this bounded command queue.
-    #[allow(dead_code)]
-    pub fn try_disconnect(&self, agent_id: Uuid) -> bool {
-        self.cmds
-            .lock()
-            .get(&agent_id)
-            .is_some_and(|tx| tx.try_send(AgentControl::Close).is_ok())
     }
 }

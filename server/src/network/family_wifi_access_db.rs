@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[derive(FromRow)]
 pub(super) struct Row {
     pub household_id: Uuid,
-    pub connection_id: Uuid,
+
     pub device_id: Uuid,
     pub network_id: String,
     pub wifi_id: String,
@@ -20,7 +20,7 @@ pub(super) struct Row {
     pub device_label: String,
     pub authority_close: bool,
     pub plan: Value,
-    pub review_expires_at: DateTime<Utc>,
+
     pub applied_once: bool,
     pub auto_close_attempted: bool,
     pub closed_at: Option<DateTime<Utc>>,
@@ -31,7 +31,7 @@ pub(super) struct Row {
     pub state: String,
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub reason_code: Option<String>,
-    pub created_at: DateTime<Utc>,
+
     pub updated_at: DateTime<Utc>,
 }
 pub(super) async fn lock(

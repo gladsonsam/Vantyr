@@ -6,7 +6,6 @@ import React, {
   useLayoutEffect,
   useMemo,
   useRef,
-  useState,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -139,30 +138,33 @@ const ScrollReveal: React.FC<ScrollRevealProps> = ({
 
   const splitText = useMemo(() => {
     if (text === null) return null;
-    return text.split(/(\s+)/).map((word, index) =>
-      word.trim() === "" ? (
-        word
-      ) : (
-        <span className="inline-block" data-word key={index}>
+    const words = new Map<string, number>();
+    return text.split(/(\s+)/).map((word) => {
+      const occurrence = words.get(word) ?? 0;
+      words.set(word, occurrence + 1);
+      if (word.trim() === "") return word;
+      const letters = new Map<string, number>();
+      return (
+        <span className="inline-block" data-word key={`${word}:${occurrence}`}>
           {splitBy === "chars" ? (
-            Array.from(word).map((char, charIndex) => (
-              <span className="inline-block" data-piece key={charIndex}>
-                {char}
-              </span>
-            ))
+            Array.from(word).map((char) => {
+              const copy = letters.get(char) ?? 0;
+              letters.set(char, copy + 1);
+              return (
+                <span className="inline-block" data-piece key={`${char}:${copy}`}>
+                  {char}
+                </span>
+              );
+            })
           ) : (
             <span className="inline-block" data-piece>
               {word}
             </span>
           )}
         </span>
-      ),
-    );
+      );
+    });
   }, [text, splitBy]);
-
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => setMounted(true), []);
 
   useIsomorphicLayoutEffect(() => {
     const el = containerRef.current;
@@ -330,7 +332,6 @@ const ScrollReveal: React.FC<ScrollRevealProps> = ({
 
     return () => mm.revert();
   }, [
-    mounted,
     scrollContainerRef,
     text,
     splitBy,

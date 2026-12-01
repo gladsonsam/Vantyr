@@ -132,16 +132,6 @@ async fn bootstrap_as(http: &Http, name: &str) -> Uuid {
     Uuid::parse_str(body["household_id"].as_str().unwrap()).unwrap()
 }
 
-async fn grant(http: &Http, hid: Uuid, user_id: Uuid, name: &str) {
-    let (status, body) = http
-        .post(
-            &format!("/api/network/households/{hid}/grants"),
-            json!({ "user_id": user_id, "grant": name }),
-        )
-        .await;
-    assert_eq!(status, 200, "grant failed: {body}");
-}
-
 async fn create_person(http: &Http, hid: Uuid, name: &str) -> Uuid {
     let (status, body) = http
         .post(

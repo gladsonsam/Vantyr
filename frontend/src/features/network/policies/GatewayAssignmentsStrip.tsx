@@ -83,32 +83,7 @@ function GatewayRow({ status }: { status: GatewayStatus }) {
           )}
         </span>
       </div>
-      <div className="mt-2 grid gap-1.5 md:grid-cols-3 md:gap-x-6">
-        <div className="space-y-0.5">
-          <div className="text-xs font-medium text-muted-foreground">Desired</div>
-          {desired ? (
-            <Line tone="ok">
-              r{desired.revision} / assigned <TimeAgo iso={desired.assigned_at} />
-            </Line>
-          ) : (
-            <Line tone="idle">Nothing assigned</Line>
-          )}
-        </div>
-        <div className="space-y-0.5">
-          <div className="text-xs font-medium text-muted-foreground">Reported applied</div>
-          {observation?.reportedAppliedRevision ? (
-            <Line tone={observation.reportedFailure ? "bad" : differs ? "warn" : "ok"}>
-              {reportedLabel(observation.reportedAppliedRevision)} / Reported, unverified
-            </Line>
-          ) : (
-            <Line tone="idle">{observation ? "Reports nothing applied" : "No report yet"}</Line>
-          )}
-        </div>
-        <div className="space-y-0.5">
-          <div className="text-xs font-medium text-muted-foreground">Verified</div>
-          <Line tone="idle">Not verified — no verification signal available</Line>
-        </div>
-      </div>
+      <GatewayPolicyVersions desired={desired} observation={observation} differs={differs} />
       {observation?.reportedFailure ? (
         <p className="mt-2 text-[0.8125rem] text-destructive">
           Gateway says: {observation.reportedFailure}
@@ -168,5 +143,44 @@ export function GatewayAssignmentsStrip({
         </ul>
       )}
     </SettingsSection>
+  );
+}
+
+function GatewayPolicyVersions({
+  desired,
+  observation,
+  differs,
+}: {
+  desired: import("../../../api/types").NetworkDesiredPolicy | null;
+  observation: import("@/api/queries/network").GatewayObservation | null;
+  differs: boolean;
+}) {
+  return (
+    <div className="mt-2 grid gap-1.5 md:grid-cols-3 md:gap-x-6">
+      <div className="space-y-0.5">
+        <div className="text-xs font-medium text-muted-foreground">Desired</div>
+        {desired ? (
+          <Line tone="ok">
+            r{desired.revision} / assigned <TimeAgo iso={desired.assigned_at} />
+          </Line>
+        ) : (
+          <Line tone="idle">Nothing assigned</Line>
+        )}
+      </div>
+      <div className="space-y-0.5">
+        <div className="text-xs font-medium text-muted-foreground">Reported applied</div>
+        {observation?.reportedAppliedRevision ? (
+          <Line tone={observation.reportedFailure ? "bad" : differs ? "warn" : "ok"}>
+            {reportedLabel(observation.reportedAppliedRevision)} / Reported, unverified
+          </Line>
+        ) : (
+          <Line tone="idle">{observation ? "Reports nothing applied" : "No report yet"}</Line>
+        )}
+      </div>
+      <div className="space-y-0.5">
+        <div className="text-xs font-medium text-muted-foreground">Verified</div>
+        <Line tone="idle">Not verified — no verification signal available</Line>
+      </div>
+    </div>
   );
 }

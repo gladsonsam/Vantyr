@@ -23,8 +23,6 @@ pub mod planner;
 pub mod proxy_discovery;
 pub mod remote_execution;
 pub mod session;
-pub mod session_enterprise;
-pub mod session_enterprise_execute;
 pub mod session_firewall;
 pub mod session_firewall_execute;
 pub mod session_guest;

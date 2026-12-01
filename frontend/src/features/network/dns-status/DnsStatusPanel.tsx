@@ -206,73 +206,14 @@ function GatewayStatusCard({
         ) : null}
       </header>
       <div className="space-y-4 px-5 py-4">
-        <div className="space-y-3">
-          <LifecycleRow
-            tone={desired === null ? "text-muted-foreground" : "text-primary"}
-            title={desired === null ? "Desired: nothing saved" : `Desired v${desired}`}
-          />
-          <LifecycleRow
-            tone={deliveredVersion === null ? "text-muted-foreground" : "text-primary"}
-            title={
-              deliveredVersion === null ? "Not delivered yet" : `Delivered v${deliveredVersion}`
-            }
-          >
-            {deliveredAt ? <TimeAgo iso={deliveredAt} /> : null}
-          </LifecycleRow>
-          {status === null ? (
-            <LifecycleRow tone="text-muted-foreground" title="No report yet">
-              {deliveredVersion === null
-                ? "This gateway has not sent a DNS management report."
-                : "The worker fetched its configuration but has not sent a status report yet."}
-            </LifecycleRow>
-          ) : (
-            <LifecycleRow
-              tone={
-                applied === null
-                  ? "text-muted-foreground"
-                  : behind
-                    ? "text-warning"
-                    : "text-primary"
-              }
-              title={
-                applied === null ? (
-                  "Never applied"
-                ) : (
-                  <span className="inline-flex items-center gap-1.5">
-                    Worker reports applied management v{applied.config_version}
-                    <HelpTip label="Technical details">
-                      <dl className="space-y-1 text-xs">
-                        <div>Generation {applied.generation}</div>
-                        <div>Filter generation {applied.filter_generation}</div>
-                        <div className="break-all">Filter identity {applied.filter_identity}</div>
-                        <div className="break-all font-mono">Config hash {applied.body_sha256}</div>
-                      </dl>
-                    </HelpTip>
-                  </span>
-                )
-              }
-            >
-              {applied === null ? (
-                "The worker has not reported applying a configuration."
-              ) : (
-                <>
-                  {applied.applied_at ? (
-                    <>
-                      Applied <TimeAgo iso={applied.applied_at} />
-                    </>
-                  ) : (
-                    "Apply time not reported"
-                  )}
-                  {behind ? (
-                    <span className="block">
-                      Gateway is on an older configuration than desired.
-                    </span>
-                  ) : null}
-                </>
-              )}
-            </LifecycleRow>
-          )}
-        </div>
+        <GatewayLifecycle
+          desired={desired}
+          deliveredVersion={deliveredVersion}
+          deliveredAt={deliveredAt}
+          status={status}
+          applied={applied}
+          behind={behind}
+        />
         {gateway.cache_clear ? (
           <CacheClearRow view={gateway.cache_clear} desired={desired} />
         ) : null}
@@ -518,6 +459,94 @@ export function DnsStatusPanel({
         <Link2 className="size-3.5" aria-hidden="true" />
         Management reports describe configuration delivery and application, not query history.
       </p>
+    </div>
+  );
+}
+
+function AppliedPolicyStatus({
+  applied,
+  behind,
+}: {
+  applied: import("@/api/types").DnsAppliedView | null;
+  behind: boolean;
+}) {
+  return (
+    <LifecycleRow
+      tone={applied === null ? "text-muted-foreground" : behind ? "text-warning" : "text-primary"}
+      title={
+        applied === null ? (
+          "Never applied"
+        ) : (
+          <span className="inline-flex items-center gap-1.5">
+            Worker reports applied management v{applied.config_version}
+            <HelpTip label="Technical details">
+              <dl className="space-y-1 text-xs">
+                <div>Generation {applied.generation}</div>
+                <div>Filter generation {applied.filter_generation}</div>
+                <div className="break-all">Filter identity {applied.filter_identity}</div>
+                <div className="break-all font-mono">Config hash {applied.body_sha256}</div>
+              </dl>
+            </HelpTip>
+          </span>
+        )
+      }
+    >
+      {applied === null ? (
+        "The worker has not reported applying a configuration."
+      ) : (
+        <>
+          {applied.applied_at ? (
+            <>
+              Applied <TimeAgo iso={applied.applied_at} />
+            </>
+          ) : (
+            "Apply time not reported"
+          )}
+          {behind ? (
+            <span className="block">Gateway is on an older configuration than desired.</span>
+          ) : null}
+        </>
+      )}
+    </LifecycleRow>
+  );
+}
+
+function GatewayLifecycle({
+  desired,
+  deliveredVersion,
+  deliveredAt,
+  status,
+  applied,
+  behind,
+}: {
+  desired: number | null;
+  deliveredVersion: number | null;
+  deliveredAt: string | null;
+  status: import("@/api/types").DnsReportedStatus | null;
+  applied: import("@/api/types").DnsAppliedView | null;
+  behind: boolean;
+}) {
+  return (
+    <div className="space-y-3">
+      <LifecycleRow
+        tone={desired === null ? "text-muted-foreground" : "text-primary"}
+        title={desired === null ? "Desired: nothing saved" : `Desired v${desired}`}
+      />
+      <LifecycleRow
+        tone={deliveredVersion === null ? "text-muted-foreground" : "text-primary"}
+        title={deliveredVersion === null ? "Not delivered yet" : `Delivered v${deliveredVersion}`}
+      >
+        {deliveredAt ? <TimeAgo iso={deliveredAt} /> : null}
+      </LifecycleRow>
+      {status === null ? (
+        <LifecycleRow tone="text-muted-foreground" title="No report yet">
+          {deliveredVersion === null
+            ? "This gateway has not sent a DNS management report."
+            : "The worker fetched its configuration but has not sent a status report yet."}
+        </LifecycleRow>
+      ) : (
+        <AppliedPolicyStatus applied={applied} behind={behind} />
+      )}
     </div>
   );
 }

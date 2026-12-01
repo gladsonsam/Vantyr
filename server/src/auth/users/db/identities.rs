@@ -22,6 +22,7 @@ pub async fn dashboard_identity_get_user_id(
     Ok(v)
 }
 
+#[cfg(test)]
 pub async fn dashboard_identity_upsert(
     pool: &PgPool,
     issuer: &str,

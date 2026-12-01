@@ -1,5 +1,5 @@
 import { ChevronDown } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, m } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { ArrowButton } from "./ArrowButton";
 
@@ -93,7 +93,7 @@ function Dropdown({ entry }: { entry: Extract<NavEntry, { items: MenuItem[] }> }
       </button>
       <AnimatePresence>
         {open ? (
-          <motion.div
+          <m.div
             className="absolute top-full left-0 w-72 pt-2"
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
@@ -113,7 +113,7 @@ function Dropdown({ entry }: { entry: Extract<NavEntry, { items: MenuItem[] }> }
                 </a>
               ))}
             </div>
-          </motion.div>
+          </m.div>
         ) : null}
       </AnimatePresence>
     </div>
@@ -131,17 +131,17 @@ function MobileGroup({ entry }: { entry: Extract<NavEntry, { items: MenuItem[] }
         onClick={() => setOpen((value) => !value)}
       >
         {entry.label}
-        <motion.div animate={{ rotate: open ? 180 : 0 }}>
+        <m.div animate={{ rotate: open ? 180 : 0 }}>
           <ChevronDown className="size-5" aria-hidden />
-        </motion.div>
+        </m.div>
       </button>
       <AnimatePresence initial={false}>
         {open ? (
-          <motion.div
+          <m.div
             className="overflow-hidden"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
+            initial={{ opacity: 0, scaleY: 0.96 }}
+            animate={{ opacity: 1, scaleY: 1 }}
+            exit={{ opacity: 0, scaleY: 0.96 }}
           >
             <div className="pb-3">
               {entry.items.map((item) => (
@@ -151,7 +151,7 @@ function MobileGroup({ entry }: { entry: Extract<NavEntry, { items: MenuItem[] }
                 </a>
               ))}
             </div>
-          </motion.div>
+          </m.div>
         ) : null}
       </AnimatePresence>
     </div>
@@ -207,11 +207,11 @@ export function TopBar() {
           onClick={() => setMenuOpen((value) => !value)}
         >
           <div className="relative flex h-4 w-8 flex-col justify-between">
-            <motion.span
+            <m.span
               className="block h-0.5 w-full origin-center rounded-full bg-foreground"
               animate={{ y: menuOpen ? 4.5 : 0, rotate: menuOpen ? 45 : 0 }}
             />
-            <motion.span
+            <m.span
               className="block h-0.5 w-full origin-center rounded-full bg-foreground"
               animate={{ y: menuOpen ? -9.5 : 0, rotate: menuOpen ? -45 : 0 }}
             />
@@ -221,11 +221,11 @@ export function TopBar() {
 
       <AnimatePresence initial={false}>
         {menuOpen ? (
-          <motion.div
+          <m.div
             className="hidden overflow-hidden max-[850px]:block"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
+            initial={{ opacity: 0, scaleY: 0.96 }}
+            animate={{ opacity: 1, scaleY: 1 }}
+            exit={{ opacity: 0, scaleY: 0.96 }}
           >
             <div className="px-6 pb-4">
               <nav>
@@ -253,7 +253,7 @@ export function TopBar() {
                 </ArrowButton>
               </div>
             </div>
-          </motion.div>
+          </m.div>
         ) : null}
       </AnimatePresence>
 

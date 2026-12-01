@@ -584,7 +584,6 @@ async fn migration_has_only_two_declared_user_edges_and_both_indexes(pool: PgPoo
     let foreign_keys:i64=sqlx::query_scalar("SELECT count(*) FROM pg_constraint WHERE contype='f' AND conrelid='network_alert_history'::regclass AND confrelid='dashboard_users'::regclass")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(foreign_keys, 0);
-    assert!(!super::network_alert_service::EXTERNAL_DELIVERY_ENABLED);
 }
 
 #[sqlx::test(migrations = false)]

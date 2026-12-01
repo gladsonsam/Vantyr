@@ -63,15 +63,9 @@ export function AddGatewayDialog({
     if (!trimmed || busy) return;
     setBusy(true);
     setError(null);
-    let gatewayId: string;
+    let gatewayId: string | undefined;
     try {
       gatewayId = (await create.mutateAsync({ kind, label: trimmed })).id;
-    } catch (e) {
-      setError(errorText(e));
-      setBusy(false);
-      return;
-    }
-    try {
       const body = toCredentialBody(request, kind);
       const issued = await api.networkGatewayCredentialIssue(household, gatewayId, body);
       void queryClient.invalidateQueries({
@@ -88,7 +82,9 @@ export function AddGatewayDialog({
       });
     } catch (e) {
       setError(
-        `The gateway was created, but its token couldn’t be issued (${errorText(e)}). Open it to issue one.`,
+        gatewayId === undefined
+          ? errorText(e)
+          : `The gateway was created, but its token couldn’t be issued (${errorText(e)}). Open it to issue one.`,
       );
     } finally {
       setBusy(false);

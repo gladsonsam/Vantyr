@@ -9,7 +9,7 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { motion } from "motion/react";
+import { m } from "motion/react";
 import type { HTMLMotionProps } from "motion/react";
 
 const FADE_FLOOR = 0.16;
@@ -619,7 +619,7 @@ export default function DecryptedText({
       : {};
 
   return (
-    <motion.span
+    <m.span
       ref={containerRef}
       className={`inline-block whitespace-pre-wrap ${parentClassName}`}
       {...animateProps}
@@ -665,6 +665,6 @@ export default function DecryptedText({
           ),
         )}
       </span>
-    </motion.span>
+    </m.span>
   );
 }

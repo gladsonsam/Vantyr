@@ -259,9 +259,13 @@ async fn home_web_encrypted_ingress_preserves_proxy_controls_and_bounds_handshak
     roots
         .add(CertificateDer::from(ca.public_cert_der().to_vec()))
         .unwrap();
-    let mut tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(tls));
 
@@ -288,9 +292,13 @@ async fn home_web_encrypted_ingress_preserves_proxy_controls_and_bounds_handshak
 
     // No TLS trust bypass, plaintext fallback or HTTP authentication before TLS.
     let untrusted = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth(),
     ));
     assert!(untrusted
         .connect(

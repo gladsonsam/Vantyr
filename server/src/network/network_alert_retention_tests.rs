@@ -205,7 +205,7 @@ async fn forward_0095_seeds_only_retained_legacy_identity_and_keeps_0094_history
         ..sqlx::migrate::Migrator::DEFAULT
     };
     before.run(&pool).await.unwrap();
-    let f = Fixture::new(pool.clone()).await;
+    let f = Fixture::legacy_0094(pool.clone()).await;
     let eid = Uuid::new_v4();
     let historical = Uuid::new_v4();
     let stamp = Utc::now();
@@ -238,7 +238,13 @@ async fn forward_0095_seeds_only_retained_legacy_identity_and_keeps_0094_history
     let old = f.snapshot().await;
     assert_eq!(old["history"].as_array().unwrap().len(), 1);
     assert_eq!(old["outbox"].as_array().unwrap().len(), 1);
-    all.run(&pool).await.unwrap();
+    let through_0095 = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            all.iter().filter(|m| m.version <= 95).cloned().collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    through_0095.run(&pool).await.unwrap();
     let kind: String = sqlx::query_scalar(
         "SELECT digest_kind FROM network_alert_admissions WHERE household_id=$1 AND event_id=$2",
     )
@@ -262,21 +268,51 @@ async fn forward_0095_seeds_only_retained_legacy_identity_and_keeps_0094_history
     ] {
         assert_eq!(preserved[key], old[key], "forward migration changed {key}");
     }
+    // Later migrations may add columns (for example targets_sealed). Compare
+    // replay against the fully upgraded representation, while the preservation
+    // assertions above isolate exactly the 0094 -> 0095 migration.
+    all.run(&pool).await.unwrap();
+    let current = f.snapshot().await;
+    let mut expected_current = preserved.clone();
+    // Later DNS telemetry starts unknown for retained rows; it must not infer
+    // response facts or a client address for legacy events.
+    for event in expected_current["dns"].as_array_mut().unwrap() {
+        for key in [
+            "client_addr",
+            "response_error",
+            "response_outcome",
+            "response_rcode",
+        ] {
+            event
+                .as_object_mut()
+                .unwrap()
+                .insert(key.into(), json!(null));
+        }
+    }
+    for job in expected_current["outbox"].as_array_mut().unwrap() {
+        job.as_object_mut()
+            .unwrap()
+            .insert("targets_sealed".into(), json!(false));
+    }
+    assert_eq!(
+        current, expected_current,
+        "later migrations changed retained legacy data"
+    );
     f.ingest_dns(f.dns_batch(vec![f.dns_event(eid, "example.test", stamp)]))
         .await
         .unwrap();
     let after = f.snapshot().await;
-    assert_eq!(old["history"], after["history"]);
-    assert_eq!(old["outbox"], after["outbox"]);
-    assert_eq!(preserved["guard"], after["guard"]);
+    assert_eq!(current["history"], after["history"]);
+    assert_eq!(current["outbox"], after["outbox"]);
+    assert_eq!(current["guard"], after["guard"]);
     for key in ["dns", "proxy", "proxy_receipt", "cooldown", "evaluations"] {
-        assert_eq!(after[key], preserved[key], "legacy replay changed {key}");
+        assert_eq!(after[key], current[key], "legacy replay changed {key}");
     }
     assert_eq!(
         after["dns_receipt"].as_array().unwrap().len(),
-        preserved["dns_receipt"].as_array().unwrap().len() + 1
+        current["dns_receipt"].as_array().unwrap().len() + 1
     );
-    assert_ne!(after["usage"], preserved["usage"]);
+    assert_ne!(after["usage"], current["usage"]);
 }
 
 #[sqlx::test]

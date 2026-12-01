@@ -15,15 +15,16 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
-};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
+use hickory_resolver::proto::op::{DnsRequestOptions, Query};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
-use hickory_resolver::Resolver;
+use hickory_resolver::{NameServerPool, PoolContext, TlsConfig};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant as MonotonicInstant;
 use uuid::Uuid;
@@ -457,30 +458,37 @@ pub async fn controlled_txt_query(
     };
     connection.port = target.port();
     server.connections = vec![connection];
-    let config = ResolverConfig::from_name_servers(vec![server]);
     let mut options = ResolverOpts::default();
-    options.use_hosts_file = ResolveHosts::Never;
     options.timeout = timeout;
     options.attempts = 1;
     options.cache_size = 0;
     options.edns0 = false;
-    let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
-        .with_options(options)
-        .build()
-        .map_err(|_| VerificationError::Transport)?;
-    let lookup = tokio::time::timeout(timeout, resolver.lookup(name.clone(), RecordType::TXT))
-        .await
-        .map_err(|_| VerificationError::Transport)?
-        .map_err(|_| VerificationError::Transport)?;
+    // The full resolver deliberately short-circuits .invalid names locally.
+    // This exact-nonce self-test must reach the selected worker, so use the
+    // maintained transport pool directly, with no search, hosts or cache layer.
+    let tls = TlsConfig::new().map_err(|_| VerificationError::Transport)?;
+    let pool = NameServerPool::from_config(
+        [server],
+        Arc::new(PoolContext::new(options, tls)),
+        TokioRuntimeProvider::default(),
+    );
+    let mut request = DnsRequestOptions::default();
+    request.use_edns = false;
+    let lookup = tokio::time::timeout(
+        timeout,
+        pool.lookup(Query::query(name.clone(), RecordType::TXT), request)
+            .first_answer(),
+    )
+    .await
+    .map_err(|_| VerificationError::Transport)?
+    .map_err(|_| VerificationError::Transport)?;
     // Accept only the exact, single, TTL-zero controlled answer. Maintained
     // resolver framing/query checks remain authoritative; no guessed codec.
-    if lookup.answers().len() != 1
-        || !lookup.authorities().is_empty()
-        || !lookup.additionals().is_empty()
+    if lookup.answers.len() != 1 || !lookup.authorities.is_empty() || !lookup.additionals.is_empty()
     {
         return Err(VerificationError::Malformed("controlled answer shape"));
     }
-    let record = &lookup.answers()[0];
+    let record = &lookup.answers[0];
     // Hickory 0.26 `Record` exposes these as fields; `name()`/`dns_class()` are
     // methods on `RecordRef` and do not exist on the owned answer record.
     if record.name != name || record.dns_class != DNSClass::IN || record.ttl != 0 {

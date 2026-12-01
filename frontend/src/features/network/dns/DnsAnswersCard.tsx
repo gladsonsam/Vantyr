@@ -109,40 +109,16 @@ export function DnsAnswersCard({
               ) : null}
             </div>
           </details>
-          <SettingsActionBar
+          <DnsAnswersActions
             dirty={dirty}
-            busy={editor.busy}
-            note={saved ? "Custom answer settings saved" : "Proposed answer settings"}
-            warning={
-              stale ? "Settings changed elsewhere. Discard this draft and try again." : undefined
-            }
-            onDiscard={() => setDraft(null)}
-            onSave={() => {
-              void editor
-                .run(
-                  [{ op: "set_answers", settings: form }],
-                  draft?.basis ?? editor.expectedVersion,
-                )
-                .then((ok) => {
-                  if (ok) setDraft(null);
-                });
-            }}
-            saveDisabled={locked || !dirty || !valid || stale}
-            secondary={
-              saved ? (
-                <ConfirmButton
-                  label="Restore gateway defaults"
-                  title="Restore answer settings?"
-                  body="Restore the gateway’s original IPv6, hosts-file and bogus-answer settings."
-                  confirmLabel="Restore defaults"
-                  disabled={locked}
-                  onConfirm={async () => {
-                    if (await editor.run([{ op: "reset_answers" }], editor.expectedVersion))
-                      setDraft(null);
-                  }}
-                />
-              ) : undefined
-            }
+            editor={editor}
+            saved={saved}
+            stale={stale}
+            setDraft={setDraft}
+            form={form}
+            draft={draft}
+            locked={locked}
+            valid={valid}
           />
         </>
       ) : (
@@ -166,5 +142,62 @@ export function DnsAnswersCard({
         </div>
       )}
     </SettingsSection>
+  );
+}
+
+function DnsAnswersActions({
+  dirty,
+  editor,
+  saved,
+  stale,
+  setDraft,
+  form,
+  draft,
+  locked,
+  valid,
+}: {
+  dirty: boolean;
+  editor: DnsEditor;
+  saved: DnsAnswerSettings | undefined;
+  stale: boolean;
+  setDraft: import("react").Dispatch<
+    import("react").SetStateAction<{ basis: number; settings: DnsAnswerSettings } | null>
+  >;
+  form: DnsAnswerSettings;
+  draft: { basis: number; settings: DnsAnswerSettings } | null;
+  locked: boolean;
+  valid: boolean | undefined;
+}) {
+  return (
+    <SettingsActionBar
+      dirty={dirty}
+      busy={editor.busy}
+      note={saved ? "Custom answer settings saved" : "Proposed answer settings"}
+      warning={stale ? "Settings changed elsewhere. Discard this draft and try again." : undefined}
+      onDiscard={() => setDraft(null)}
+      onSave={() => {
+        void editor
+          .run([{ op: "set_answers", settings: form }], draft?.basis ?? editor.expectedVersion)
+          .then((ok) => {
+            if (ok) setDraft(null);
+          });
+      }}
+      saveDisabled={locked || !dirty || !valid || stale}
+      secondary={
+        saved ? (
+          <ConfirmButton
+            label="Restore gateway defaults"
+            title="Restore answer settings?"
+            body="Restore the gateway’s original IPv6, hosts-file and bogus-answer settings."
+            confirmLabel="Restore defaults"
+            disabled={locked}
+            onConfirm={async () => {
+              if (await editor.run([{ op: "reset_answers" }], editor.expectedVersion))
+                setDraft(null);
+            }}
+          />
+        ) : undefined
+      }
+    />
   );
 }

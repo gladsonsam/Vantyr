@@ -215,112 +215,15 @@ export function FleetToolbar({
             <span className="hidden sm:inline">Favorites</span>
           </Toggle>
 
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="outline"
-                  size="default"
-                  aria-label="Sort devices"
-                  title="Sort devices"
-                />
-              }
-            >
-              <ArrowDownUp />
-              <span className="hidden sm:inline">
-                {current.sort.key === DEFAULT_FLEET_SORT.key &&
-                current.sort.direction === DEFAULT_FLEET_SORT.direction
-                  ? "Sort"
-                  : SORT_LABELS[current.sort.key]}
-              </span>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-52">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Sort by</DropdownMenuLabel>
-                <DropdownMenuRadioGroup
-                  value={current.sort.key}
-                  onValueChange={(key) => onSort({ ...current.sort, key: key as FleetSort["key"] })}
-                >
-                  {(Object.keys(SORT_LABELS) as FleetSort["key"][]).map((key) => (
-                    <DropdownMenuRadioItem key={key} value={key}>
-                      {SORT_LABELS[key]}
-                    </DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Order</DropdownMenuLabel>
-                <DropdownMenuRadioGroup
-                  value={current.sort.direction}
-                  onValueChange={(direction) =>
-                    onSort({ ...current.sort, direction: direction as FleetSort["direction"] })
-                  }
-                >
-                  {(["asc", "desc"] as const).map((direction) => (
-                    <DropdownMenuRadioItem key={direction} value={direction}>
-                      {directionLabel(current.sort.key, direction)}
-                    </DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <FleetSortMenu current={current} onSort={onSort} />
 
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="outline"
-                  size="default"
-                  title="Saved views"
-                  aria-label="Views"
-                  disabled={!ready}
-                />
-              }
-            >
-              <Bookmark />
-              <span className="hidden sm:inline">Views</span>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-60">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Saved views</DropdownMenuLabel>
-                {preferences.views.length === 0 ? (
-                  <div className="px-1.5 py-1 text-xs text-muted-foreground">
-                    No saved views yet.
-                  </div>
-                ) : (
-                  preferences.views.map((view) => (
-                    <DropdownMenuItem key={view.name} onClick={() => onApply(view)}>
-                      <Bookmark /> <span className="truncate">{view.name}</span>
-                    </DropdownMenuItem>
-                  ))
-                )}
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => setSaveOpen(true)}>
-                <BookmarkPlus /> Save current view…
-              </DropdownMenuItem>
-              {preferences.views.length > 0 && (
-                <DropdownMenuSub>
-                  <DropdownMenuSubTrigger>
-                    <Trash2 /> Remove a view
-                  </DropdownMenuSubTrigger>
-                  <DropdownMenuSubContent>
-                    {preferences.views.map((view) => (
-                      <DropdownMenuItem
-                        key={view.name}
-                        variant="destructive"
-                        onClick={() => onRemove(view.name)}
-                      >
-                        {view.name}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuSubContent>
-                </DropdownMenuSub>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SavedFleetViewsMenu
+            ready={ready}
+            preferences={preferences}
+            onApply={onApply}
+            setSaveOpen={setSaveOpen}
+            onRemove={onRemove}
+          />
 
           {columns.length > 0 && current.view === "table" && onToggleColumn && (
             <DropdownMenu>
@@ -381,50 +284,209 @@ export function FleetToolbar({
         </div>
       </div>
 
-      <Dialog open={saveOpen} onOpenChange={setSaveOpen}>
-        <DialogContent>
-          <form
-            className="grid gap-4"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!canSave) return;
-              onSave(trimmed);
-              setName("");
-              setSaveOpen(false);
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Save view</DialogTitle>
-              <DialogDescription>
-                Saves the current search, status, favorites, sort and layout.
-              </DialogDescription>
-            </DialogHeader>
-            <Field>
-              <FieldLabel htmlFor="fleet-view-name">View name</FieldLabel>
-              <Input
-                id="fleet-view-name"
-                autoFocus
-                maxLength={80}
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-              />
-              <FieldDescription>
-                {full
-                  ? "You already have 20 views. Remove one first."
-                  : "Saving an existing name replaces that view."}
-              </FieldDescription>
-            </Field>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setSaveOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!canSave}>
-                Save view
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <SaveFleetViewDialog
+        saveOpen={saveOpen}
+        setSaveOpen={setSaveOpen}
+        canSave={canSave}
+        onSave={onSave}
+        trimmed={trimmed}
+        setName={setName}
+        name={name}
+        full={full}
+      />
     </div>
+  );
+}
+
+function SaveFleetViewDialog({
+  saveOpen,
+  setSaveOpen,
+  canSave,
+  onSave,
+  trimmed,
+  setName,
+  name,
+  full,
+}: {
+  saveOpen: boolean;
+  setSaveOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+  canSave: boolean;
+  onSave: (name: string) => void;
+  trimmed: string;
+  setName: import("react").Dispatch<import("react").SetStateAction<string>>;
+  name: string;
+  full: boolean;
+}) {
+  return (
+    <Dialog open={saveOpen} onOpenChange={setSaveOpen}>
+      <DialogContent>
+        <form
+          className="grid gap-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!canSave) return;
+            onSave(trimmed);
+            setName("");
+            setSaveOpen(false);
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Save view</DialogTitle>
+            <DialogDescription>
+              Saves the current search, status, favorites, sort and layout.
+            </DialogDescription>
+          </DialogHeader>
+          <Field>
+            <FieldLabel htmlFor="fleet-view-name">View name</FieldLabel>
+            <Input
+              id="fleet-view-name"
+              autoFocus
+              maxLength={80}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+            <FieldDescription>
+              {full
+                ? "You already have 20 views. Remove one first."
+                : "Saving an existing name replaces that view."}
+            </FieldDescription>
+          </Field>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setSaveOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!canSave}>
+              Save view
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function FleetSortMenu({
+  current,
+  onSort,
+}: {
+  current: Omit<SavedFleetView, "name">;
+  onSort: (value: FleetSort) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button variant="outline" size="default" aria-label="Sort devices" title="Sort devices" />
+        }
+      >
+        <ArrowDownUp />
+        <span className="hidden sm:inline">
+          {current.sort.key === DEFAULT_FLEET_SORT.key &&
+          current.sort.direction === DEFAULT_FLEET_SORT.direction
+            ? "Sort"
+            : SORT_LABELS[current.sort.key]}
+        </span>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Sort by</DropdownMenuLabel>
+          <DropdownMenuRadioGroup
+            value={current.sort.key}
+            onValueChange={(key) => onSort({ ...current.sort, key: key as FleetSort["key"] })}
+          >
+            {(Object.keys(SORT_LABELS) as FleetSort["key"][]).map((key) => (
+              <DropdownMenuRadioItem key={key} value={key}>
+                {SORT_LABELS[key]}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Order</DropdownMenuLabel>
+          <DropdownMenuRadioGroup
+            value={current.sort.direction}
+            onValueChange={(direction) =>
+              onSort({ ...current.sort, direction: direction as FleetSort["direction"] })
+            }
+          >
+            {(["asc", "desc"] as const).map((direction) => (
+              <DropdownMenuRadioItem key={direction} value={direction}>
+                {directionLabel(current.sort.key, direction)}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function SavedFleetViewsMenu({
+  ready,
+  preferences,
+  onApply,
+  setSaveOpen,
+  onRemove,
+}: {
+  ready: boolean;
+  preferences: FleetPreferences;
+  onApply: (view: SavedFleetView) => void;
+  setSaveOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+  onRemove: (name: string) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            variant="outline"
+            size="default"
+            title="Saved views"
+            aria-label="Views"
+            disabled={!ready}
+          />
+        }
+      >
+        <Bookmark />
+        <span className="hidden sm:inline">Views</span>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-60">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Saved views</DropdownMenuLabel>
+          {preferences.views.length === 0 ? (
+            <div className="px-1.5 py-1 text-xs text-muted-foreground">No saved views yet.</div>
+          ) : (
+            preferences.views.map((view) => (
+              <DropdownMenuItem key={view.name} onClick={() => onApply(view)}>
+                <Bookmark /> <span className="truncate">{view.name}</span>
+              </DropdownMenuItem>
+            ))
+          )}
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onClick={() => setSaveOpen(true)}>
+          <BookmarkPlus /> Save current view…
+        </DropdownMenuItem>
+        {preferences.views.length > 0 && (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              <Trash2 /> Remove a view
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              {preferences.views.map((view) => (
+                <DropdownMenuItem
+                  key={view.name}
+                  variant="destructive"
+                  onClick={() => onRemove(view.name)}
+                >
+                  {view.name}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

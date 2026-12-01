@@ -41,11 +41,10 @@ pub fn error(e: StoreError) -> ApiError {
         StoreError::Invalid(s) => ApiError::bad_request(s),
         StoreError::Forbidden => ApiError::forbidden(),
         StoreError::Conflict(s) => ApiError::conflict(s),
-        StoreError::Capacity(_) => ApiError::status(
+        StoreError::Capacity(reason) => ApiError::status(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "network alert capacity reached",
+            format!("network alert capacity reached: {reason}"),
         ),
-        StoreError::DeliveryDisabled => ApiError::conflict("scoped external delivery unavailable"),
         StoreError::Sql(e) => ApiError::Internal(e.into()),
         StoreError::Encoding(e) => ApiError::Internal(e.into()),
     }
@@ -160,6 +159,16 @@ fn rule_view(r: db::RuleRow) -> StoreResult<dto::RuleView> {
         settings,
     })
 }
+type NotificationRow = (
+    Uuid,
+    serde_json::Value,
+    DateTime<Utc>,
+    String,
+    String,
+    String,
+    String,
+);
+
 pub async fn rules(pool: &PgPool, hid: Uuid, p: &Principal) -> StoreResult<dto::RuleList> {
     let (mut tx, ctx) = begin(pool, hid, p, &[], true).await?;
     let rows = store::read_rules(&mut tx, &ctx, p.user).await?;
@@ -239,8 +248,12 @@ pub async fn delete(
     id: Uuid,
     body: dto::DeleteRule,
 ) -> StoreResult<()> {
+    let dto::DeleteRule {
+        family: super::network_alert_dto::AlertFamily::Network,
+        expected_revision,
+    } = body;
     let (mut tx, ctx) = begin(pool, hid, p, &[], true).await?;
-    store::delete_rule(&mut tx, &ctx, p.user, id, body.expected_revision).await?;
+    store::delete_rule(&mut tx, &ctx, p.user, id, expected_revision).await?;
     commit(tx, hid, p, true).await
 }
 pub async fn create_binding(
@@ -383,7 +396,7 @@ pub async fn delivery(
     }
     let (mut tx, _) = begin(pool, hid, p, &[], false).await?;
     let now = authorize(&mut tx, hid, p, false, false).await?;
-    let row:Option<(Uuid,serde_json::Value,DateTime<Utc>,String,String,String,String)>=sqlx::query_as("SELECT h.id,h.payload,LEAST(h.expires_at,o.expires_at,t.expires_at) AS expires_at,t.material_sha256,s.endpoint,s.p256dh,s.auth FROM network_alert_push_targets t JOIN network_alert_outbox o ON o.household_id=t.household_id AND o.id=t.job_id JOIN network_alert_history h ON h.household_id=o.household_id AND h.id=o.history_id JOIN network_alert_bindings b ON b.household_id=o.household_id AND b.id=o.binding_id JOIN web_push_subscriptions s ON s.id=t.subscription_id AND s.material_revision=t.material_revision JOIN network_alert_rules r ON r.household_id=h.household_id AND r.id=h.rule_id JOIN network_gateways g ON g.household_id=h.household_id AND g.id=h.gateway_id WHERE t.household_id=$1 AND t.job_id=$2 AND t.id=$3 AND s.user_id=$4 AND b.recipient_user_id=$4 AND s.network_notifications_opt_in AND b.enabled AND b.recipient_opted_in_at<=h.matched_at AND b.kind='user_push' AND b.provider_id='web_push' AND b.approved_by IS NULL AND NOT t.display_revoked AND t.state IN ('sending','retry','accepted') AND (o.state NOT IN ('cancelled','expired','terminal') OR (o.state='terminal' AND t.state='accepted')) AND LEAST(h.expires_at,o.expires_at,t.expires_at)>$5 AND r.body->>'enabled'='true' AND r.body->'recipient_binding_ids' @> jsonb_build_array(b.id::text) AND g.enabled AND g.revoked_at IS NULL AND (h.device_id IS NULL OR EXISTS(SELECT 1 FROM network_devices d WHERE d.household_id=h.household_id AND d.id=h.device_id))")
+    let row:Option<NotificationRow>=sqlx::query_as("SELECT h.id,h.payload,LEAST(h.expires_at,o.expires_at,t.expires_at) AS expires_at,t.material_sha256,s.endpoint,s.p256dh,s.auth FROM network_alert_push_targets t JOIN network_alert_outbox o ON o.household_id=t.household_id AND o.id=t.job_id JOIN network_alert_history h ON h.household_id=o.household_id AND h.id=o.history_id JOIN network_alert_bindings b ON b.household_id=o.household_id AND b.id=o.binding_id JOIN web_push_subscriptions s ON s.id=t.subscription_id AND s.material_revision=t.material_revision JOIN network_alert_rules r ON r.household_id=h.household_id AND r.id=h.rule_id JOIN network_gateways g ON g.household_id=h.household_id AND g.id=h.gateway_id WHERE t.household_id=$1 AND t.job_id=$2 AND t.id=$3 AND s.user_id=$4 AND b.recipient_user_id=$4 AND s.network_notifications_opt_in AND b.enabled AND b.recipient_opted_in_at<=h.matched_at AND b.kind='user_push' AND b.provider_id='web_push' AND b.approved_by IS NULL AND NOT t.display_revoked AND t.state IN ('sending','retry','accepted') AND (o.state NOT IN ('cancelled','expired','terminal') OR (o.state='terminal' AND t.state='accepted')) AND LEAST(h.expires_at,o.expires_at,t.expires_at)>$5 AND r.body->>'enabled'='true' AND r.body->'recipient_binding_ids' @> jsonb_build_array(b.id::text) AND g.enabled AND g.revoked_at IS NULL AND (h.device_id IS NULL OR EXISTS(SELECT 1 FROM network_devices d WHERE d.household_id=h.household_id AND d.id=h.device_id))")
         .bind(hid).bind(job).bind(target).bind(p.user).bind(now).fetch_optional(&mut *tx).await?;
     let (id, payload, expires_at, digest, endpoint, p256dh, auth) =
         row.ok_or(StoreError::Forbidden)?;

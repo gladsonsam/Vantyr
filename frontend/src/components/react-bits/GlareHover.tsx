@@ -1,5 +1,6 @@
 "use client";
 
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 
 type Variant = "streak" | "twin" | "sheen";
@@ -112,7 +113,7 @@ const GlareHover = ({
   const introRef = useRef(false);
   const settings = { glareAngle, glareSize, transitionDuration, interval, playOnce, intro };
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  useCommittedRef(settingsRef, settings);
 
   useEffect(() => {
     const root = rootRef.current;

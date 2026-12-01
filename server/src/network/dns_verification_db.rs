@@ -22,7 +22,7 @@ pub struct ChallengeRow {
     pub policy_sha256: String,
     pub qname: String,
     pub proof_hash: Option<String>,
-    pub delivered_at: Option<DateTime<Utc>>,
+
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -35,8 +35,7 @@ pub struct VerificationRow {
     pub policy_revision: i64,
     pub policy_published_at: DateTime<Utc>,
     pub policy_sha256: String,
-    pub household_id: Uuid,
-    pub gateway_id: Uuid,
+
     pub challenge_id: Uuid,
     pub report_id: Uuid,
     pub transport: String,

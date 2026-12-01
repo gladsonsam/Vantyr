@@ -15,7 +15,9 @@
     "lint": "npm run lint --workspaces --if-present",
     "lint:fix": "npm run lint:fix --workspaces --if-present",
     "format": "bun fmt frontend agent/ui-src packages package.json bunfig.toml .github/workflows",
-    "format:check": "bun fmt --check frontend agent/ui-src packages package.json bunfig.toml .github/workflows"
+    "format:check": "bun fmt --check frontend agent/ui-src packages package.json bunfig.toml .github/workflows",
+    "doctor": "npm run doctor -w frontend && react-doctor agent/ui-src --scope full --yes --blocking warning",
+    "test:frontend": "bun test"
   },
   "overrides": {
     "esbuild": "^0.28.2",
@@ -27,5 +29,8 @@
     "oxlint": "^1.95.0",
     "shadcn": "^4.23.0",
     "typescript": "^6.0.3"
+  },
+  "allowScripts": {
+    "bun@1.4.5": true
   }
 }

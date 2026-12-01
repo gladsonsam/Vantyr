@@ -18,11 +18,6 @@ use uuid::Uuid;
 
 use super::dto;
 
-/// Worker-bound audience for a proxy client credential. Documented here as the
-/// server-side mirror of the accepted worker constant; the server stores no
-/// audience column because the worker enforces it from its own pinned code.
-#[allow(dead_code)]
-pub const AUDIENCE: &str = "vantyr-proxy-client";
 /// Audience bound into single-use session evidence.
 pub const EVIDENCE_AUDIENCE: &str = "vantyr-proxy-session";
 /// Worker kind bound into every proxy credential.

@@ -9,14 +9,18 @@ interface RowKeys<T> {
  * Preserve unchanged rows through insertion/removal/reorder, and retain an edited
  * row's key at its position. API payloads remain free of UI-only identifiers.
  */
-export function useRowKeys<T extends object>(rows: readonly T[]): readonly string[] {
+export function useRowKeys<T>(rows: readonly T[]): readonly string[] {
   const prefix = useId();
   const [state, setState] = useState<RowKeys<T>>(() => ({
     rows,
     keys: rows.map((_, i) => `${prefix}-${i}`),
     nextId: rows.length,
   }));
-  if (state.rows === rows) return state.keys;
+  if (
+    state.rows === rows ||
+    (state.rows.length === rows.length && state.rows.every((row, i) => row === rows[i]))
+  )
+    return state.keys;
   const previous = new Map<T, string[]>();
   state.rows.forEach((row, i) => previous.set(row, [...(previous.get(row) ?? []), state.keys[i]]));
   const keys = rows.map((row) => previous.get(row)?.shift());

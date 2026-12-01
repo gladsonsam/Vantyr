@@ -1090,16 +1090,20 @@ mod tests {
             request.validity_secs = 3600;
             let leaf = ca.issue_server_leaf(request).unwrap();
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.private_key_der.to_vec()));
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    leaf.chain_der
-                        .into_iter()
-                        .map(CertificateDer::from)
-                        .collect(),
-                    key,
-                )
-                .unwrap();
+            let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                leaf.chain_der
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect(),
+                key,
+            )
+            .unwrap();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

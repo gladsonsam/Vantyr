@@ -5,8 +5,7 @@
 "import.meta.env.BASE_URL" = '"/"'
 
 [test]
-root = "frontend/tests"
-preload = ["./frontend/tests/setup.ts"]
+root = "tests"
 
 [fmt]
 printWidth = 100

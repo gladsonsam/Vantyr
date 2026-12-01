@@ -82,14 +82,9 @@ impl MatchObservation {
         })
     }
 
-    pub fn source_key(&self) -> &NetworkSourceKey {
-        &self.source_key
-    }
+    #[cfg(test)]
     pub fn retained(&self) -> &RetainedObservation {
         &self.observation
-    }
-    pub fn device_id(&self) -> Option<Uuid> {
-        self.device_id
     }
 
     fn host(&self) -> &str {

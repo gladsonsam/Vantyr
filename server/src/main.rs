@@ -164,14 +164,6 @@ async fn main() -> anyhow::Result<()> {
         mdns: cfg.mdns.clone(),
     };
     let mut app_state = state::AppState::new(pool, settings, prom_metrics.clone(), notify_hub);
-    if let Some(path) = cfg.personal_wifi_config.clone() {
-        match network::controller_enterprise_runtime::Service::open(path) {
-            Ok(service) => app_state.personal_wifi = Some(Arc::new(service)),
-            Err(_) => {
-                warn!("Personal Wi-Fi configuration unavailable; existing DNS remains unchanged")
-            }
-        }
-    }
     if let Some(directory) = cfg.controller_key_dir.as_deref() {
         // A lost key must disable router setup, rather than creating a key
         // that cannot decrypt the existing saved connections. DNS stays up.

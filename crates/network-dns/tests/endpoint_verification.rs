@@ -48,9 +48,7 @@ fn challenge(
     report_id: Uuid,
     qname: String,
     proof: String,
-    revision: u64,
-    published_at: chrono::DateTime<chrono::Utc>,
-    digest: String,
+    report: &vantyr_network_dns::endpoint::EndpointReportBody,
     expires_at: chrono::DateTime<chrono::Utc>,
 ) -> WorkerChallenge {
     WorkerChallenge {
@@ -58,9 +56,9 @@ fn challenge(
         boot_id: server.boot_id(),
         report_id,
         transport: Transport::Udp,
-        policy_revision: revision,
-        policy_published_at: published_at,
-        policy_sha256: digest,
+        policy_revision: report.policy_revision,
+        policy_published_at: report.policy_published_at,
+        policy_sha256: report.policy_sha256.clone(),
         qname,
         proof,
         expires_at,
@@ -143,9 +141,7 @@ async fn installed_exact_txt_has_zero_ttl_and_no_upstream() {
                 report_id,
                 name.clone(),
                 proof.clone(),
-                report.policy_revision,
-                report.policy_published_at,
-                report.policy_sha256.clone(),
+                &report,
                 now + Duration::from_secs(30),
             ),
             now,
@@ -153,6 +149,18 @@ async fn installed_exact_txt_has_zero_ttl_and_no_upstream() {
         )
         .unwrap();
     assert_eq!(server.challenge_count(), 1);
+    assert_eq!(
+        vantyr_network_dns::controlled_txt_query(
+            target,
+            Transport::Udp,
+            &name,
+            Duration::from_secs(2)
+        )
+        .await
+        .unwrap(),
+        Some(proof.clone()),
+        "the controlled probe must send .invalid names to the selected worker",
+    );
 
     // Real UDP query through the maintained Hickory codec. The canary branch
     // runs before policy and upstream, so no upstream is configured or needed.
@@ -229,9 +237,7 @@ async fn expired_and_reloaded_challenges_stop_answering() {
                 report_id,
                 name.clone(),
                 "d".repeat(64),
-                report.policy_revision,
-                report.policy_published_at,
-                report.policy_sha256.clone(),
+                &report,
                 now + Duration::from_secs(1),
             ),
             now,
@@ -260,9 +266,7 @@ async fn expired_and_reloaded_challenges_stop_answering() {
                 report_id,
                 fresh.clone(),
                 "e".repeat(64),
-                report.policy_revision,
-                report.policy_published_at,
-                report.policy_sha256.clone(),
+                &report,
                 now + Duration::from_secs(30),
             ),
             now,

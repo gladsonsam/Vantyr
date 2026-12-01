@@ -407,8 +407,8 @@ async fn pin_runtime_revision(pool: &PgPool, hid: Uuid, gid: Uuid, revision: i64
     seed_runtime_desired(
         pool,
         RuntimeDesiredSeed {
-            hid: hid,
-            gid: gid,
+            hid,
+            gid,
             revision: 1,
             generation: Uuid::new_v4(),
             enabled: true,
@@ -625,7 +625,7 @@ async fn disabled_runtime_pin_with_null_policy_revision_frees_inventory(pool: Pg
         &f.pool,
         RuntimeDesiredSeed {
             hid: f.hid,
-            gid: gid,
+            gid,
             revision: 1,
             generation: Uuid::new_v4(),
             enabled: false,
@@ -681,7 +681,7 @@ async fn expired_runtime_intent_still_references_pinned_policy(pool: PgPool) {
         &f.pool,
         RuntimeDesiredSeed {
             hid: f.hid,
-            gid: gid,
+            gid,
             revision: 1,
             generation: Uuid::new_v4(),
             enabled: true,
@@ -1053,8 +1053,8 @@ async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(po
     seed_runtime_desired(
         &pool,
         RuntimeDesiredSeed {
-            hid: hid,
-            gid: gid,
+            hid,
+            gid,
             revision: 1,
             generation: Uuid::new_v4(),
             enabled: true,
@@ -1111,161 +1111,4 @@ async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(po
     .unwrap();
     assert!(cleared_again.is_none());
     drop(server);
-}
-
-/// Private precursor policy proof, not worker/epoch/credential authorization.
-#[sqlx::test]
-async fn runtime_policy_precursor_binds_transaction_reference_and_deadline(pool: PgPool) {
-    let f = fixture(&pool, "precursor-proof").await;
-    let revision = publish_next(&f.http, &f.pool, f.hid, plain_body()).await as i64;
-    let digest = stored_digest(&f.pool, f.hid, revision).await;
-    let stored: Value = serde_json::from_slice(&stored_body(&pool, f.hid, revision).await).unwrap();
-    let stored_published_at: DateTime<Utc> =
-        serde_json::from_value(stored["published_at"].clone()).unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    db::lock_household(&mut tx, f.hid).await.unwrap();
-    assert!(
-        super::policy_service::prepare_runtime_policy_on_conn(
-            &mut tx,
-            f.hid,
-            revision,
-            &"f".repeat(64),
-        )
-        .await
-        .is_err(),
-        "wrong digest cannot prepare a reference"
-    );
-    let prepared =
-        super::policy_service::prepare_runtime_policy_on_conn(&mut tx, f.hid, revision, &digest)
-            .await
-            .unwrap();
-    let locked = prepared
-        .lock_origins_on_conn(&mut tx, Utc::now())
-        .await
-        .unwrap();
-    let mut other = pool.begin().await.unwrap();
-    assert!(
-        locked
-            .validate_delivery_on_conn(
-                &mut other,
-                Utc::now(),
-                Utc::now() + ChronoDuration::seconds(20),
-            )
-            .await
-            .is_err(),
-        "a different transaction cannot borrow origin locks"
-    );
-    other.rollback().await.unwrap();
-    assert!(locked.validate_delivery_on_conn(
-        &mut tx, Utc::now(), Utc::now() - ChronoDuration::seconds(1),
-    ).await.is_err(), "expired cap cannot produce authority");
-    let server_cap = Utc::now() + ChronoDuration::seconds(20);
-    let proof = locked
-        .validate_delivery_on_conn(&mut tx, Utc::now(), server_cap)
-        .await
-        .unwrap();
-    let (policy, computed, original_time, deadline) = proof.into_parts();
-    assert_eq!(policy.household_id, f.hid);
-    assert_eq!(policy.revision, revision as u64);
-    assert_eq!(computed, digest);
-    assert_eq!(original_time, policy.published_at);
-    assert_eq!(original_time, stored_published_at);
-    assert!(policy.exceptions.is_empty());
-    assert!(server_cap < original_time + ChronoDuration::seconds(policy.stale_after_secs as i64));
-    assert_eq!(
-        deadline, server_cap,
-        "the independent server cap must be preserved exactly"
-    );
-    tx.rollback().await.unwrap();
-}
-
-#[sqlx::test]
-async fn runtime_policy_precursor_deadline_uses_original_publication_staleness(pool: PgPool) {
-    let f = fixture(&pool, "precursor-stale").await;
-    let mut body = plain_body();
-    body["stale_after_secs"] = json!(60);
-    let revision = publish_next(&f.http, &pool, f.hid, body).await as i64;
-    let digest = stored_digest(&pool, f.hid, revision).await;
-    let stored: Value = serde_json::from_slice(&stored_body(&pool, f.hid, revision).await).unwrap();
-    let stored_published_at: DateTime<Utc> =
-        serde_json::from_value(stored["published_at"].clone()).unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    db::lock_household(&mut tx, f.hid).await.unwrap();
-    let prepared =
-        super::policy_service::prepare_runtime_policy_on_conn(&mut tx, f.hid, revision, &digest)
-            .await
-            .unwrap();
-    let locked = prepared
-        .lock_origins_on_conn(&mut tx, Utc::now())
-        .await
-        .unwrap();
-    let server_cap = Utc::now() + ChronoDuration::hours(2);
-    let proof = locked
-        .validate_delivery_on_conn(&mut tx, Utc::now(), server_cap)
-        .await
-        .unwrap();
-    let (policy, computed, original_time, deadline) = proof.into_parts();
-    assert_eq!(computed, digest);
-    assert_eq!(original_time, policy.published_at);
-    assert_eq!(original_time, stored_published_at);
-    assert_eq!(policy.stale_after_secs, 60);
-    assert!(policy.exceptions.is_empty());
-    let original_horizon = original_time + ChronoDuration::seconds(60);
-    assert!(original_horizon < server_cap);
-    assert_eq!(
-        deadline, original_horizon,
-        "delivery must not freshen the publication horizon"
-    );
-    tx.rollback().await.unwrap();
-}
-
-#[sqlx::test]
-async fn runtime_policy_precursor_deadline_uses_exception_expiry(pool: PgPool) {
-    let f = fixture(&pool, "precursor-exception").await;
-    publish_next(&f.http, &pool, f.hid, plain_body()).await;
-    let mut body = approval_body(&f, f.origin_session_id, 1, "runtime-deadline-allow");
-    body["duration_secs"] = json!(60);
-    let (status, approved) = f
-        .http
-        .post(
-            &format!("/api/network/households/{}/policies/approvals", f.hid),
-            body,
-        )
-        .await;
-    assert_eq!(status, 200, "real approval failed: {approved}");
-    let revision = approved["revision"].as_i64().unwrap();
-    let digest = stored_digest(&pool, f.hid, revision).await;
-    let stored: Value = serde_json::from_slice(&stored_body(&pool, f.hid, revision).await).unwrap();
-    let stored_published_at: DateTime<Utc> =
-        serde_json::from_value(stored["published_at"].clone()).unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    db::lock_household(&mut tx, f.hid).await.unwrap();
-    let prepared =
-        super::policy_service::prepare_runtime_policy_on_conn(&mut tx, f.hid, revision, &digest)
-            .await
-            .unwrap();
-    let locked = prepared
-        .lock_origins_on_conn(&mut tx, Utc::now())
-        .await
-        .unwrap();
-    let server_cap = Utc::now() + ChronoDuration::hours(2);
-    let proof = locked
-        .validate_delivery_on_conn(&mut tx, Utc::now(), server_cap)
-        .await
-        .unwrap();
-    let (policy, computed, original_time, deadline) = proof.into_parts();
-    assert_eq!(computed, digest);
-    assert_eq!(original_time, policy.published_at);
-    assert_eq!(original_time, stored_published_at);
-    assert_eq!(policy.exceptions.len(), 1);
-    let exception_expiry = policy.exceptions[0].expires_at;
-    assert!(exception_expiry < server_cap);
-    assert!(
-        exception_expiry < original_time + ChronoDuration::seconds(policy.stale_after_secs as i64)
-    );
-    assert_eq!(
-        deadline, exception_expiry,
-        "a live exception must bound authority exactly"
-    );
-    tx.rollback().await.unwrap();
 }

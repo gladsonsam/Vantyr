@@ -180,7 +180,9 @@ pub async fn disable_binding(
     request: Result<Json<dto::DisableBinding>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let p = app::Principal::from_request(&u, &headers)?;
-    let _ = body(request)?;
+    let dto::DisableBinding {
+        family: super::network_alert_dto::AlertFamily::Network,
+    } = body(request)?;
     app::disable_binding(&s.db, hid, &p, id)
         .await
         .map_err(app::error)?;

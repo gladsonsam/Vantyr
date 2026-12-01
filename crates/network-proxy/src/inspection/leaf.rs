@@ -15,7 +15,7 @@ use rama::tls::rustls::dep::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
 use rama::tls::rustls::dep::rustls::server::ClientHello;
-use rama::tls::rustls::dep::rustls::ServerConfig;
+use rama::tls::rustls::dep::rustls::{crypto::aws_lc_rs, ServerConfig};
 use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt as _};
 use rama::tls::server::TlsServerConfig;
 use vantyr_network_pki::{CaSigner, IssuedLeaf, LeafRequest};
@@ -68,7 +68,11 @@ pub(crate) fn server_config(
         .collect();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.private_key_der.to_vec()));
 
-    let mut config = ServerConfig::builder()
+    // Keep the listener independent of the process-global provider. Workspace
+    // consumers may also enable ring alongside Rama's aws-lc provider.
+    let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| BoxError::from(format!("inspection TLS configuration rejected: {error}")))?
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .map_err(|error| BoxError::from(format!("inspection leaf rejected: {error}")))?;

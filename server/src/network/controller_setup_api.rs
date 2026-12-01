@@ -51,13 +51,13 @@ async fn read_plan(
 async fn change(
     state: Arc<AppState>,
     user: AuthUser,
-    hid: Uuid,
-    cid: Uuid,
+    target: (Uuid, Uuid),
     action: Action,
     body: ChangeRequest,
     headers: HeaderMap,
     addr: SocketAddr,
 ) -> ApiResult<Json<Value>> {
+    let (hid, cid) = target;
     let plan = body.plan_id;
     let result = if user.dashboard_session_id.is_some() {
         let proof = super::parent_session::ParentSession::from_request(
@@ -98,7 +98,7 @@ macro_rules! handler {
             ConnectInfo(addr): ConnectInfo<SocketAddr>,
             Json(body): Json<ChangeRequest>,
         ) -> ApiResult<Json<Value>> {
-            change(state, user, hid, cid, $action, body, headers, addr).await
+            change(state, user, (hid, cid), $action, body, headers, addr).await
         }
     };
 }

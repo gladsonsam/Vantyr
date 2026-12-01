@@ -48,15 +48,14 @@ export function LiveScreenPreview({
   const frameVisible = streamEnabled && streaming && !error;
   const showPicture = frameVisible || (streamEnabled && frames.selfLive);
 
-  let message: string | null = null;
-  if (!showPicture) {
-    if (!online) message = null;
-    else if (blockedByRole) message = "Your role can’t view this screen.";
-    else if (!screenAvailable) message = "Screen capture isn’t available on this device.";
-    else if (liveScreenOff) message = "Live screen is off on this device.";
-    else if (error) message = "Couldn’t reach the screen.";
-    else message = "Connecting to the screen…";
-  }
+  const message = previewMessage({
+    showPicture,
+    online,
+    blockedByRole,
+    screenAvailable,
+    liveScreenOff,
+    error: Boolean(error),
+  });
 
   return (
     <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-[#0a0b0d]">
@@ -77,4 +76,27 @@ export function LiveScreenPreview({
       ) : null}
     </div>
   );
+}
+
+function previewMessage({
+  showPicture,
+  online,
+  blockedByRole,
+  screenAvailable,
+  liveScreenOff,
+  error,
+}: {
+  showPicture: boolean;
+  online: boolean;
+  blockedByRole: boolean;
+  screenAvailable: boolean;
+  liveScreenOff: boolean;
+  error: boolean;
+}): string | null {
+  if (showPicture || !online) return null;
+  if (blockedByRole) return "Your role can’t view this screen.";
+  if (!screenAvailable) return "Screen capture isn’t available on this device.";
+  if (liveScreenOff) return "Live screen is off on this device.";
+  if (error) return "Couldn’t reach the screen.";
+  return "Connecting to the screen…";
 }

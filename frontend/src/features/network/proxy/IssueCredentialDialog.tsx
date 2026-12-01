@@ -30,7 +30,7 @@ import { TimeAgo } from "@/features/network/components/TimeAgo";
 import type { IssuedProxyCredential } from "@/features/network/runtime/types";
 import { useIssueProxyCredentialMutation } from "@/features/network/runtime/useRuntimeQueries";
 import { fmtDateTime } from "@/lib/utils";
-import { EXPIRY_OPTIONS, PROXY_CREDENTIAL_HELP, suggestLabel } from "./proxyAccessLib";
+import { EXPIRY_OPTIONS, PROXY_SIGNIN_GUIDANCE, suggestLabel } from "./proxyAccessLib";
 
 const UNAVAILABLE = "Proxy sign-in isn’t available on this server yet.";
 
@@ -50,7 +50,7 @@ function SecretDialog({
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
                 Proxy sign-in secret for {issued.credential.personLabel ?? "this person"}
-                <HelpTip label="About proxy sign-in credentials">{PROXY_CREDENTIAL_HELP}</HelpTip>
+                <HelpTip label="About proxy sign-in credentials">{PROXY_SIGNIN_GUIDANCE}</HelpTip>
               </DialogTitle>
               <DialogDescription className="flex items-start gap-2 text-warning">
                 <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
@@ -139,13 +139,7 @@ export function IssueCredentialDialog({
   };
 
   const trimmed = label.trim();
-  const problem = !personId
-    ? "Choose who this credential is for."
-    : !realDevice
-      ? "Choose the device it signs in on."
-      : !trimmed
-        ? "Give the credential a label."
-        : null;
+  const problem = credentialFormProblem(personId, realDevice, trimmed);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -193,7 +187,7 @@ export function IssueCredentialDialog({
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
                 Issue a proxy sign-in credential
-                <HelpTip label="What is this?">{PROXY_CREDENTIAL_HELP}</HelpTip>
+                <HelpTip label="What is this?">{PROXY_SIGNIN_GUIDANCE}</HelpTip>
               </DialogTitle>
               <DialogDescription>
                 Next you get its secret, shown once. Signing in with it is evidence, not proof of
@@ -222,29 +216,14 @@ export function IssueCredentialDialog({
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="proxy-cred-device">Device</Label>
-              <Select
-                value={realDevice ?? ""}
-                disabled={fixedDeviceId !== undefined}
-                onValueChange={(v) => {
-                  const next = (v as string | null) ?? null;
-                  setDeviceId(next);
-                  refreshLabel(personName, deviceList.find((d) => d.id === next)?.label);
-                }}
-              >
-                <SelectTrigger id="proxy-cred-device" className="w-full">
-                  <SelectValue placeholder="Choose a personal device" />
-                </SelectTrigger>
-                <SelectContent>
-                  {deviceList.map((d) => (
-                    <SelectItem key={d.id} value={d.id}>
-                      {d.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <CredentialDeviceField
+              realDevice={realDevice}
+              fixedDeviceId={fixedDeviceId}
+              setDeviceId={setDeviceId}
+              refreshLabel={refreshLabel}
+              personName={personName}
+              deviceList={deviceList}
+            />
             <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_10rem]">
               <div className="space-y-2">
                 <Label htmlFor="proxy-cred-label">Label</Label>
@@ -293,4 +272,60 @@ export function IssueCredentialDialog({
       <SecretDialog issued={issued} onClose={closeSecret} />
     </>
   );
+}
+
+function CredentialDeviceField({
+  realDevice,
+  fixedDeviceId,
+  setDeviceId,
+  refreshLabel,
+  personName,
+  deviceList,
+}: {
+  realDevice: string | null;
+  fixedDeviceId: string | undefined;
+  setDeviceId: import("react").Dispatch<import("react").SetStateAction<string | null>>;
+  refreshLabel: (person: string | undefined, device: string | undefined) => void;
+  personName: string | undefined;
+  deviceList: import("../../../api/types").NetworkDevice[];
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor="proxy-cred-device">Device</Label>
+      <Select
+        value={realDevice ?? ""}
+        disabled={fixedDeviceId !== undefined}
+        onValueChange={(v) => {
+          const next = (v as string | null) ?? null;
+          setDeviceId(next);
+          refreshLabel(personName, deviceList.find((d) => d.id === next)?.label);
+        }}
+      >
+        <SelectTrigger id="proxy-cred-device" className="w-full">
+          <SelectValue placeholder="Choose a personal device" />
+        </SelectTrigger>
+        <SelectContent>
+          {deviceList.map((d) => (
+            <SelectItem key={d.id} value={d.id}>
+              {d.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
+function credentialFormProblem(
+  personId: string | null,
+  realDevice: string | null,
+  trimmed: string,
+) {
+  return !personId
+    ? "Choose who this credential is for."
+    : !realDevice
+      ? "Choose the device it signs in on."
+      : !trimmed
+        ? "Give the credential a label."
+        : null;
 }

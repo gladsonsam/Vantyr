@@ -140,10 +140,10 @@ type State = (i64, Vec<u8>, i64, u64, Option<DateTime<Utc>>, i64);
 
 async fn state(f: &Fixture) -> State {
     let mut conn = f.pool.acquire().await.unwrap();
-    let revision = policy_db::current_revision_on_conn(&mut *conn, f.hid)
+    let revision = policy_db::current_revision_on_conn(&mut conn, f.hid)
         .await
         .unwrap();
-    let (bytes, _, _, _) = policy_db::policy_body_on_conn(&mut *conn, f.hid, revision)
+    let (bytes, _, _, _) = policy_db::policy_body_on_conn(&mut conn, f.hid, revision)
         .await
         .unwrap()
         .unwrap();
@@ -712,7 +712,7 @@ async fn http_rollback_to_a_revoked_approval_source_is_conflict(pool: PgPool) {
     {
         let mut conn = f.pool.acquire().await.unwrap();
         assert_eq!(
-            policy_db::current_revision_on_conn(&mut *conn, f.hid)
+            policy_db::current_revision_on_conn(&mut conn, f.hid)
                 .await
                 .unwrap(),
             3

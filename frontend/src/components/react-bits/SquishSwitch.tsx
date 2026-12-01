@@ -1,5 +1,7 @@
 "use client";
 
+import { capturePointer, releasePointer } from "@/lib/pointerCapture";
+import { useCommittedRef } from "@/hooks/useCommittedRef";
 import React, {
   useEffect,
   useId,
@@ -11,7 +13,7 @@ import React, {
 } from "react";
 import {
   animate,
-  motion,
+  m,
   useMotionValue,
   useReducedMotion,
   useSpring,
@@ -94,7 +96,7 @@ const SquishSwitch: React.FC<SquishSwitchProps> = ({
   const trackRef = useRef<HTMLSpanElement>(null);
   const grip = useRef<Grip | null>(null);
   const onRef = useRef(on);
-  onRef.current = on;
+  useCommittedRef(onRef, on);
   const skipClick = useRef(false);
   const autoId = useId();
   const buttonId = id ?? autoId;
@@ -149,9 +151,7 @@ const SquishSwitch: React.FC<SquishSwitchProps> = ({
       onAtPress: onRef.current,
       slop: e.pointerType === "touch" ? TAP_SLOP.coarse : TAP_SLOP.fine,
     };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
+    capturePointer(e.currentTarget, e.pointerId);
     setDragging(true);
   };
   const move = (e: PointerEvent<HTMLButtonElement>) => {
@@ -172,9 +172,7 @@ const SquishSwitch: React.FC<SquishSwitchProps> = ({
     const g = grip.current;
     if (!g || g.id !== e.pointerId) return;
     grip.current = null;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {}
+    releasePointer(e.currentTarget, e.pointerId);
     if (cancelled) commit(g.onAtPress);
     else if (!g.moved) commit(!onRef.current);
     skipClick.current = true;
@@ -237,7 +235,7 @@ const SquishSwitch: React.FC<SquishSwitchProps> = ({
           ref={trackRef}
           className="relative block [width:var(--ss-w)] [height:var(--ss-h)] [border-radius:var(--ss-r)] [background:var(--ss-track)] [transition:background-color_var(--ss-fade)_ease] group-data-[on]:[background:var(--ss-track-on)] motion-reduce:[transition-duration:1ms]"
         >
-          <motion.span
+          <m.span
             className="absolute left-0 [top:var(--ss-inset)] [width:var(--ss-thumb)] [height:var(--ss-thumb)] [border-radius:var(--ss-thumb-r)] [background:var(--ss-thumb-color)] [transition:background-color_var(--ss-fade)_ease] group-data-[on]:[background:var(--ss-thumb-on)] motion-reduce:[transition-duration:1ms]"
             aria-hidden="true"
             style={{ x, scaleX, scaleY }}

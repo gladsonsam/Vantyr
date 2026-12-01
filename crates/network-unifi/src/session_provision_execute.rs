@@ -165,7 +165,6 @@ pub struct PreparedWifi {
     pub(crate) wifi: String,
     pub(crate) network_fingerprint: String,
     pub(crate) wifi_fingerprint: String,
-    pub(crate) original_wifi_fingerprint: Option<String>,
     pub(crate) source_fingerprint: String,
     ssid: String,
     network_label: String,
@@ -298,6 +297,13 @@ fn matches_body(raw: &Value, expected: &Value) -> bool {
     })
 }
 
+/// Creation-journal resource identities and fingerprints, revalidated before use.
+pub struct CreatedWifiEvidence<'a> {
+    pub network: &'a str,
+    pub wifi: &'a str,
+    pub created_network_fingerprint: Option<&'a str>,
+    pub wifi_fingerprint: &'a str,
+}
 impl SessionClient {
     pub async fn prepared_wifi_ownership(
         &self,
@@ -310,52 +316,28 @@ impl SessionClient {
     ) -> Result<PreparedWifi, Error> {
         self.prepared_wifi_ownership_inner(
             plan,
-            network,
-            wifi,
+            CreatedWifiEvidence {
+                network,
+                wifi,
+                created_network_fingerprint,
+                wifi_fingerprint,
+            },
             key,
-            created_network_fingerprint,
-            wifi_fingerprint,
-            None,
-        )
-        .await
-    }
-    /// Compose the original creation receipt with a separately approved and
-    /// currently verified account-sign-in transition. No router write occurs.
-    pub async fn prepared_wifi_ownership_after_enterprise(
-        &self,
-        plan: &CreationPlan,
-        network: &str,
-        wifi: &str,
-        key: &SecretString,
-        created_network_fingerprint: Option<&str>,
-        wifi_fingerprint: &str,
-        enterprise: &crate::session_enterprise_execute::EnterprisePlan,
-        journal: &crate::session_enterprise_execute::EnterpriseJournal,
-    ) -> Result<PreparedWifi, Error> {
-        self.prepared_wifi_ownership_inner(
-            plan,
-            network,
-            wifi,
-            key,
-            created_network_fingerprint,
-            wifi_fingerprint,
-            Some((enterprise, journal)),
         )
         .await
     }
     async fn prepared_wifi_ownership_inner(
         &self,
         plan: &CreationPlan,
-        network: &str,
-        wifi: &str,
+        created: CreatedWifiEvidence<'_>,
         key: &SecretString,
-        created_network_fingerprint: Option<&str>,
-        wifi_fingerprint: &str,
-        transition: Option<(
-            &crate::session_enterprise_execute::EnterprisePlan,
-            &crate::session_enterprise_execute::EnterpriseJournal,
-        )>,
     ) -> Result<PreparedWifi, Error> {
+        let CreatedWifiEvidence {
+            network,
+            wifi,
+            created_network_fingerprint,
+            wifi_fingerprint,
+        } = created;
         plan.validate(self, Utc::now(), true)?;
         validate_resource_id(network)?;
         validate_resource_id(wifi)?;
@@ -401,25 +383,10 @@ impl SessionClient {
             return Err(Error::StalePlan);
         }
         let effective_fingerprint = prepared_wifi_fingerprint(raw)?;
-        let reconstructed = if let Some((enterprise, journal)) = transition {
-            if enterprise.review().identity.site_id != plan.identity.site_id
-                || enterprise.review().network_id != network
-                || enterprise.review().wifi_id != wifi
-            {
-                return Err(Error::StalePlan);
-            }
-            Some(
-                enterprise
-                    .original_created_wifi(self, journal, raw, key, wifi_fingerprint)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        if reconstructed.is_none() && effective_fingerprint != wifi_fingerprint {
+        if effective_fingerprint != wifi_fingerprint {
             return Err(Error::StalePlan);
         }
-        let mut original = reconstructed.unwrap_or_else(|| raw.clone());
+        let mut original = raw.clone();
         original["enabled"] = json!(false);
         original["is_guest"] = json!(false);
         if !matches_body(&original, &plan.wifi_body(network, key)?) {
@@ -432,7 +399,6 @@ impl SessionClient {
             wifi: wifi.into(),
             network_fingerprint: expected_network.into(),
             wifi_fingerprint: effective_fingerprint,
-            original_wifi_fingerprint: transition.map(|_| wifi_fingerprint.into()),
             source_fingerprint: plan.fingerprint.clone(),
             ssid: plan.draft.wifi.name.clone(),
             network_label: net.name,

@@ -838,7 +838,8 @@ export function createDemoNetworkRuntime(): NetworkRuntimeSource {
 
     async events(q: EventsQuery) {
       const capabilities = DEMO_EVENT_CAPABILITIES;
-      const stored = storedEvents().filter((e) => capabilities.sources.includes(e.source));
+      const sources = new Set(capabilities.sources);
+      const stored = storedEvents().filter((e) => sources.has(e.source));
       const decision = q.decision && q.decision !== "all" ? q.decision : undefined;
       const needle = q.search?.trim().toLowerCase();
       const filtered = stored.filter(

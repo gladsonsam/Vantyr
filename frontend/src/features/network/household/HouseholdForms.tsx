@@ -699,13 +699,16 @@ export function EditConnectionForm({
   const [unlinkAssignment, setUnlinkAssignment] = useState(false);
   const [clearObserved, setClearObserved] = useState(false);
   const [clearLastSeen, setClearLastSeen] = useState(false);
-  const changed =
-    status !== connection.status ||
-    agent !== current ||
-    note.trim() !== (connection.note ?? "") ||
-    (unlinkAssignment && Boolean(connection.assignment_id)) ||
-    (clearObserved && Boolean(connection.observed_at)) ||
-    (clearLastSeen && Boolean(connection.last_seen_at));
+  const changed = connectionHasChanges({
+    connection,
+    status,
+    agent,
+    current,
+    note,
+    unlinkAssignment,
+    clearObserved,
+    clearLastSeen,
+  });
   return (
     <FormDialog
       edit
@@ -820,5 +823,34 @@ export function EditConnectionForm({
         />
       ) : null}
     </FormDialog>
+  );
+}
+
+function connectionHasChanges({
+  connection,
+  status,
+  agent,
+  current,
+  note,
+  unlinkAssignment,
+  clearObserved,
+  clearLastSeen,
+}: {
+  connection: NetworkConnection;
+  status: NetworkConnectionStatus;
+  agent: string;
+  current: string;
+  note: string;
+  unlinkAssignment: boolean;
+  clearObserved: boolean;
+  clearLastSeen: boolean;
+}) {
+  return (
+    status !== connection.status ||
+    agent !== current ||
+    note.trim() !== (connection.note ?? "") ||
+    (unlinkAssignment && Boolean(connection.assignment_id)) ||
+    (clearObserved && Boolean(connection.observed_at)) ||
+    (clearLastSeen && Boolean(connection.last_seen_at))
   );
 }

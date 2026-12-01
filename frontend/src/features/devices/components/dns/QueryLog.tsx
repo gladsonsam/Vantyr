@@ -1,3 +1,4 @@
+import type { NetworkEvent } from "@/features/network/runtime/types";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Search } from "lucide-react";
@@ -119,96 +120,175 @@ export function QueryLog({
           </div>
         </div>
 
-        {query.data?.state === "unavailable" ? (
-          <UnavailableSection title={copy.unavailable} reason={query.data.reason} />
-        ) : query.isError ? (
-          <UnavailableSection title={copy.unavailable} reason={copy.failed} />
-        ) : unsupported ? (
-          <p className="py-6 text-sm text-muted-foreground">{unsupportedSourceText(source)}</p>
-        ) : events.length === 0 && !query.isPending ? (
-          <p className="py-6 text-sm text-muted-foreground">{copy.empty}</p>
-        ) : (
-          <ul className="divide-y divide-border/60">
-            {events.map((event) => {
-              const blocked = event.effect === "deny";
-              return (
-                <li
-                  key={event.id}
-                  className="grid grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-0.5 py-2.5 text-sm sm:grid-cols-[9rem_1fr_6rem_minmax(0,12rem)]"
-                >
-                  <span className="whitespace-nowrap text-muted-foreground">
-                    {fmtDateTime(event.at)}
-                  </span>
-                  <span className="min-w-0 truncate font-mono text-[0.8125rem]">
-                    {event.subject}
-                  </span>
-                  <span
-                    className={cn(
-                      "flex items-center gap-1.5 font-medium",
-                      blocked ? "text-destructive" : "text-success",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full",
-                        blocked ? "bg-destructive" : "bg-success",
-                      )}
-                    />
-                    {blocked ? "Blocked" : "Allowed"}
-                  </span>
-                  <span className="col-span-3 truncate text-xs text-muted-foreground sm:col-span-1">
-                    {event.reason}
-                    {event.revision === null ? null : ` / r${event.revision}`}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+        {
+          <QueryLogResults
+            query={query}
+            copy={copy}
+            unsupported={unsupported}
+            source={source}
+            events={events}
+          />
+        }
 
         {data ? <RetentionLine page={data} /> : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 text-xs text-muted-foreground">
-            {events.length > 0 ? (
-              <span aria-live="polite">
-                {first.toLocaleString()}–{last.toLocaleString()}
-                {total === null ? "" : ` of ${total.toLocaleString()}`}
-              </span>
-            ) : null}
-            <Link
-              to={`/network/activity?device=${encodeURIComponent(deviceId)}&source=${source}`}
-              className="font-medium text-primary underline-offset-4 hover:underline"
-            >
-              View all activity
-            </Link>
-          </div>
-          {page > 0 || data?.hasMore ? (
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={page === 0}
-                onClick={() => setCursors((current) => current.slice(0, -1))}
-              >
-                Previous
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!data?.hasMore}
-                onClick={() =>
-                  setCursors((current) =>
-                    data?.nextCursor ? [...current, data.nextCursor] : current,
-                  )
-                }
-              >
-                Next
-              </Button>
-            </div>
-          ) : null}
-        </div>
+        <QueryLogPagination
+          events={events}
+          first={first}
+          last={last}
+          total={total}
+          deviceId={deviceId}
+          source={source}
+          page={page}
+          data={data}
+          setCursors={setCursors}
+        />
       </div>
     </div>
   );
+}
+
+function QueryLogEntries({ events }: { events: NetworkEvent[] }) {
+  return (
+    <ul className="divide-y divide-border/60">
+      {events.map((event) => {
+        const blocked = event.effect === "deny";
+        return (
+          <li
+            key={event.id}
+            className="grid grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-0.5 py-2.5 text-sm sm:grid-cols-[9rem_1fr_6rem_minmax(0,12rem)]"
+          >
+            <span className="whitespace-nowrap text-muted-foreground">{fmtDateTime(event.at)}</span>
+            <span className="min-w-0 truncate font-mono text-[0.8125rem]">{event.subject}</span>
+            <span
+              className={cn(
+                "flex items-center gap-1.5 font-medium",
+                blocked ? "text-destructive" : "text-success",
+              )}
+            >
+              <span
+                className={cn("size-1.5 rounded-full", blocked ? "bg-destructive" : "bg-success")}
+              />
+              {blocked ? "Blocked" : "Allowed"}
+            </span>
+            <span className="col-span-3 truncate text-xs text-muted-foreground sm:col-span-1">
+              {event.reason}
+              {event.revision === null ? null : ` / r${event.revision}`}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function QueryLogPagination({
+  events,
+  first,
+  last,
+  total,
+  deviceId,
+  source,
+  page,
+  data,
+  setCursors,
+}: {
+  events: NetworkEvent[];
+  first: number;
+  last: number;
+  total: number | null;
+  deviceId: string;
+  source: "dns" | "proxy";
+  page: number;
+  data: import("@/features/network/runtime/types").EventsPage | null;
+  setCursors: import("react").Dispatch<import("react").SetStateAction<string[]>>;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-3 text-xs text-muted-foreground">
+        {events.length > 0 ? (
+          <span aria-live="polite">
+            {first.toLocaleString()}–{last.toLocaleString()}
+            {total === null ? "" : ` of ${total.toLocaleString()}`}
+          </span>
+        ) : null}
+        <Link
+          to={`/network/activity?device=${encodeURIComponent(deviceId)}&source=${source}`}
+          className="font-medium text-primary underline-offset-4 hover:underline"
+        >
+          View all activity
+        </Link>
+      </div>
+      {page > 0 || data?.hasMore ? (
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page === 0}
+            onClick={() => setCursors((current) => current.slice(0, -1))}
+          >
+            Previous
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!data?.hasMore}
+            onClick={() =>
+              setCursors((current) => (data?.nextCursor ? [...current, data.nextCursor] : current))
+            }
+          >
+            Next
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function QueryLogResults({
+  query,
+  copy,
+  unsupported,
+  source,
+  events,
+}: {
+  query: import("@tanstack/react-query").UseQueryResult<
+    import("@/features/network/runtime/types").Availability<
+      import("@/features/network/runtime/types").EventsPage
+    >,
+    Error
+  >;
+  copy:
+    | {
+        readonly title: "Recent lookups";
+        readonly helpLabel: "About the lookup log";
+        readonly help: "Each row is a domain name a gateway observed, with its decision. It is not browser history or a record of pages visited, and only hostnames are kept, never full URLs. A missing lookup means no observation was received, not that the device was protected. Allowed is a policy decision, not proof the lookup was answered.";
+        readonly placeholder: "Search domains…";
+        readonly searchLabel: "Search the lookup log";
+        readonly unavailable: "Lookup log";
+        readonly failed: "Couldn’t load the lookup log.";
+        readonly empty: "No lookups match.";
+      }
+    | {
+        readonly title: "Recent requests";
+        readonly helpLabel: "About the request log";
+        readonly help: "Each row is a destination host the proxy observed, with its decision. It is not browser history or a record of pages visited, and only hostnames are kept, never full URLs.";
+        readonly placeholder: "Search hosts…";
+        readonly searchLabel: "Search the request log";
+        readonly unavailable: "Request log";
+        readonly failed: "Couldn’t load the request log.";
+        readonly empty: "No requests match.";
+      };
+  unsupported: boolean;
+  source: "dns" | "proxy";
+  events: NetworkEvent[];
+}) {
+  if (query.data?.state === "unavailable")
+    return <UnavailableSection title={copy.unavailable} reason={query.data.reason} />;
+  if (query.isError) return <UnavailableSection title={copy.unavailable} reason={copy.failed} />;
+  if (unsupported)
+    return <p className="py-6 text-sm text-muted-foreground">{unsupportedSourceText(source)}</p>;
+  if (events.length === 0 && !query.isPending)
+    return <p className="py-6 text-sm text-muted-foreground">{copy.empty}</p>;
+  return <QueryLogEntries events={events} />;
 }

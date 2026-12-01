@@ -18,7 +18,7 @@ pub use config::{InspectionConfig, InspectionException};
 
 pub(crate) use connector::HandshakeTimeoutConnector;
 pub(crate) use leaf::install_crypto_provider;
-pub(crate) use policy::{InnerPolicyError, InspectPolicy};
+pub(crate) use policy::{InnerPolicyError, InspectPolicy, InspectionPolicySnapshot};
 pub(crate) use prepare::PrepareInspection;
 pub(crate) use relay::{InspectRelay, RelayLimits};
 

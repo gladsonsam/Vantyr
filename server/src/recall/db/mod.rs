@@ -21,7 +21,7 @@ mod pagination_tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    use super::search::search_screen_frames_page;
+    use super::search::search_screen_frames_filtered_page;
     use super::timeline::list_screen_frames_page;
 
     #[sqlx::test]
@@ -96,7 +96,7 @@ mod pagination_tests {
             let mut actual = Vec::new();
             let mut after = None;
             for _ in 0..150 {
-                let page = search_screen_frames_page(
+                let page = search_screen_frames_filtered_page(
                     &pool,
                     agent,
                     "needle",
@@ -106,6 +106,7 @@ mod pagination_tests {
                     37,
                     newest,
                     after.as_ref(),
+                    &crate::recall::context::Filters::default(),
                 )
                 .await?;
                 actual.extend(page.items.iter().map(|v| v.id));
@@ -120,7 +121,7 @@ mod pagination_tests {
                 "all retained hits exactly once, in stable order"
             );
         }
-        let range = search_screen_frames_page(
+        let range = search_screen_frames_filtered_page(
             &pool,
             agent,
             "needle",
@@ -130,13 +131,25 @@ mod pagination_tests {
             500,
             false,
             None,
+            &crate::recall::context::Filters::default(),
         )
         .await?;
         assert_eq!(range.items.len(), 500);
         assert!(range.next.is_some());
         assert!(range.items.iter().all(|v| v.monitor == 0 && v.id != 6000));
-        let stopwords =
-            search_screen_frames_page(&pool, agent, "the", None, to, None, 10, false, None).await?;
+        let stopwords = search_screen_frames_filtered_page(
+            &pool,
+            agent,
+            "the",
+            None,
+            to,
+            None,
+            10,
+            false,
+            None,
+            &crate::recall::context::Filters::default(),
+        )
+        .await?;
         assert!(stopwords.items.is_empty() && stopwords.next.is_none());
         Ok(())
     }

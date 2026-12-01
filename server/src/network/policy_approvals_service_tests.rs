@@ -146,10 +146,10 @@ async fn enroll_origin(
     actor: Uuid,
     person_id: Uuid,
     binding_id: Uuid,
-    dashboard_session_id: i64,
-    dashboard_expires_at: DateTime<Utc>,
+    dashboard: (i64, DateTime<Utc>),
     label: &str,
 ) -> Origin {
+    let (dashboard_session_id, dashboard_expires_at) = dashboard;
     let device_id = enroll_service::self_register_device(
         pool,
         hid,
@@ -235,8 +235,7 @@ async fn setup(pool: &PgPool, label: &str) -> Fixture {
         actor,
         person_id,
         binding_id,
-        dashboard_session_id,
-        dashboard_expires_at,
+        (dashboard_session_id, dashboard_expires_at),
         label,
     )
     .await;
@@ -581,8 +580,7 @@ async fn binding_revocation_invalidates_ledger_and_regrant_cannot_revive_old_id(
         f.actor,
         f.person_id,
         new_binding,
-        new_sid,
-        new_expiry,
+        (new_sid, new_expiry),
         "regranted",
     )
     .await;
@@ -691,8 +689,7 @@ async fn stale_detach_removes_only_named_refs_and_live_detach_conflicts(pool: Pg
         f.actor,
         f.person_id,
         f.binding_id,
-        second_sid,
-        second_expiry,
+        (second_sid, second_expiry),
         "second-device",
     )
     .await;
@@ -793,8 +790,7 @@ async fn reverse_order_origin_plan_locks_lower_cookie_before_higher(pool: PgPool
         f.actor,
         f.person_id,
         f.binding_id,
-        higher_sid,
-        higher_expiry,
+        (higher_sid, higher_expiry),
         "higher-device",
     )
     .await;

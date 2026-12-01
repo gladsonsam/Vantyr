@@ -18,7 +18,6 @@ const TARGET_LIMIT: usize = 64;
 
 #[derive(sqlx::FromRow)]
 struct Job {
-    id: Uuid,
     recipient_user_id: Uuid,
     matched_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,

@@ -14,8 +14,7 @@ export function ServiceIcon({
   const icon = domain ? domainServiceIcon(name) : serviceIcon(name);
   if (!icon)
     return <Fallback className={`${className} text-muted-foreground`} aria-hidden="true" />;
-  const rgb = icon.hex
-    .match(/../g)!
+  const rgb = (icon.hex.match(/../g) ?? [])
     .map((v) => parseInt(v, 16) / 255)
     .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
   const color =

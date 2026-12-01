@@ -674,7 +674,6 @@ pub fn public_routes() -> Router<Arc<AppState>> {
         .expect("static family API limit");
     let family = Router::new()
         .merge(super::family_device_setup::routes())
-        .merge(super::controller_enterprise_runtime::family_routes())
         .merge(super::family_guest_entry::authenticated_routes())
         .merge(super::family_wifi_access::family_routes())
         .route("/api/family/me", get(me))

@@ -161,8 +161,11 @@ export function useSetInspectionMutation() {
 
 export function useRunCheckMutation() {
   const runtime = useNetworkRuntime();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ deviceId, kind }: { deviceId: string; kind: "dns" | "proxy" }) =>
       runtime.runCheck(deviceId, kind),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: runtimeKey(runtime.scope, "overview") }),
   });
 }

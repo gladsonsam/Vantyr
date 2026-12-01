@@ -112,7 +112,6 @@ impl AttemptRetention {
 }
 
 /// Periodic sweep; safe to call alongside the write-time pruning.
-#[allow(dead_code)] // Available to the periodic retention task; writes also prune.
 pub async fn prune_enrollment_attempts(pool: &sqlx::PgPool) -> anyhow::Result<u64> {
     let cfg = AttemptRetention::from_env().clamped();
     Ok(
@@ -194,7 +193,6 @@ impl RecordRetention {
     }
 }
 
-#[allow(dead_code)] // Available to the periodic retention task; writes also prune.
 pub async fn prune_enrollment_records(pool: &sqlx::PgPool) -> anyhow::Result<u64> {
     let cfg = RecordRetention::from_env().clamped();
     let now = Utc::now();

@@ -27,8 +27,9 @@ function operations(
   saved: DnsSubscriptionSource[],
 ): DnsOperation[] {
   const result: DnsOperation[] = [];
+  const sources = new Map(saved.map((source) => [source.id, source]));
   for (const list of lists) {
-    const existing = saved.find((source) => source.id === list.id);
+    const existing = sources.get(list.id);
     if (selected.has(list.id) && !existing) result.push({ op: "add_list", source: list.source });
     else if (existing && existing.enabled !== selected.has(list.id))
       result.push({ op: "set_list", id: list.id, patch: { enabled: selected.has(list.id) } });
@@ -146,157 +147,33 @@ function BlockingControls({
   return (
     <div className="space-y-6">
       <SettingsPageHeader title="Blocking" />
-      <section
-        aria-labelledby="recommended-blocking"
-        className="flex flex-wrap items-center justify-between gap-5 rounded-xl border border-border bg-muted/20 p-5"
-      >
-        <div className="max-w-xl">
-          <h3
-            id="recommended-blocking"
-            className="mb-1 flex items-center gap-2 text-sm font-semibold"
-          >
-            <ShieldCheck className="size-4 text-primary" />
-            Family protection
-          </h3>
-          <p className="text-sm text-muted-foreground">Ads & tracking / Adult content / Gambling</p>
-        </div>
-        <Button
-          disabled={editor.busy || editor.conflict || !catalog.data || familyEnabled}
-          onClick={() => void apply(new Set([...activeIds, ...familyIds]))}
-        >
-          {editor.busy ? <Spinner /> : familyEnabled ? <Check className="size-4" /> : null}
-          {familyEnabled
-            ? ready
-              ? "Family protection on"
-              : "Finishing setup…"
-            : "Turn on family protection"}
-        </Button>
-      </section>
-      <div role="status" className="text-sm">
-        {status.isError ? (
-          <span className="text-muted-foreground">
-            Couldn’t check protection status.{" "}
-            <button type="button" className="underline" onClick={() => void status.refetch()}>
-              Retry
-            </button>
-          </span>
-        ) : ready ? (
-          <span className="text-success">
-            <Check className="mr-1 inline size-4" /> Blocking active
-          </span>
-        ) : problem || applyError ? (
-          <span className="text-warning">A list needs attention. See update details.</span>
-        ) : enabled.length > 0 ? (
-          <span className="text-muted-foreground">{message ?? "Updating protection…"}</span>
-        ) : (
-          <span className="text-muted-foreground">Choose what to block below.</span>
-        )}
-      </div>
-      <section aria-labelledby="blocklist-selection" className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 id="blocklist-selection" className="text-sm font-semibold">
-            What to block
-          </h3>
-          <span className="text-xs text-muted-foreground">{enabled.length} enabled</span>
-        </div>
-        {catalog.isPending ? (
-          <div className="flex gap-2 py-6 text-sm text-muted-foreground">
-            <Spinner />
-            Loading suggested lists…
-          </div>
-        ) : catalog.isError ? (
-          <div role="alert" className="text-sm text-destructive">
-            Couldn’t load suggested lists.{" "}
-            <button type="button" onClick={() => void catalog.refetch()} className="underline">
-              Retry
-            </button>
-          </div>
-        ) : (
-          <div className="divide-y divide-border rounded-xl border border-border">
-            {lists.map((list) => {
-              const sourceReport = applied
-                .flatMap((server) => server.status?.sources ?? [])
-                .find((source) => source.id === list.id);
-              const Icon =
-                list.category === "adult"
-                  ? EyeOff
-                  : list.category === "gambling"
-                    ? Dices
-                    : ShieldCheck;
-              const usable =
-                sourceReport &&
-                ["fresh", "stale", "failed_with_last_good"].includes(sourceReport.download) &&
-                (sourceReport.rule_count ?? 0) > 0;
-              return (
-                <div key={list.id} className="flex items-start gap-3 px-4 py-4">
-                  <Icon
-                    className="mt-0.5 size-5 shrink-0 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <label
-                      htmlFor={`blocking-${list.id}`}
-                      className="cursor-pointer text-sm font-medium"
-                    >
-                      {list.category === "mixed" ? "Ads & tracking" : list.title}
-                    </label>
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                      {activeIds.has(list.id) ? (
-                        <span>
-                          {usable
-                            ? "Active"
-                            : problem?.id === list.id
-                              ? "Needs attention"
-                              : "Turning on…"}
-                        </span>
-                      ) : null}
-                      <details>
-                        <summary className="cursor-pointer underline-offset-4 hover:underline">
-                          About this list
-                        </summary>
-                        <div className="mt-2 flex flex-wrap items-center gap-4">
-                          <span>
-                            {list.source.metadata.publisher} / {list.source.metadata.title}
-                          </span>
-                          <a
-                            href={list.homepage}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 underline-offset-4 hover:underline"
-                          >
-                            Source
-                            <ExternalLink className="size-3" />
-                          </a>
-                          <a
-                            href={list.license_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="underline-offset-4 hover:underline"
-                          >
-                            Licence
-                          </a>
-                        </div>
-                      </details>
-                    </div>
-                  </div>
-                  <Switch
-                    id={`blocking-${list.id}`}
-                    className="mt-1"
-                    checked={activeIds.has(list.id)}
-                    disabled={editor.busy || editor.conflict}
-                    onCheckedChange={(checked) => {
-                      const next = new Set(activeIds);
-                      if (checked) next.add(list.id);
-                      else next.delete(list.id);
-                      void apply(next);
-                    }}
-                  />
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+      <RecommendedBlocking
+        editor={editor}
+        catalog={catalog}
+        familyEnabled={familyEnabled}
+        apply={apply}
+        activeIds={activeIds}
+        familyIds={familyIds}
+        ready={ready}
+      />
+      <BlockingStatus
+        status={status}
+        ready={ready}
+        problem={problem}
+        applyError={applyError}
+        enabled={enabled}
+        message={message}
+      />
+      <BlocklistSelection
+        enabled={enabled}
+        catalog={catalog}
+        lists={lists}
+        applied={applied}
+        activeIds={activeIds}
+        problem={problem}
+        editor={editor}
+        apply={apply}
+      />
 
       <CategorySetup home={householdId} />
       <section aria-labelledby="custom-blocked-domains" className="space-y-3">
@@ -376,5 +253,225 @@ export function NetworkBlockingPage() {
     <RequireDnsManagement>
       {(props) => <BlockingControls {...props} customRules={!!props.supported.custom_rules} />}
     </RequireDnsManagement>
+  );
+}
+
+function RecommendedBlocking({
+  editor,
+  catalog,
+  familyEnabled,
+  apply,
+  activeIds,
+  familyIds,
+  ready,
+}: {
+  editor: DnsEditor;
+  catalog: import("@tanstack/react-query").UseQueryResult<
+    import("@/api/types").DnsBlockingCatalog,
+    Error
+  >;
+  familyEnabled: boolean;
+  apply: (ids: Set<string>) => Promise<void>;
+  activeIds: Set<string>;
+  familyIds: string[];
+  ready: boolean;
+}) {
+  return (
+    <section
+      aria-labelledby="recommended-blocking"
+      className="flex flex-wrap items-center justify-between gap-5 rounded-xl border border-border bg-muted/20 p-5"
+    >
+      <div className="max-w-xl">
+        <h3
+          id="recommended-blocking"
+          className="mb-1 flex items-center gap-2 text-sm font-semibold"
+        >
+          <ShieldCheck className="size-4 text-primary" />
+          Family protection
+        </h3>
+        <p className="text-sm text-muted-foreground">Ads & tracking / Adult content / Gambling</p>
+      </div>
+      <Button
+        disabled={editor.busy || editor.conflict || !catalog.data || familyEnabled}
+        onClick={() => void apply(new Set([...activeIds, ...familyIds]))}
+      >
+        {editor.busy ? <Spinner /> : familyEnabled ? <Check className="size-4" /> : null}
+        {familyEnabled
+          ? ready
+            ? "Family protection on"
+            : "Finishing setup…"
+          : "Turn on family protection"}
+      </Button>
+    </section>
+  );
+}
+
+function BlocklistSelection({
+  enabled,
+  catalog,
+  lists,
+  applied,
+  activeIds,
+  problem,
+  editor,
+  apply,
+}: {
+  enabled: DnsSubscriptionSource[];
+  catalog: import("@tanstack/react-query").UseQueryResult<
+    import("@/api/types").DnsBlockingCatalog,
+    Error
+  >;
+  lists: DnsBlockingList[];
+  applied: import("@/api/types").DnsGatewayStatus[];
+  activeIds: Set<string>;
+  problem: import("@/api/types").DnsSourceStatus | undefined;
+  editor: DnsEditor;
+  apply: (ids: Set<string>) => Promise<void>;
+}) {
+  return (
+    <section aria-labelledby="blocklist-selection" className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 id="blocklist-selection" className="text-sm font-semibold">
+          What to block
+        </h3>
+        <span className="text-xs text-muted-foreground">{enabled.length} enabled</span>
+      </div>
+      {catalog.isPending ? (
+        <div className="flex gap-2 py-6 text-sm text-muted-foreground">
+          <Spinner />
+          Loading suggested lists…
+        </div>
+      ) : catalog.isError ? (
+        <div role="alert" className="text-sm text-destructive">
+          Couldn’t load suggested lists.{" "}
+          <button type="button" onClick={() => void catalog.refetch()} className="underline">
+            Retry
+          </button>
+        </div>
+      ) : (
+        <div className="divide-y divide-border rounded-xl border border-border">
+          {lists.map((list) => {
+            const sourceReport = applied
+              .flatMap((server) => server.status?.sources ?? [])
+              .find((source) => source.id === list.id);
+            const Icon =
+              list.category === "adult"
+                ? EyeOff
+                : list.category === "gambling"
+                  ? Dices
+                  : ShieldCheck;
+            const usable =
+              sourceReport &&
+              ["fresh", "stale", "failed_with_last_good"].includes(sourceReport.download) &&
+              (sourceReport.rule_count ?? 0) > 0;
+            return (
+              <div key={list.id} className="flex items-start gap-3 px-4 py-4">
+                <Icon className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor={`blocking-${list.id}`}
+                    className="cursor-pointer text-sm font-medium"
+                  >
+                    {list.category === "mixed" ? "Ads & tracking" : list.title}
+                  </label>
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    {activeIds.has(list.id) ? (
+                      <span>
+                        {usable
+                          ? "Active"
+                          : problem?.id === list.id
+                            ? "Needs attention"
+                            : "Turning on…"}
+                      </span>
+                    ) : null}
+                    <details>
+                      <summary className="cursor-pointer underline-offset-4 hover:underline">
+                        About this list
+                      </summary>
+                      <div className="mt-2 flex flex-wrap items-center gap-4">
+                        <span>
+                          {list.source.metadata.publisher} / {list.source.metadata.title}
+                        </span>
+                        <a
+                          href={list.homepage}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 underline-offset-4 hover:underline"
+                        >
+                          Source
+                          <ExternalLink className="size-3" />
+                        </a>
+                        <a
+                          href={list.license_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline-offset-4 hover:underline"
+                        >
+                          Licence
+                        </a>
+                      </div>
+                    </details>
+                  </div>
+                </div>
+                <Switch
+                  id={`blocking-${list.id}`}
+                  className="mt-1"
+                  checked={activeIds.has(list.id)}
+                  disabled={editor.busy || editor.conflict}
+                  onCheckedChange={(checked) => {
+                    const next = new Set(activeIds);
+                    if (checked) next.add(list.id);
+                    else next.delete(list.id);
+                    void apply(next);
+                  }}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function BlockingStatus({
+  status,
+  ready,
+  problem,
+  applyError,
+  enabled,
+  message,
+}: {
+  status: import("@tanstack/react-query").UseQueryResult<
+    import("@/api/types").DnsStatusView,
+    Error
+  >;
+  ready: boolean;
+  problem: import("@/api/types").DnsSourceStatus | undefined;
+  applyError: boolean;
+  enabled: DnsSubscriptionSource[];
+  message: string | null;
+}) {
+  return (
+    <div role="status" className="text-sm">
+      {status.isError ? (
+        <span className="text-muted-foreground">
+          Couldn’t check protection status.{" "}
+          <button type="button" className="underline" onClick={() => void status.refetch()}>
+            Retry
+          </button>
+        </span>
+      ) : ready ? (
+        <span className="text-success">
+          <Check className="mr-1 inline size-4" /> Blocking active
+        </span>
+      ) : problem || applyError ? (
+        <span className="text-warning">A list needs attention. See update details.</span>
+      ) : enabled.length > 0 ? (
+        <span className="text-muted-foreground">{message ?? "Updating protection…"}</span>
+      ) : (
+        <span className="text-muted-foreground">Choose what to block below.</span>
+      )}
+    </div>
   );
 }

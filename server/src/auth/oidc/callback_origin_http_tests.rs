@@ -1332,7 +1332,7 @@ async fn case_family_phone(pool: PgPool) {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let created: Value = response.json().await.unwrap();
-        let first = fixture.consume_phone_setup(&created).await;
+        let first = fixture.consume_phone_setup(hid, &created).await;
         assert_eq!(first["mode"],"home_wifi");
         assert_eq!(first["home_wifi"]["wifi_ssids"][0],"Owned family Wi-Fi");
         assert_eq!(
@@ -1387,7 +1387,7 @@ async fn case_family_phone(pool: PgPool) {
             "deleted assignment cascaded only its family-issued setup"
         );
         let handoff = fixture
-            .consume_phone_setup(&response.json::<Value>().await.unwrap())
+            .consume_phone_setup(hid, &response.json::<Value>().await.unwrap())
             .await;
         // A stale parent revision cannot revoke/replace a newer person link.
         let response = send(
@@ -1494,7 +1494,7 @@ impl Fixture {
         let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
             root.join("dns/bundle.json"),
             home,
-            &gateway.to_string(),
+            gateway.to_string(),
             vantyr_network_dns::bundle::BundleValidator,
             vantyr_network_dns::MAX_FILTER_BUNDLE_BYTES,
         )
@@ -1550,7 +1550,7 @@ impl Fixture {
         )
         .await
     }
-    async fn consume_phone_setup(&self, created: &Value) -> Value {
+    async fn consume_phone_setup(&self, home: Uuid, created: &Value) -> Value {
         let url = Url::parse(created["setup_url"].as_str().unwrap()).unwrap();
         assert_eq!(
             url.origin().ascii_serialization(),
@@ -1577,7 +1577,12 @@ impl Fixture {
             }
         })
         .await
-        .expect("family phone runtime preparation");
+        .unwrap_or_else(|error| {
+            panic!(
+                "family phone runtime preparation: {error}; phase={}",
+                self.state.home_web_protection.status_for(home).phase
+            )
+        });
         let response = send(
             self.client
                 .post(format!("{}/device/network/web-protection/setup", self.base))
@@ -1605,9 +1610,13 @@ async fn vantyr_network_proxy_denies_saved_domain(endpoint: SocketAddr, handoff:
     roots
         .add(rustls::pki_types::CertificateDer::from(cert))
         .unwrap();
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let socket = tokio::net::TcpStream::connect(endpoint).await.unwrap();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(

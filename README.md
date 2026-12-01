@@ -7,7 +7,7 @@
 
 <br />
 
-**A self-hosted monitoring and remote desktop system built with Rust and React.** Windows and Linux agents feed a web dashboard with live desktops, activity history and searchable screen captures. Features depend on the device platform and permissions.
+**Self-hosted device monitoring, remote desktop, and network management built with Rust and React.** Windows and Linux agents feed a web dashboard with live desktops, activity history and searchable screen captures. Vantyr also integrates with UniFi networks for router setup, device inventory, and DNS controls. Features depend on the device platform, gateway support, and permissions.
 
 > [!WARNING]
 > Intended for **experimentation, not production**. The monitoring, remote-control, and keystroke features have privacy and security implications, and the code has had no professional security review. Use at your own risk.

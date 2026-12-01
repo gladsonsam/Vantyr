@@ -1,3 +1,4 @@
+import { WakeDialog } from "@/components/common/WakeDialog";
 import { notifyAgentRemoved } from "@/api/agentEvents";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -126,10 +127,7 @@ export function AgentDetailPage({
   const effectiveHighlightTimestamp = timelineHighlight ?? highlightTimestamp ?? null;
   const currentStatus = statusFor(agent, liveStatus);
   const tone = statusTone(currentStatus.status);
-  const infoUpdatedTsSecs =
-    typeof resolvedInfo?.ts === "number" && Number.isFinite(resolvedInfo.ts)
-      ? resolvedInfo.ts
-      : null;
+  const infoUpdatedTsSecs = agentInfoTimestamp(resolvedInfo);
   const uptimeSecs = useMemo(() => {
     if (resolvedInfo?.uptime_secs == null) return undefined;
     if (!agent.online) return resolvedInfo.uptime_secs;
@@ -137,6 +135,8 @@ export function AgentDetailPage({
     if (!receivedAt) return resolvedInfo.uptime_secs;
     return resolvedInfo.uptime_secs + Math.max(0, Math.floor((nowMs - receivedAt) / 1000));
   }, [agent.online, infoUpdatedTsSecs, nowMs, resolvedInfo?.uptime_secs]);
+
+  const [wakeOpen, setWakeOpen] = useState(false);
 
   const runAgentAction = useCallback(
     (action: AgentAction) => {
@@ -150,17 +150,7 @@ export function AgentDetailPage({
           onNotifyInfo("Already online", "No need to wake it.");
           return;
         }
-        setPendingAction("wake-lan");
-        void api
-          .wakeAgent(agent.id)
-          .then((result) =>
-            onNotifyInfo(
-              "Wake on LAN sent",
-              `Magic packet sent to ${result.mac} (${result.broadcast}:${result.port}).`,
-            ),
-          )
-          .catch((error) => onNotifyError("Wake on LAN failed", String(error)))
-          .finally(() => setPendingAction(null));
+        setWakeOpen(true);
         return;
       }
 
@@ -345,33 +335,17 @@ export function AgentDetailPage({
             </div>
           )}
           {/* Live desktop first, full width; the device facts are a slim strip underneath. */}
-          <div
-            className={`flex flex-col gap-3 ${embedded ? "" : "px-3 pt-3 sm:px-5 sm:pt-4 md:px-8"} [&>.screen-remote-panel]:flex-[0_0_auto]!`}
-          >
-            {/* Offline: no live panel to show, just the device facts. */}
-            {agent.online && (
-              <ScreenTab
-                key={`${agent.id}:${dashboardAccountId ?? "unverified"}`}
-                embedded
-                agentId={agent.id}
-                sendWsMessage={sendWsMessage}
-                dashboardRole={dashboardRole}
-                streamActive={agent.online}
-                online={agent.online}
-                agentInfo={resolvedInfo}
-                placeholderTitle={liveStatus?.window}
-                placeholderSub={liveStatus?.app}
-              />
-            )}
-            <AgentVitals
-              agent={agent}
-              info={resolvedInfo}
-              liveStatus={liveStatus}
-              uptimeText={formatUptime(uptimeSecs)}
-              lastSeenText={formatLastSeen(agent.last_seen)}
-              version={version}
-            />
-          </div>
+          <AgentToolHeader
+            embedded={embedded}
+            agent={agent}
+            dashboardAccountId={dashboardAccountId}
+            sendWsMessage={sendWsMessage}
+            dashboardRole={dashboardRole}
+            resolvedInfo={resolvedInfo}
+            liveStatus={liveStatus}
+            uptimeSecs={uptimeSecs}
+            version={version}
+          />
 
           <AgentSectionNav
             agentName={agent.name}
@@ -391,6 +365,24 @@ export function AgentDetailPage({
           </div>
         </div>
 
+        <WakeDialog
+          open={wakeOpen}
+          onOpenChange={setWakeOpen}
+          onSend={async (opts) => {
+            setPendingAction("wake-lan");
+            try {
+              const result = await api.wakeAgent(agent.id, opts);
+              onNotifyInfo(
+                "Wake packet sent",
+                `Sent to ${result.mac} (${result.broadcast}:${result.port}). Awakening is unconfirmed; wait for the agent to come online.`,
+              );
+            } catch (error) {
+              onNotifyError("Wake on LAN failed", String(error));
+            } finally {
+              setPendingAction(null);
+            }
+          }}
+        />
         <AgentActionDialogs
           agentName={agent.name}
           confirmAction={confirmAction}
@@ -487,4 +479,62 @@ function AgentActionDialogs({
       </AlertDialog>
     </>
   );
+}
+
+function AgentToolHeader({
+  embedded,
+  agent,
+  dashboardAccountId,
+  sendWsMessage,
+  dashboardRole,
+  resolvedInfo,
+  liveStatus,
+  uptimeSecs,
+  version,
+}: {
+  embedded: boolean;
+  agent: Agent;
+  dashboardAccountId: string | null;
+  sendWsMessage: (msg: unknown) => void;
+  dashboardRole: "admin" | "operator" | "viewer" | null;
+  resolvedInfo: AgentInfo | null;
+  liveStatus: AgentLiveStatus | undefined;
+  uptimeSecs: number | undefined;
+  version: string;
+}) {
+  return (
+    <div
+      className={`flex flex-col gap-3 ${embedded ? "" : "px-3 pt-3 sm:px-5 sm:pt-4 md:px-8"} [&>.screen-remote-panel]:flex-[0_0_auto]!`}
+    >
+      {/* Offline: no live panel to show, just the device facts. */}
+      {agent.online && (
+        <ScreenTab
+          key={`${agent.id}:${dashboardAccountId ?? "unverified"}`}
+          embedded
+          agentId={agent.id}
+          sendWsMessage={sendWsMessage}
+          dashboardRole={dashboardRole}
+          streamActive={agent.online}
+          online={agent.online}
+          agentInfo={resolvedInfo}
+          placeholderTitle={liveStatus?.window}
+          placeholderSub={liveStatus?.app}
+        />
+      )}
+      <AgentVitals
+        agent={agent}
+        info={resolvedInfo}
+        liveStatus={liveStatus}
+        uptimeText={formatUptime(uptimeSecs)}
+        lastSeenText={formatLastSeen(agent.last_seen)}
+        version={version}
+      />
+    </div>
+  );
+}
+
+function agentInfoTimestamp(resolvedInfo: import("@/api/types").AgentInfo | null) {
+  return typeof resolvedInfo?.ts === "number" && Number.isFinite(resolvedInfo.ts)
+    ? resolvedInfo.ts
+    : null;
 }

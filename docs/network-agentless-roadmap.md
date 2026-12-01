@@ -37,22 +37,12 @@ No TLS decryption or exact HTTPS URL/content promise in the default product.
 
 ## Deliverable slices
 
-### 1. Safely leave the experiment
+### 1. Retire experimental setup
 
-- The parent chose to remove the experimental Family Wi-Fi/network and use
-  existing Dream WiFi. Remove only verified Vantyr-owned resources; preserve
-  Dream credentials, ordinary Wi-Fi authentication and unrelated networks.
-- Use the journaled owned-field recovery/transition machinery with current
-  readback. Do not blindly replay historical site-wide portal snapshots.
-- Preserve DNS on10.77.0.53, existing list/custom rules, other SSIDs, networks,
-  VLANs, DHCP ranges, unrelated firewall policies and the shared Authentik service.
-- Stop Vantyr-owned RADIUS/portal/proxy dependencies only after proving normal
-  Wi-Fi, DHCP, DNS and internet access work and no remaining users depend on them.
-- Preserve private custody, recovery receipts and compatible rollback until
-  transition acceptance. Already installed phone certificates are not silently
-  removed; provide optional cleanup instructions, no further trust requirement.
-- Keep advanced historical recovery controls accessible while effects exist;
-  do not merely hide the UI and leave live clients trapped behind the old flow.
+The RADIUS service and enterprise Wi-Fi setup APIs are retired. Existing saved
+journals remain available in the database for operator reconciliation. Router
+changes are blocked while an old journal records unreconciled effects. Preserve
+credential custody and unrelated networks when migrating an older installation.
 
 ### 2. Automatic inventory
 
@@ -111,29 +101,6 @@ network isolation and counter resets. Preserve last good protection and clearly
 mark observation freshness/limits. Test one representative real client; do not
 claim all platforms/controllers or encrypted traffic contents are covered.
 
-No live controller transition, service teardown or DPI support claim follows
-from this roadmap alone. Current deployment/evidence is in network-continuation.md.
-
-## Delivery evidence — 2026-11-30
-
-Family SSID, its VLAN/network, owned RADIUS profile, three owned firewall policies,
-and the three switch trunk memberships are removed. Other Wi-Fi/networks and
-firewall semantics were compared before/after. Site guest destination and the
-Vantyr-specific shared ingress exception were restored; normal HTTPS remains.
-Family sign-in is disabled, saved Family network selection cleared, dedicated
-RADIUS containers stopped with restart disabled, and in-process phone/proxy
-configuration disabled. Recovery history/private keys are retained for audit;
-shared Authentik and existing admin sign-in remain intact.
-
-The new server imports router clients by exact Home-scoped canonical MAC,
-preserves parent labels/assignments, and saves one latest scoped snapshot. The
-parent sees Devices/Application traffic and per-device recent DNS by its current
-observed address, with an explicit address-reuse limitation. Fleet devices link
-to the same network activity. Router setup retains ordinary connect/select/
-reviewed-DNS controls, without presenting captive portal, trust or Wi-Fi identity
-steps as normal setup. Source/tests/build/deployment receipts are in the latest
-continuation entry; this does not claim every console version was tested.
-
-Future corrections such as randomized-MAC merging remain explicit parent actions;
-there is no automatic hostname/person identity merge. Traffic names are router
-classification, not exact browser URLs, decrypted content or time-spent evidence.
+This roadmap describes product scope, not evidence of changes to any live
+installation. Controller support must be checked against the adapter's supported
+versions and fixtures.

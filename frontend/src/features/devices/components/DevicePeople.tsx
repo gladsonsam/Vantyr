@@ -1,3 +1,5 @@
+import type { NetworkPerson } from "@/api/types";
+import type { UseMutationResult } from "@tanstack/react-query";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Plus, UserRound, Check, Sparkles } from "lucide-react";
@@ -108,98 +110,15 @@ export function DevicePeople({ device }: { device: DeviceRow }) {
             {content}
             <ChevronDown className="size-3.5" aria-hidden="true" />
           </PopoverTrigger>
-          <PopoverContent align="end" className="w-80 max-w-[calc(100vw-2rem)] space-y-3">
-            <p className="text-sm font-medium">Assign people</p>
-            {persons.isPending ? (
-              <p className="text-sm text-muted-foreground">Loading…</p>
-            ) : persons.isError ? (
-              <p role="alert" className="text-sm text-destructive">
-                {errorText(persons.error)}
-              </p>
-            ) : (
-              <ul className="max-h-56 overflow-y-auto">
-                {choices.map((person) => {
-                  const checked = selected.has(person.id);
-                  const suggested = !checked && suggestsPerson(device.label, person.display_name);
-                  return (
-                    <li key={person.id}>
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        disabled={mutation.isPending}
-                        onClick={() =>
-                          mutation.mutate({
-                            ids: checked
-                              ? [...selected].filter((id) => id !== person.id)
-                              : [...selected, person.id],
-                          })
-                        }
-                        className="flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-left hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-                      >
-                        <Avatar size="sm">
-                          <AvatarFallback>{initials(person.display_name)}</AvatarFallback>
-                        </Avatar>
-                        <span className="min-w-0 flex-1 truncate text-sm">
-                          {person.display_name}
-                        </span>
-                        {suggested ? (
-                          <Sparkles
-                            className="size-3.5 text-amber-400"
-                            aria-label="Suggested from device name"
-                          />
-                        ) : null}
-                        <span
-                          className={`flex size-4 items-center justify-center rounded border ${checked ? "border-foreground bg-foreground text-background" : "border-border"}`}
-                        >
-                          {checked ? <Check className="size-3" aria-hidden="true" /> : null}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-                {!choices.length ? (
-                  <li className="py-2 text-sm text-muted-foreground">Add someone below.</li>
-                ) : null}
-              </ul>
-            )}
-            <form
-              className="flex gap-2 border-t pt-3"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (name.trim()) mutation.mutate({ ids: [...selected], newName: name.trim() });
-              }}
-            >
-              <input
-                aria-label="New person's name"
-                placeholder="New person…"
-                maxLength={120}
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                disabled={mutation.isPending}
-                className="h-9 min-w-0 flex-1 rounded-lg border bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring"
-              />
-              <Button
-                type="submit"
-                variant="outline"
-                size="icon"
-                disabled={!name.trim() || mutation.isPending}
-                aria-label="Add and assign person"
-              >
-                <Plus className="size-4" />
-              </Button>
-            </form>
-            {mutation.isPending ? (
-              <p role="status" className="text-xs text-muted-foreground">
-                Saving…
-              </p>
-            ) : null}
-            {mutation.isError ? (
-              <p role="alert" className="text-sm text-destructive">
-                {errorText(mutation.error)}
-              </p>
-            ) : null}
-          </PopoverContent>
+          <DevicePeopleEditor
+            persons={persons}
+            choices={choices}
+            selected={selected}
+            device={device}
+            mutation={mutation}
+            name={name}
+            setName={setName}
+          />
         </Popover>
       ) : (
         <span className="flex items-center gap-2 text-sm text-muted-foreground">{content}</span>
@@ -208,5 +127,137 @@ export function DevicePeople({ device }: { device: DeviceRow }) {
         Labels who uses this device. It does not verify who is using it right now.
       </HelpTip>
     </div>
+  );
+}
+
+function DevicePersonChoices({
+  choices,
+  selected,
+  device,
+  mutation,
+}: {
+  choices: NetworkPerson[];
+  selected: Set<string>;
+  device: DeviceRow;
+  mutation: UseMutationResult<void, Error, { ids: string[]; newName?: string }, unknown>;
+}) {
+  return (
+    <ul className="max-h-56 overflow-y-auto">
+      {choices.map((person) => {
+        const checked = selected.has(person.id);
+        const suggested = !checked && suggestsPerson(device.label, person.display_name);
+        return (
+          <li key={person.id}>
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={checked}
+              disabled={mutation.isPending}
+              onClick={() =>
+                mutation.mutate({
+                  ids: checked
+                    ? [...selected].filter((id) => id !== person.id)
+                    : [...selected, person.id],
+                })
+              }
+              className="flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-left hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
+            >
+              <Avatar size="sm">
+                <AvatarFallback>{initials(person.display_name)}</AvatarFallback>
+              </Avatar>
+              <span className="min-w-0 flex-1 truncate text-sm">{person.display_name}</span>
+              {suggested ? (
+                <Sparkles
+                  className="size-3.5 text-amber-400"
+                  aria-label="Suggested from device name"
+                />
+              ) : null}
+              <span
+                className={`flex size-4 items-center justify-center rounded border ${checked ? "border-foreground bg-foreground text-background" : "border-border"}`}
+              >
+                {checked ? <Check className="size-3" aria-hidden="true" /> : null}
+              </span>
+            </button>
+          </li>
+        );
+      })}
+      {!choices.length ? (
+        <li className="py-2 text-sm text-muted-foreground">Add someone below.</li>
+      ) : null}
+    </ul>
+  );
+}
+
+function DevicePeopleEditor({
+  persons,
+  choices,
+  selected,
+  device,
+  mutation,
+  name,
+  setName,
+}: {
+  persons: import("@tanstack/react-query").UseQueryResult<{ persons: NetworkPerson[] }, Error>;
+  choices: NetworkPerson[];
+  selected: Set<string>;
+  device: DeviceRow;
+  mutation: UseMutationResult<void, Error, { ids: string[]; newName?: string }, unknown>;
+  name: string;
+  setName: import("react").Dispatch<import("react").SetStateAction<string>>;
+}) {
+  return (
+    <PopoverContent align="end" className="w-80 max-w-[calc(100vw-2rem)] space-y-3">
+      <p className="text-sm font-medium">Assign people</p>
+      {persons.isPending ? (
+        <p className="text-sm text-muted-foreground">Loading…</p>
+      ) : persons.isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {errorText(persons.error)}
+        </p>
+      ) : (
+        <DevicePersonChoices
+          choices={choices}
+          selected={selected}
+          device={device}
+          mutation={mutation}
+        />
+      )}
+      <form
+        className="flex gap-2 border-t pt-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (name.trim()) mutation.mutate({ ids: [...selected], newName: name.trim() });
+        }}
+      >
+        <input
+          aria-label="New person's name"
+          placeholder="New person…"
+          maxLength={120}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          disabled={mutation.isPending}
+          className="h-9 min-w-0 flex-1 rounded-lg border bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring"
+        />
+        <Button
+          type="submit"
+          variant="outline"
+          size="icon"
+          disabled={!name.trim() || mutation.isPending}
+          aria-label="Add and assign person"
+        >
+          <Plus className="size-4" />
+        </Button>
+      </form>
+      {mutation.isPending ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          Saving…
+        </p>
+      ) : null}
+      {mutation.isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {errorText(mutation.error)}
+        </p>
+      ) : null}
+    </PopoverContent>
   );
 }

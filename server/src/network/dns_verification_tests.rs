@@ -183,5 +183,4 @@ fn ttl_bounds_are_capped_at_one_minute_and_two_minutes() {
     assert_eq!(dto::CHALLENGE_TTL_SECS, 60);
     assert_eq!(dto::VERIFICATION_TTL_SECS, 60);
     assert_eq!(dto::MAX_CHALLENGES, 8);
-    assert!(dto::CHALLENGE_TTL_SECS <= 60);
 }

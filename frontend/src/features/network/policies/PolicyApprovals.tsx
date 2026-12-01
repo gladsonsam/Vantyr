@@ -133,24 +133,9 @@ function CreateApprovalDialog({
   const deviceList = devices.data?.devices ?? [];
   const personList = persons.data?.persons ?? [];
 
-  const scope: NetworkPolicyExceptionScope | null =
-    kind === "device" && deviceId
-      ? { device: deviceId }
-      : kind === "person" && personId
-        ? { person: personId }
-        : kind === "device_action" && deviceId
-          ? { device_action: { device_id: deviceId, action } }
-          : null;
+  const scope = approvalScope(kind, deviceId, personId, action);
   const ruleProblem = rules.map(ruleIssue).find((m) => m !== null) ?? null;
-  const problem = !sessionId
-    ? "Choose your current verified sign-in."
-    : !scope
-      ? "Choose what the approval covers."
-      : rules.length === 0
-        ? "Add at least one rule."
-        : rules.length > 128
-          ? "At most 128 rules."
-          : ruleProblem;
+  const problem = approvalFormProblem(sessionId, scope, rules.length, ruleProblem);
 
   const reset = () => {
     setSessionId("");
@@ -190,97 +175,26 @@ function CreateApprovalDialog({
       }}
     >
       <div className="grid gap-4">
-        <div className="space-y-2">
-          <Label htmlFor="approval-session">Your current verified sign-in</Label>
-          {live.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              You have no current verified sign-in on a personal device in this household. Enrol
-              your device and sign in through your identity provider first.{" "}
-              <Link
-                className="text-primary underline-offset-4 hover:underline"
-                to={`/network/enroll/${household}`}
-              >
-                Open enrollment
-              </Link>
-            </p>
-          ) : (
-            <Select value={sessionId} onValueChange={(v) => setSessionId((v as string) ?? "")}>
-              <SelectTrigger id="approval-session" className="w-full">
-                <SelectValue placeholder="Choose a sign-in" />
-              </SelectTrigger>
-              <SelectContent>
-                {live.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.person_display_name} on{" "}
-                    {deviceList.find((d) => d.id === s.device_id)?.label ??
-                      `device ${s.device_id.slice(0, 8)}…`}
-                    {" / until "}
-                    {new Date(s.expires_at).toLocaleString()}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          <p className="text-xs text-muted-foreground">
-            The server checks that this is your exact current sign-in. Listing it here proves
-            nothing by itself.
-          </p>
-        </div>
+        <ApprovalSigninSession
+          live={live}
+          household={household}
+          sessionId={sessionId}
+          setSessionId={setSessionId}
+          deviceList={deviceList}
+        />
 
-        <div className="space-y-2">
-          <Label htmlFor="approval-kind">It covers</Label>
-          <Select value={kind} onValueChange={(v) => setKind((v as typeof kind) ?? "device")}>
-            <SelectTrigger id="approval-kind" className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="device">A device</SelectItem>
-              <SelectItem value="person">A person</SelectItem>
-              <SelectItem value="device_action">One kind of traffic on a device</SelectItem>
-            </SelectContent>
-          </Select>
-          {kind === "person" ? (
-            <Select value={personId} onValueChange={(v) => setPersonId((v as string) ?? "")}>
-              <SelectTrigger aria-label="Person" className="w-full">
-                <SelectValue placeholder="Choose a person" />
-              </SelectTrigger>
-              <SelectContent>
-                {personList.map((p) => (
-                  <SelectItem key={p.id} value={p.id}>
-                    {p.display_name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Select value={deviceId} onValueChange={(v) => setDeviceId((v as string) ?? "")}>
-              <SelectTrigger aria-label="Device" className="w-full">
-                <SelectValue placeholder="Choose a device" />
-              </SelectTrigger>
-              <SelectContent>
-                {deviceList.map((d) => (
-                  <SelectItem key={d.id} value={d.id}>
-                    {d.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          {kind === "device_action" ? (
-            <Select
-              value={action}
-              onValueChange={(v) => setAction((v as NetworkPolicyActionKind) ?? "http")}
-            >
-              <SelectTrigger aria-label="Kind of traffic" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="http">Web requests</SelectItem>
-                <SelectItem value="dns">DNS lookups</SelectItem>
-              </SelectContent>
-            </Select>
-          ) : null}
-        </div>
+        <ApprovalScopeFields
+          kind={kind}
+          setKind={setKind}
+          personId={personId}
+          setPersonId={setPersonId}
+          personList={personList}
+          deviceId={deviceId}
+          setDeviceId={setDeviceId}
+          deviceList={deviceList}
+          action={action}
+          setAction={setAction}
+        />
 
         <div className="space-y-2">
           <Label htmlFor="approval-duration">For</Label>
@@ -553,4 +467,172 @@ export function PolicyApprovals({ household }: { household: string }) {
       </ConfirmDeleteDialog>
     </SettingsSection>
   );
+}
+
+function ApprovalScopeFields({
+  kind,
+  setKind,
+  personId,
+  setPersonId,
+  personList,
+  deviceId,
+  setDeviceId,
+  deviceList,
+  action,
+  setAction,
+}: {
+  kind: "person" | "device" | "device_action";
+  setKind: import("react").Dispatch<
+    import("react").SetStateAction<"person" | "device" | "device_action">
+  >;
+  personId: string;
+  setPersonId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  personList: import("@/api/types").NetworkPerson[];
+  deviceId: string;
+  setDeviceId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  deviceList: import("@/api/types").NetworkDevice[];
+  action: NetworkPolicyActionKind;
+  setAction: import("react").Dispatch<import("react").SetStateAction<NetworkPolicyActionKind>>;
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor="approval-kind">It covers</Label>
+      <Select value={kind} onValueChange={(v) => setKind((v as typeof kind) ?? "device")}>
+        <SelectTrigger id="approval-kind" className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="device">A device</SelectItem>
+          <SelectItem value="person">A person</SelectItem>
+          <SelectItem value="device_action">One kind of traffic on a device</SelectItem>
+        </SelectContent>
+      </Select>
+      {kind === "person" ? (
+        <Select value={personId} onValueChange={(v) => setPersonId((v as string) ?? "")}>
+          <SelectTrigger aria-label="Person" className="w-full">
+            <SelectValue placeholder="Choose a person" />
+          </SelectTrigger>
+          <SelectContent>
+            {personList.map((p) => (
+              <SelectItem key={p.id} value={p.id}>
+                {p.display_name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : (
+        <Select value={deviceId} onValueChange={(v) => setDeviceId((v as string) ?? "")}>
+          <SelectTrigger aria-label="Device" className="w-full">
+            <SelectValue placeholder="Choose a device" />
+          </SelectTrigger>
+          <SelectContent>
+            {deviceList.map((d) => (
+              <SelectItem key={d.id} value={d.id}>
+                {d.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+      {kind === "device_action" ? (
+        <Select
+          value={action}
+          onValueChange={(v) => setAction((v as NetworkPolicyActionKind) ?? "http")}
+        >
+          <SelectTrigger aria-label="Kind of traffic" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="http">Web requests</SelectItem>
+            <SelectItem value="dns">DNS lookups</SelectItem>
+          </SelectContent>
+        </Select>
+      ) : null}
+    </div>
+  );
+}
+
+function ApprovalSigninSession({
+  live,
+  household,
+  sessionId,
+  setSessionId,
+  deviceList,
+}: {
+  live: import("@/api/types").NetworkOwnSession[];
+  household: string;
+  sessionId: string;
+  setSessionId: import("react").Dispatch<import("react").SetStateAction<string>>;
+  deviceList: import("@/api/types").NetworkDevice[];
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor="approval-session">Your current verified sign-in</Label>
+      {live.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          You have no current verified sign-in on a personal device in this household. Enrol your
+          device and sign in through your identity provider first.{" "}
+          <Link
+            className="text-primary underline-offset-4 hover:underline"
+            to={`/network/enroll/${household}`}
+          >
+            Open enrollment
+          </Link>
+        </p>
+      ) : (
+        <Select value={sessionId} onValueChange={(v) => setSessionId((v as string) ?? "")}>
+          <SelectTrigger id="approval-session" className="w-full">
+            <SelectValue placeholder="Choose a sign-in" />
+          </SelectTrigger>
+          <SelectContent>
+            {live.map((s) => (
+              <SelectItem key={s.id} value={s.id}>
+                {s.person_display_name} on{" "}
+                {deviceList.find((d) => d.id === s.device_id)?.label ??
+                  `device ${s.device_id.slice(0, 8)}…`}
+                {" / until "}
+                {new Date(s.expires_at).toLocaleString()}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+      <p className="text-xs text-muted-foreground">
+        The server checks that this is your exact current sign-in. Listing it here proves nothing by
+        itself.
+      </p>
+    </div>
+  );
+}
+
+function approvalScope(
+  kind: "device" | "person" | "device_action",
+  deviceId: string,
+  personId: string,
+  action: NetworkPolicyActionKind,
+): NetworkPolicyExceptionScope | null {
+  return kind === "device" && deviceId
+    ? { device: deviceId }
+    : kind === "person" && personId
+      ? { person: personId }
+      : kind === "device_action" && deviceId
+        ? { device_action: { device_id: deviceId, action } }
+        : null;
+}
+
+function approvalFormProblem(
+  sessionId: string,
+  scope: NetworkPolicyExceptionScope | null,
+  ruleCount: number,
+  ruleProblem: string | null,
+) {
+  return !sessionId
+    ? "Choose your current verified sign-in."
+    : !scope
+      ? "Choose what the approval covers."
+      : ruleCount === 0
+        ? "Add at least one rule."
+        : ruleCount > 128
+          ? "At most 128 rules."
+          : ruleProblem;
 }
