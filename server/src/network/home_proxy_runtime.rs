@@ -239,7 +239,7 @@ impl Shared {
                 .max(),
         })
     }
-    pub(super) fn status_for(&self, home: Uuid) -> Status {
+    pub(crate) fn status_for(&self, home: Uuid) -> Status {
         let current = self.current.lock();
         if current.home != Some(home) {
             return Status {

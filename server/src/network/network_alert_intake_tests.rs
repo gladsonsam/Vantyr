@@ -21,6 +21,14 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) async fn new(pool: PgPool) -> Self {
+        Self::seed(pool, false).await
+    }
+    // Seed the historical schema directly: current alert services require later
+    // usage tables and must never be used to manufacture a pre-0095 fixture.
+    pub(super) async fn legacy_0094(pool: PgPool) -> Self {
+        Self::seed(pool, true).await
+    }
+    async fn seed(pool: PgPool, legacy_0094: bool) -> Self {
         let admin:Uuid=sqlx::query_scalar("INSERT INTO dashboard_users(username,password_hash,role) VALUES($1,'owned-no-login','admin') RETURNING id").bind(Uuid::new_v4().to_string()).fetch_one(&pool).await.unwrap();
         let hid:Uuid=sqlx::query_scalar("INSERT INTO network_households(name,created_by) VALUES('owned intake',$1) RETURNING id").bind(admin).fetch_one(&pool).await.unwrap();
         sqlx::query("INSERT INTO network_grants(household_id,user_id,grant_name) VALUES($1,$2,'network_admin')").bind(hid).bind(admin).execute(&pool).await.unwrap();
@@ -59,42 +67,57 @@ impl Fixture {
             .unwrap();
             bearers.push(super::gateway_auth::format_bearer(id, &secret));
         }
-        let mut tx = pool.begin().await.unwrap();
-        super::db::lock_household(&mut tx, hid).await.unwrap();
-        let _: Uuid = sqlx::query_scalar("SELECT id FROM dashboard_users WHERE id=$1 FOR UPDATE")
-            .bind(admin)
-            .fetch_one(&mut *tx)
+        let rule = if legacy_0094 {
+            let binding = Uuid::new_v4();
+            sqlx::query("INSERT INTO network_alert_bindings(household_id,id,recipient_user_id,kind,provider_id) VALUES($1,$2,$3,'user_push','web_push')")
+                .bind(hid).bind(binding).bind(admin).execute(&pool).await.unwrap();
+            let rule = Uuid::new_v4();
+            let body = json!({"family":"network","name":"owned intake rule","enabled":true,
+                "scope":{"kind":"household"},"condition":{"kind":"domain","host":"example.test","mode":"suffix"},
+                "cooldown_secs":0,"recipient_binding_ids":[binding]});
+            sqlx::query("INSERT INTO network_alert_rules(household_id,id,revision,body,created_at,updated_at) VALUES($1,$2,1,$3,clock_timestamp(),clock_timestamp())")
+                .bind(hid).bind(rule).bind(body).execute(&pool).await.unwrap();
+            rule
+        } else {
+            let mut tx = pool.begin().await.unwrap();
+            super::db::lock_household(&mut tx, hid).await.unwrap();
+            let _: Uuid =
+                sqlx::query_scalar("SELECT id FROM dashboard_users WHERE id=$1 FOR UPDATE")
+                    .bind(admin)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            let ctx = alerts::PrelockedHousehold::after_caller_locks(&mut tx, hid, &[admin])
+                .await
+                .unwrap();
+            let binding = alerts::create_binding(
+                &mut tx,
+                &ctx,
+                admin,
+                admin,
+                alerts::BindingDestination::UserPush,
+            )
             .await
             .unwrap();
-        let ctx = alerts::PrelockedHousehold::after_caller_locks(&mut tx, hid, &[admin])
-            .await
+            let rule = validate_rule(NetworkRuleWrite {
+                family: AlertFamily::Network,
+                name: "owned intake rule".into(),
+                enabled: true,
+                scope: NetworkScope::Household {},
+                condition: NetworkCondition::Domain {
+                    host: "example.test".into(),
+                    mode: DomainMode::Suffix,
+                },
+                cooldown_secs: 0,
+                recipient_binding_ids: vec![binding],
+            })
             .unwrap();
-        let binding = alerts::create_binding(
-            &mut tx,
-            &ctx,
-            admin,
-            admin,
-            alerts::BindingDestination::UserPush,
-        )
-        .await
-        .unwrap();
-        let rule = validate_rule(NetworkRuleWrite {
-            family: AlertFamily::Network,
-            name: "owned intake rule".into(),
-            enabled: true,
-            scope: NetworkScope::Household {},
-            condition: NetworkCondition::Domain {
-                host: "example.test".into(),
-                mode: DomainMode::Suffix,
-            },
-            cooldown_secs: 0,
-            recipient_binding_ids: vec![binding],
-        })
-        .unwrap();
-        let (rule, _) = alerts::save_rule(&mut tx, &ctx, admin, None, rule, Utc::now())
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+            let (rule, _) = alerts::save_rule(&mut tx, &ctx, admin, None, rule, Utc::now())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            rule
+        };
         Self {
             pool,
             hid,

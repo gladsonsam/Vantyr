@@ -1332,7 +1332,7 @@ async fn case_family_phone(pool: PgPool) {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let created: Value = response.json().await.unwrap();
-        let first = fixture.consume_phone_setup(&created).await;
+        let first = fixture.consume_phone_setup(hid, &created).await;
         assert_eq!(first["mode"],"home_wifi");
         assert_eq!(first["home_wifi"]["wifi_ssids"][0],"Owned family Wi-Fi");
         assert_eq!(
@@ -1387,7 +1387,7 @@ async fn case_family_phone(pool: PgPool) {
             "deleted assignment cascaded only its family-issued setup"
         );
         let handoff = fixture
-            .consume_phone_setup(&response.json::<Value>().await.unwrap())
+            .consume_phone_setup(hid, &response.json::<Value>().await.unwrap())
             .await;
         // A stale parent revision cannot revoke/replace a newer person link.
         let response = send(
@@ -1550,7 +1550,7 @@ impl Fixture {
         )
         .await
     }
-    async fn consume_phone_setup(&self, created: &Value) -> Value {
+    async fn consume_phone_setup(&self, home: Uuid, created: &Value) -> Value {
         let url = Url::parse(created["setup_url"].as_str().unwrap()).unwrap();
         assert_eq!(
             url.origin().ascii_serialization(),
@@ -1577,7 +1577,12 @@ impl Fixture {
             }
         })
         .await
-        .expect("family phone runtime preparation");
+        .unwrap_or_else(|error| {
+            panic!(
+                "family phone runtime preparation: {error}; phase={}",
+                self.state.home_web_protection.status_for(home).phase
+            )
+        });
         let response = send(
             self.client
                 .post(format!("{}/device/network/web-protection/setup", self.base))

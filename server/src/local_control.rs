@@ -79,7 +79,12 @@ mod unix {
             Err(e) => return Err(e.into()),
         }
         // Publish after chmod, so clients never observe a permissive socket.
-        let temporary = directory.join(format!(".control-{}.sock", uuid::Uuid::new_v4()));
+        // Keep the staging basename no longer than control.sock. Otherwise a
+        // valid final Unix socket path can exceed SUN_LEN only during publish.
+        use base64::Engine as _;
+        let nonce = uuid::Uuid::new_v4();
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&nonce.as_bytes()[..8]);
+        let temporary = directory.join(format!(".{nonce}"));
         let listener = tokio::net::UnixListener::bind(&temporary)?;
         let publish = (|| -> anyhow::Result<()> {
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;

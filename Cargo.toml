@@ -29,3 +29,9 @@ resolver = "2"
 # Maintained compatibility patch: remove vulnerable pre-0.7 crypto-bigint stack.
 [patch.crates-io]
 web-push-native = { path = "server/patches/web-push-native" }
+
+# Integration tests use the real vault KDF and production work factors. Compile
+# its CPU-intensive loops normally so debug builds honor existing readiness
+# deadlines; do not reduce KDF strength or relax those tests.
+[profile.test.package.scrypt]
+opt-level = 3

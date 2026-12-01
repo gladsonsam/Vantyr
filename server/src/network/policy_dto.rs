@@ -50,6 +50,19 @@ pub fn valid_revision(value: u64) -> bool {
     value >= 1 && value <= i64::MAX as u64
 }
 
+fn deserialize_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let value = u64::deserialize(deserializer)?;
+    if valid_revision(value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "revision must be between 1 and the BIGINT maximum",
+        ))
+    }
+}
+
 // ─── Requests ────────────────────────────────────────────────────────────────
 
 /// Presence of a server-only publication field. Missing is distinct from an
@@ -152,9 +165,11 @@ pub enum DisableDeviceProfilesIntent {
 #[serde(deny_unknown_fields)]
 pub struct DisableDeviceProfilesBody {
     /// Optimistic-concurrency token for the current head revision.
+    #[serde(deserialize_with = "deserialize_revision")]
     pub expected_revision: u64,
     /// Revision whose content is used: the current head for an assignment-only
     /// edit, or a historical legacy (unmanaged) revision for a full restore.
+    #[serde(deserialize_with = "deserialize_revision")]
     pub source_revision: u64,
     pub intent: DisableDeviceProfilesIntent,
 }
@@ -796,6 +811,8 @@ mod tests {
             serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"disable_managed_device_profile_selection","force":true}),
             serde_json::json!({"expected_revision":null,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
             serde_json::json!({"expected_revision":0,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"expected_revision":3,"source_revision":0,"intent":"disable_managed_device_profile_selection"}),
+            serde_json::json!({"expected_revision":u64::MAX,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
             serde_json::json!({"expected_revision":-1,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
             serde_json::json!({"expected_revision":3,"source_revision":"2","intent":"disable_managed_device_profile_selection"}),
         ];
