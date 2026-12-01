@@ -149,6 +149,18 @@ async fn installed_exact_txt_has_zero_ttl_and_no_upstream() {
         )
         .unwrap();
     assert_eq!(server.challenge_count(), 1);
+    assert_eq!(
+        vantyr_network_dns::controlled_txt_query(
+            target,
+            Transport::Udp,
+            &name,
+            Duration::from_secs(2)
+        )
+        .await
+        .unwrap(),
+        Some(proof.clone()),
+        "the controlled probe must send .invalid names to the selected worker",
+    );
 
     // Real UDP query through the maintained Hickory codec. The canary branch
     // runs before policy and upstream, so no upstream is configured or needed.
