@@ -1,3 +1,4 @@
+import { Alert, AlertTitle, AlertDescription } from "@vantyr/ui/components/alert";
 import { forEachConcurrent } from "@/lib/forEachConcurrent";
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -46,24 +47,28 @@ export function AddressDnsActivity({
   home,
   device,
   live = true,
+  agentId,
 }: {
   home: string;
-  device: RouterObservedClient;
+  device?: RouterObservedClient;
+  agentId?: string;
   live?: boolean;
 }) {
   const q = useQuery({
-    queryKey: ["network", home, "address-dns", device.device_id],
+    queryKey: ["network", home, "address-dns", agentId ?? device?.device_id],
     queryFn: async () =>
       dnsSchema.parse(
         await get(
-          `/network/households/${home}/router-observations/devices/${device.device_id}/dns`,
+          agentId
+            ? `/network/households/${home}/agent-observations/${agentId}/dns`
+            : `/network/households/${home}/router-observations/devices/${device?.device_id}/dns`,
         ),
       ),
-    enabled: !!device.device_id && !!device.address,
+    enabled: !!home && (!!agentId || (!!device?.device_id && !!device.address)),
     retry: false,
     refetchInterval: live ? 15000 : false,
   });
-  if (!device.address)
+  if (!agentId && !device?.address)
     return (
       <p className="py-6 text-sm text-muted-foreground">
         No current network address is available for this device.
@@ -71,29 +76,44 @@ export function AddressDnsActivity({
     );
   if (q.isPending)
     return (
-      <section className="space-y-4">
+      <section className="min-h-64 space-y-4">
         <h3 className="font-semibold">DNS activity</h3>
         <div className="h-48 animate-pulse rounded-xl bg-muted/30" />
       </section>
     );
-  if (q.isError)
+  if (q.isError && !q.data)
     return (
-      <section className="space-y-3">
+      <section className="min-h-64 space-y-3">
         <h3 className="font-semibold">DNS activity</h3>
-        <p role="alert" className="text-sm text-muted-foreground">
-          {errorText(q.error)}
-        </p>
-        <Button variant="outline" size="sm" onClick={() => q.refetch()}>
-          Try again
-        </Button>
+        <Alert role="status">
+          <AlertTitle>DNS activity unavailable</AlertTitle>
+          <AlertDescription>{errorText(q.error)}</AlertDescription>
+          <Button variant="outline" size="sm" onClick={() => q.refetch()}>
+            Try again
+          </Button>
+        </Alert>
       </section>
     );
   return (
-    <DnsActivityHistory
-      events={q.data.events}
-      truncated={q.data.truncated}
-      address={q.data.addresses?.join(", ") ?? q.data.address}
-    />
+    <div className="relative min-h-64">
+      <DnsActivityHistory
+        events={q.data!.events}
+        truncated={q.data!.truncated}
+        address={q.data!.addresses?.join(", ") ?? q.data!.address}
+      />
+      {q.isError ? (
+        <Alert
+          role="status"
+          className="absolute bottom-3 right-3 z-10 max-h-40 w-72 max-w-full overflow-auto shadow-lg"
+        >
+          <AlertTitle>Showing saved DNS activity</AlertTitle>
+          <AlertDescription>{errorText(q.error)}</AlertDescription>
+          <Button variant="outline" size="sm" onClick={() => void q.refetch()}>
+            Try again
+          </Button>
+        </Alert>
+      ) : null}
+    </div>
   );
 }
 
@@ -126,12 +146,20 @@ export function RouterDeviceActivity({ deviceId }: { deviceId: string }) {
     },
     onSettled: () => qc.invalidateQueries({ queryKey: ["network", home] }),
   });
-  if (q.isPending) return <div className="h-48 animate-pulse rounded-xl bg-muted/30" />;
-  if (q.isError || !site || !device)
+  if (q.isPending) return <div className="min-h-64 animate-pulse rounded-xl bg-muted/30" />;
+  if (!site || !device)
     return (
-      <p role="status" className="text-sm text-muted-foreground">
-        {q.isError ? errorText(q.error) : "No recent router activity for this device."}
-      </p>
+      <section className="min-h-64">
+        <Alert role="status">
+          <AlertTitle>
+            {q.isError ? "Router activity unavailable" : "No recent router activity"}
+          </AlertTitle>
+          {q.isError ? <AlertDescription>{errorText(q.error)}</AlertDescription> : null}
+          <Button variant="outline" size="sm" onClick={() => void q.refetch()}>
+            Try again
+          </Button>
+        </Alert>
+      </section>
     );
   const down = device.applications.reduce((n, a) => n + a.received_bytes, 0),
     up = device.applications.reduce((n, a) => n + a.transmitted_bytes, 0);
@@ -146,11 +174,16 @@ export function RouterDeviceActivity({ deviceId }: { deviceId: string }) {
         live={live}
         refresh={refresh}
       />
-      {refresh.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          {errorText(refresh.error)}
-        </p>
-      ) : null}
+      <div className="h-20 overflow-auto" aria-live="polite">
+        {refresh.isError || q.isError ? (
+          <Alert role="status">
+            <AlertTitle>
+              {q.isError ? "Showing saved router activity" : "Refresh failed"}
+            </AlertTitle>
+            <AlertDescription>{errorText(refresh.error ?? q.error)}</AlertDescription>
+          </Alert>
+        ) : null}
+      </div>
       <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
         <span>
           {site.stale ? "Saved router data / " : "Updated "}
@@ -189,7 +222,9 @@ export function RouterDeviceActivity({ deviceId }: { deviceId: string }) {
         ) : (
           <ApplicationTraffic apps={device.applications} />
         )}
-        <AddressDnsActivity key={deviceId} home={home} device={device} live={live} />
+        {!grouped.agentNetwork?.length ? (
+          <AddressDnsActivity key={deviceId} home={home} device={device} live={live} />
+        ) : null}
       </div>
     </section>
   );
@@ -339,4 +374,15 @@ function summarizeRouterActivity(
   );
 
   return { observations, site, device, trafficAvailable };
+}
+
+export function AgentDnsActivity() {
+  const device = useDevice();
+  const access = useNetworkAccess();
+  if (!device.agentId || !device.agentNetwork?.length || access.state !== "ready") return null;
+  return (
+    <div className="min-h-64">
+      <AddressDnsActivity home={access.household.id} agentId={device.agentId} />
+    </div>
+  );
 }

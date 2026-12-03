@@ -1,3 +1,4 @@
+import { Popover, PopoverTrigger, PopoverContent } from "@vantyr/ui/components/popover";
 import { WakeDialog } from "@/components/common/WakeDialog";
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -34,7 +35,7 @@ export function OverviewPage() {
     useAgents();
   const fleetActions = useFleetActions();
   const [wakeIds, setWakeIds] = useState<string[]>([]);
-  const { rows: deviceRows } = useDeviceRows();
+  const { rows: deviceRows, hasHousehold, partialError } = useDeviceRows();
   // Devices that connect without an agent share the grid with the agent devices.
   const agentless = deviceRows.filter((row) => row.origin === "household" && row.agentId === null);
   const loadingAgents = !initialized;
@@ -42,6 +43,9 @@ export function OverviewPage() {
   const [refreshing, setRefreshing] = useState(false);
 
   const queryClient = useQueryClient();
+  const refreshDevices = async () => {
+    await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["network"] })]);
+  };
   const isAdmin = currentUser?.role === "admin";
   const claimsQuery = useQuery({ ...enrollmentQueries.claims(), enabled: isAdmin });
   const enrollClaims: PendingAgentClaim[] = claimsQuery.isError
@@ -98,6 +102,27 @@ export function OverviewPage() {
   return (
     <>
       <PageActions>
+        {(hasHousehold || partialError) && (
+          <Popover>
+            <PopoverTrigger
+              render={<Button variant="outline" className={partialError ? "text-warning" : ""} />}
+            >
+              Network
+            </PopoverTrigger>
+            <PopoverContent className="w-80">
+              <Alert role="status">
+                <AlertDescription>
+                  {partialError
+                    ? "Some network data could not be loaded. The device list may be incomplete."
+                    : "Agent, router and DNS sources are available."}
+                </AlertDescription>
+                <Button variant="outline" size="sm" onClick={() => void refreshDevices()}>
+                  Refresh sources
+                </Button>
+              </Alert>
+            </PopoverContent>
+          </Popover>
+        )}
         {isAdmin && (
           <Button onClick={() => setAddAgentOpen(true)}>
             <Plus /> Enroll agent
@@ -108,7 +133,7 @@ export function OverviewPage() {
           loading={refreshing}
           onClick={() => {
             setRefreshing(true);
-            void refresh().finally(() => setRefreshing(false));
+            void refreshDevices().finally(() => setRefreshing(false));
           }}
         />
       </PageActions>
@@ -141,7 +166,7 @@ export function OverviewPage() {
         otherDevices={agentless}
         onSelectAgent={openAgent}
         onOpenScreen={(agentId) => openAgent(agentId, "live")}
-        onRefresh={refresh}
+        onRefresh={refreshDevices}
         onBatchWake={setWakeIds}
         onBulkScript={() => {}}
         onBulkAddToGroup={isAdmin ? () => {} : undefined}

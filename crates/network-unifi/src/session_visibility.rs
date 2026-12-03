@@ -40,7 +40,7 @@ fn number(v: &Value, key: &str) -> Result<u64, Error> {
         .filter(|v| *v <= 9_007_199_254_740_991)
         .ok_or_else(malformed)
 }
-fn canonical(s: &str) -> Option<String> {
+pub(crate) fn canonical(s: &str) -> Option<String> {
     let parts: Vec<_> = s.split(':').collect();
     if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
         return None;

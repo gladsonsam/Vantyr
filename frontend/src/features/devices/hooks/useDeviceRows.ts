@@ -1,3 +1,4 @@
+import { agentObservationsSchema, combineAgentNetwork } from "../lib/agentNetwork";
 import { deviceLinksSchema, mergeDeviceRows } from "../lib/deviceLinks";
 import { useNow } from "@/features/network/lib/useNow";
 import { get } from "@/api/client";
@@ -15,7 +16,12 @@ const NO_AGENTS: never[] = [];
  * Every device, from the live agents plus the household inventory when the server has one. Without
  * an inventory (or without access to it) the list is simply the agents, so the page works anywhere.
  */
-export function useDeviceRows(): { rows: DeviceRow[]; loading: boolean; hasHousehold: boolean } {
+export function useDeviceRows(): {
+  rows: DeviceRow[];
+  loading: boolean;
+  hasHousehold: boolean;
+  partialError: boolean;
+} {
   const { agents, initialized } = useAgents();
   const now = useNow();
   const access = useNetworkAccess();
@@ -23,6 +29,14 @@ export function useDeviceRows(): { rows: DeviceRow[]; loading: boolean; hasHouse
   const enabled = household !== null;
   const id = household ?? "";
 
+  const agentNetwork = useQuery({
+    queryKey: ["network", id, "agent-observations"],
+    queryFn: async () =>
+      agentObservationsSchema.parse(await get(`/network/households/${id}/agent-observations`)),
+    enabled,
+    refetchInterval: 30000,
+    retry: false,
+  });
   const links = useQuery({
     queryKey: ["network", id, "device-links"],
     queryFn: async () =>
@@ -104,6 +118,7 @@ export function useDeviceRows(): { rows: DeviceRow[]; loading: boolean; hasHouse
                     : [],
                   observedAt: site.observed_at,
                   recent:
+                    c.connected !== false &&
                     !site.stale &&
                     serverNow - Date.parse(site.observed_at) <= 180000 &&
                     c.last_seen !== null &&
@@ -129,5 +144,35 @@ export function useDeviceRows(): { rows: DeviceRow[]; loading: boolean; hasHouse
   );
 
   const grouped = useMemo(() => mergeDeviceRows(rows, links.data?.links ?? []), [rows, links.data]);
-  return { rows: grouped, loading: !initialized || inventoryLoading, hasHousehold: enabled };
+  const combined = useMemo(
+    () =>
+      combineAgentNetwork(
+        grouped,
+        (agentNetwork.data?.bindings ?? []).filter(
+          (b) =>
+            now - agentNetwork.dataUpdatedAt < 660000 &&
+            Date.parse(agentNetwork.data!.server_as_of) +
+              Math.max(0, now - agentNetwork.dataUpdatedAt) -
+              Date.parse(b.observed_at) <=
+              660000,
+        ),
+        agentNetwork.data
+          ? Date.parse(agentNetwork.data.server_as_of) +
+              Math.max(0, now - agentNetwork.dataUpdatedAt)
+          : now,
+        agentNetwork.data?.identities ?? [],
+      ),
+    [grouped, agentNetwork.data, agentNetwork.dataUpdatedAt, now],
+  );
+  return {
+    rows: combined,
+    loading: !initialized || inventoryLoading,
+    hasHousehold: enabled,
+    partialError:
+      access.state === "error" ||
+      (enabled &&
+        [persons, devices, assignments, connections, links, router, agentNetwork].some(
+          (q) => q.isError,
+        )),
+  };
 }

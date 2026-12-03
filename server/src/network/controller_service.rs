@@ -660,6 +660,27 @@ pub async fn networks(
     Ok(json!({"networks":networks,"connection_revision":row.revision,"network_coverage":"unknown"}))
 }
 
+/// Read-only status observations through the connection's configured authentication.
+pub(super) async fn network_visibility(
+    row: &ConnectionRow,
+    store: &ControllerCredentialStore,
+    site: &str,
+) -> ApiResult<vantyr_network_unifi::session_visibility::Visibility> {
+    if row.auth_kind == "session" {
+        let client = stored_session(row, store)?;
+        let result = client.network_visibility(site).await;
+        let _ = client.logout().await;
+        result.map_err(controller_error)
+    } else {
+        let config = stored_config(row, store)?;
+        let transport = HttpTransport::new(&config).map_err(controller_error)?;
+        Discovery::new(&config, &transport)
+            .network_visibility(site)
+            .await
+            .map_err(controller_error)
+    }
+}
+
 /// Router-reported names/addresses are inventory hints, never person proof.
 pub async fn clients(
     pool: &PgPool,

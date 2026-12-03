@@ -85,13 +85,18 @@ pub async fn upsert_agent_info(
     pool: &PgPool,
     agent_id: Uuid,
     info: &serde_json::Value,
+    connection: Uuid,
 ) -> Result<()> {
     // The monitor list can only be enumerated from an interactive desktop, so
     // snapshots from the Session-0 service arrive without one. Carry a
     // previously-reported list forward when the incoming snapshot omits it, so
     // the dashboard's monitor picker doesn't flicker away between updates. A
     // non-empty incoming list always wins (handles monitors being added/removed).
-    let info = preserve_monitors(pool, agent_id, info).await;
+    let mut info = preserve_monitors(pool, agent_id, info).await;
+    let previous = get_agent_info(pool, agent_id).await?;
+    let evidence =
+        super::network_evidence::observe(&info, previous.as_ref(), connection, chrono::Utc::now());
+    info[super::network_evidence::KEY] = evidence;
 
     sqlx::query!(
         r"

@@ -22,6 +22,7 @@ pub mod lifecycle;
 mod list;
 mod logs;
 pub mod modules;
+pub(crate) mod network_evidence;
 pub mod telemetry;
 pub mod wol;
 

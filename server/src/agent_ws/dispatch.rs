@@ -231,7 +231,7 @@ async fn dispatch_val(
                 connection.screen_live_tuning =
                     val["capabilities"]["screen_live_tuning"].as_str() == Some("supported");
             }
-            agents_db::upsert_agent_info(&state.db, agent_id, &val).await
+            agents_db::upsert_agent_info(&state.db, agent_id, &val, conn_id).await
         }
         AgentMessage::Metrics => {
             telemetry_db::metrics::insert_agent_metrics(

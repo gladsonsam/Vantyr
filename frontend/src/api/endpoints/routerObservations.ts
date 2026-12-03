@@ -16,6 +16,7 @@ export const routerClientSchema = z.object({
   network_id: z.string().nullable(),
   wired: z.boolean().nullable(),
   last_seen: z.number().nullable(),
+  connected: z.boolean().optional(),
   applications: z.array(routerApplicationSchema),
 });
 export const routerObservationsSchema = z.object({

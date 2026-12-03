@@ -160,6 +160,17 @@ impl<'a> Discovery<'a> {
         self.collect(PagedTarget::Clients(site)).await
     }
 
+    /// The integration endpoint lists CONNECTED clients, not historical inventory.
+    /// Timestamp membership at the successful observation; `connectedAt` is a
+    /// connection-start time and must never be presented as last-seen.
+    pub async fn network_visibility(
+        &self,
+        site: &str,
+    ) -> Result<crate::session_visibility::Visibility, Error> {
+        let observed = self.list_clients(site).await?;
+        connected_visibility(observed, chrono::Utc::now().timestamp_millis())
+    }
+
     pub async fn network_detail(
         &self,
         site: &str,
@@ -224,4 +235,97 @@ pub struct DiscoveryReport {
     pub sites: Vec<SiteOverview>,
     pub networks: BTreeMap<String, Vec<NetworkOverview>>,
     pub clients: BTreeMap<String, Vec<ClientObservation>>,
+}
+
+fn connected_visibility(
+    observed: Vec<ClientObservation>,
+    observed_ms: i64,
+) -> Result<crate::session_visibility::Visibility, Error> {
+    use crate::session_visibility::{canonical, Client, Visibility};
+    let mut seen = std::collections::BTreeSet::new();
+    let mut clients = Vec::new();
+    for client in observed {
+        let Some(key) = client.mac_address.as_deref().and_then(canonical) else {
+            continue;
+        };
+        crate::config::validate_resource_id(&client.id)?;
+        if !seen.insert(key.clone()) {
+            return Err(Error::Malformed("duplicate connected client"));
+        }
+        clients.push(Client {
+            id: client.id,
+            canonical_key: key,
+            label: client
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect(),
+            address: client
+                .ip_address
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .map(|a| a.to_string()),
+            network_id: None,
+            wired: match client.client_type.as_str() {
+                "WIRED" => Some(true),
+                "WIRELESS" => Some(false),
+                _ => None,
+            },
+            last_seen: Some(observed_ms / 1000),
+            applications: vec![],
+        });
+    }
+    Ok(Visibility {
+        clients,
+        applications: vec![],
+        traffic_status: "unavailable".into(),
+        window_start: observed_ms,
+        window_end: observed_ms,
+    })
+}
+
+#[cfg(test)]
+mod connected_visibility_tests {
+    use super::*;
+    fn client(mac: Option<&str>) -> ClientObservation {
+        ClientObservation {
+            id: "client-1".into(),
+            name: "Desk".into(),
+            client_type: "WIRED".into(),
+            ip_address: Some("192.168.1.25".into()),
+            connected_at: Some("2020-01-01T00:00:00Z".into()),
+            mac_address: mac.map(str::to_owned),
+        }
+    }
+    #[test]
+    fn connected_membership_is_current_evidence_not_connection_start_or_traffic() {
+        let result =
+            connected_visibility(vec![client(Some("02:00:00:00:00:01"))], 1_800_000_000_000)
+                .unwrap();
+        assert_eq!(result.clients[0].last_seen, Some(1_800_000_000));
+        assert_eq!(result.clients[0].canonical_key, "020000000001");
+        assert_eq!(result.clients[0].wired, Some(true));
+        assert_eq!(result.traffic_status, "unavailable");
+        assert!(result.clients[0].applications.is_empty());
+    }
+    #[test]
+    fn unidentifiable_vpn_clients_are_not_invented_as_devices() {
+        let result = connected_visibility(
+            vec![client(None), client(Some("ff:ff:ff:ff:ff:ff"))],
+            1_800_000_000_000,
+        )
+        .unwrap();
+        assert!(result.clients.is_empty());
+    }
+    #[test]
+    fn conflicting_duplicate_macs_fail_the_snapshot() {
+        assert!(connected_visibility(
+            vec![
+                client(Some("02:00:00:00:00:01")),
+                client(Some("02:00:00:00:00:01"))
+            ],
+            1_800_000_000_000
+        )
+        .is_err());
+    }
 }

@@ -1,4 +1,4 @@
-import { RouterDeviceActivity } from "../components/RouterDeviceActivity";
+import { AgentDnsActivity, RouterDeviceActivity } from "../components/RouterDeviceActivity";
 import type { ReactNode } from "react";
 import { useDevice } from "@/features/devices/deviceContext";
 import { ConnectionCard } from "@/features/devices/components/ConnectionCard";
@@ -43,11 +43,13 @@ export function DeviceOverviewPage() {
           <OverviewAgent agentId={device.agentId} base={base} dnsDeviceId={null} />
         ) : null}
         <RouterDeviceActivity deviceId={device.deviceId} />
+        {device.agentNetwork?.length ? <AgentDnsActivity /> : null}
       </div>
     );
   return (
     <div className="space-y-6">
       <DeviceOverviewFigures device={device} base={base} lastSeen={lastSeen} />
+      {device.agentNetwork?.length ? <AgentDnsActivity /> : null}
       {present.length ? (
         <OverviewCard title="Connections">
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -101,7 +103,7 @@ function DeviceOverviewFigures({
       <OverviewAgent
         agentId={device.agentId}
         base={base}
-        dnsDeviceId={showDns ? device.deviceId : null}
+        dnsDeviceId={showDns && !device.agentNetwork?.length ? device.deviceId : null}
       />
     );
   if (showDns && device.deviceId) return <OverviewDnsStats deviceId={device.deviceId} />;

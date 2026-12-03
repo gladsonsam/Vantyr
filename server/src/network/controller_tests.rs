@@ -331,6 +331,7 @@ struct FakeController {
     sites: Arc<Mutex<Vec<String>>>,
     document: Arc<Mutex<Value>>,
     put_status: Arc<Mutex<u16>>,
+    observed_clients: Arc<Mutex<Value>>,
     guest_authorized: Arc<Mutex<bool>>,
     guest_revoke_ambiguous: Arc<Mutex<bool>>,
     guest_settings: Arc<Mutex<Value>>,
@@ -515,15 +516,18 @@ impl FakeController {
             }
         };
         let client_calls = calls.clone();
+        let observed_clients = Arc::new(Mutex::new(
+            json!([{"id":"phone","name":"Test phone","type":"WIRELESS","ipAddress":"192.0.2.20","macAddress":"aa:bb:cc:dd:ee:ff"}]),
+        ));
+        let client_rows = observed_clients.clone();
         let clients = move |request: Request| {
             let calls = client_calls.clone();
+            let rows = client_rows.clone();
             async move {
                 record(&calls, &request);
-                page(
-                    json!([{"id":"phone","name":"Test phone","type":"WIRELESS","ipAddress":"192.0.2.20","macAddress":"aa:bb:cc:dd:ee:ff"}]),
-                    0,
-                    1,
-                )
+                let rows = rows.lock().unwrap().clone();
+                let count = rows.as_array().unwrap().len();
+                page(rows, 0, count as i64)
             }
         };
 
@@ -816,6 +820,7 @@ impl FakeController {
             sites,
             document,
             put_status,
+            observed_clients,
             guest_authorized,
             guest_revoke_ambiguous,
             guest_settings,
@@ -2822,4 +2827,263 @@ async fn parent_network_access_is_reviewed_journaled_scoped_and_recoverable(pool
         .iter()
         .all(|r| r["_id"].as_str().unwrap().starts_with("existing-")));
     dns.stop().await;
+}
+
+/// Real TLS/API-key polling, persisted status and scoped source-address DNS matching.
+#[sqlx::test]
+async fn api_key_observations_poll_connected_clients_and_scope_dns_history(pool: PgPool) {
+    let fake = FakeController::start(FakeControllerOptions::default()).await;
+    let custody = PrivateCustody::new();
+    let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
+    let state = app_state_with_custody(pool.clone(), Some(store));
+    let (base, _server) = spawn_router_state(state.clone()).await;
+    let admin = insert_user(&pool, "observation-admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "observation-admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Observation home").await;
+    let (status, created) = http
+        .post(
+            &controllers_path(hid),
+            create_body(&fake.base, API_KEY, &[SITE_A], Some(&fake.ca_pem), true),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let cid = Uuid::parse_str(created["connection"]["id"].as_str().unwrap()).unwrap();
+    let before = Utc::now().timestamp();
+    // The background selector, not merely the manual observe endpoint, must include API keys.
+    let worker = ServerGuard(super::router_observations::start(Arc::downgrade(&state)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM network_router_observations WHERE household_id=$1",
+            )
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("API-key background observation was not collected");
+    drop(worker);
+    let observed_path = format!("/api/network/households/{hid}/router-observations");
+    let (status, observations) = http.get(&observed_path).await;
+    assert_eq!(status, 200, "{observations}");
+    let snapshot = &observations["sites"][0]["snapshot"];
+    let client = &snapshot["clients"][0];
+    assert_eq!(client["connected"], true);
+    assert!(client["last_seen"].as_i64().unwrap() >= before);
+    assert_eq!(snapshot["traffic_status"], "unavailable");
+    assert!(client["applications"].as_array().unwrap().is_empty());
+    let did = Uuid::parse_str(client["device_id"].as_str().unwrap()).unwrap();
+    let since = client["address_since"]
+        .as_str()
+        .unwrap()
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let gateway = Uuid::new_v4();
+    sqlx::query("INSERT INTO network_gateways(id,household_id,kind,label) VALUES($1,$2,'dns','Observation DNS')").bind(gateway).bind(hid).execute(&pool).await.unwrap();
+    for (name, at) in [
+        (
+            "previous-device.example",
+            since - ChronoDuration::minutes(1),
+        ),
+        ("current-device.example", Utc::now()),
+    ] {
+        sqlx::query("INSERT INTO network_dns_events(household_id,gateway_id,event_id,observed_at,name,query_type,protocol,allow,reason_code,cache_state,client_addr) VALUES($1,$2,$3,$4,$5,'A','udp',true,'allowed','miss','192.0.2.20')")
+            .bind(hid).bind(gateway).bind(Uuid::new_v4()).bind(at).bind(name).execute(&pool).await.unwrap();
+    }
+    let dns_path = format!("{observed_path}/devices/{did}/dns");
+    let (status, dns) = http.get(&dns_path).await;
+    assert_eq!(status, 200, "{dns}");
+    assert_eq!(dns["events"].as_array().unwrap().len(), 1);
+    assert_eq!(dns["events"][0]["domain"], "current-device.example");
+    // No ownership, trust, DNS policy mapping or enrolled connection is granted by observation.
+    let connections: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_connections WHERE household_id=$1")
+            .bind(hid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(connections, 0);
+    let (_, body) = http
+        .post(&format!("{}/observe", controller_path(hid, cid)), json!({}))
+        .await;
+    assert_eq!(body["refreshed"], true);
+    assert_eq!(
+        http.get(&format!(
+            "/api/network/households/{}/router-observations",
+            Uuid::new_v4()
+        ))
+        .await
+        .0,
+        403
+    );
+    let conflicting: Uuid = sqlx::query_scalar("INSERT INTO network_devices(household_id,canonical_key,label,device_type) VALUES($1,'020000000002','Conflicting address','other') RETURNING id").bind(hid).fetch_one(&pool).await.unwrap();
+    let mut ambiguous = snapshot.clone();
+    let mut duplicate = client.clone();
+    duplicate["device_id"] = json!(conflicting);
+    duplicate["canonical_key"] = json!("020000000002");
+    ambiguous["clients"].as_array_mut().unwrap().push(duplicate);
+    sqlx::query("UPDATE network_router_observations SET snapshot=$1 WHERE household_id=$2")
+        .bind(ambiguous)
+        .bind(hid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        http.get(&dns_path).await.0,
+        409,
+        "shared source address must not borrow an identity"
+    );
+    *fake.observed_clients.lock().unwrap() = json!([]);
+    let row = connection_row(&pool, hid, cid).await.unwrap();
+    super::router_observations::collect(&state, &row)
+        .await
+        .unwrap();
+    let (_, offline) = http.get(&observed_path).await;
+    let remembered = offline["sites"][0]["snapshot"]["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["device_id"] == json!(did))
+        .unwrap();
+    assert_eq!(remembered["connected"], false);
+    assert_eq!(remembered["last_seen"], client["last_seen"]);
+    assert!(remembered["address"].is_null());
+    assert_eq!(http.get(&dns_path).await.0, 409);
+    assert_eq!(fake.count("PUT", "/networks/"), 0);
+}
+
+/// An agent absent from UniFi still gets scoped DNS evidence, without enrollment.
+#[sqlx::test]
+async fn agent_observations_join_dns_without_router_and_reject_stale_or_shared_addresses(
+    pool: PgPool,
+) {
+    let state = app_state_with_custody(pool.clone(), None);
+    let (base, _server) = spawn_router_state(state.clone()).await;
+    let admin = insert_user(&pool, "agent-observer", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "agent-observer").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Agent home").await;
+    let aid = Uuid::new_v4();
+    let cid = Uuid::new_v4();
+    sqlx::query("INSERT INTO agents(id,name,api_token_hash) VALUES($1,'Sitting room','fixture')")
+        .bind(aid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (shutdown, _) = tokio::sync::watch::channel(None);
+    state.agents.connections.lock().insert(
+        aid,
+        crate::state::AgentConn {
+            conn_id: cid,
+            connected_at: Utc::now(),
+            session_id: 1,
+            shutdown,
+            screen_live_tuning: false,
+        },
+    );
+    let info = json!({"adapters":[{"mac":"2c:f0:5d:a8:af:07","ips":["192.168.20.148","169.254.1.2"]}],"_server_network_evidence":{"addresses":[{"address":"1.2.3.4"}]}});
+    crate::agents::db::upsert_agent_info(&pool, aid, &info, cid)
+        .await
+        .unwrap();
+    let gateway = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO network_gateways(id,household_id,kind,label) VALUES($1,$2,'dns','DNS')",
+    )
+    .bind(gateway)
+    .bind(hid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (name, at) in [
+        ("prior.example", Utc::now() - ChronoDuration::hours(1)),
+        ("current.example", Utc::now()),
+    ] {
+        sqlx::query("INSERT INTO network_dns_events(household_id,gateway_id,event_id,observed_at,name,query_type,protocol,allow,reason_code,cache_state,client_addr) VALUES($1,$2,$3,$4,$5,'A','udp',true,'allowed','miss','192.168.20.148')").bind(hid).bind(gateway).bind(Uuid::new_v4()).bind(at).bind(name).execute(&pool).await.unwrap();
+    }
+    let path = format!("/api/network/households/{hid}/agent-observations");
+    let (status, body) = http.get(&path).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(body["bindings"][0]["address"], "192.168.20.148");
+    assert!(body["bindings"][0]["last_dns_seen"].is_string());
+    let dns_path = format!("{path}/{aid}/dns");
+    let (status, body) = http.get(&dns_path).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["events"].as_array().unwrap().len(), 1);
+    assert_eq!(body["events"][0]["domain"], "current.example");
+    assert_eq!(
+        http.get(&format!(
+            "/api/network/households/{}/agent-observations/{aid}/dns",
+            Uuid::new_v4()
+        ))
+        .await
+        .0,
+        403
+    );
+    let n: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM network_household_agents)+(SELECT count(*) FROM network_connections)").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0);
+    let outsider = insert_user(&pool, "agent-outsider", "admin").await;
+    let (token, csrf) = session_for(&pool, outsider, "agent-outsider").await;
+    let outside = Http::new(&base, token, csrf);
+    assert_eq!(outside.get(&path).await.0, 403);
+    assert_eq!(outside.get(&dns_path).await.0, 403);
+    let raw: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_dns_events WHERE device_id IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(raw, 0);
+    // A second authenticated agent claiming this address makes it ambiguous.
+    let other = Uuid::new_v4();
+    let other_conn = Uuid::new_v4();
+    sqlx::query("INSERT INTO agents(id,name,api_token_hash) VALUES($1,'Other','fixture')")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (shutdown, _) = tokio::sync::watch::channel(None);
+    state.agents.connections.lock().insert(
+        other,
+        crate::state::AgentConn {
+            conn_id: other_conn,
+            connected_at: Utc::now(),
+            session_id: 2,
+            shutdown,
+            screen_live_tuning: false,
+        },
+    );
+    crate::agents::db::upsert_agent_info(&pool, other, &info, other_conn)
+        .await
+        .unwrap();
+    assert_eq!(http.get(&dns_path).await.0, 409);
+    state.agents.connections.lock().remove(&other);
+    assert_eq!(http.get(&dns_path).await.0, 200);
+    state
+        .agents
+        .connections
+        .lock()
+        .get_mut(&aid)
+        .unwrap()
+        .conn_id = Uuid::new_v4();
+    assert_eq!(
+        http.get(&dns_path).await.0,
+        409,
+        "reconnect must require a new report"
+    );
+    state
+        .agents
+        .connections
+        .lock()
+        .get_mut(&aid)
+        .unwrap()
+        .conn_id = cid;
+    sqlx::query("UPDATE agent_info SET updated_at=clock_timestamp()-interval '12 minutes' WHERE agent_id=$1").bind(aid).execute(&pool).await.unwrap();
+    assert_eq!(http.get(&dns_path).await.0, 409);
 }

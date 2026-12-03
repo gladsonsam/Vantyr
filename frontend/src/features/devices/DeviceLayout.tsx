@@ -21,11 +21,13 @@ import { CONNECTION_LABEL } from "./lib/identity";
 export function DeviceLayout() {
   const { deviceKey = "" } = useParams();
   const { rows, loading } = useDeviceRows();
-  const { pathname } = useLocation();
+  const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   const row = rows.find(
     (candidate) =>
-      candidate.key === deviceKey || candidate.members?.some((member) => member.id === deviceKey),
+      candidate.key === deviceKey ||
+      `agent:${candidate.agentId}` === deviceKey ||
+      candidate.members?.some((member) => member.id === deviceKey),
   );
 
   usePageHeader({
@@ -45,7 +47,13 @@ export function DeviceLayout() {
   }
 
   const base = `/devices/${row.key}`;
-  if (row.key !== deviceKey) return <Navigate to={base} replace />;
+  if (row.key !== deviceKey)
+    return (
+      <Navigate
+        to={`${base}${pathname.replace(/^\/devices\/[^/]+/, "")}${search}${hash}`}
+        replace
+      />
+    );
   const present = CONNECTION_KINDS.filter((kind) => row.connections[kind].state !== "none");
   const section = pathname.slice(base.length).replace(/^\//, "").split("/")[0];
   // A sub-page only exists for a connection the device has.
@@ -100,7 +108,9 @@ export function DeviceLayout() {
               </div>
               <p className="text-sm text-muted-foreground">
                 {presentation.label}
-                {row.router?.address ? ` / ${row.router.address}` : ""}
+                {row.router?.address || row.agentNetwork?.[0]?.address
+                  ? ` / ${row.router?.address ?? row.agentNetwork?.[0]?.address}`
+                  : ""}
               </p>
             </div>
             <MergeDevices device={row} rows={rows} />

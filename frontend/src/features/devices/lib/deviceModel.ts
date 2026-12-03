@@ -44,6 +44,7 @@ export interface DevicePerson {
 export type DeviceOrigin = "household" | "unclaimed_agent";
 
 export interface DeviceRow {
+  agentNetwork?: import("./agentNetwork").AgentNetworkBinding[];
   canonicalKey?: string;
   members?: { id: string; label: string; address: string | null; canonicalKey?: string }[];
   router?: {

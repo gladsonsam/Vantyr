@@ -33,6 +33,7 @@ use axum::Router;
 
 use crate::state::AppState;
 
+mod agent_observations;
 mod api;
 mod authz;
 mod controller_access;
@@ -227,6 +228,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(controller_api::routes())
         .merge(router_observations::routes())
+        .merge(agent_observations::routes())
         .merge(device_links::routes())
         .merge(device_visibility::routes())
         .merge(device_people::routes())
