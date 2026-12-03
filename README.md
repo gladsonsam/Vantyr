@@ -17,7 +17,6 @@
 - **Activity history**: App and website timelines, analytics, and Recall screen history with text search.
 - **Live desktop**: H.264 streaming with MJPEG fallback and desktop audio on Windows.
 - **Remote control**: Mouse, keyboard, clipboard, files, terminal and scripts, subject to device permissions.
-
 - **Telemetry capture**: Window focus, URLs, AFK/active transitions and keystroke capture.
 
 ## Quick start (Docker)
