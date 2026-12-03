@@ -14,13 +14,11 @@
 
 ## Features
 
-**Activity history**: App and website timelines, analytics, and Recall screen history with text search.
+- **Activity history**: App and website timelines, analytics, and Recall screen history with text search.
+- **Live desktop**: H.264 streaming with MJPEG fallback and desktop audio on Windows.
+- **Remote control**: Mouse, keyboard, clipboard, files, terminal and scripts, subject to device permissions.
 
-**Live desktop**: H.264 streaming with MJPEG fallback and desktop audio on Windows.
-
-**Remote control**: Mouse, keyboard, clipboard, files, terminal and scripts, subject to device permissions.
-
-**Telemetry capture**: Window focus, URLs, AFK/active transitions and keystroke capture.
+- **Telemetry capture**: Window focus, URLs, AFK/active transitions and keystroke capture.
 
 ## Quick start (Docker)
 
@@ -37,17 +35,14 @@ On first launch, open the dashboard and create your parent account. Existing ins
 
 ## Repository layout
 
-`server/`: Rust API server backed by PostgreSQL.
-
-`protocol/`: Shared server and agent message types.
-
-`agent/`: Desktop agent and settings UI.
-
-`frontend/`: React dashboard.
-
-`crates/`: Network services and integrations.
-
-`packages/`: Shared UI components and lint configuration.
+| Path | Description |
+| --- | --- |
+| `server/` | Rust API server backed by PostgreSQL. |
+| `protocol/` | Shared server and agent message types. |
+| `agent/` | Desktop agent and settings UI. |
+| `frontend/` | React dashboard. |
+| `crates/` | Network services and integrations. |
+| `packages/` | Shared UI components and lint configuration. |
 
 ## Development
 
