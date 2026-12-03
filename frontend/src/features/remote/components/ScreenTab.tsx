@@ -193,6 +193,7 @@ export function ScreenTab({
   const reconnectStream = () => {
     abortStream();
     releaseLease();
+    setInputError("");
     stream.restart();
   };
 
@@ -238,9 +239,12 @@ export function ScreenTab({
   });
   const errorText = input.inputError || lease.error || audio.error;
 
-  const canReconnect = [frames.failed || isStalled, online, streamEnabled, !blockedByRole].every(
-    Boolean,
-  );
+  const canReconnect = [
+    frames.failed || isStalled || Boolean(lease.error || input.inputError),
+    online,
+    streamEnabled,
+    !blockedByRole,
+  ].every(Boolean);
   const remoteTools = (
     <ScreenTools
       agentId={agentId}
@@ -256,7 +260,7 @@ export function ScreenTab({
       }}
       inputEnabled={inputEnabled}
       pointerEnabled={pointerEnabled}
-      remoteControlAllowed={remoteControlAllowed}
+      remoteControlAllowed={remoteControlAllowed && !lease.reconnectRequired}
       audioAvailable={audioAvailable}
       canOperate={canOperate}
       online={online}

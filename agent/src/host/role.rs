@@ -1,11 +1,12 @@
 //! Process role.
 //!
-//! The agent binary runs in one of three roles on Windows:
+//! The agent binary has three process roles:
 //!
-//! * [`AgentRole::Standalone`] — the whole agent in one process (a user runs
-//!   `vantyr-agent.exe` directly, no service). Captures + injects input in-process.
+//! * [`AgentRole::Standalone`] — the whole Linux agent in one process.
+//!   Captures + injects input in-process.
 //! * [`AgentRole::Companion`] — launched by the Session 0 service into the
-//!   interactive **user** session (`--service-managed`). Owns user-context
+//!   interactive **user** session (`--service-managed`), or opened manually on
+//!   Windows and attached to the same service transport. Owns user-context
 //!   telemetry (keystrokes, URLs, window focus, screen history) but **not** live
 //!   screen capture or remote input: those belong to the capture worker, which
 //!   can also reach the secure/lock-screen desktop. Suppressing them here avoids

@@ -45,6 +45,8 @@ export function useRemoteControlLease(
   } | null>(null);
   const current = useRef<Grant | null>(null);
   const pending = useRef<Pending | null>(null);
+  const rejectedCapture = useRef<string | null>(null);
+  const [rejectedSession, setRejectedSession] = useState<string | null>(null);
   const cancelled = useRef(new Map<string, string>());
   const cancelPending = () => {
     if (pending.current) cancelled.current.set(pending.current.id, pending.current.agentId);
@@ -67,7 +69,14 @@ export function useRemoteControlLease(
   });
   const setError = useCallback(
     (error: string, id = scope.current, session = capture.current, frame = identity.current) =>
-      setFeedback({ agentId: id, captureSession: session, captureIdentity: frame, error }),
+      setFeedback((previous) =>
+        previous?.agentId === id &&
+        previous.captureSession === session &&
+        previous.captureIdentity === frame &&
+        previous.error === error
+          ? previous
+          : { agentId: id, captureSession: session, captureIdentity: frame, error },
+      ),
     [],
   );
   const release = useCallback(() => {
@@ -87,6 +96,7 @@ export function useRemoteControlLease(
   const acquire = useCallback(() => {
     if (!allowed.current || pending.current || current.current) return;
     const session = capture.current;
+    if (session && rejectedCapture.current === session) return;
     if (
       !session ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session)
@@ -229,10 +239,21 @@ export function useRemoteControlLease(
             request_id: crypto.randomUUID(),
           });
         release();
-        fail(
+        const mustReconnect =
+          message.code === "capture_geometry_stale" ||
+          message.code === "capture_session_stale" ||
+          message.code === "capture_selection_stale";
+        if (mustReconnect) {
+          rejectedCapture.current = request.captureSession;
+          setRejectedSession(request.captureSession);
+        }
+        setError(
           typeof message.error === "string"
             ? message.error
             : "Control was not granted. Check device permissions and try again.",
+          agentId,
+          captureSession,
+          mustReconnect ? null : captureIdentity,
         );
       }
     };
@@ -347,6 +368,7 @@ export function useRemoteControlLease(
       : null;
   return {
     token,
+    reconnectRequired: rejectedSession !== null && rejectedSession === captureSession,
     acquiring:
       acquiringScope?.agentId === agentId &&
       acquiringScope.captureSession === captureSession &&
@@ -354,7 +376,7 @@ export function useRemoteControlLease(
     error:
       feedback?.agentId === agentId &&
       feedback.captureSession === captureSession &&
-      feedback.captureIdentity === captureIdentity
+      (feedback.captureIdentity === null || feedback.captureIdentity === captureIdentity)
         ? feedback.error
         : "",
     acquire,

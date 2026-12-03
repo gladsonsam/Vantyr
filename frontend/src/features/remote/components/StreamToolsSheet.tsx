@@ -1,3 +1,4 @@
+import { RemoteStatus } from "./RemoteStatus";
 import type { RefObject } from "react";
 import { Volume2, VolumeX } from "lucide-react";
 import type { MonitorInfo } from "@/api/types";
@@ -89,11 +90,11 @@ export function StreamToolsSheet({
   const { agentId, inputEnabled, pointerEnabled, leaseToken } = control;
   return (
     <RemoteToolsSheet triggerRef={triggerRef} onClose={onClose}>
-      {message.text && (
-        <p className="remote-tool-hint" role={message.alert ? "alert" : "status"}>
-          {message.text}
-        </p>
-      )}
+      <RemoteStatus
+        error={message.alert ? message.text : ""}
+        note={message.alert ? "" : message.text}
+        onReconnect={stream.onReconnect}
+      />
       <section className="remote-tool-group">
         <button
           type="button"

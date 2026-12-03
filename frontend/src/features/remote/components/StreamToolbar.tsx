@@ -12,6 +12,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import type { useImmersiveChrome } from "@/features/remote/hooks/useImmersiveChrome";
+import { RemoteStatus } from "./RemoteStatus";
 import { RemoteSoftwareKeyboard, type RemoteKeyboardHandle } from "./RemoteSoftwareKeyboard";
 
 /**
@@ -104,9 +105,9 @@ export function StreamToolbar({
   return (
     <>
       {immersive && <ImmersiveHandle chrome={immersive} />}
-      {immersive && error && (
+      {immersive && error && !toolsOpen && (
         <div className="remote-fs-alert">
-          <ConnectionNote error={error} note="" />
+          <RemoteStatus error={error} note="" onReconnect={onReconnect} />
         </div>
       )}
       <div
@@ -183,7 +184,14 @@ export function StreamToolbar({
             <MaximizeButton maximize={maximize} />
           </div>
         </div>
-        {!immersive && <ConnectionNote error={error} note={note} />}
+        {!immersive && (
+          <div
+            className={`w-full min-w-0 basis-full${toolsOpen ? " invisible" : ""}`}
+            aria-hidden={toolsOpen}
+          >
+            <RemoteStatus error={error} note={note} onReconnect={onReconnect} />
+          </div>
+        )}
         {keyboardOpen && (
           <div className="remote-keyboard-tray">
             <RemoteSoftwareKeyboard
@@ -226,21 +234,6 @@ function SessionStatus({
       )}
     </div>
   );
-}
-
-function ConnectionNote({ error, note }: { error: string; note: string }) {
-  if (error) {
-    return (
-      <span className="remote-connection-note" role="alert">
-        {error}
-      </span>
-    );
-  }
-  return note ? (
-    <span className="remote-connection-note" role="status">
-      {note}
-    </span>
-  ) : null;
 }
 
 const IMMERSIVE_PANEL_ID = "remote-fullscreen-controls";

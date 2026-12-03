@@ -51,14 +51,13 @@ pub(super) fn run_service_role(launch: &Launch) -> bool {
 
 /// Set the companion role when launched by the service, and keep a single
 /// interactive agent per machine.
-pub(super) fn prepare_interactive(launch: &Launch) {
-    // Companion launched by the service into the user session: user-context
-    // telemetry only. Live capture + remote input are owned by the SYSTEM capture
-    // worker, so suppress them here (see `role`) to avoid double-capturing.
-    if launch.flag("--service-managed") {
-        super::role::set_role(super::role::AgentRole::Companion);
-        info!("Running as service-managed companion (capture/input delegated to worker).");
-    }
+pub(super) fn prepare_interactive(_launch: &Launch) {
+    // Every Windows interactive process connects through the service IPC transport,
+    // including a manual relaunch without --service-managed. Only the SYSTEM
+    // worker may publish live frames or inject input; otherwise both processes
+    // race to replace the capture identity on the same server connection.
+    super::role::set_role(super::role::AgentRole::Companion);
+    info!("Running as service companion (capture/input delegated to worker).");
 
     super::single_instance::enforce_single_instance();
 }
