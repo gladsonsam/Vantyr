@@ -1,4 +1,4 @@
-import { useCallback, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Monitor } from "lucide-react";
 import type { AgentInfo, DashboardRole } from "@/api/types";
 import {
@@ -14,12 +14,18 @@ import { useScreenStream } from "@/features/remote/hooks/useScreenStream";
  * Fills its parent (give the parent a size and `position: relative`). `offline` is shown instead
  * of the picture while the device is offline or the stream can't run.
  */
+export type LiveScreenPreviewState = {
+  status: "connecting" | "live" | "unavailable";
+  message: string | null;
+};
+
 export function LiveScreenPreview({
   agentId,
   online,
   agentInfo,
   dashboardRole,
   offline,
+  onStateChange,
 }: {
   agentId: string;
   online: boolean;
@@ -27,6 +33,7 @@ export function LiveScreenPreview({
   dashboardRole: DashboardRole | null;
   /** Shown over the empty stage when there is no picture (offline). */
   offline: ReactNode;
+  onStateChange?: (state: LiveScreenPreviewState) => void;
 }) {
   const isOperator = dashboardRole === "operator" || dashboardRole === "admin";
   const blockedByRole = !isOperator && dashboardRole !== "viewer";
@@ -45,8 +52,19 @@ export function LiveScreenPreview({
     videoEnabled: capabilityStatus(agentInfo, "screen_h264") === "supported",
   });
   const { frames, streaming, error } = stream;
-  const frameVisible = streamEnabled && streaming && !error;
-  const showPicture = frameVisible || (streamEnabled && frames.selfLive);
+  const frameVisible = streamEnabled && streaming && !error && !stream.stalled;
+  const showPicture =
+    frameVisible || (streamEnabled && frames.selfLive && !error && !stream.stalled);
+
+  const waitScope = `${agentId}:${stream.session}:${streamEnabled}:${showPicture}:${error}`;
+  const [wait, setWait] = useState({ scope: waitScope, timedOut: false });
+  if (wait.scope !== waitScope) setWait({ scope: waitScope, timedOut: false });
+  const timedOut = wait.scope === waitScope && wait.timedOut;
+  useEffect(() => {
+    if (!streamEnabled || showPicture || error) return;
+    const timer = window.setTimeout(() => setWait({ scope: waitScope, timedOut: true }), 12_000);
+    return () => window.clearTimeout(timer);
+  }, [waitScope, streamEnabled, showPicture, error]);
 
   const message = previewMessage({
     showPicture,
@@ -54,8 +72,17 @@ export function LiveScreenPreview({
     blockedByRole,
     screenAvailable,
     liveScreenOff,
-    error: Boolean(error),
+    error: Boolean(error || stream.stalled || timedOut),
   });
+
+  const status = showPicture
+    ? "live"
+    : !streamEnabled || error || stream.stalled || timedOut
+      ? "unavailable"
+      : "connecting";
+  useEffect(() => {
+    onStateChange?.({ status, message });
+  }, [status, message, onStateChange]);
 
   return (
     <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-[#0a0b0d]">
