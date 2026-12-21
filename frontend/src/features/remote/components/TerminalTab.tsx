@@ -27,7 +27,8 @@ interface Props {
 }
 
 // Use the same bundled UI face as the rest of the application.
-const TERM_FONT = '"Geist Variable", ui-sans-serif, system-ui, sans-serif';
+const TERM_FONT =
+  'ui-monospace, SFMono-Regular, "Cascadia Code", Menlo, Monaco, Consolas, monospace';
 const TERM_FONT_SIZE = 13;
 
 type Connection = TerminalConnection;
@@ -202,13 +203,6 @@ async function startTerminalConnection(
   setConnection: (connection: Connection) => void,
   isCurrent: () => boolean,
 ): Promise<(() => void) | undefined> {
-  // Load the UI face before the terminal measures its character grid.
-  try {
-    await document.fonts.load(`${TERM_FONT_SIZE}px "Geist Variable"`);
-    await document.fonts.ready;
-  } catch {
-    /* Fonts API unavailable; use the sans-serif fallback. */
-  }
   if (!isCurrent()) return;
 
   const term = new XTerm({

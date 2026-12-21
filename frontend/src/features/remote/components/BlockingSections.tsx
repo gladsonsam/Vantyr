@@ -31,14 +31,20 @@ import {
 } from "@/features/remote/lib/blocking";
 import { cn } from "@/lib/utils";
 
-const SECTION = "overflow-hidden rounded-xl border border-border/70 bg-card/10";
+const SECTION = "overflow-hidden rounded-xl border border-border/80 bg-card/55";
 const ROW_PADDING = "px-4 sm:px-5";
 
-function Problem({ children, retry }: { children: string; retry?: () => void }) {
+function Problem({
+  children,
+  retry,
+}: {
+  children: string;
+  retry?: () => void;
+}) {
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center gap-3 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+      className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
     >
       <span className="min-w-0 break-words">{children}</span>
       {retry && (
@@ -82,25 +88,37 @@ export function InternetSection({
 }: InternetProps) {
   const inherited = blocked ? blockSourceLabel(source) : null;
   const known = !loading && !loadFailed;
+  const title = internetTitle({ loading, loadFailed, blocked });
+  const split = title.lastIndexOf(" ") + 1;
+  const titleHead = title.slice(0, split);
+  const titleTail = title.slice(split);
   return (
     <section className={cn(SECTION, "flex flex-col gap-3 p-4 sm:p-5")}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3.5">
           <InternetIcon known={known} blocked={blocked} />
           <div className="min-w-0">
-            <h2 className="flex items-center gap-1 text-sm font-medium" aria-live="polite">
-              {internetTitle({ loading, loadFailed, blocked })}
-              <HelpTip label="About internet blocking">
-                Blocks everything except Vantyr itself, so you can still manage the device. Rules
-                for groups or the whole fleet are on the{" "}
-                <RouterLink
-                  to="/rules?tab=internet-access"
-                  className="text-primary hover:underline"
+            <h2 className="text-sm leading-5 font-medium" aria-live="polite">
+              {titleHead}
+              {/* The last word and the (?) never separate, so the (?) cannot float off alone. */}
+              <span className="whitespace-nowrap">
+                {titleTail}
+                <HelpTip
+                  label="About internet blocking"
+                  className="ml-1 inline-flex align-middle"
                 >
-                  Rules
-                </RouterLink>{" "}
-                page.
-              </HelpTip>
+                  Blocks everything except Vantyr itself, so you can still
+                  manage the device. Rules for groups or the whole fleet are on
+                  the{" "}
+                  <RouterLink
+                    to="/rules?tab=internet-access"
+                    className="text-primary hover:underline"
+                  >
+                    Rules
+                  </RouterLink>{" "}
+                  page.
+                </HelpTip>
+              </span>
             </h2>
             {inherited && (
               <p className="text-[13px] text-muted-foreground">
@@ -179,7 +197,7 @@ function InternetAction({
   if (!known || inherited) return null;
   return (
     <Button
-      variant={blocked ? "outline" : "destructive"}
+      variant={blocked ? "default" : "destructive"}
       disabled={!available || saving}
       onClick={blocked ? onAllow : onAskBlock}
     >
@@ -189,21 +207,27 @@ function InternetAction({
   );
 }
 
-function InternetIcon({ known, blocked }: { known: boolean; blocked: boolean }) {
+function InternetIcon({
+  known,
+  blocked,
+}: {
+  known: boolean;
+  blocked: boolean;
+}) {
   const Icon = blocked ? GlobeLock : Globe;
   return (
     <span
       className={cn(
-        "flex size-9 shrink-0 items-center justify-center rounded-lg",
+        "flex size-10 shrink-0 items-center justify-center rounded-lg border",
         !known
-          ? "bg-muted text-muted-foreground"
+          ? "border-border/60 bg-muted text-muted-foreground"
           : blocked
-            ? "bg-warning/15 text-warning"
-            : "bg-success/15 text-success",
+            ? "border-warning/25 bg-warning/15 text-warning"
+            : "border-success/25 bg-success/15 text-success",
       )}
       aria-hidden="true"
     >
-      <Icon className="size-4.5" />
+      <Icon className="size-5" />
     </span>
   );
 }
@@ -261,7 +285,8 @@ export function BlockInternetDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>Block internet on {agentName}?</AlertDialogTitle>
           <AlertDialogDescription>
-            Everything on the device loses internet access, except its connection to Vantyr.{" "}
+            Everything on the device loses internet access, except its
+            connection to Vantyr.{" "}
             {online
               ? "This takes effect right away."
               : "The device is offline, so it applies when it reconnects."}
@@ -269,7 +294,11 @@ export function BlockInternetDialog({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={saving}>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" disabled={saving} onClick={onConfirm}>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={saving}
+            onClick={onConfirm}
+          >
             {saving && <Spinner />} Block internet
           </AlertDialogAction>
         </AlertDialogFooter>
@@ -316,7 +345,7 @@ export function AppRulesSection({
       : null;
   return (
     <section className={SECTION}>
-      <div className={cn("flex items-center gap-3 pt-4 sm:pt-5", ROW_PADDING)}>
+      <div className={cn("flex items-center gap-3 py-4 sm:py-5", ROW_PADDING)}>
         <div className="min-w-0 flex-1">
           <h2 className="text-sm font-medium">App blocking</h2>
           <p className="text-[13px] text-muted-foreground" role="status">
@@ -326,20 +355,31 @@ export function AppRulesSection({
         <Button
           variant="outline"
           disabled={!available}
-          title={available ? undefined : "App blocking is unavailable on this device"}
+          title={
+            available ? undefined : "App blocking is unavailable on this device"
+          }
           onClick={onAdd}
         >
           <Plus /> Add rule
         </Button>
       </div>
-      {note && <p className={cn("pt-3 text-[13px] text-muted-foreground", ROW_PADDING)}>{note}</p>}
+      {note && (
+        <p
+          className={cn(
+            "-mt-1 pb-3 text-[13px] text-muted-foreground",
+            ROW_PADDING,
+          )}
+        >
+          {note}
+        </p>
+      )}
       {error && (
-        <div className={cn("pt-3", ROW_PADDING)}>
+        <div className={cn("pb-3", ROW_PADDING)}>
           <Problem retry={onReload}>{error}</Problem>
         </div>
       )}
       {rules.length > 0 ? (
-        <ul className="mt-3 divide-y divide-foreground/[0.06] border-t border-foreground/[0.06]">
+        <ul className="mt-1 divide-y divide-border/60 border-t border-border/60">
           {rules.map((r) => (
             <RuleRow
               key={r.id}
@@ -354,9 +394,16 @@ export function AppRulesSection({
         </ul>
       ) : (
         <div
-          className={cn("flex items-center gap-2 py-8 text-sm text-muted-foreground", ROW_PADDING)}
+          className={cn(
+            "flex items-center gap-2 py-8 text-sm text-muted-foreground",
+            ROW_PADDING,
+          )}
         >
-          {loading ? <Spinner /> : <Ban className="size-4" aria-hidden="true" />}
+          {loading ? (
+            <Spinner />
+          ) : (
+            <Ban className="size-4" aria-hidden="true" />
+          )}
           {loading ? "Loading rules…" : "No apps are blocked on this device."}
         </div>
       )}
@@ -389,10 +436,19 @@ function RuleRow({
     .filter(Boolean)
     .join(" / ");
   return (
-    <li className={cn("flex items-center gap-3 py-3", ROW_PADDING)}>
-      <AppIcon agentId={agentId} exeName={rule.exe_pattern} size={20} />
+    <li
+      className={cn(
+        "flex items-center gap-3.5 py-3 transition-colors hover:bg-muted/30",
+        ROW_PADDING,
+      )}
+    >
+      <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/40">
+        <AppIcon agentId={agentId} exeName={rule.exe_pattern} size={20} />
+      </span>
       <div className={cn("min-w-0 flex-1", !rule.enabled && "opacity-60")}>
-        <p className="font-sans text-[13px] break-all">{rule.exe_pattern}</p>
+        <p className="font-sans text-[13px] leading-5 font-medium break-all">
+          {rule.exe_pattern}
+        </p>
         <p className="text-xs break-words text-muted-foreground">{detail}</p>
       </div>
       <Switch
@@ -438,7 +494,9 @@ export function DeleteRuleDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Delete block rule?</AlertDialogTitle>
-          <AlertDialogDescription>{rule ? deleteConsequence(rule) : null}</AlertDialogDescription>
+          <AlertDialogDescription>
+            {rule ? deleteConsequence(rule) : null}
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>

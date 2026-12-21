@@ -13,6 +13,7 @@ import {
 } from "@vantyr/ui/components/command";
 import type { Agent } from "@/api/types";
 import { searchAgentTabs, type TabKey } from "@/features/agent-detail/lib/agentTabNav";
+import { OPEN_COMMAND_MENU_EVENT } from "./openCommandMenu";
 import { StatusDot } from "@/features/fleet/components/FleetStatus";
 
 export interface CommandPage {
@@ -70,6 +71,7 @@ export function CommandMenu({
   onSelectAgent,
 }: Props) {
   const toggleOpen = useEffectEvent(() => onOpenChange(!open));
+  const requestOpen = useEffectEvent(() => onOpenChange(true));
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       // A focused surface that already handled the chord (the remote desktop forwarding Ctrl+K)
@@ -80,8 +82,13 @@ export function CommandMenu({
         toggleOpen();
       }
     };
+    const onOpenRequest = () => requestOpen();
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener(OPEN_COMMAND_MENU_EVENT, onOpenRequest);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener(OPEN_COMMAND_MENU_EVENT, onOpenRequest);
+    };
   }, []);
 
   const run = (action: () => void) => {

@@ -61,7 +61,15 @@ import { useServerVersionPayload } from "@/api/serverVersionStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import type { NotificationItem } from "@/app/providers/useNotificationStore";
 import type { Agent, DashboardNavUser } from "@/api/types";
-import { AGENT_TAB_META, searchAgentTabs } from "@/features/agent-detail/lib/agentTabNav";
+import {
+  AGENT_TAB_META,
+  searchAgentTabs,
+} from "@/features/agent-detail/lib/agentTabNav";
+import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
+import {
+  findDeviceRow,
+  hasAgentTools,
+} from "@/features/devices/lib/findDeviceRow";
 import { CommandMenu, type CommandPage } from "./CommandMenu";
 
 const COLLAPSE_KEY = "sidebar-collapsed";
@@ -119,7 +127,9 @@ export function PageActions({ children }: { children: ReactNode }) {
 }
 
 const MOD_KEY =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
+    ? "⌘"
+    : "Ctrl";
 
 /** ⌘K launcher; shrinks to an icon button when the sidebar is collapsed. */
 function SidebarSearch({ onOpen }: { onOpen: () => void }) {
@@ -251,11 +261,17 @@ function ShellNotifications({
               />
               <div className="min-w-0 flex-1">
                 <span className="font-medium">{n.header}</span>
-                {n.content && <span className="text-muted-foreground"> / {n.content}</span>}
+                {n.content && (
+                  <span className="text-muted-foreground"> / {n.content}</span>
+                )}
               </div>
               {n.action}
               {n.dismissible !== false && (
-                <Button variant="ghost" size="xs" onClick={() => onDismissNotification(n.id)}>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => onDismissNotification(n.id)}
+                >
                   {n.dismissLabel || (
                     <>
                       <X /> Dismiss
@@ -300,15 +316,23 @@ function navigationSections(
     {
       label: "Policy",
       items: [
-        ...(onOpenNotifications ? [{ label: "Rules", path: "/rules", icon: ShieldCheck }] : []),
-        ...(showNetwork ? [{ label: "Network", path: "/network", icon: Network }] : []),
-        ...(onOpenActivityLog ? [{ label: "Audit log", path: "/logs", icon: ScrollText }] : []),
+        ...(onOpenNotifications
+          ? [{ label: "Rules", path: "/rules", icon: ShieldCheck }]
+          : []),
+        ...(showNetwork
+          ? [{ label: "Network", path: "/network", icon: Network }]
+          : []),
+        ...(onOpenActivityLog
+          ? [{ label: "Audit log", path: "/logs", icon: ScrollText }]
+          : []),
       ],
     },
     {
       label: "Admin",
       items: [
-        ...(isAdmin && onOpenUsers ? [{ label: "People", path: "/users", icon: Users }] : []),
+        ...(isAdmin && onOpenUsers
+          ? [{ label: "People", path: "/users", icon: Users }]
+          : []),
         { label: "Settings", path: "/settings", icon: Settings2 },
       ],
     },
@@ -316,6 +340,34 @@ function navigationSections(
 }
 
 const EMPTY_AGENTS: NonNullable<AppShellProps["agents"]> = [];
+
+type CommandMenuProps = Parameters<typeof CommandMenu>[0];
+
+/**
+ * ⌘K on any page of a device (Overview, DNS, Proxy, every agent tool) also lists that device's
+ * tools, using the same names as the device page's tabs. Only mounted on device routes, so the
+ * device list is not loaded anywhere else.
+ */
+function DeviceCommandMenu({
+  deviceKey,
+  title,
+  ...menu
+}: Omit<CommandMenuProps, "tools"> & { deviceKey: string; title: string }) {
+  const navigate = useNavigate();
+  const { rows } = useDeviceRows();
+  const row = findDeviceRow(rows, deviceKey);
+  const tools = hasAgentTools(row)
+    ? {
+        heading: `Tools / ${row.label || title || "this device"}`,
+        items: searchAgentTabs("").map((tab) => ({
+          id: tab,
+          ...AGENT_TAB_META[tab],
+          onSelect: () => navigate(`/devices/${row.key}/agent?tab=${tab}`),
+        })),
+      }
+    : undefined;
+  return <CommandMenu {...menu} tools={tools} />;
+}
 
 export function AppShell({
   title,
@@ -374,7 +426,8 @@ export function AppShell({
       total: totalDevices ?? agents.length,
     },
   );
-  const isActive = (path: string) => (path === "/" ? pathname === "/" : pathname.startsWith(path));
+  const isActive = (path: string) =>
+    path === "/" ? pathname === "/" : pathname.startsWith(path);
   const commandPages: CommandPage[] = sections.flatMap((section) =>
     section.items.map((item) => ({
       label: item.label,
@@ -382,23 +435,14 @@ export function AppShell({
       onSelect: () => navigate(item.path),
     })),
   );
-  commandPages.push({ label: "Account settings", icon: UserCog, onSelect: onShowPreferences });
-  // Inside a device the palette also lists that device's tools, using the tool switcher's names.
-  const openDeviceKey = matchPath("/devices/:deviceKey/agent", pathname)?.params.deviceKey;
-  // The tools live under the device's Agent tab.
-  const toolsPath = `/devices/${openDeviceKey}/agent`;
-  const commandTools = openDeviceKey
-    ? {
-        heading: `Tools / ${title || "this device"}`,
-        items: searchAgentTabs("").map((tab) => ({
-          id: tab,
-          ...AGENT_TAB_META[tab],
-          // scroll=activity brings the tool bar to the top, as the Agents list's Activity button does.
-          onSelect: () =>
-            navigate(`${toolsPath}?tab=${tab}${tab === "live" ? "" : "&scroll=activity"}`),
-        })),
-      }
-    : undefined;
+  commandPages.push({
+    label: "Account settings",
+    icon: UserCog,
+    onSelect: onShowPreferences,
+  });
+  // Anywhere inside a device the palette also lists that device's tools.
+  const openDeviceKey = matchPath("/devices/:deviceKey/*", pathname)?.params
+    .deviceKey;
   const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null);
 
   const userLabel = currentUser
@@ -493,16 +537,18 @@ export function AppShell({
               />
 
               {!hideTopBar && (
-                <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
                   <div className="flex min-w-0 items-center gap-2">
                     <h1 className="font-heading text-2xl font-semibold tracking-tight md:text-3xl">
                       {title}
                     </h1>
-                    {description && <HelpTip label={`About ${title}`}>{description}</HelpTip>}
+                    {description && (
+                      <HelpTip label={`About ${title}`}>{description}</HelpTip>
+                    )}
                   </div>
                   <div
                     ref={setActionsSlot}
-                    className="flex shrink-0 flex-wrap items-center gap-2 empty:hidden"
+                    className="flex max-w-full flex-wrap items-center gap-2 empty:hidden"
                   />
                 </div>
               )}
@@ -513,14 +559,25 @@ export function AppShell({
           </div>
         </SidebarInset>
 
-        <CommandMenu
-          open={commandOpen}
-          onOpenChange={setCommandOpen}
-          pages={commandPages}
-          tools={commandTools}
-          agents={agents}
-          onSelectAgent={onSelectAgent}
-        />
+        {openDeviceKey ? (
+          <DeviceCommandMenu
+            deviceKey={openDeviceKey}
+            title={title}
+            open={commandOpen}
+            onOpenChange={setCommandOpen}
+            pages={commandPages}
+            agents={agents}
+            onSelectAgent={onSelectAgent}
+          />
+        ) : (
+          <CommandMenu
+            open={commandOpen}
+            onOpenChange={setCommandOpen}
+            pages={commandPages}
+            agents={agents}
+            onSelectAgent={onSelectAgent}
+          />
+        )}
       </SidebarProvider>
     </TooltipProvider>
   );
@@ -590,7 +647,9 @@ function AccountSidebarFooter({
               <DropdownMenuGroup>
                 <DropdownMenuLabel>
                   Signed in as{" "}
-                  <span className="text-foreground">{currentUser?.username ?? "unknown"}</span>
+                  <span className="text-foreground">
+                    {currentUser?.username ?? "unknown"}
+                  </span>
                 </DropdownMenuLabel>
                 <DropdownMenuItem onClick={onShowPreferences}>
                   <UserCog /> Account settings

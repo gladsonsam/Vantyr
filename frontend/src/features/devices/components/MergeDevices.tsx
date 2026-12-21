@@ -3,7 +3,7 @@ import type { UseMutationResult } from "@tanstack/react-query";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
-import { Link2, Unlink, Check, ArrowRight } from "lucide-react";
+import { Unlink, Check, ArrowRight } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -11,6 +11,7 @@ import {
   DialogDescription,
 } from "@vantyr/ui/components/dialog";
 import { Button } from "@vantyr/ui/components/button";
+import { Input } from "@vantyr/ui/components/input";
 import { postJsonRes, requestJson, csrfHeaders, errorText } from "@/api/client";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
 import type { DeviceRow } from "../lib/deviceModel";
@@ -27,11 +28,21 @@ function addressLabel(key?: string): string {
     : (key ?? "No current address");
 }
 type Review = z.infer<typeof reviewSchema>;
-export function MergeDevices({ device, rows }: { device: DeviceRow; rows: DeviceRow[] }) {
+/** Link another connection (Wi-Fi and Ethernet, say) into this device, or separate one again. Mount it while open. */
+export function MergeDevicesDialog({
+  device,
+  rows,
+  open,
+  onOpenChange,
+}: {
+  device: DeviceRow;
+  rows: DeviceRow[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
   const access = useNetworkAccess();
   const home = access.state === "ready" ? access.household.id : "";
   const qc = useQueryClient();
-  const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -60,7 +71,7 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
         setSelected(null);
         setReview(null);
         await refresh();
-        if (action.kind === "merge") setOpen(false);
+        if (action.kind === "merge") onOpenChange(false);
       }
     },
   });
@@ -74,23 +85,10 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
   );
   return (
     <>
-      <Button
-        variant="ghost"
-        size="sm"
-        onClick={() => {
-          mutation.reset();
-          setReview(null);
-          setSelected(null);
-          setOpen(true);
-        }}
-      >
-        <Link2 className="size-4" aria-hidden="true" />
-        {device.members ? "Connections" : "Merge devices"}
-      </Button>
       <Dialog
         open={open}
         onOpenChange={(value) => {
-          if (!mutation.isPending) setOpen(value);
+          if (!mutation.isPending) onOpenChange(value);
         }}
       >
         <DialogContent className="sm:max-w-lg">
@@ -144,11 +142,11 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
             <>
               <label className="space-y-1 text-sm">
                 <span className="font-medium">Add another connection</span>
-                <input
+                <Input
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
                   placeholder="Find your other device…"
-                  className="h-10 w-full rounded-lg border bg-background px-3 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-10"
                 />
               </label>
               <ul className="max-h-64 overflow-y-auto divide-y">
@@ -156,11 +154,12 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
                   const Icon = devicePresentation(row.type, row.label).icon;
                   return (
                     <li key={row.key}>
-                      <button
+                      <Button
                         type="button"
+                        variant="ghost"
                         disabled={mutation.isPending}
                         onClick={() => mutation.mutate({ kind: "review", id: row.deviceId! })}
-                        className="flex w-full items-center gap-3 rounded-lg px-2 py-3 text-left hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
+                        className="h-auto w-full justify-start gap-3 px-2 py-3 text-left font-normal"
                       >
                         <Icon
                           className="size-5 shrink-0 text-muted-foreground"
@@ -173,7 +172,7 @@ export function MergeDevices({ device, rows }: { device: DeviceRow; rows: Device
                           </p>
                         </div>
                         <ArrowRight className="size-4 text-muted-foreground" aria-hidden="true" />
-                      </button>
+                      </Button>
                     </li>
                   );
                 })}

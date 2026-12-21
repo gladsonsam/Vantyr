@@ -8,8 +8,6 @@ import { useAgents } from "@/app/providers/useAgents";
 import { useNotifications } from "@/app/providers/useNotifications";
 import { useSession } from "@/app/providers/useSession";
 import { useDevice } from "@/features/devices/deviceContext";
-import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
-import { deviceHrefForAgent } from "@/features/devices/lib/agentHref";
 
 /**
  * `/devices/:deviceKey/agent?tab=…&at=…` — the agent tools inside the device page. The tool is picked with `?tab=`.
@@ -21,9 +19,8 @@ export function AgentToolsRoute() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useSession();
-  const { rows } = useDeviceRows();
   const { agents, agentInfo, liveStatus, initialized, setSelectedAgentId, send } = useAgents();
-  const { info, warning, error } = useNotifications();
+  const { info, error } = useNotifications();
 
   const activeTab = agentTabFromParam(searchParams.get("tab"));
   const isAdmin = user?.role === "admin";
@@ -43,30 +40,24 @@ export function AgentToolsRoute() {
   return (
     <AgentToolsPathContext.Provider value={`${base}/agent`}>
       <AgentDetailPage
-        embedded
         agent={agent}
-        agents={agents}
         agentInfo={agentInfo[agent.id] || null}
-        agentInfoById={agentInfo}
         liveStatus={liveStatus[agent.id]}
-        liveStatusById={liveStatus}
         sendWsMessage={send}
         onNotifyInfo={info}
-        onNotifyWarning={warning}
         onNotifyError={error}
         activeTab={activeTab}
         onTabChange={(tab) => {
           setSearchParams((prev) => {
             const next = new URLSearchParams(prev);
             next.set("tab", tab);
+            // A moment (`at`) belongs to the tool it was opened in.
+            next.delete("at");
+            next.delete("scroll");
             return next;
           });
         }}
         onBackToOverview={() => navigate("/")}
-        onSelectAgent={(nextAgentId) => {
-          const href = deviceHrefForAgent(nextAgentId, rows, { search: `?tab=${activeTab}` });
-          if (href) navigate(href);
-        }}
         // ISO timestamp for timeline highlight (from ?at=)
         highlightTimestamp={searchParams.get("at") ?? null}
         isAdmin={isAdmin}

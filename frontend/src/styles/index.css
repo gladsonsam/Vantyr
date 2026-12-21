@@ -1,9 +1,5 @@
-button,
-input,
-select,
-textarea {
-  font-family: inherit;
-}
+/* Same order Tailwind declares; stated here too because this file loads before ui.css. */
+@layer theme, base, components, utilities;
 
 ::selection {
   background: color-mix(in srgb, var(--primary) 25%, transparent);
@@ -61,26 +57,22 @@ body {
   }
 }
 
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--muted);
-  border-radius: 99px;
-  border: 2px solid var(--background);
-}
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--muted) transparent;
-}
-
-pre,
-code,
-kbd,
-samp {
-  font-family: var(--font-sans);
+/* In the base layer so utilities such as `[scrollbar-width:none]` win without `!`. */
+@layer base {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--muted);
+    border-radius: 99px;
+    border: 2px solid var(--background);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--muted) transparent;
+  }
 }

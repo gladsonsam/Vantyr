@@ -1,6 +1,7 @@
 import { RemoteStatus } from "./RemoteStatus";
 import type { RefObject } from "react";
 import { Volume2, VolumeX } from "lucide-react";
+import { Button } from "@vantyr/ui/components/button";
 import type { MonitorInfo } from "@/api/types";
 import {
   STREAM_PRESET_OPTIONS,
@@ -20,6 +21,10 @@ const REMOTE_KEYS: [label: string, key: string][] = [
   ["↓", "arrowdown"],
   ["→", "arrowright"],
 ];
+
+/** Native selects stay native inside the modal dialog; styled with the same tokens as ui/Input. */
+const SELECT_CLASS =
+  "h-9 w-full min-w-0 rounded-lg border border-input bg-input/30 px-2.5 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50";
 
 /** "More tools": gestures, clipboard, remote keys, view & stream, audio & notification, help. */
 type StreamToolsProps = {
@@ -96,15 +101,16 @@ export function StreamToolsSheet({
         onReconnect={stream.onReconnect}
       />
       <section className="remote-tool-group">
-        <button
+        <Button
           type="button"
+          variant="ghost"
           className="remote-tool-group-toggle"
           aria-expanded={clipboard.open}
           onClick={clipboard.onToggle}
         >
           Text clipboard
           <span aria-hidden="true">{clipboard.open ? "−" : "+"}</span>
-        </button>
+        </Button>
         {clipboard.open && (
           <div className="remote-tool-group-content">
             {inputEnabled && leaseToken ? (
@@ -125,6 +131,7 @@ export function StreamToolsSheet({
           <label>
             Touch mode{" "}
             <select
+              className={SELECT_CLASS}
               aria-label="Touch mode"
               value={touch.mode}
               onChange={(event) => touch.onMode(event.target.value as TouchMode)}
@@ -136,6 +143,7 @@ export function StreamToolsSheet({
           <label>
             Touch action{" "}
             <select
+              className={SELECT_CLASS}
               aria-label="Touch action"
               value={touch.action}
               onChange={(event) => touch.onAction(event.target.value as TouchAction)}
@@ -160,16 +168,27 @@ export function StreamToolsSheet({
       </RemoteToolGroup>
       <RemoteToolGroup title="Remote keys">
         <div className="remote-tool-buttons">
-          <button type="button" disabled={!inputEnabled} onClick={() => onClipboardShortcut("c")}>
+          <Button
+            variant="outline"
+            type="button"
+            disabled={!inputEnabled}
+            onClick={() => onClipboardShortcut("c")}
+          >
             Copy selection on device
-          </button>
-          <button type="button" disabled={!inputEnabled} onClick={() => onClipboardShortcut("v")}>
+          </Button>
+          <Button
+            variant="outline"
+            type="button"
+            disabled={!inputEnabled}
+            onClick={() => onClipboardShortcut("v")}
+          >
             Paste device clipboard
-          </button>
+          </Button>
         </div>
         <div className="remote-shortcuts">
           {REMOTE_KEYS.map(([label, key]) => (
-            <button
+            <Button
+              variant="outline"
               key={key}
               type="button"
               disabled={!inputEnabled}
@@ -177,36 +196,39 @@ export function StreamToolsSheet({
               onClick={() => onKey(key)}
             >
               {label}
-            </button>
+            </Button>
           ))}
         </div>
       </RemoteToolGroup>
       <RemoteToolGroup title="View & stream">
         <div className="remote-tool-buttons">
-          <button
+          <Button
+            variant="outline"
             type="button"
             aria-label="Zoom in locally"
             disabled={!view.enabled || view.zoom >= 4}
             onClick={view.onZoomIn}
           >
             Zoom +
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="outline"
             type="button"
             aria-label="Zoom out locally"
             disabled={!view.enabled || view.zoom <= 1}
             onClick={view.onZoomOut}
           >
             Zoom −
-          </button>
-          <button type="button" onClick={view.onFit}>
+          </Button>
+          <Button variant="outline" type="button" onClick={view.onFit}>
             Fit view ({view.zoom}×)
-          </button>
+          </Button>
         </div>
         <div className="remote-tool-fields">
           <label>
             Stream quality{" "}
             <select
+              className={SELECT_CLASS}
               aria-label="Stream quality"
               disabled={stream.disabled}
               value={stream.preset}
@@ -223,6 +245,7 @@ export function StreamToolsSheet({
             <label>
               Monitor{" "}
               <select
+                className={SELECT_CLASS}
                 aria-label="Monitor"
                 disabled={stream.disabled}
                 value={stream.selectedMonitor}
@@ -247,20 +270,21 @@ export function StreamToolsSheet({
           {STREAM_PRESET_OPTIONS.find((option) => option.value === stream.preset)?.description}
         </p>
         {stream.onReconnect && (
-          <button type="button" onClick={stream.onReconnect}>
+          <Button variant="outline" type="button" onClick={stream.onReconnect}>
             Reconnect live view
-          </button>
+          </Button>
         )}
       </RemoteToolGroup>
       <RemoteToolGroup title="Fullscreen">
         <div className="remote-tool-buttons">
-          <button
+          <Button
+            variant="outline"
             type="button"
             aria-pressed={fullscreenControl.enabled}
             onClick={() => fullscreenControl.onChange(!fullscreenControl.enabled)}
           >
             Fullscreen also takes control: {fullscreenControl.enabled ? "On" : "Off"}
-          </button>
+          </Button>
         </div>
       </RemoteToolGroup>
       <AudioTools audio={audio} onNotify={onNotify} />
@@ -281,7 +305,8 @@ function AudioTools({ audio, onNotify }: Pick<StreamToolsProps, "audio" | "onNot
     <RemoteToolGroup title="Audio & notification">
       <div className="remote-tool-buttons">
         {audio.show && (
-          <button
+          <Button
+            variant="outline"
             type="button"
             disabled={audio.disabled}
             aria-pressed={audio.active}
@@ -293,11 +318,11 @@ function AudioTools({ audio, onNotify }: Pick<StreamToolsProps, "audio" | "onNot
               <VolumeX size={17} aria-hidden="true" />
             )}
             {audio.active ? "Mute desktop audio" : "Hear desktop audio"}
-          </button>
+          </Button>
         )}
-        <button type="button" disabled={!onNotify} onClick={() => onNotify?.()}>
+        <Button variant="outline" type="button" disabled={!onNotify} onClick={() => onNotify?.()}>
           Send notification
-        </button>
+        </Button>
       </div>
       {audio.note && <p className="remote-tool-hint">{audio.note}</p>}
     </RemoteToolGroup>

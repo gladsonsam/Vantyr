@@ -1,4 +1,6 @@
 import { useImperativeHandle, useRef, useState, type Ref } from "react";
+import { Button } from "@vantyr/ui/components/button";
+import { Textarea } from "@vantyr/ui/components/textarea";
 export interface RemoteKeyboardHandle {
   cancel: () => void;
 }
@@ -29,7 +31,7 @@ export function RemoteSoftwareKeyboard({
     <div className="remote-software-keyboard">
       <label>
         Remote text{" "}
-        <textarea
+        <Textarea
           aria-label="Remote text"
           disabled={!enabled}
           value={draft}
@@ -64,7 +66,7 @@ export function RemoteSoftwareKeyboard({
           }}
         />
       </label>
-      <button
+      <Button
         type="button"
         disabled={!enabled || composing || !draft}
         onClick={() => {
@@ -73,7 +75,7 @@ export function RemoteSoftwareKeyboard({
         }}
       >
         Send text
-      </button>
+      </Button>
       <span>Up to 8,000 characters.</span>
     </div>
   );

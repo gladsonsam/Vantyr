@@ -97,7 +97,7 @@ export function FleetTableView({
   const allSelected = rows.length > 0 && selectedVisible === rows.length;
   const show = (id: FleetColumnId) => columns.has(id);
   return (
-    <div className="@container overflow-hidden rounded-xl border border-border/70 bg-card/10">
+    <div className="@container overflow-hidden rounded-xl border border-border/80 bg-card/55">
       <Table>
         <TableHeader className="[&_tr]:border-border/40 [&_th]:h-10 [&_th]:px-3 [&_th]:text-xs [&_th]:font-medium [&_th]:text-muted-foreground">
           <TableRow className="bg-muted/20 hover:bg-muted/20">
@@ -181,7 +181,7 @@ export function FleetTableView({
                         </span>
 
                         {hasValue(row.ip) ? (
-                          <span className="truncate font-sans">{row.ip}</span>
+                          <span className="truncate font-mono">{row.ip}</span>
                         ) : (
                           <span className="truncate">No IP reported</span>
                         )}

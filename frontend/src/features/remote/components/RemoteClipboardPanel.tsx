@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import { Button } from "@vantyr/ui/components/button";
+import { Textarea } from "@vantyr/ui/components/textarea";
 import { api, isApiError } from "@/api";
 import { useRemoteEnvironment } from "@/features/remote/hooks/useRemoteEnvironment";
 import type { DeviceModuleStatus } from "@/api/types";
 
-import { CLIPBOARD_TIMEOUT_MS, clipboardTextFits } from "@/features/remote/lib/remoteClipboard";
+import {
+  CLIPBOARD_TIMEOUT_MS,
+  clipboardTextFits,
+} from "@/features/remote/lib/remoteClipboard";
 import { onSessionExpired } from "@/api/sessionExpiry";
 import { useWsBus } from "@/app/providers/useWsEvent";
 import type { WsEvent } from "@/api/types";
@@ -27,8 +32,10 @@ function authorized(status: DeviceModuleStatus): boolean {
 function operationError(error: unknown): string {
   if (isApiError(error)) {
     if (error.status === 413) return "Text exceeds 64 KiB.";
-    if (error.status === 403 || error.status === 409) return "Access denied or control ended.";
-    if (error.status === 501 || error.status === 503) return "Device clipboard unavailable.";
+    if (error.status === 403 || error.status === 409)
+      return "Access denied or control ended.";
+    if (error.status === 501 || error.status === 503)
+      return "Device clipboard unavailable.";
   }
   return "Clipboard request failed.";
 }
@@ -47,7 +54,11 @@ export function RemoteClipboardPanel(props: ClipboardPanelProps) {
     />
   );
 }
-function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelProps) {
+function ClipboardContent({
+  agentId,
+  controlToken,
+  supported,
+}: ClipboardPanelProps) {
   const { clipboardNote, clipboardSentMessage } = useRemoteEnvironment();
   const wsBus = useWsBus();
   const [draft, setDraft] = useState("");
@@ -98,13 +109,20 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
         }
       }, CLIPBOARD_TIMEOUT_MS);
       try {
-        const [user, status] = await Promise.all([api.me(), api.agentModules(agentId)]);
+        const [user, status] = await Promise.all([
+          api.me(),
+          api.agentModules(agentId),
+        ]);
         if (!alive.current || request !== generation.current) return;
         if (owner.current !== null && owner.current !== user.id) {
           invalidate();
           return;
         }
-        if (!user.id || !["operator", "admin"].includes(user.role) || !authorized(status)) {
+        if (
+          !user.id ||
+          !["operator", "admin"].includes(user.role) ||
+          !authorized(status)
+        ) {
           invalidate();
           setMessage("Authorize the Clipboard text module on the device.");
           return;
@@ -126,7 +144,8 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
       if (document.hidden) invalidate();
     };
     const storage = (event: StorageEvent) => {
-      if (event.key === null || event.key === "vantyr-server-settings") invalidate();
+      if (event.key === null || event.key === "vantyr-server-settings")
+        invalidate();
     };
     const serverEvent = (event: WsEvent) => {
       if (
@@ -185,7 +204,11 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
       setBusy(null);
       setError("Request timed out. Check the device before retrying.");
     }, CLIPBOARD_TIMEOUT_MS);
-    controller.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+    controller.signal.addEventListener(
+      "abort",
+      () => window.clearTimeout(timer),
+      { once: true },
+    );
     try {
       await task(controller.signal, current);
     } catch (failure) {
@@ -199,7 +222,10 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
     }
   };
   const verifyOperation = async (current: () => boolean) => {
-    const [user, status] = await Promise.all([api.me(), api.agentModules(agentId)]);
+    const [user, status] = await Promise.all([
+      api.me(),
+      api.agentModules(agentId),
+    ]);
     if (!current()) return false;
     if (
       user.id !== owner.current ||
@@ -233,7 +259,8 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
         setDraft(text);
         setMessage("Loaded. Send it to the device.");
       } catch {
-        if (current()) setMessage("Browser clipboard denied. Paste or type text instead.");
+        if (current())
+          setMessage("Browser clipboard denied. Paste or type text instead.");
       }
     });
   const send = () => {
@@ -265,7 +292,8 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
         signal,
       );
       if (!current() || !(await verifyOperation(current))) return;
-      if (reply.ok !== true || typeof reply.text !== "string") throw new Error("Invalid reply");
+      if (reply.ok !== true || typeof reply.text !== "string")
+        throw new Error("Invalid reply");
       if (!clipboardTextFits(reply.text)) {
         oversized();
         return;
@@ -294,14 +322,23 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
     <section className="remote-clipboard-panel" aria-label="Text clipboard">
       <p>64 KiB max. Nothing transfers automatically.</p>
       {clipboardNote && <p role="note">{clipboardNote}</p>}
-      {!supported && <p role="status">Clipboard not supported on this device.</p>}
-      {supported && !ready && !message && !error && <p role="status">Verifying permission…</p>}
-      <button type="button" disabled={disabled || isComposing} onClick={loadBrowser}>
+      {!supported && (
+        <p role="status">Clipboard not supported on this device.</p>
+      )}
+      {supported && !ready && !message && !error && (
+        <p role="status">Verifying permission…</p>
+      )}
+      <Button
+        type="button"
+        variant="outline"
+        disabled={disabled || isComposing}
+        onClick={loadBrowser}
+      >
         Paste from browser
-      </button>
+      </Button>
       <label>
         Text to send{" "}
-        <textarea
+        <Textarea
           aria-label="Text to send to device clipboard"
           rows={3}
           value={draft}
@@ -322,17 +359,22 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
           }}
         />
       </label>
-      <button type="button" disabled={disabled || isComposing} onClick={send}>
+      <Button type="button" disabled={disabled || isComposing} onClick={send}>
         Send to device
-      </button>
-      <button type="button" disabled={disabled} onClick={fetchDevice}>
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        disabled={disabled}
+        onClick={fetchDevice}
+      >
         Fetch from device
-      </button>
+      </Button>
       {received !== null && (
         <>
           <label>
             Device clipboard text{" "}
-            <textarea
+            <Textarea
               ref={resultRef}
               aria-label="Device clipboard text"
               readOnly
@@ -340,11 +382,12 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
               value={received}
             />
           </label>
-          <button type="button" disabled={disabled} onClick={copyBrowser}>
+          <Button type="button" disabled={disabled} onClick={copyBrowser}>
             Copy to browser
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            variant="outline"
             disabled={disabled}
             onClick={() => {
               resultRef.current?.focus();
@@ -352,7 +395,7 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
             }}
           >
             Select all
-          </button>
+          </Button>
         </>
       )}
       {busy && (
@@ -370,7 +413,10 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
   );
 }
 
-function scheduleClipboardDeadline(callback: () => void, delay: number): () => void {
+function scheduleClipboardDeadline(
+  callback: () => void,
+  delay: number,
+): () => void {
   const timer = window.setTimeout(callback, delay);
   return () => window.clearTimeout(timer);
 }

@@ -85,7 +85,7 @@ function FleetSkeleton() {
       {Array.from({ length: 6 }, (_, index) => (
         <div
           key={index}
-          className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/10 p-4"
+          className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/55 p-4"
         >
           <div className="flex items-center gap-3 border-b border-border/40 pb-3">
             <Skeleton className="size-10 rounded-xl" />
@@ -270,13 +270,8 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
   });
 
   return (
-    <div className="flex flex-col gap-6">
-      <FleetStatStrip
-        counts={counts}
-        updates={updates}
-        status={currentFilters.status}
-        onStatus={setStatus}
-      />
+    <div className="flex flex-col gap-4">
+      <FleetStatStrip updates={updates} />
       <FleetToolbar
         extraActions={<RemovedDevices />}
         key={preferenceScope ?? "unverified"}
@@ -577,6 +572,7 @@ function createFleetActionHandlers({
     onOpen: (row) => onSelectAgent(row.id),
     onLive: (row) => row.online && onOpenScreen(row.id),
     onActivity: (row) => row.online && onSelectAgent(row.id, "activity", true),
+    onOpenTool: (row, tab) => onSelectAgent(row.id, tab),
     onPower: (row, action) => {
       if (action === "wake") onBatchWake([row.id]);
       else if (action === "lock") onBatchLock([row.id]);
@@ -747,7 +743,7 @@ function FleetRows({
           {body}
         </FleetSection>
       ))}
-      <div className="rounded-xl border border-border/70 bg-card/10 px-4 py-2.5">{pager}</div>
+      <div className="rounded-xl border border-border/80 bg-card/55 px-4 py-2.5">{pager}</div>
     </div>
   );
 }

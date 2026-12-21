@@ -1,62 +1,26 @@
-import { ArrowUpCircle, Monitor, Wifi, WifiOff } from "lucide-react";
-import { StatStrip, StatStripDivider, StatStripItem } from "@/components/common/StatStrip";
-import type { FleetStatusFilter } from "@/features/fleet/lib/fleetPreferences";
-import type { StatusCounts } from "./FleetToolbar";
+import { ArrowUpCircle } from "lucide-react";
 
 interface Props {
-  counts: StatusCounts;
   /** Devices whose agent is behind the latest release. */
   updates: number;
-  /** Current status filter; with `onStatus` the stats toggle it, as Arcane's header stats do. */
-  status?: FleetStatusFilter;
-  onStatus?: (status: FleetStatusFilter) => void;
 }
 
-/** Arcane's header stat row: icon, number and label per stat, split by hairlines. */
-export function FleetStatStrip({ counts, updates, status, onStatus }: Props) {
-  const toggle = (value: FleetStatusFilter) =>
-    onStatus ? () => onStatus(status === value ? "all" : value) : undefined;
+/**
+ * The status tabs under the page header already carry the All / Active / Away / Offline counts, so
+ * this only surfaces what they don't: how many agents are behind the latest release.
+ */
+export function FleetStatStrip({ updates }: Props) {
+  if (updates <= 0) return null;
   return (
-    <div role="group" aria-label="Fleet summary">
-      <StatStrip className="gap-x-2">
-        <StatStripItem
-          icon={Monitor}
-          tone="text-info"
-          value={counts.all}
-          label="Devices"
-          onClick={toggle("all")}
-          active={status === "all"}
-        />
-        <StatStripDivider />
-        <StatStripItem
-          icon={Wifi}
-          tone="text-success"
-          value={counts.online}
-          label="Online"
-          onClick={toggle("online")}
-          active={status === "online"}
-        />
-        <StatStripDivider />
-        <StatStripItem
-          icon={WifiOff}
-          tone="text-muted-foreground"
-          value={counts.offline}
-          label="Offline"
-          onClick={toggle("offline")}
-          active={status === "offline"}
-        />
-        {updates > 0 && (
-          <>
-            <StatStripDivider />
-            <StatStripItem
-              icon={ArrowUpCircle}
-              tone="text-warning"
-              value={updates}
-              label="Need update"
-            />
-          </>
-        )}
-      </StatStrip>
+    <div
+      role="status"
+      className="flex items-center gap-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-sm text-muted-foreground"
+    >
+      <ArrowUpCircle className="size-4 shrink-0 text-warning" aria-hidden="true" />
+      <span>
+        <span className="font-medium text-foreground tabular-nums">{updates}</span>{" "}
+        {updates === 1 ? "device needs" : "devices need"} an agent update
+      </span>
     </div>
   );
 }

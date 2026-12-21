@@ -31,7 +31,7 @@ export function RemoteStatus({
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        className="h-full min-w-0 content-center"
+        className="h-full min-w-0 content-center py-2.5"
       >
         {error ? <CircleAlert aria-hidden="true" /> : <Info aria-hidden="true" />}
         <AlertTitle className="min-w-0 truncate">{title}</AlertTitle>

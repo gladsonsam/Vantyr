@@ -51,6 +51,7 @@ export function FleetGridView({
           <ResourceCard
             key={row.id}
             selected={checked}
+            className="border-border/80 bg-card/55 hover:bg-card/80"
             onClick={() => handlers.onOpen(row)}
             select={
               selection ? (
@@ -108,7 +109,7 @@ export function FleetGridView({
                 </ResourceCardField>
                 <ResourceCardField label="IP address">
                   {hasValue(row.ip) ? (
-                    <span title="IP address">{row.ip}</span>
+                    <span className="font-mono text-xs" title="IP address">{row.ip}</span>
                   ) : (
                     <span className="text-muted-foreground">Not reported</span>
                   )}

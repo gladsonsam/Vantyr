@@ -8,13 +8,22 @@ import { api } from "@/api";
 import { recallQueries } from "@/api/queries/recall";
 import type { ScreenFrame } from "@/api/types";
 import { AppIcon } from "@/components/common/AppIcon";
-import { formatDuration, type Session } from "@/features/activity/sessionAggregator";
+import {
+  formatDuration,
+  type Session,
+} from "@/features/activity/sessionAggregator";
 import { Input } from "@vantyr/ui/components/input";
 import { RecallImage } from "@/features/recall/components/RecallImage";
 import { useRecallPreferenceKey } from "@/features/recall/hooks/useRecallPreferenceKey";
-import { dayIn, dayRange, timeIn, todayIso } from "@/features/recall/lib/recallFormat";
+import {
+  dayIn,
+  dayRange,
+  timeIn,
+  todayIso,
+} from "@/features/recall/lib/recallFormat";
 import { recallPageHref } from "@/features/recall/lib/recallUrl";
 import { prettyAppLabel } from "@/lib/appNames";
+import { cn } from "@/lib/utils";
 import { OverviewCard } from "./OverviewCard";
 
 interface Props {
@@ -54,13 +63,18 @@ export function OverviewHistory({
   const [chosenDay, setChosenDay] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [frameId, setFrameId] = useState<number | null>(null);
-  const [reviewRange, setReviewRange] = useState<{ fromMs: number; toMs: number } | null>(null);
+  const [reviewRange, setReviewRange] = useState<{
+    fromMs: number;
+    toMs: number;
+  } | null>(null);
   const today = todayIso(timezone ?? undefined);
   const latestSession = sessions.reduce<Session | null>(
     (best, s) => (!best || s.endTime > best.endTime ? s : best),
     null,
   );
-  const lastActivityDay = latestSession ? dayIn(timezone, latestSession.endTime.getTime()) : null;
+  const lastActivityDay = latestSession
+    ? dayIn(timezone, latestSession.endTime.getTime())
+    : null;
   const recordedDay = coverage.data?.days
     .filter((d) => d.frame_count > 0 && d.day <= today)
     .map((d) => d.day)
@@ -77,13 +91,20 @@ export function OverviewHistory({
   const daySessions = useMemo(
     () =>
       sessions
-        .filter((s) => s.endTime.getTime() > bounds.fromMs && s.startTime.getTime() < bounds.toMs)
+        .filter(
+          (s) =>
+            s.endTime.getTime() > bounds.fromMs &&
+            s.startTime.getTime() < bounds.toMs,
+        )
         .sort((a, b) => b.startTime.getTime() - a.startTime.getTime()),
     [sessions, bounds],
   );
-  const selected = daySessions.find((s) => s.id === sessionId) ?? daySessions[0];
+  const selected =
+    daySessions.find((s) => s.id === sessionId) ?? daySessions[0];
   const coverageDay = coverage.data?.days.find((d) => d.day === day);
-  const lastCaptureMs = coverageDay?.last_ts ? Date.parse(coverageDay.last_ts) : bounds.toMs;
+  const lastCaptureMs = coverageDay?.last_ts
+    ? Date.parse(coverageDay.last_ts)
+    : bounds.toMs;
   // Without a session, show the latest quarter-hour with retained frames rather than an empty live range.
   const sessionFromMs = selected
     ? Math.max(bounds.fromMs, selected.startTime.getTime())
@@ -91,10 +112,16 @@ export function OverviewHistory({
   const sessionToMs = selected
     ? Math.min(
         bounds.toMs,
-        Math.max(selected.endTime.getTime(), selected.startTime.getTime() + 1000),
+        Math.max(
+          selected.endTime.getTime(),
+          selected.startTime.getTime() + 1000,
+        ),
       )
     : Math.min(bounds.toMs, lastCaptureMs + 1);
-  const { fromMs, toMs } = reviewRange ?? { fromMs: sessionFromMs, toMs: sessionToMs };
+  const { fromMs, toMs } = reviewRange ?? {
+    fromMs: sessionFromMs,
+    toMs: sessionToMs,
+  };
   const framesQuery = useQuery({
     queryKey: ["device-overview-frames", scope, agentId, fromMs, toMs],
     queryFn: () =>
@@ -105,11 +132,16 @@ export function OverviewHistory({
       }),
     enabled: scope !== null,
     refetchInterval:
-      online && chosenDay === null && sessionId === null && frameId === null ? 30_000 : false,
+      online && chosenDay === null && sessionId === null && frameId === null
+        ? 30_000
+        : false,
   });
   const frames = framesQuery.data?.frames ?? [];
-  const current = frames.find((f) => f.id === frameId) ?? frames[frames.length - 1];
-  const currentIndex = current ? frames.findIndex((f) => f.id === current.id) : -1;
+  const current =
+    frames.find((f) => f.id === frameId) ?? frames[frames.length - 1];
+  const currentIndex = current
+    ? frames.findIndex((f) => f.id === current.id)
+    : -1;
   const thumbnails = sampleFrames(frames, 4);
   const changeDay = (next: string) => {
     setChosenDay(next);
@@ -141,23 +173,35 @@ export function OverviewHistory({
             value={day}
             max={today}
             onChange={(event) => {
-              if (event.target.validity.valid && event.target.value) changeDay(event.target.value);
+              if (event.target.validity.valid && event.target.value)
+                changeDay(event.target.value);
             }}
           />
         </div>
       }
     >
       {!online ? (
-        <div className="text-sm text-muted-foreground">Offline · Last seen {lastSeen}</div>
+        <div className="text-sm text-muted-foreground">
+          Offline · Last seen {lastSeen}
+        </div>
       ) : null}
       <div className="grid min-w-0 gap-6 lg:grid-cols-2">
         <section aria-label="Activity sessions" className="min-w-0 space-y-3">
           {loading ? (
-            <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+            <div
+              className="flex items-center gap-2 text-sm text-muted-foreground"
+              role="status"
+            >
               <Spinner /> Loading activity…
             </div>
           ) : null}
-          <div className="space-y-1">
+          <div
+            className={cn(
+              "space-y-1",
+              daySessions.length > 0 &&
+                "rounded-xl border border-border/70 bg-card/55 p-1",
+            )}
+          >
             {daySessions.slice(0, 12).map((session) => (
               <Button
                 key={session.id}
@@ -167,10 +211,16 @@ export function OverviewHistory({
                 onClick={() => {
                   setChosenDay(day);
                   setReviewRange({
-                    fromMs: Math.max(bounds.fromMs, session.startTime.getTime()),
+                    fromMs: Math.max(
+                      bounds.fromMs,
+                      session.startTime.getTime(),
+                    ),
                     toMs: Math.min(
                       bounds.toMs,
-                      Math.max(session.endTime.getTime(), session.startTime.getTime() + 1000),
+                      Math.max(
+                        session.endTime.getTime(),
+                        session.startTime.getTime() + 1000,
+                      ),
                     ),
                   });
                   setSessionId(session.id);
@@ -189,7 +239,10 @@ export function OverviewHistory({
                   exeName={session.appName}
                   size={22}
                   fallback={
-                    <AppWindow className="size-5 text-muted-foreground" aria-hidden="true" />
+                    <AppWindow
+                      className="size-5 text-muted-foreground"
+                      aria-hidden="true"
+                    />
                   }
                 />
                 <span className="min-w-0 flex-1">
@@ -212,11 +265,21 @@ export function OverviewHistory({
             ))}
           </div>
           {!loading && daySessions.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No activity loaded for this day.</p>
+            <div
+              className="flex items-center justify-center rounded-xl border border-dashed border-border/70 bg-card/30 p-5 text-sm text-muted-foreground max-lg:min-h-24 lg:aspect-video"
+              role="status"
+            >
+              No activity loaded for this day.
+            </div>
           ) : null}
           <div className="flex flex-wrap gap-2">
             {hasMore ? (
-              <Button variant="outline" size="sm" disabled={loadingMore} onClick={onLoadMore}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+              >
                 {loadingMore ? <Spinner /> : null}Load older activity
               </Button>
             ) : null}
@@ -238,32 +301,50 @@ export function OverviewHistory({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-sm font-medium">Recall</h4>
             {current ? (
-              <time dateTime={current.captured_at} className="text-xs text-muted-foreground">
-                {timeIn(timezone, current.captured_at)} · Display {current.monitor + 1}
+              <time
+                dateTime={current.captured_at}
+                className="text-xs text-muted-foreground"
+              >
+                {timeIn(timezone, current.captured_at)} · Display{" "}
+                {current.monitor + 1}
               </time>
             ) : null}
           </div>
           {framesQuery.isError ? (
-            <div role="alert" className="space-y-3 rounded-lg bg-muted/40 p-5 text-sm">
+            <div
+              role="alert"
+              className="space-y-3 rounded-xl border border-border/70 bg-card/55 p-5 text-sm"
+            >
               <p>Couldn’t load captures.</p>
-              <Button variant="outline" size="sm" onClick={() => void framesQuery.refetch()}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void framesQuery.refetch()}
+              >
                 Retry
               </Button>
             </div>
           ) : current ? (
             <Link
-              to={recallPageHref(agentId, { at: current.captured_at, monitor: current.monitor })}
+              to={recallPageHref(agentId, {
+                at: current.captured_at,
+                monitor: current.monitor,
+              })}
               aria-label={`Open Recall at ${timeIn(timezone, current.captured_at)}`}
-              className="block overflow-hidden rounded-lg bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring"
+              className="block overflow-hidden rounded-xl border border-border/70 bg-card/55 focus-visible:outline-2 focus-visible:outline-ring"
             >
               <RecallImage
                 src={api.historyBlobUrl(agentId, current.id, 960)}
-                style={{ width: "100%", aspectRatio: "16/9", objectFit: "contain" }}
+                style={{
+                  width: "100%",
+                  aspectRatio: "16/9",
+                  objectFit: "contain",
+                }}
               />
             </Link>
           ) : (
             <div
-              className="flex aspect-video items-center justify-center rounded-lg bg-muted/40 p-5 text-sm text-muted-foreground"
+              className="flex aspect-video items-center justify-center rounded-xl border border-border/70 bg-card/55 p-5 text-sm text-muted-foreground"
               role="status"
             >
               {framesQuery.isPending ? (
@@ -311,7 +392,8 @@ export function OverviewHistory({
               aria-label="Previous capture"
               disabled={currentIndex <= 0}
               onClick={() => {
-                if (frames[currentIndex - 1]) chooseFrame(frames[currentIndex - 1]);
+                if (frames[currentIndex - 1])
+                  chooseFrame(frames[currentIndex - 1]);
               }}
             >
               <ChevronLeft />
@@ -322,7 +404,8 @@ export function OverviewHistory({
               aria-label="Next capture"
               disabled={currentIndex < 0 || currentIndex >= frames.length - 1}
               onClick={() => {
-                if (frames[currentIndex + 1]) chooseFrame(frames[currentIndex + 1]);
+                if (frames[currentIndex + 1])
+                  chooseFrame(frames[currentIndex + 1]);
               }}
             >
               <ChevronRight />
@@ -345,11 +428,14 @@ export function OverviewHistory({
           </div>
           {framesQuery.data?.has_more ? (
             <p className="text-xs text-muted-foreground">
-              Showing the first {frames.length} captures. Open Recall for the full range.
+              Showing the first {frames.length} captures. Open Recall for the
+              full range.
             </p>
           ) : null}
           {coverage.isError ? (
-            <p className="text-xs text-muted-foreground">Recorded dates unavailable.</p>
+            <p className="text-xs text-muted-foreground">
+              Recorded dates unavailable.
+            </p>
           ) : null}
         </section>
       </div>

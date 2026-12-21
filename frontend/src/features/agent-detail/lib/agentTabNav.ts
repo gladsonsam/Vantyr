@@ -45,33 +45,33 @@ export function isTabKey(value: string | null): value is TabKey {
 type AgentTabIcon = LucideIcon;
 
 /**
- * Every agent tool belongs to one of five groups. The groups only organise the tool switcher and
- * the sibling row; the URL stays `?tab=<TabKey>`.
+ * Every agent tool belongs to one of five top-level sections of the device workspace. The sections
+ * are the device page's tab bar; the tools inside a section are its flat sub-tabs. The URL stays
+ * `?tab=<TabKey>`, so every tool keeps its address.
  */
-export type AgentSectionId = "activity" | "monitoring" | "device" | "control" | "settings";
+export type AgentSectionId = "live" | "activity" | "monitor" | "manage" | "settings";
 
 export const AGENT_SECTION_ORDER: AgentSectionId[] = [
+  "live",
   "activity",
-  "monitoring",
-  "device",
-  "control",
+  "monitor",
+  "manage",
   "settings",
 ];
 
-/** `live` is the first Activity tool: it jumps to the desktop, with the timeline underneath. */
 export const AGENT_SECTION_SUBTABS: Record<AgentSectionId, TabKey[]> = {
-  activity: ["live", "activity", "recall", "analytics"],
-  monitoring: ["urls", "keys", "windows", "alerts"],
-  device: ["specs", "software", "files", "scripts"],
-  control: ["control", "terminal", "logs"],
+  live: ["live"],
+  activity: ["activity", "recall", "analytics"],
+  monitor: ["urls", "windows", "keys", "alerts"],
+  manage: ["control", "software", "files", "scripts", "terminal", "specs", "logs"],
   settings: ["settings"],
 };
 
 export const AGENT_SECTION_META: Record<AgentSectionId, { label: string; icon: AgentTabIcon }> = {
+  live: { label: "Live", icon: Monitor },
   activity: { label: "Activity", icon: Activity },
-  monitoring: { label: "Monitoring", icon: Globe },
-  device: { label: "Device", icon: Cpu },
-  control: { label: "Control", icon: ShieldBan },
+  monitor: { label: "Monitor", icon: Globe },
+  manage: { label: "Manage", icon: Cpu },
   settings: { label: "Settings", icon: Settings },
 };
 
@@ -90,9 +90,9 @@ export function agentTabFromParam(tab: string | null): TabKey {
 interface AgentTabDefinition {
   /** Short and concrete: what the person will see, not how the system is organised. */
   label: string;
-  /** One line shown only inside the tool switcher. */
+  /** One line shown beside the tool in the ⌘K palette. */
   hint: string;
-  /** Extra words the switcher search matches (synonyms). */
+  /** Extra words the palette search matches (synonyms). */
   keywords: string[];
   icon: AgentTabIcon;
 }
@@ -183,7 +183,7 @@ export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
     icon: Terminal,
   },
   logs: {
-    label: "Device logs",
+    label: "Logs",
     hint: "Log output from the agent",
     keywords: ["logs", "debug", "diagnostics", "troubleshoot", "errors"],
     icon: FileText,

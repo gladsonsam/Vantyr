@@ -43,9 +43,19 @@ export function AgentLogsTab({ agentId }: { agentId: string }) {
   return (
     <div className="flex flex-col gap-3">
       <Tabs value={view} onValueChange={(v) => setView(v as SubView)}>
-        <TabsList aria-label="Logs">
-          <TabsTrigger value="agent">Device logs</TabsTrigger>
-          <TabsTrigger value="audit">Audit log</TabsTrigger>
+        <TabsList aria-label="Logs" className="border border-border/70 bg-card/55">
+          <TabsTrigger
+            value="agent"
+            className="data-active:bg-muted data-active:text-foreground dark:data-active:bg-muted dark:data-active:text-foreground"
+          >
+            Device logs
+          </TabsTrigger>
+          <TabsTrigger
+            value="audit"
+            className="data-active:bg-muted data-active:text-foreground dark:data-active:bg-muted dark:data-active:text-foreground"
+          >
+            Audit log
+          </TabsTrigger>
         </TabsList>
       </Tabs>
       {view === "audit" ? (

@@ -8,14 +8,22 @@ import {
   type RefObject,
 } from "react";
 import { ChevronDown, X } from "lucide-react";
+import { Button } from "@vantyr/ui/components/button";
 
-export function RemoteToolGroup({ title, children }: { title: string; children: ReactNode }) {
+export function RemoteToolGroup({
+  title,
+  children,
+}: {
+  title: string;
+  children: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const id = useId();
   return (
     <section className="remote-tool-group">
-      <button
+      <Button
         type="button"
+        variant="ghost"
         className="remote-tool-group-toggle"
         aria-expanded={open}
         aria-controls={id}
@@ -26,7 +34,7 @@ export function RemoteToolGroup({ title, children }: { title: string; children: 
       >
         <span>{title}</span>
         <ChevronDown size={16} aria-hidden="true" />
-      </button>
+      </Button>
       {open && (
         <div id={id} className="remote-tool-group-content">
           {children}
@@ -39,20 +47,42 @@ export function RemoteToolGroup({ title, children }: { title: string; children: 
 const GAP = 8;
 const PANEL_WIDTH = 360;
 
-type Placement = { left: number; width: number; top?: number; bottom?: number; maxHeight: number };
+type Placement = {
+  left: number;
+  width: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+};
 
 /** Opens above the trigger when it sits in the lower half (the viewer's toolbar is at the bottom). */
 function placeNear(trigger: HTMLElement | null): Placement {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const width = Math.min(PANEL_WIDTH, vw - GAP * 2);
-  if (!trigger) return { left: (vw - width) / 2, width, bottom: GAP, maxHeight: vh - GAP * 2 };
+  if (!trigger)
+    return {
+      left: (vw - width) / 2,
+      width,
+      bottom: GAP,
+      maxHeight: vh - GAP * 2,
+    };
   const r = trigger.getBoundingClientRect();
   const left = Math.min(Math.max(GAP, r.right - width), vw - width - GAP);
   const above = r.top > vh / 2;
   return above
-    ? { left, width, bottom: vh - r.top + GAP, maxHeight: Math.max(160, r.top - GAP * 2) }
-    : { left, width, top: r.bottom + GAP, maxHeight: Math.max(160, vh - r.bottom - GAP * 2) };
+    ? {
+        left,
+        width,
+        bottom: vh - r.top + GAP,
+        maxHeight: Math.max(160, r.top - GAP * 2),
+      }
+    : {
+        left,
+        width,
+        top: r.bottom + GAP,
+        maxHeight: Math.max(160, vh - r.bottom - GAP * 2),
+      };
 }
 
 /**
@@ -139,9 +169,15 @@ export function RemoteToolsSheet({
           <div>
             <h2 id={titleId}>Desktop tools</h2>
           </div>
-          <button type="button" aria-label="Close remote tools" onClick={onClose}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Close remote tools"
+            onClick={onClose}
+          >
             <X size={20} aria-hidden="true" />
-          </button>
+          </Button>
         </header>
         <div className="remote-tools-scroll">{children}</div>
       </dialog>

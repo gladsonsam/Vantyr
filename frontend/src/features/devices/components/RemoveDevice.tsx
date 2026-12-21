@@ -20,20 +20,70 @@ import {
   AlertDialogAction,
 } from "@vantyr/ui/components/alert-dialog";
 import { get, postJsonRes, errorText } from "@/api/client";
-import { networkQueries } from "@/api/queries/network";
-import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
+import { useCanRemoveDevice, useRemovalHome } from "../hooks/useDeviceCapabilities";
 import type { DeviceRow } from "../lib/deviceModel";
-function useRemovalHome() {
-  const access = useNetworkAccess();
-  const home = access.state === "ready" ? access.household.id : "";
-  const grant = useQuery({
-    ...networkQueries.grants(home),
-    enabled: !!home,
-    retry: false,
-    staleTime: 60000,
+/** Removes a device from the list (its history stays). Agents are removed from their Settings. Mount it while open. */
+export function RemoveDeviceDialog({
+  device,
+  open,
+  onOpenChange,
+}: {
+  device: DeviceRow;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const home = useRemovalHome();
+  const qc = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: () =>
+      postJsonRes(`/network/households/${home}/devices/${device.deviceId}/remove`, {}),
+    onSuccess: async () => {
+      onOpenChange(false);
+      await qc.invalidateQueries({ queryKey: ["network", home] });
+    },
   });
-  return grant.isSuccess ? home : "";
+  if (!home || !device.deviceId || device.agentId) return null;
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(value) => {
+        if (!mutation.isPending) onOpenChange(value);
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove {device.label}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Removes it from your device list and keeps its history. It won’t disconnect or block it.
+            {device.members
+              ? ` This includes its ${device.members.length} linked connections.`
+              : ""}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {mutation.isError ? (
+          <p role="alert" className="text-sm text-destructive">
+            {errorText(mutation.error)}
+          </p>
+        ) : null}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={mutation.isPending}>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={mutation.isPending}
+            onClick={(event) => {
+              event.preventDefault();
+              mutation.mutate();
+            }}
+          >
+            {mutation.isPending ? "Removing…" : "Remove device"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
+
+/** The trash button on a device card: opens the same confirmation as the device page's menu. */
 export function RemoveDevice({
   device,
   compact = false,
@@ -41,18 +91,9 @@ export function RemoveDevice({
   device: DeviceRow;
   compact?: boolean;
 }) {
-  const home = useRemovalHome();
-  const qc = useQueryClient();
+  const canRemove = useCanRemoveDevice(device);
   const [open, setOpen] = useState(false);
-  const mutation = useMutation({
-    mutationFn: () =>
-      postJsonRes(`/network/households/${home}/devices/${device.deviceId}/remove`, {}),
-    onSuccess: async () => {
-      setOpen(false);
-      await qc.invalidateQueries({ queryKey: ["network", home] });
-    },
-  });
-  if (!home || !device.deviceId || device.agentId) return null;
+  if (!canRemove) return null;
   return (
     <>
       <Button
@@ -61,51 +102,12 @@ export function RemoveDevice({
         title="Remove device"
         aria-label={`Remove ${device.label}`}
         className="text-muted-foreground hover:text-destructive"
-        onClick={() => {
-          mutation.reset();
-          setOpen(true);
-        }}
+        onClick={() => setOpen(true)}
       >
         <Trash2 className="size-4" aria-hidden="true" />
         {compact ? null : "Remove device"}
       </Button>
-      <AlertDialog
-        open={open}
-        onOpenChange={(value) => {
-          if (!mutation.isPending) setOpen(value);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove {device.label}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Removes it from your device list and keeps its history. It won’t disconnect or block
-              it.
-              {device.members
-                ? ` This includes its ${device.members.length} linked connections.`
-                : ""}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {mutation.isError ? (
-            <p role="alert" className="text-sm text-destructive">
-              {errorText(mutation.error)}
-            </p>
-          ) : null}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={mutation.isPending}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={mutation.isPending}
-              onClick={(event) => {
-                event.preventDefault();
-                mutation.mutate();
-              }}
-            >
-              {mutation.isPending ? "Removing…" : "Remove device"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {open ? <RemoveDeviceDialog device={device} open onOpenChange={setOpen} /> : null}
     </>
   );
 }
@@ -139,7 +141,8 @@ export function RemovedDevices() {
         variant="ghost"
         size="icon"
         aria-label="Removed devices"
-        title="Removed devices"
+        title="Removed devices: restore a device you removed"
+        className="text-muted-foreground"
         onClick={() => {
           setPage(0);
           restore.reset();

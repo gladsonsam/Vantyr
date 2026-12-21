@@ -64,7 +64,7 @@ function Section({
   children: ReactNode;
 }) {
   return (
-    <details className="group rounded-xl border border-border/70 bg-card/10 px-4 py-3">
+    <details className="group rounded-xl border border-border/80 bg-card/55 px-4 py-3">
       <summary className="flex min-h-7 cursor-pointer list-none items-center justify-between gap-3 rounded-md text-sm font-medium focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
           {title}
@@ -306,7 +306,7 @@ function DriveSpecs({ info }: { info: AgentInfo }) {
           return (
             <div
               key={`${drive.mount_point ?? ""}|${drive.name ?? ""}`}
-              className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/10 p-4"
+              className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/55 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-0.5">
                 <h3 className="flex flex-wrap items-center gap-x-2 font-heading text-sm font-medium">
@@ -382,7 +382,7 @@ function AdapterRow({ adapter, index }: { adapter: Adapter; index: number }) {
   const description = adapter.description?.trim();
   const mac = adapter.mac?.trim();
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/10 p-4">
+    <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/55 p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
         <h3 className="flex flex-wrap items-baseline gap-x-2 font-heading text-sm font-medium">
           {name}

@@ -2,11 +2,16 @@ import type { NetworkPerson } from "@/api/types";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Plus, UserRound, Check, Sparkles } from "lucide-react";
+import { Plus, Check, Sparkles } from "lucide-react";
 import { Avatar, AvatarFallback } from "@vantyr/ui/components/avatar";
-import { Popover, PopoverContent, PopoverTrigger } from "@vantyr/ui/components/popover";
 import { Button } from "@vantyr/ui/components/button";
-import { HelpTip } from "@/components/common/HelpTip";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@vantyr/ui/components/dialog";
+import { Input } from "@vantyr/ui/components/input";
 import { putJson, postJsonRes, errorText } from "@/api/client";
 import { networkQueries } from "@/api/queries/network";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
@@ -21,28 +26,26 @@ function initials(name: string) {
     .join("");
 }
 
-/** Quick ownership editing where the owner is shown. Login identity is separate. */
-export function DevicePeople({ device }: { device: DeviceRow }) {
+/** Quick ownership editing: who uses this device. Login identity is separate. Mount it while open. */
+export function DevicePeopleDialog({
+  device,
+  open,
+  onOpenChange,
+}: {
+  device: DeviceRow;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
   const access = useNetworkAccess();
   const home = access.state === "ready" ? access.household.id : "";
-  const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const qc = useQueryClient();
-  const grant = useQuery({
-    ...networkQueries.grants(home),
-    enabled: !!home && !!device.deviceId,
-    retry: false,
-    staleTime: 60000,
-  });
   const persons = useQuery({
     ...networkQueries.persons(home),
-    enabled: open && grant.isSuccess,
+    enabled: open && !!home,
     retry: false,
   });
   const selected = new Set(device.people.map(({ person }) => person.id));
-  const people = [
-    ...new Map(device.people.map((entry) => [entry.person.id, entry.person])).values(),
-  ];
   const mutation = useMutation({
     mutationFn: async (change: { ids: string[]; newName?: string }) => {
       let ids = change.ids;
@@ -62,71 +65,24 @@ export function DevicePeople({ device }: { device: DeviceRow }) {
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["network", home] }),
   });
-  const label = people.length
-    ? people.map((person) => person.display_name).join(", ")
-    : "No one assigned";
-  const canEdit = grant.isSuccess && !!device.deviceId;
   const choices = [...(persons.data?.persons ?? [])].sort(
     (a, b) =>
       Number(suggestsPerson(device.label, b.display_name)) -
         Number(suggestsPerson(device.label, a.display_name)) ||
       a.display_name.localeCompare(b.display_name),
   );
-  const content = (
-    <>
-      {people.length ? (
-        <span className="flex -space-x-1.5">
-          {people.slice(0, 3).map((person) => (
-            <Avatar key={person.id} size="sm">
-              <AvatarFallback>{initials(person.display_name)}</AvatarFallback>
-            </Avatar>
-          ))}
-        </span>
-      ) : (
-        <UserRound className="size-4" aria-hidden="true" />
-      )}
-      <span className="max-w-56 truncate">{label}</span>
-    </>
-  );
   return (
-    <div className="flex items-center gap-2" aria-label="Who uses this device">
-      {canEdit ? (
-        <Popover
-          open={open}
-          onOpenChange={(value) => {
-            setOpen(value);
-            if (value) mutation.reset();
-          }}
-        >
-          <PopoverTrigger
-            render={
-              <button
-                type="button"
-                className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-                aria-label={`Assign people to ${device.label}: ${label}`}
-              />
-            }
-          >
-            {content}
-            <ChevronDown className="size-3.5" aria-hidden="true" />
-          </PopoverTrigger>
-          <DevicePeopleEditor
-            persons={persons}
-            choices={choices}
-            selected={selected}
-            device={device}
-            mutation={mutation}
-            name={name}
-            setName={setName}
-          />
-        </Popover>
-      ) : (
-        <span className="flex items-center gap-2 text-sm text-muted-foreground">{content}</span>
-      )}
-      <HelpTip label="About this assignment">
-        Labels who uses this device. It does not verify who is using it right now.
-      </HelpTip>
-    </div>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DevicePeopleEditor
+        persons={persons}
+        choices={choices}
+        selected={selected}
+        device={device}
+        mutation={mutation}
+        name={name}
+        setName={setName}
+      />
+    </Dialog>
   );
 }
 
@@ -148,8 +104,9 @@ function DevicePersonChoices({
         const suggested = !checked && suggestsPerson(device.label, person.display_name);
         return (
           <li key={person.id}>
-            <button
+            <Button
               type="button"
+              variant="ghost"
               role="checkbox"
               aria-checked={checked}
               disabled={mutation.isPending}
@@ -160,7 +117,7 @@ function DevicePersonChoices({
                     : [...selected, person.id],
                 })
               }
-              className="flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-left hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
+              className="h-auto w-full justify-start gap-3 px-2 py-2.5 text-left font-normal"
             >
               <Avatar size="sm">
                 <AvatarFallback>{initials(person.display_name)}</AvatarFallback>
@@ -177,7 +134,7 @@ function DevicePersonChoices({
               >
                 {checked ? <Check className="size-3" aria-hidden="true" /> : null}
               </span>
-            </button>
+            </Button>
           </li>
         );
       })}
@@ -206,8 +163,11 @@ function DevicePeopleEditor({
   setName: import("react").Dispatch<import("react").SetStateAction<string>>;
 }) {
   return (
-    <PopoverContent align="end" className="w-80 max-w-[calc(100vw-2rem)] space-y-3">
-      <p className="text-sm font-medium">Assign people</p>
+    <DialogContent className="sm:max-w-sm">
+      <DialogTitle>Assign people</DialogTitle>
+      <DialogDescription>
+        Labels who uses {device.label}. It does not verify who is using it right now.
+      </DialogDescription>
       {persons.isPending ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
       ) : persons.isError ? (
@@ -229,14 +189,14 @@ function DevicePeopleEditor({
           if (name.trim()) mutation.mutate({ ids: [...selected], newName: name.trim() });
         }}
       >
-        <input
+        <Input
           aria-label="New person's name"
           placeholder="New person…"
           maxLength={120}
           value={name}
           onChange={(event) => setName(event.target.value)}
           disabled={mutation.isPending}
-          className="h-9 min-w-0 flex-1 rounded-lg border bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring"
+          className="flex-1"
         />
         <Button
           type="submit"
@@ -258,6 +218,6 @@ function DevicePeopleEditor({
           {errorText(mutation.error)}
         </p>
       ) : null}
-    </PopoverContent>
+    </DialogContent>
   );
 }
