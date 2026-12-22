@@ -1,6 +1,10 @@
-//! Screen Capture Module – xcap (demand-driven)
+//! Live screen capture (demand-driven)
 //!
-//! The capture loop only runs while the server has active MJPEG viewers.
+//! A [`source::ScreenSource`] supplies desktop pictures, [`encode::FrameEncoder`]
+//! turns them into H.264 or JPEG, and [`stream`] sends them. Only changes are sent:
+//! an idle desktop costs one small frame per second.
+//!
+//! The capture loop only runs while the server has active viewers.
 //! When the server wants to start streaming it sends JSON such as
 //! `{"type":"start_capture","jpeg_quality":40,"interval_ms":200}` (fields optional; defaults apply).
 //! over the control WebSocket; when the last viewer disconnects it sends
@@ -14,20 +18,25 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageEncoder};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::{error, info, warn};
 use xcap::Monitor;
 
+use self::encode::{FrameEncoder, Tuning};
+use self::source::{Next, ScreenSource};
 use crate::commands::protocol::StartCapture;
 
+#[cfg(windows)]
+mod duplication;
+mod encode;
 // The backends own monitor geometry, input-desktop following (Windows) and the
-// Wayland capture paths (Linux); `xcap` capture below is shared.
+// Wayland sources (Linux).
 #[cfg(not(windows))]
 mod linux;
+mod source;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(windows))]
@@ -44,6 +53,8 @@ struct LiveTuning {
     generation: crate::permissions::Generation,
     quality: u8,
     interval: u64,
+    /// The server needs a frame that stands alone: somebody joined, or missed one.
+    keyframe: bool,
 }
 impl LiveTuning {
     fn update(
@@ -51,6 +62,7 @@ impl LiveTuning {
         generation: crate::permissions::Generation,
         stop: Option<&Arc<AtomicBool>>,
         settings: &CaptureSettings,
+        keyframe: bool,
         valid: bool,
     ) {
         if valid
@@ -61,11 +73,15 @@ impl LiveTuning {
         {
             self.quality = settings.jpeg_quality;
             self.interval = settings.interval_ms;
+            self.keyframe |= keyframe;
         }
     }
     fn read(&self, stop: &Arc<AtomicBool>, valid: bool) -> Option<(u8, u64)> {
         (valid && !stop.load(Ordering::Relaxed) && self.owner.ptr_eq(&Arc::downgrade(stop)))
             .then_some((self.quality, self.interval))
+    }
+    fn take_keyframe(&mut self, stop: &Arc<AtomicBool>) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(stop)) && std::mem::take(&mut self.keyframe)
     }
 }
 static LIVE: std::sync::Mutex<Option<LiveTuning>> = std::sync::Mutex::new(None);
@@ -80,16 +96,28 @@ pub fn tune(
             generation,
             stop,
             &CaptureSettings::from_request(req),
+            req.keyframe,
             generation.valid(),
         );
     }
 }
-fn tuning(stop: &Arc<AtomicBool>, settings: &CaptureSettings) -> (u8, u64) {
-    LIVE.lock()
+fn tuning(stop: &Arc<AtomicBool>, settings: &CaptureSettings) -> Tuning {
+    let (quality, interval_ms) = LIVE
+        .lock()
         .unwrap()
         .as_ref()
         .and_then(|live| live.read(stop, live.generation.valid()))
-        .unwrap_or((settings.jpeg_quality, settings.interval_ms))
+        .unwrap_or((settings.jpeg_quality, settings.interval_ms));
+    Tuning {
+        quality: quality.clamp(1, 100),
+        interval_ms: interval_ms.max(1),
+    }
+}
+fn keyframe_requested(stop: &Arc<AtomicBool>) -> bool {
+    LIVE.lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|live| live.take_keyframe(stop))
 }
 
 pub fn start_capture(
@@ -103,6 +131,7 @@ pub fn start_capture(
         generation,
         quality: settings.jpeg_quality,
         interval: settings.interval_ms,
+        keyframe: false,
     });
     imp::start_capture(tx, stop, settings, generation)
 }
@@ -111,8 +140,11 @@ pub fn start_capture(
 
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureSettings {
-    /// Browser WebCodecs H.264, available in voxl-enabled builds.
+    /// H.264 for browsers with WebCodecs; JPEG otherwise.
     pub h264: bool,
+    /// The server relays every H.264 frame in order, so frames may build on the
+    /// previous one. Older servers forward only the latest: each must stand alone.
+    pub delta_frames: bool,
     pub jpeg_quality: u8,
     pub interval_ms: u64,
     /// Which monitor to capture (0-based index into [`list_monitors`] order).
@@ -130,6 +162,7 @@ impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
             h264: false,
+            delta_frames: false,
             jpeg_quality: 40,
             interval_ms: 200,
             monitor: None,
@@ -176,6 +209,7 @@ impl CaptureSettings {
 
         Self {
             h264: req.codec.as_deref() == Some("h264"),
+            delta_frames: req.delta_frames,
             jpeg_quality,
             interval_ms,
             monitor,
@@ -217,60 +251,43 @@ fn list_xcap_monitors() -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Spawn the `xcap` capture loop on a dedicated OS thread; return its stop flag.
+/// Spawn the capture loop for one `xcap` monitor on a dedicated OS thread.
 ///
-/// Frames are JPEG-encoded (quality configurable) and sent on `tx` on `settings.interval_ms`.
-/// Setting `stop` to `true` causes the thread to exit after the current frame.
-///
-/// When `tx` is closed (channel dropped) the thread also exits automatically.
-fn start_xcap_capture(
+/// Setting `stop` to `true` ends the thread after the current frame; so does
+/// closing `tx`.
+fn start_monitor_capture(
     tx: mpsc::Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
     settings: CaptureSettings,
     generation: crate::permissions::Generation,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !settings.h264 || cfg!(feature = "voxl"),
-        "H.264 unavailable in this agent build"
-    );
     let lease =
         crate::permissions::command_worker(generation, crate::permissions::Module::LiveScreen)?;
     let geometry = crate::capture::geometry::CaptureSession::begin(settings.monitor.is_none());
-    let jpeg_quality = settings.jpeg_quality.clamp(1, 100);
-    let interval_ms = settings.interval_ms.max(1);
     std::thread::Builder::new()
         .name("screen-capture".into())
         .spawn(move || {
             let _lease = lease;
+            let capture = Capture {
+                tx: &tx,
+                stop: &stop,
+                settings: &settings,
+                generation,
+                geometry: &geometry,
+            };
             if !settings.follow_input_desktop {
-                // Ordinary path (standalone / user-session agent): one capture pass,
-                // no desktop attaching. Identical behaviour to before.
-                capture_pass(
-                    &tx,
-                    &stop,
-                    &settings,
-                    jpeg_quality,
-                    interval_ms,
-                    None,
-                    generation,
-                    &geometry,
-                );
+                // Ordinary path (standalone / user-session agent): no desktop
+                // attaching. A display that stops responding is looked up again.
+                while capture.monitor_pass(None) == End::SourceFailed {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
                 return;
             }
 
             // SYSTEM capture worker: follow the input desktop (Windows only; the
             // other backends run one plain pass).
             imp::follow_input_desktop(&stop, generation, &geometry, |desktop| {
-                capture_pass(
-                    &tx,
-                    &stop,
-                    &settings,
-                    jpeg_quality,
-                    interval_ms,
-                    desktop,
-                    generation,
-                    &geometry,
-                )
+                capture.monitor_pass(desktop);
             });
         })
         .map_err(|e| anyhow::anyhow!("Failed to spawn capture thread: {e}"))?;
@@ -278,190 +295,212 @@ fn start_xcap_capture(
     Ok(())
 }
 
-/// Capture/encode/send frames until `stop` is set, the frame channel closes, or
-/// (when `watch_desktop` is `Some`) the input desktop changes away from that name.
-///
-/// Returning on a desktop change lets the caller re-attach a fresh thread to the
-/// new desktop. On other paths this simply runs until told to stop.
-fn capture_pass(
-    tx: &mpsc::Sender<Vec<u8>>,
-    stop: &Arc<AtomicBool>,
-    settings: &CaptureSettings,
-    jpeg_quality: u8,
-    interval_ms: u64,
-    watch_desktop: Option<&str>,
+/// Why [`Capture::stream`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// Stopped, revoked, replaced, or nobody is listening any more.
+    Stopped,
+    /// Another desktop owns input now (Windows lock screen, UAC).
+    DesktopChanged,
+    /// The source kept failing; another one, or a fresh start, may work.
+    SourceFailed,
+}
+
+/// Send something at least this often, so viewers can tell a quiet desktop from
+/// a dead connection.
+const HEARTBEAT: Duration = Duration::from_secs(1);
+/// How long a source may wait for a change before the loop looks at its flags.
+const CHANGE_WAIT: Duration = Duration::from_millis(100);
+/// A desktop that has been still this long is looked at less often, unless its
+/// source signals changes.
+const STILL_AFTER: Duration = Duration::from_millis(300);
+const STILL_INTERVAL: Duration = Duration::from_millis(100);
+/// Failures in a row before giving up on a source.
+const MAX_SOURCE_ERRORS: u32 = 5;
+
+/// One running capture: where frames go and what may still end it.
+struct Capture<'a> {
+    tx: &'a mpsc::Sender<Vec<u8>>,
+    stop: &'a Arc<AtomicBool>,
+    settings: &'a CaptureSettings,
     generation: crate::permissions::Generation,
-    geometry: &crate::capture::geometry::CaptureSession,
-) {
-    geometry.invalidate();
-    #[cfg(windows)]
-    geometry.bind_input_desktop(watch_desktop);
-    let monitors = Monitor::all().unwrap_or_default();
-    // Resolve which monitor to capture: an explicit (valid) selection,
-    // else the primary monitor, else the first available one.
-    let idx = settings
-        .monitor
-        .filter(|&i| i < monitors.len())
-        .or_else(|| {
+    geometry: &'a crate::capture::geometry::CaptureSession,
+}
+
+impl Capture<'_> {
+    /// Resolve the selected monitor and stream it until something ends the pass.
+    fn monitor_pass(&self, watch_desktop: Option<&str>) -> End {
+        self.geometry.invalidate();
+        #[cfg(windows)]
+        self.geometry.bind_input_desktop(watch_desktop);
+        let monitors = Monitor::all().unwrap_or_default();
+        if self.settings.monitor.is_some_and(|i| i >= monitors.len()) {
+            warn!("Selected monitor is unavailable; refusing primary fallback.");
+            return End::Stopped;
+        }
+        // The explicit selection, else the primary monitor, else the first one.
+        let index = self.settings.monitor.unwrap_or_else(|| {
             monitors
                 .iter()
                 .position(|m| m.is_primary().unwrap_or(false))
-        })
-        .or(if monitors.is_empty() { None } else { Some(0) });
-    if settings.monitor.is_some_and(|i| i >= monitors.len()) {
-        warn!("Selected monitor is unavailable; refusing primary fallback.");
-        return;
+                .unwrap_or(0)
+        });
+        let Some(monitor) = monitors.into_iter().nth(index) else {
+            // While following the input desktop this is transient (mid-switch);
+            // the caller re-attaches rather than spinning here.
+            if watch_desktop.is_none() {
+                error!("Screen capture: no monitor found.");
+            }
+            return End::Stopped;
+        };
+        info!(
+            "Screen capture: monitor {index}, {}×{}",
+            monitor.width().unwrap_or(0),
+            monitor.height().unwrap_or(0),
+        );
+        let mut source = imp::monitor_source(monitor, index);
+        self.stream(&mut source, imp::DesktopWatch::new(watch_desktop))
     }
-    let Some(idx) = idx else {
-        // With no monitor we can't capture this generation. When following the
-        // input desktop this is transient (e.g. mid-switch); return so the caller
-        // re-attaches rather than spinning here.
-        if watch_desktop.is_none() {
-            error!("Screen capture: no monitor found.");
-        }
-        return;
-    };
-    let Some(monitor) = monitors.into_iter().nth(idx) else {
-        error!("Screen capture: monitor index {idx} unavailable.");
-        return;
-    };
 
-    info!(
-        "Screen capture pass: {}×{} (jpeg_q={jpeg_quality}, interval_ms={interval_ms})",
-        monitor.width().unwrap_or(0),
-        monitor.height().unwrap_or(0),
-    );
+    /// Capture, encode and send until told to stop, the desktop changes, or the
+    /// source fails for good.
+    fn stream(
+        &self,
+        source: &mut impl ScreenSource,
+        mut desktop_watch: imp::DesktopWatch<'_>,
+    ) -> End {
+        let mut encoder = FrameEncoder::new(self.settings.h264);
+        let started = Instant::now();
+        let mut errors = 0;
+        // A picture is loaded; its newest version has not been sent yet.
+        let (mut loaded, mut unsent) = (false, false);
+        let mut keyframe = false;
+        let mut sequence = 0u64;
+        let mut last_sent = started;
+        let mut last_change = started;
+        let mut next_look = started;
 
-    // Reuse one buffer per frame to avoid allocator churn on the capture thread.
-    let mut jpeg_data: Vec<u8> = Vec::new();
-    #[cfg(feature = "voxl")]
-    let mut video_encoder: Option<vantyr_voxl_codec::DesktopEncoder> = None;
-    #[cfg(feature = "voxl")]
-    let video_epoch = std::time::Instant::now();
-    let mut desktop_watch = imp::DesktopWatch::new(watch_desktop);
+        loop {
+            std::thread::sleep(next_look.saturating_duration_since(Instant::now()));
+            let tuning = tuning(self.stop, self.settings);
+            let interval = Duration::from_millis(tuning.interval_ms).max(source.min_interval());
+            let still = !source.signals_changes() && last_change.elapsed() >= STILL_AFTER;
+            next_look = Instant::now()
+                + if still {
+                    interval.max(STILL_INTERVAL)
+                } else {
+                    interval
+                };
 
-    loop {
-        let (jpeg_quality, interval_ms) = tuning(stop, settings);
-        // Check stop flag first so we exit promptly.
-        if stop.load(Ordering::Relaxed) || !generation.valid() || !geometry.current() {
-            info!("Screen capture stopped on demand.");
-            break;
-        }
+            if self.stop.load(Ordering::Relaxed)
+                || !self.generation.valid()
+                || !self.geometry.current()
+                || self.tx.is_closed()
+            {
+                info!("Screen capture stopped on demand.");
+                return End::Stopped;
+            }
+            // Detect a desktop switch (Default ↔ Winlogon) so the caller re-attaches.
+            if desktop_watch.changed() {
+                self.geometry.invalidate();
+                return End::DesktopChanged;
+            }
 
-        // Detect a desktop switch (Default ↔ Winlogon) so the caller re-attaches.
-        if desktop_watch.changed() {
-            geometry.invalidate();
-            break;
-        }
-
-        let rect = imp::monitor_rect(&monitor);
-        match monitor.capture_image() {
-            Ok(rgba_img) => {
-                if rect != imp::monitor_rect(&monitor) {
-                    geometry.invalidate();
-                    std::thread::sleep(Duration::from_millis(interval_ms));
+            // An unsent frame is waiting for room in the queue, not for a change.
+            let wait = if unsent { Duration::ZERO } else { CHANGE_WAIT };
+            let place = source.place();
+            match source.next(wait) {
+                Ok(Next::Changed(picture)) => {
+                    encoder.load(picture);
+                    last_change = Instant::now();
+                    errors = 0;
+                    (loaded, unsent) = (true, true);
+                }
+                Ok(Next::Unchanged) => errors = 0,
+                Ok(Next::Switched) => {
+                    self.geometry.invalidate();
+                    (loaded, unsent) = (false, false);
                     continue;
                 }
-                #[cfg(feature = "voxl")]
-                if settings.h264 {
-                    let dimensions = (rgba_img.width(), rgba_img.height());
-                    if video_encoder
-                        .as_ref()
-                        .is_none_or(|enc| enc.dimensions() != dimensions)
-                    {
-                        video_encoder = match vantyr_voxl_codec::DesktopEncoder::new(
-                            dimensions.0,
-                            dimensions.1,
-                            (1000 / interval_ms.max(1)).max(1) as u32,
-                            jpeg_quality,
-                        ) {
-                            Ok(enc) => Some(enc),
-                            Err(e) => {
-                                geometry.invalidate();
-                                warn!("H.264 initialization failed: {e}");
-                                break;
-                            }
-                        };
+                Err(e) => {
+                    self.geometry.invalidate();
+                    errors += 1;
+                    warn!("Screen capture failed (x{errors}): {e:#}");
+                    if errors >= MAX_SOURCE_ERRORS {
+                        return End::SourceFailed;
                     }
-                    if let Err(error) = video_encoder.as_mut().unwrap().set_quality(jpeg_quality) {
-                        warn!("Live video quality update failed: {error}");
-                    }
-                    let timestamp_us =
-                        video_epoch.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                    match video_encoder
-                        .as_mut()
-                        .unwrap()
-                        .encode_rgba(rgba_img.as_raw(), (timestamp_us / 1000) as i64)
-                    {
-                        Ok(payload) => {
-                            let Some(frame) = geometry.video_frame(
-                                Some(idx),
-                                rect,
-                                dimensions.0,
-                                dimensions.1,
-                                timestamp_us,
-                                payload,
-                            ) else {
-                                break;
-                            };
-                            match tx
-                                .try_send(crate::permissions::tag_binary(frame, Some(generation)))
-                            {
-                                Ok(()) | Err(TrySendError::Full(_)) => {}
-                                Err(TrySendError::Closed(_)) => break,
-                            }
-                        }
-                        Err(e) => {
-                            geometry.invalidate();
-                            warn!("H.264 encode failed: {e}");
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(interval_ms));
+                    next_look = Instant::now() + interval.max(Duration::from_millis(200));
                     continue;
                 }
-                let rgb = image::DynamicImage::ImageRgba8(rgba_img).into_rgb8();
+            }
+            // The layout changed while the picture was taken: positions in it are
+            // not to be trusted, so take another one.
+            if place != source.place() {
+                self.geometry.invalidate();
+                (loaded, unsent) = (false, false);
+                source.forget();
+                continue;
+            }
 
-                jpeg_data.clear();
-                let encoder = JpegEncoder::new_with_quality(&mut jpeg_data, jpeg_quality);
-
-                match encoder.write_image(
-                    rgb.as_raw(),
-                    rgb.width(),
-                    rgb.height(),
-                    ExtendedColorType::Rgb8,
-                ) {
-                    Err(e) => warn!("JPEG encode error (skipping): {e}"),
-                    Ok(()) => {
-                        let Some(frame) = geometry.frame(
-                            Some(idx),
-                            rect,
-                            rgb.width(),
-                            rgb.height(),
-                            std::mem::take(&mut jpeg_data),
-                        ) else {
-                            break;
-                        };
-                        match tx.try_send(crate::permissions::tag_binary(frame, Some(generation))) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(v)) => {
-                                // Consumer busy – drop stale frame; keep capacity for next encode.
-                                jpeg_data = v;
-                            }
-                            Err(TrySendError::Closed(_)) => {
-                                info!("Frame channel closed; stopping capture.");
-                                break;
-                            }
-                        }
-                    }
+            keyframe |= keyframe_requested(self.stop);
+            if !loaded || !(unsent || keyframe || last_sent.elapsed() >= HEARTBEAT) {
+                continue;
+            }
+            // Reserve room first. Video frames build on each other, so one must
+            // never be encoded and then dropped; the picture waits instead and is
+            // replaced by a newer one if the connection stays busy.
+            let permit = match self.tx.try_reserve() {
+                Ok(permit) => permit,
+                Err(TrySendError::Full(())) => {
+                    unsent = true;
+                    continue;
                 }
-            }
-            Err(e) => {
-                geometry.invalidate();
-                warn!("Screen capture error (skipping): {e}");
-            }
+                Err(TrySendError::Closed(())) => return End::Stopped,
+            };
+            let frame = match encoder.encode(tuning, keyframe || !self.settings.delta_frames) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    self.geometry.invalidate();
+                    errors += 1;
+                    warn!("Screen encoding failed (x{errors}): {e:#}");
+                    if errors >= MAX_SOURCE_ERRORS {
+                        return End::SourceFailed;
+                    }
+                    continue;
+                }
+            };
+            keyframe = false;
+            unsent = false;
+            last_sent = Instant::now();
+            sequence += 1;
+            let (monitor, rect) = place;
+            let packet = if self.settings.h264 {
+                let timing = crate::capture::geometry::VideoTiming {
+                    keyframe: frame.keyframe,
+                    sequence,
+                    timestamp_us: started.elapsed().as_micros() as u64,
+                };
+                self.geometry.video_frame(
+                    monitor,
+                    rect,
+                    frame.width,
+                    frame.height,
+                    timing,
+                    frame.data,
+                )
+            } else {
+                self.geometry
+                    .frame(monitor, rect, frame.width, frame.height, frame.data)
+            };
+            // Refused when another capture has taken over.
+            let Some(packet) = packet else {
+                return End::Stopped;
+            };
+            permit.send(crate::permissions::tag_binary(
+                packet,
+                Some(self.generation),
+            ));
         }
-
-        std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
 
@@ -481,6 +520,7 @@ mod live_tuning_tests {
             generation,
             quality: 40,
             interval: 200,
+            keyframe: false,
         };
         let settings = CaptureSettings {
             jpeg_quality: 70,
@@ -500,15 +540,29 @@ mod live_tuning_tests {
             (generation, Some(&owner), false),
             (generation, None, true),
         ] {
-            live.update(epoch, stop, &settings, valid);
+            live.update(epoch, stop, &settings, true, valid);
+            assert!(!live.keyframe);
             assert_eq!(live.read(&owner, true), Some((40, 200)));
         }
-        live.update(generation, Some(&owner), &settings, true);
+        live.update(generation, Some(&owner), &settings, true, true);
+        assert!(!live.take_keyframe(&replacement));
+        live.update(generation, Some(&owner), &settings, false, true);
+        assert!(
+            live.take_keyframe(&owner),
+            "a later retune keeps the request"
+        );
+        assert!(!live.take_keyframe(&owner), "a request is answered once");
         assert_eq!(live.read(&owner, true), Some((70, 50)));
         assert_eq!(live.read(&replacement, true), None);
         assert_eq!(live.read(&owner, false), None);
         owner.store(true, Ordering::Relaxed);
-        live.update(generation, Some(&owner), &CaptureSettings::default(), true);
+        live.update(
+            generation,
+            Some(&owner),
+            &CaptureSettings::default(),
+            false,
+            true,
+        );
         assert_eq!((live.quality, live.interval), (70, 50));
         assert_eq!(live.read(&owner, true), None);
         let mut replacement_live = LiveTuning {
@@ -516,8 +570,9 @@ mod live_tuning_tests {
             generation,
             quality: 30,
             interval: 100,
+            keyframe: false,
         };
-        replacement_live.update(generation, Some(&owner), &settings, true);
+        replacement_live.update(generation, Some(&owner), &settings, false, true);
         assert_eq!(replacement_live.read(&owner, true), None);
         assert_eq!(replacement_live.read(&replacement, true), Some((30, 100)));
     }

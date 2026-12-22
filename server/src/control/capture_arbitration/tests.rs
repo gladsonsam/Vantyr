@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::video_relay::VideoPacket;
 use crate::state::AgentControl;
 use crate::test_support::control::{connect, offline_state, tagged_frame, user};
 use std::time::Duration;
@@ -531,6 +532,10 @@ async fn video_codec_admission_is_transactional_and_preserves_owner_stream() {
         serde_json::from_str::<Value>(&command).unwrap()["codec"],
         "h264"
     );
+    assert_eq!(
+        serde_json::from_str::<Value>(&command).unwrap()["delta_frames"],
+        true
+    );
     let before = s.media.mjpeg_active_capture.lock()[&agent];
     let conflicting = Uuid::new_v4();
     assert_eq!(
@@ -595,9 +600,21 @@ fn video_envelope_requires_geometry_and_independent_annex_b_frame() {
     invalid["geometry"]["desktop"] = Value::Null;
     invalid["geometry"]["monitor_index"] = Value::Null;
     let view_only = packet(&invalid, &annex_b);
-    assert!(valid_h264_packet(&view_only));
+    assert!(h264_metadata(&view_only).is_some());
     assert!(frame_geometry(&view_only).is_none());
     assert!(h264_geometry(b"H264\xff\xff\xff\xff").is_none());
+
+    // A frame that builds on another one has to say where it belongs, and must
+    // not pass itself off as a keyframe.
+    let delta = [0, 0, 0, 1, 0x41, 1, 2, 3];
+    let mut dependent = metadata.clone();
+    dependent["keyframe"] = json!(false);
+    assert!(h264_metadata(&packet(&dependent, &delta)).is_none());
+    dependent["sequence"] = json!(2);
+    assert!(h264_metadata(&packet(&dependent, &delta)).is_some());
+    assert!(h264_metadata(&packet(&dependent, &annex_b)).is_none());
+    dependent["keyframe"] = json!(true);
+    assert!(h264_metadata(&packet(&dependent, &delta)).is_none());
 }
 
 #[sqlx::test]
@@ -629,16 +646,27 @@ async fn video_http_framing_lease_and_revocation(db: sqlx::PgPool) -> anyhow::Re
         "application/vnd.vantyr.h264"
     );
     queue.try_recv()?;
-    let metadata = serde_json::to_vec(
-        &json!({"type":"capture_geometry","schema_version":1,"geometry":frame_geometry(&tagged_frame(0)).unwrap(),"keyframe":true,"timestamp_us":123}),
-    )?;
-    let mut packet = b"H264".to_vec();
-    packet.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-    packet.extend_from_slice(&metadata);
-    packet.extend_from_slice(&[0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1]);
-    assert!(valid_h264_packet(&packet));
-    s.media
-        .store_frame(agent, bytes::Bytes::from(packet.clone()));
+    let geometry = frame_geometry(&tagged_frame(0)).unwrap();
+    let packet = |sequence: u64, keyframe: bool| {
+        let metadata = serde_json::to_vec(&json!({"type":"capture_geometry","schema_version":1,"geometry":geometry,"keyframe":keyframe,"sequence":sequence,"timestamp_us":123})).unwrap();
+        let mut packet = b"H264".to_vec();
+        packet.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&metadata);
+        packet.extend_from_slice(if keyframe {
+            &[0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1]
+        } else {
+            &[0, 0, 1, 0x41, 1]
+        });
+        bytes::Bytes::from(packet)
+    };
+    let send = |sequence, keyframe| {
+        let packet = VideoPacket::parse(packet(sequence, keyframe)).unwrap();
+        s.media.accept_video(agent, packet);
+    };
+    // Frame 3 goes missing, so nothing is shown again before keyframe 5.
+    for (sequence, keyframe) in [(1, true), (2, false), (4, false), (5, true), (6, false)] {
+        send(sequence, keyframe);
+    }
     assert_eq!(
         acquire(&s, agent, session, Uuid::new_v4())["status"],
         "granted"
@@ -648,14 +676,47 @@ async fn video_http_framing_lease_and_revocation(db: sqlx::PgPool) -> anyhow::Re
             .await;
     assert_eq!(snapshot.status(), StatusCode::NOT_FOUND);
     let mut stream = response.into_body().into_data_stream();
-    let part = tokio::time::timeout(Duration::from_secs(1), stream.next())
+    for (sequence, keyframe) in [(1, true), (2, false), (5, true), (6, false)] {
+        let part = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await?
+            .unwrap()?;
+        let expected = packet(sequence, keyframe);
+        assert_eq!(
+            u32::from_le_bytes(part[..4].try_into()?) as usize,
+            expected.len()
+        );
+        assert_eq!(&part[4..], &expected, "frame {sequence}");
+    }
+    // The gap was reported to the agent, without restarting its capture.
+    let AgentControl::Text(command) = queue.try_recv()? else {
+        panic!("keyframe request expected")
+    };
+    let command: Value = serde_json::from_str(&command)?;
+    assert_eq!(command["live_tuning"], true);
+    assert_eq!(command["keyframe"], true);
+    // So is a second viewer, who joins while the capture is running.
+    send(7, true);
+    let second = crate::control::live_media::agent_video(
+        Path(agent),
+        Query(serde_json::from_value(
+            json!({"session":Uuid::new_v4(),"interval_ms":33}),
+        )?),
+        State(s.clone()),
+        Extension(user()),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let AgentControl::Text(command) = queue.try_recv()? else {
+        panic!("keyframe request expected")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&command)?["keyframe"],
+        json!(true)
+    );
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await?
         .unwrap()?;
-    assert_eq!(
-        u32::from_le_bytes(part[..4].try_into()?) as usize,
-        packet.len()
-    );
-    assert_eq!(&part[4..], &packet);
     s.agents.modules.lock().get_mut(&agent).unwrap().report =
         crate::test_support::control::module_report(2, false);
     assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())

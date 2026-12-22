@@ -16,9 +16,11 @@ use axum::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Deserialize;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agents::db as agents_db;
+use crate::control::video_relay::{VideoGate, VideoPacket};
 use crate::http::AuthUser;
 use crate::state::MjpegViewerPrefs;
 use crate::{agents::capabilities, state::AppState};
@@ -75,8 +77,8 @@ pub async fn agent_mjpeg(
     agent_live_stream(id, q, s, user, false).await
 }
 
-/// Length-prefixed, independently decodable H.264 packets. Uses the same
-/// session admission, permission revocation and control lease as MJPEG.
+/// Length-prefixed H.264 frames, starting with a keyframe and without gaps. Uses
+/// the same session admission, permission revocation and control lease as MJPEG.
 pub async fn agent_video(
     Path(id): Path<Uuid>,
     Query(q): Query<MjpegQuery>,
@@ -137,6 +139,8 @@ async fn agent_live_stream(
             Ok(monitor) => monitor,
             Err(error) => return error.response(),
         };
+    // Before the capture starts, so its first keyframe is not missed.
+    let video = h264.then(|| s.media.video.subscribe(id));
     if let Err(error) =
         s.begin_mjpeg_session(id, session_id, _user.user_id, viewer_prefs, q.monitor)
     {
@@ -148,6 +152,10 @@ async fn agent_live_stream(
         session_id,
         state: s.clone(),
     };
+
+    if let Some(frames) = video {
+        return video_response(s, id, session_id, guard, frames);
+    }
 
     let stream_state = s;
     let poll_ms = 33;
@@ -195,7 +203,7 @@ async fn agent_live_stream(
                 continue;
             };
 
-            if f.jpeg.starts_with(b"H264") != h264 { continue; }
+            if f.jpeg.starts_with(b"H264") { continue; }
 
             // Skip frames we've already sent.
             if f.seq == last_seq
@@ -205,13 +213,6 @@ async fn agent_live_stream(
             last_seq = f.seq;
             last_emit = Instant::now();
 
-            if h264 {
-                let mut part = Vec::with_capacity(4 + f.jpeg.len());
-                part.extend_from_slice(&(f.jpeg.len() as u32).to_le_bytes());
-                part.extend_from_slice(&f.jpeg);
-                yield Bytes::from(part);
-                continue;
-            }
             let header = format!(
                 "--{BOUNDARY}\r\n\
                  Content-Type: image/jpeg\r\n\
@@ -234,16 +235,96 @@ async fn agent_live_stream(
         .status(200)
         .header(
             header::CONTENT_TYPE,
-            if h264 {
-                "application/vnd.vantyr.h264".to_owned()
-            } else {
-                format!("multipart/x-mixed-replace; boundary={BOUNDARY}")
-            },
+            format!("multipart/x-mixed-replace; boundary={BOUNDARY}"),
         )
         .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
         .header("Connection", "keep-alive")
         .body(Body::from_stream(result_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Forward video frames as they arrive. A viewer whose connection cannot keep up
+/// skips ahead to a fresh keyframe instead of falling further behind.
+fn video_response(
+    state: Arc<AppState>,
+    agent: Uuid,
+    session: Uuid,
+    guard: CaptureGuard,
+    mut frames: broadcast::Receiver<VideoPacket>,
+) -> Response {
+    // Joining a capture that is already running: its first keyframe is long gone.
+    let running = state.media.frames.lock().get(&agent).cloned();
+    if running
+        .and_then(|frame| VideoPacket::parse(frame.jpeg))
+        .is_some_and(|packet| packet.may_depend())
+    {
+        state.request_video_keyframe(agent);
+    }
+
+    let stream = async_stream::stream! {
+        // Ends the session when the connection drops.
+        let _guard = guard;
+        let mut gate = VideoGate::default();
+        // Notices a revoked permission or a gone agent while nothing arrives.
+        let mut check = tokio::time::interval(Duration::from_millis(250));
+
+        loop {
+            let next = tokio::select! {
+                _ = check.tick() => None,
+                frame = frames.recv() => Some(frame),
+            };
+            if !state.video_session_current(agent, session) {
+                break;
+            }
+            match next {
+                None => {}
+                Some(Ok(packet)) if gate.admit(&packet) => {
+                    let mut part = Vec::with_capacity(4 + packet.bytes.len());
+                    part.extend_from_slice(&(packet.bytes.len() as u32).to_le_bytes());
+                    part.extend_from_slice(&packet.bytes);
+                    yield Ok::<Bytes, Infallible>(Bytes::from(part));
+                }
+                Some(Ok(_)) => state.request_video_keyframe(agent),
+                Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    frames = frames.resubscribe();
+                    gate = VideoGate::default();
+                    state.request_video_keyframe(agent);
+                }
+                Some(Err(broadcast::error::RecvError::Closed)) => break,
+            }
+        }
+    };
+
+    Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "application/vnd.vantyr.h264")
+        .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
+        .header("Connection", "keep-alive")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+impl AppState {
+    /// The viewer may still watch, on the connection it was admitted to.
+    fn video_session_current(&self, agent: Uuid, session: Uuid) -> bool {
+        if !self
+            .agents
+            .module_authorized(agent, crate::agents::modules::Module::LiveScreen)
+        {
+            return false;
+        }
+        let current = self
+            .agents
+            .connections
+            .lock()
+            .get(&agent)
+            .map(|c| c.conn_id);
+        self.media
+            .mjpeg_sessions
+            .lock()
+            .get(&session)
+            .is_some_and(|s| Some(s.conn_id) == current)
+    }
 }
 
 /// Dashboard calls this when leaving the screen tab so `stop_capture` is sent immediately,

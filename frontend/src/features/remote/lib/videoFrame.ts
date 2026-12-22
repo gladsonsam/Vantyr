@@ -4,12 +4,15 @@ export const MAX_VIDEO_PACKET = 8 * 1024 * 1024;
 export interface VideoPacket {
   geometry: CaptureGeometry;
   timestamp: number;
+  /** Decodable on its own. Any other frame needs the one before it. */
+  keyframe: boolean;
+  /** Decoder string from the stream itself; empty unless this is a keyframe. */
   codec: string;
-  data: Uint8Array;
+  data: Uint8Array<ArrayBuffer>;
 }
 
-/** Every packet must be independently decodable: SPS, PPS and an IDR. */
-export function parseVideoPacket(packet: Uint8Array): VideoPacket {
+/** Keyframes carry SPS, PPS and an IDR picture; the others only what changed. */
+export function parseVideoPacket(packet: Uint8Array<ArrayBuffer>): VideoPacket {
   if (
     packet.length < 9 ||
     packet.length > MAX_VIDEO_PACKET ||
@@ -28,40 +31,53 @@ export function parseVideoPacket(packet: Uint8Array): VideoPacket {
     geometry.frame_width > 16384 ||
     geometry.frame_height > 16384 ||
     geometry.frame_width * geometry.frame_height > 33_554_432 ||
-    metadata.keyframe !== true ||
+    typeof metadata.keyframe !== "boolean" ||
     !Number.isSafeInteger(metadata.timestamp_us) ||
     metadata.timestamp_us < 0
   )
     throw new Error("Invalid video geometry");
   const data = packet.subarray(8 + size);
+  const { codec, picture } = readPicture(data);
+  if (metadata.keyframe ? picture !== IDR_PICTURE || !codec : picture !== DEPENDENT_PICTURE)
+    throw new Error("Video packet does not match its description");
+  return {
+    geometry,
+    timestamp: metadata.timestamp_us,
+    keyframe: metadata.keyframe,
+    codec: metadata.keyframe ? codec : "",
+    data,
+  };
+}
+
+const DEPENDENT_PICTURE = 1;
+const IDR_PICTURE = 5;
+
+/** The codec string, if both parameter sets are there, and the kind of picture after them. */
+function readPicture(data: Uint8Array): { codec: string; picture: number } {
   let codec = "",
-    pps = false,
-    idr = false;
-  for (let p = 0; p + 4 < data.length; p++) {
-    let n = 0;
-    if (data[p] === 0 && data[p + 1] === 0) {
-      if (data[p + 2] === 1) n = p + 3;
-      else if (data[p + 2] === 0 && data[p + 3] === 1) n = p + 4;
-    }
-    if (!n || n >= data.length) continue;
+    pps = false;
+  for (let p = 0; p + 3 < data.length; p++) {
+    if (data[p] !== 0 || data[p + 1] !== 0 || data[p + 2] !== 1) continue;
+    const n = p + 3;
     const type = data[n] & 31;
+    // Parameter sets come first, so the picture data itself is not searched.
+    if (type === DEPENDENT_PICTURE || type === IDR_PICTURE)
+      return { codec: pps ? codec : "", picture: type };
     if (type === 7 && n + 3 < data.length)
       codec =
         "avc1." +
         Array.from(data.subarray(n + 1, n + 4), (b) => b.toString(16).padStart(2, "0")).join("");
     if (type === 8) pps = true;
-    if (type === 5) idr = true;
     p = n;
   }
-  if (!codec || !pps || !idr) throw new Error("Video packet is not independently decodable");
-  return { geometry, timestamp: metadata.timestamp_us, codec, data };
+  return { codec: "", picture: 0 };
 }
 
 /** Fixed bounds independent of fetch chunk boundaries; at most one packet allocated. */
 export class VideoPacketParser {
   private header = new Uint8Array(4);
   private headerSize = 0;
-  private packet: Uint8Array | null = null;
+  private packet: Uint8Array<ArrayBuffer> | null = null;
   private used = 0;
   push(chunk: Uint8Array, receive: (packet: VideoPacket) => void): void {
     let p = 0;

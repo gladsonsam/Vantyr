@@ -56,7 +56,7 @@
       }
     },
     "resources": {
-      "licenses/": "licenses/"
+      "licenses/openh264-BSD-2-Clause.txt": "licenses/openh264-BSD-2-Clause.txt"
     }
   },
   "plugins": {

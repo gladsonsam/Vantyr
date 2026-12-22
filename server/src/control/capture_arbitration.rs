@@ -487,6 +487,8 @@ impl AppState {
         let mut request = StartCapture::new(wire_monitor, prefs.jpeg_quality, prefs.interval_ms);
         if prefs.h264 {
             request.codec = Some("h264".to_owned());
+            // Viewers get every frame in order (see `video_relay`).
+            request.delta_frames = true;
         }
         self.enqueue_capture(
             agent,
@@ -498,7 +500,33 @@ impl AppState {
         self.media.frames.lock().remove(&agent); // never serve a cached frame from the previous selection
         Ok(())
     }
-    fn enqueue_capture(
+    /// Have the agent make its next frame decodable on its own, for a viewer that
+    /// just joined or missed frames.
+    pub(crate) fn request_video_keyframe(&self, agent: Uuid) {
+        if !self.media.video.begin_keyframe_request(agent) {
+            return;
+        }
+        let _control = self.control.lock();
+        let active = self.media.mjpeg_active_capture.lock().get(&agent).copied();
+        let Some(active) = active.filter(|a| a.prefs.h264) else {
+            return;
+        };
+        let mut request = StartCapture::new(
+            active.wire_monitor,
+            active.prefs.jpeg_quality,
+            active.prefs.interval_ms,
+        );
+        request.live_tuning = true;
+        request.keyframe = true;
+        // Unlike a capture change, a lost request does no harm: it is repeated.
+        let _ = self.send_capture_command(
+            agent,
+            active.conn_id,
+            &ServerCommand::StartCapture(request),
+            Some(active.generation),
+        );
+    }
+    fn send_capture_command(
         &self,
         agent: Uuid,
         conn: Uuid,
@@ -509,7 +537,18 @@ impl AppState {
             .agents
             .authorize_agent_command(agent, &cmd.to_value())?;
         command["__capture_generation"] = generation.map(|g| json!(g)).unwrap_or(json!("stopped"));
-        let result = self.agents.enqueue_authorized_command(agent, conn, command);
+        self.agents.enqueue_authorized_command(agent, conn, command)
+    }
+    fn enqueue_capture(
+        &self,
+        agent: Uuid,
+        conn: Uuid,
+        cmd: &ServerCommand,
+        generation: Option<Uuid>,
+    ) -> Result<(), CommandDenied> {
+        self.agents
+            .authorize_agent_command(agent, &cmd.to_value())?;
+        let result = self.send_capture_command(agent, conn, cmd, generation);
         if result.is_err() {
             if let Some(c) = self
                 .agents
@@ -600,17 +639,15 @@ fn validated_geometry(value: &Value) -> Option<Value> {
     Some(g.clone())
 }
 
-/// Validate the bounded, independently decodable wire envelope before caching.
-/// Every packet is an IDR with in-band SPS/PPS, so polling can skip old frames.
+/// Physical geometry of a valid video frame, if it carries any.
 pub(crate) fn h264_geometry(packet: &[u8]) -> Option<Value> {
     validated_geometry(&h264_metadata(packet)?)
 }
 
-pub(crate) fn valid_h264_packet(packet: &[u8]) -> bool {
-    h264_metadata(packet).is_some()
-}
-
-fn h264_metadata(packet: &[u8]) -> Option<Value> {
+/// Validate the bounded wire envelope before caching or relaying. A keyframe has
+/// to stand alone (in-band SPS/PPS and an IDR picture); any other frame has to say
+/// where it belongs, so viewers never get one whose predecessor is missing.
+pub(crate) fn h264_metadata(packet: &[u8]) -> Option<Value> {
     if !packet.starts_with(b"H264") || packet.len() < 8 {
         return None;
     }
@@ -620,14 +657,16 @@ fn h264_metadata(packet: &[u8]) -> Option<Value> {
     }
     let end = 8usize.checked_add(length)?;
     let metadata: Value = serde_json::from_slice(packet.get(8..end)?).ok()?;
-    if metadata["keyframe"] != true || metadata["timestamp_us"].as_u64().is_none() {
+    let keyframe = metadata["keyframe"].as_bool()?;
+    metadata["timestamp_us"].as_u64()?;
+    if !keyframe && metadata["sequence"].as_u64().is_none() {
         return None;
     }
     let data = packet.get(end..)?;
     // Check Annex B and parameter sets without decoding untrusted pixels.
     let mut sps = false;
     let mut pps = false;
-    let mut idr = false;
+    let mut picture = None;
     for i in 0..data.len().saturating_sub(3) {
         let offset = if data[i..].starts_with(&[0, 0, 0, 1]) {
             4
@@ -639,11 +678,19 @@ fn h264_metadata(packet: &[u8]) -> Option<Value> {
         match data.get(i + offset).map(|b| b & 31) {
             Some(7) => sps = true,
             Some(8) => pps = true,
-            Some(5) => idr = true,
+            // Parameter sets come first, so the picture data itself is not read.
+            Some(kind @ (1 | 5)) => {
+                picture = Some(kind);
+                break;
+            }
             _ => {}
         }
     }
-    if !sps || !pps || !idr {
+    let complete = match picture? {
+        5 => keyframe && sps && pps,
+        _ => !keyframe,
+    };
+    if !complete {
         return None;
     }
     if metadata["type"] != "capture_geometry" || metadata["schema_version"] != 1 {

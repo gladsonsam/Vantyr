@@ -40,7 +40,8 @@ export function useFullscreenControlPreference() {
 /**
  * Desktop sound is on by default and remembers the last choice. The automatic start needs a
  * user gesture (browser autoplay rules): it runs at once when the page has already had one,
- * otherwise on the next click, key or touch, and stays quietly off if the browser refuses.
+ * otherwise on the next click, key or touch, and stays quietly off if that fails: a device
+ * without sound must not be asked again on every key typed into its screen.
  */
 export function useSoundPreference(
   audio: {
@@ -51,24 +52,25 @@ export function useSoundPreference(
   ready: boolean,
 ) {
   const [wanted, setWanted] = usePersistedFlag(SOUND_KEY, true);
-  const triedNow = useRef(false);
+  const tried = useRef(false);
   const { active, connecting, start } = audio;
   useEffect(() => {
-    if (!ready) {
-      triedNow.current = false;
+    if (!ready || active) {
+      tried.current = false;
       return;
     }
-    if (!wanted || active || connecting) return;
+    if (!wanted || connecting || tried.current) return;
     const events = ["pointerdown", "keydown", "touchend"] as const;
     const remove = () => events.forEach((e) => document.removeEventListener(e, attempt, true));
-    function attempt() {
-      remove();
-      void start({ silent: true });
-    }
     const activation = (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } })
       .userActivation;
-    if (activation?.hasBeenActive && !triedNow.current) {
-      triedNow.current = true;
+    function attempt() {
+      remove();
+      // The start of a touch does not count as a gesture yet; its end then tries again.
+      tried.current = activation?.hasBeenActive ?? true;
+      void start({ silent: true });
+    }
+    if (activation?.hasBeenActive) {
       attempt();
       return;
     }

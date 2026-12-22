@@ -538,6 +538,14 @@ pub struct StartCapture {
     /// Capability-gated update of the running capture; never starts or replaces it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_tuning: bool,
+    /// With `live_tuning`: make the next H.264 frame decodable on its own, for a
+    /// viewer that just joined or missed a frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyframe: bool,
+    /// The server relays every H.264 frame in order, so frames may build on the
+    /// previous one. Absent (older servers): each frame must stand alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delta_frames: bool,
     /// Optional live video codec. Absent means legacy JPEG; `h264` requires capability.
     #[serde(
         default,

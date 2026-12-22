@@ -35,7 +35,7 @@ fn now_epoch_ms() -> u64 {
 // NOTE: The capture worker already runs at ~5fps (see `capture.rs`). We avoid a separate
 // fixed-rate "send" ticker so the agent doesn't wake up unnecessarily while streaming.
 
-/// Bounded capacity for the JPEG frame channel.
+/// Bounded capacity for the screen and audio frame channel.
 pub const FRAME_CHANNEL_CAP: usize = 4;
 
 /// Bounded capacity for the outbound WebSocket message channel.

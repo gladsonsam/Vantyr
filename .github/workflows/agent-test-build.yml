@@ -18,22 +18,21 @@ concurrency:
 
 jobs:
   windows-agent:
-    name: agent exe (windows, native, voxl)
+    name: agent exe (windows, native)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Install voxl native codec dependencies
+      - name: Install NASM (fast H.264 encoder)
+        # Without it OpenH264 still builds, but as much slower plain C.
         shell: pwsh
         run: |
-          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
-          & "$env:VCPKG_ROOT/vcpkg.exe" install x264 libyuv --triplet x64-windows-static-md --no-binarycaching
+          choco install nasm -y --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
-          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
-          "LIBCLANG_PATH=C:/Program Files/LLVM/bin" >> $env:GITHUB_ENV
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          & "C:\Program Files\NASM\nasm.exe" -v
 
       - name: Setup Node
         uses: actions/setup-node@v7.1.0
@@ -70,7 +69,7 @@ jobs:
           $cfg = Join-Path $env:RUNNER_TEMP 'tauri-test-build.json'
           '{"bundle":{"createUpdaterArtifacts":false},"build":{"beforeBuildCommand":{"script":"npm run build","cwd":"ui-src"}}}' |
             Out-File -Encoding ascii $cfg
-          node ../node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --no-bundle --features voxl --config $cfg -- --locked
+          node ../node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --no-bundle --config $cfg -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect, validate and describe the exe
@@ -109,7 +108,6 @@ jobs:
             rustc        = (rustc -Vv) -join '; '
             cargo        = (cargo -V)
             node         = (node -v)
-            features     = 'voxl'
             profile      = 'release'
             file_version = $version.FileVersion
             built_at_utc = (Get-Date).ToUniversalTime().ToString('o')

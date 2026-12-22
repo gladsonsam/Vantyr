@@ -22,7 +22,7 @@ export interface FrameReport {
 export interface FrameSourceOptions {
   metrics?: StreamMetricsSink;
   agentId: string;
-  /** Agent advertises the maintained voxl video encoder. */
+  /** The agent can send H.264 video. */
   videoEnabled?: boolean;
   /** Stream URL for the current session ("" when the stream is off). */
   streamUrl: string;

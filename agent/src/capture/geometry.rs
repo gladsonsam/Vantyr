@@ -165,6 +165,15 @@ pub fn invalidate_current() {
 pub fn selection() -> MutexGuard<'static, Selection> {
     SELECTION.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// Where an H.264 frame belongs in its stream.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoTiming {
+    /// Decodable on its own; any other frame needs the one before it.
+    pub keyframe: bool,
+    /// Counts up by one per frame of a capture, so relays notice missing frames.
+    pub sequence: u64,
+    pub timestamp_us: u64,
+}
 pub struct CaptureSession {
     id: String,
 }
@@ -194,22 +203,22 @@ impl CaptureSession {
     pub fn current(&self) -> bool {
         selection().id.as_deref() == Some(&self.id)
     }
-    /// Publish capture authority alongside an independently decodable H.264 packet.
-    #[cfg(feature = "voxl")]
+    /// Publish capture authority alongside an H.264 frame.
     pub fn video_frame(
         &self,
         monitor: Option<usize>,
         rect: Option<DesktopRect>,
         w: u32,
         h: u32,
-        timestamp_us: u64,
+        timing: VideoTiming,
         payload: Vec<u8>,
     ) -> Option<Vec<u8>> {
         let mut state = selection();
         let geometry = state.publish(&self.id, monitor, rect, w, h)?;
         let metadata = serde_json::to_vec(&serde_json::json!({
             "type": "capture_geometry", "schema_version": 1, "geometry": geometry,
-            "keyframe": true, "timestamp_us": timestamp_us,
+            "keyframe": timing.keyframe, "sequence": timing.sequence,
+            "timestamp_us": timing.timestamp_us,
         }))
         .ok()?;
         let mut frame = vantyr_protocol::frames::VIDEO_FRAME_MAGIC.to_vec();

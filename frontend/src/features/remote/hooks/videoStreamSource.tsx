@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { notifyMjpegViewerLeft } from "@/api";
-import { controlGeometryAvailable } from "../lib/remoteFrame";
+import { controlGeometryAvailable, type CaptureGeometry } from "../lib/remoteFrame";
 import { startVideoStream } from "../lib/videoStream";
 import type {
   FrameSource,
@@ -9,6 +9,11 @@ import type {
 } from "../lib/screenStreamSource";
 import type { DisplayedRemoteFrame } from "./useMjpegFrames";
 import { useMjpegFrameSource } from "./mjpegStreamSource";
+
+/** Same capture, same revision: the agent raises the revision on any layout change. */
+function sameGeometry(a: CaptureGeometry | null, b: CaptureGeometry): boolean {
+  return a?.capture_id === b.capture_id && a.geometry_revision === b.geometry_revision;
+}
 
 function useVideoFrames(options: FrameSourceOptions): FrameSource {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -83,10 +88,17 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
           throw new Error("Video dimensions do not match the captured display.");
         const context = element.getContext("2d", { alpha: false });
         if (!context) throw new Error("Screen drawing is unavailable in this browser.");
-        const committed = { width: g.frame_width, height: g.frame_height, geometry: g };
+        // Pages only re-render when the picture's place on the desktop changes, not
+        // for every frame.
+        const previous = displayedElement.current === element ? displayed.current : null;
+        const committed =
+          previous && sameGeometry(previous.geometry, g)
+            ? previous
+            : { width: g.frame_width, height: g.frame_height, geometry: g };
         callbacks.current.onBeforeDisplay(committed);
-        element.width = committed.width;
-        element.height = committed.height;
+        // Assigning a size clears and reallocates the canvas, even the same size.
+        if (element.width !== committed.width) element.width = committed.width;
+        if (element.height !== committed.height) element.height = committed.height;
         context.drawImage(
           frame,
           0,
@@ -101,7 +113,7 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
         element.style.display = "block";
         displayed.current = committed;
         displayedElement.current = element;
-        setState({ scope, frame: committed, error: "" });
+        if (committed !== previous) setState({ scope, frame: committed, error: "" });
         callbacks.current.report({ streaming: true, error: false, size: committed });
       },
       stopped: (error) => {

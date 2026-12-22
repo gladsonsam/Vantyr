@@ -7,8 +7,12 @@ interface VideoStreamOptions {
   stopped: (error: string) => void;
 }
 
+/** Frames waiting to be decoded before reading pauses. */
+const MAX_DECODE_QUEUE = 4;
+
 /** One ordered video transport. Owns every decoder, read and connection timer.
- * Each access unit is independent, so dropping before decode safely bounds latency.
+ * Frames build on each other, so none may be dropped here. When decoding falls
+ * behind, reading pauses; the server then skips this viewer ahead to a keyframe.
  */
 export function startVideoStream(url: string, options: VideoStreamOptions): { cancel: () => void } {
   let alive = true;
@@ -40,12 +44,8 @@ export function startVideoStream(url: string, options: VideoStreamOptions): { ca
       arrivalMs: Date.now(),
       capture: packet.geometry.capture_id,
     });
-    if (pending.size >= 3 || decoder.decodeQueueSize >= 2) {
-      options.metrics?.dropped();
-      return;
-    }
-    if (configuration !== packet.codec) {
-      if (pending.size) return;
+    if (!configuration && !packet.keyframe) return;
+    if (packet.keyframe && configuration !== packet.codec) {
       decoder.configure({ codec: packet.codec, optimizeForLatency: true });
       configuration = packet.codec;
     }
@@ -53,9 +53,27 @@ export function startVideoStream(url: string, options: VideoStreamOptions): { ca
     pending.set(timestamp, packet);
     decodeStarted.set(timestamp, performance.now());
     decoder.decode(
-      new EncodedVideoChunk({ type: "key", timestamp, data: packet.data.slice().buffer }),
+      new EncodedVideoChunk({
+        type: packet.keyframe ? "key" : "delta",
+        timestamp,
+        data: packet.data,
+      }),
     );
   };
+  /** Resolves once the decoder has caught up, or the stream ends. */
+  const decoderReady = () =>
+    new Promise<void>((resolve) => {
+      const current = decoder;
+      const check = () => {
+        if (alive && current && current.decodeQueueSize > MAX_DECODE_QUEUE) return;
+        current?.removeEventListener("dequeue", check);
+        abort.signal.removeEventListener("abort", check);
+        resolve();
+      };
+      current?.addEventListener("dequeue", check);
+      abort.signal.addEventListener("abort", check);
+      check();
+    });
   void (async () => {
     try {
       if (typeof VideoDecoder === "undefined")
@@ -101,9 +119,9 @@ export function startVideoStream(url: string, options: VideoStreamOptions): { ca
       await readableVideoBytes(reader).pipeTo(
         new WritableStream<Uint8Array>({
           write: (chunk) => {
-            if (alive) {
-              parser.push(chunk, receive);
-            }
+            if (!alive) return;
+            parser.push(chunk, receive);
+            return decoderReady();
           },
         }),
         { signal: abort.signal },

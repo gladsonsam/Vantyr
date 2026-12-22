@@ -175,8 +175,8 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
                 Ok(ControlFlow::Continue(()))
             }
 
-            // Screen frame delivery. Stream only when frames exist; always drop to the latest.
-            jpeg = frame_rx.recv() => session.on_frame(jpeg, frame_rx).await.map(ControlFlow::Continue),
+            // Screen and audio frame delivery, in order.
+            frame = frame_rx.recv() => session.on_frame(frame).await.map(ControlFlow::Continue),
 
             // Ship spooled screen-history keyframes (Recall). Woken by the spool writer
             // on each new capture; the ticker below covers backlog drain on reconnect
@@ -377,21 +377,14 @@ impl<'a> Session<'a> {
         ));
     }
 
-    /// Forward the newest screen frame, dropping any older ones queued behind it.
-    async fn on_frame(
-        &mut self,
-        first: Option<Vec<u8>>,
-        frame_rx: &mut mpsc::Receiver<Vec<u8>>,
-    ) -> Result<()> {
-        let mut latest = first;
-        while let Ok(j) = frame_rx.try_recv() {
-            latest = Some(j);
-        }
+    /// Forward one screen or audio frame. Nothing is dropped here: video frames
+    /// build on each other, and capture already waits while the queue is full.
+    async fn on_frame(&mut self, frame: Option<Vec<u8>>) -> Result<()> {
         // A closed frame channel means capture stopped; the session stays alive.
-        let Some(jpeg) = latest else {
+        let Some(frame) = frame else {
             return Ok(());
         };
-        let msg = Message::binary(jpeg);
+        let msg = Message::binary(frame);
         if crate::permissions::message_allowed(&msg) && self.out_tx.send(msg).await.is_err() {
             anyhow::bail!(CLOSED_OUTBOUND);
         }

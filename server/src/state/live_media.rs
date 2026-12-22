@@ -10,11 +10,12 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::control::capture_arbitration::{ActiveCapture, RetiredCaptures};
+use crate::control::video_relay::{VideoPacket, VideoRelay};
 
 /// Normalised MJPEG viewer tuning (after clamping query params).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MjpegViewerPrefs {
-    /// H.264 all-IDR packets instead of legacy JPEG frames.
+    /// H.264 video instead of JPEG frames.
     pub h264: bool,
     pub jpeg_quality: u8,
     pub interval_ms: u32,
@@ -66,6 +67,9 @@ pub struct LiveMedia {
     /// Last `start_capture` parameters applied for an agent (so we can restart capture when merged prefs change).
     pub mjpeg_active_capture: Mutex<HashMap<Uuid, ActiveCapture>>,
 
+    /// H.264 frames on their way to video viewers.
+    pub(crate) video: VideoRelay,
+
     /// Per-agent audio broadcast channels (agent PCM frames → live audio viewers).
     audio_senders: Mutex<HashMap<Uuid, broadcast::Sender<Bytes>>>,
     /// Audio viewers are fenced to the agent connection which started capture.
@@ -81,6 +85,7 @@ impl Default for LiveMedia {
             capture_viewers: Mutex::new(HashMap::new()),
             mjpeg_sessions: Mutex::new(HashMap::new()),
             mjpeg_active_capture: Mutex::new(HashMap::new()),
+            video: VideoRelay::default(),
             audio_senders: Mutex::new(HashMap::new()),
             audio_viewers: Mutex::new(HashMap::new()),
         }
@@ -111,6 +116,13 @@ impl LiveMedia {
                 last_update: Instant::now(),
             },
         );
+    }
+
+    /// Relay an H.264 frame to its viewers. It is also cached like a JPEG: control
+    /// leases check the freshness and geometry of what is on screen.
+    pub(crate) fn accept_video(&self, agent_id: Uuid, packet: VideoPacket) {
+        self.store_frame(agent_id, packet.bytes.clone());
+        self.video.send(agent_id, packet);
     }
 
     /// Get or create a broadcast sender for an agent's audio stream.

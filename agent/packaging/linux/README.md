@@ -13,11 +13,11 @@ sudo apt-get install -y \
   libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev \
   libxcb-shm0-dev libxcb-xfixes0-dev libdbus-1-dev \
   libpipewire-0.3-dev libwayland-dev libxkbcommon-dev \
-  libegl1-mesa-dev pkg-config clang libclang-dev libx264-dev libyuv-dev
+  libegl1-mesa-dev pkg-config clang libclang-dev nasm
 
 cd agent
-cargo build --release --features voxl
-install -Dm755 target/release/vantyr-agent ~/.local/bin/vantyr-agent
+cargo build --release --target x86_64-unknown-linux-gnu
+install -Dm755 target/x86_64-unknown-linux-gnu/release/vantyr-agent ~/.local/bin/vantyr-agent
 install -Dm644 packaging/linux/vantyr-agent.service ~/.config/systemd/user/vantyr-agent.service
 systemctl --user daemon-reload
 systemctl --user enable --now vantyr-agent.service
@@ -45,8 +45,9 @@ so early installs keep working.
 
 ## Arch + Hyprland prerequisites
 
-Wayland screen capture on wlroots compositors (Hyprland/sway) uses **`grim`**
-(via the `wlr-screencopy` protocol) — no PipeWire/portal needed:
+Wayland screen capture on wlroots compositors (Hyprland/sway) talks to the
+`wlr-screencopy` protocol directly — no PipeWire/portal needed. **`grim`** is an
+optional, slower fallback:
 
 ```bash
 sudo pacman -S grim
@@ -74,8 +75,8 @@ capability as `needs_privilege` (everything else keeps working).
 - Resource metrics: implemented (sysinfo).
 - System info: implemented, incl. DMI identity (model/vendor/board) from
   `/sys/class/dmi/id` (serial fields are root-only).
-- Screen streaming: **Wayland/wlroots (Hyprland/sway) via `grim`**; X11 via
-  `xcap`. GNOME/KDE Wayland (portal + PipeWire) not yet implemented.
+- Screen streaming (H.264 video): Wayland/wlroots (Hyprland/sway) via
+  `wlr-screencopy`; X11 via `xcap`. GNOME/KDE Wayland (portal + PipeWire) not yet implemented.
 - File exploration: cross-platform; "This PC" lists `/` + mounts from
   `/proc/mounts`.
 - Remote input injection: `enigo` on X11; Wayland not yet wired (needs uinput or
@@ -91,9 +92,8 @@ capability as `needs_privilege` (everything else keeps working).
   Wayland and X11 with `input`-group access; US keymap, attributed to the active
   window. Non-US layouts not yet translated.
 
-## Browser H.264 runtime dependencies
+## Live video
 
-Release builds include the maintained voxl encoder fork. On Debian/Ubuntu install
-`libx264-164` and `libyuv0` (package versions may differ by distro); on Arch
-install `x264` and `libyuv`. X11 sessions advertise H.264 support. Wayland keeps
-the existing JPEG pipeline. See [codec build and acceptance checks](../../patches/voxl-codec/BUILD.md).
+The H.264 encoder (Cisco's OpenH264) is compiled into the agent, so X11 and
+Wayland sessions stream video with nothing extra to install. `nasm` is only a
+build tool: without it the encoder still builds, but runs much slower.

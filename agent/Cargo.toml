@@ -18,13 +18,7 @@ description = "Vantyr endpoint agent: telemetry, screen streaming, policy enforc
 name = "vantyr-agent"
 path = "src/main.rs"
 
-[features]
-# Native x264/libyuv desktop codec; selected explicitly by CI and release builds.
-voxl = ["dep:vantyr-voxl-codec"]
-
 [dependencies]
-vantyr-voxl-codec = { path = "patches/voxl-codec", optional = true }
-
 
 # ── Async runtime ─────────────────────────────────────────────────────────────
 tokio        = { version = "1.54.1",    features = ["full"] }
@@ -36,10 +30,14 @@ tungstenite       = { version = "0.30.0", default-features = false }
 native-tls        = "0.2.18"
 
 # ── Screen capture ────────────────────────────────────────────────────────────
-# xcap is a cross-platform capture library; on Windows it uses the Graphics
-# Capture API internally but returns a clean RgbaImage — no buffer-padding
-# or dimension mismatch issues.
+# xcap is a cross-platform screenshot library: X11 capture, monitor lists, and
+# the fallback on Windows when desktop duplication is unavailable.
 xcap = "0.9.10"
+
+# ── Live video encoding ───────────────────────────────────────────────────────
+# Cisco's OpenH264 (BSD), compiled from source by the crate. Needs only a C++
+# compiler; with `nasm` on PATH it also builds the assembly that makes it fast.
+openh264 = "0.9.10"
 
 # ── JPEG encoding ─────────────────────────────────────────────────────────────
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "ico"] }
@@ -117,6 +115,11 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
+    # Live screen: desktop duplication (capture/screen/duplication.rs).
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",

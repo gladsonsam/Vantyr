@@ -1,29 +1,29 @@
 //! Linux screen capture, session-aware.
 //!
-//! - **X11** → the shared `xcap` capturer (works well under X/XWayland).
+//! - **X11** → `xcap` screenshots (works well under X/XWayland).
 //! - **Wayland (wlroots: Hyprland/sway)** → native **`wlr-screencopy`** via the
-//!   in-process `libwayshot` backend: one persistent Wayland connection, a raw
-//!   RGBA frame per grab fed straight into the JPEG pipeline. No per-frame
-//!   process spawn, no PNG round-trip, and no portal flash. If that backend is
-//!   unavailable at runtime it falls back to spawning **`grim`** per frame.
+//!   in-process `libwayshot` backend: one persistent Wayland connection, no
+//!   per-frame process, no portal flash. If that is unavailable at runtime it
+//!   falls back to spawning **`grim`** per frame.
 //! - **Wayland (GNOME/KDE)** → not supported here (needs the XDG ScreenCast
 //!   portal + PipeWire); reported `unsupported` in the capability block.
 //!
-//! Both Wayland paths follow the *focused* output (re-checked ~1×/second via
-//! `hyprctl`) so multi-monitor setups stream the active screen rather than a
-//! wide all-outputs composite.
+//! Both Wayland sources follow the *focused* output (re-checked about once a
+//! second via `hyprctl`) so multi-monitor setups stream the active screen rather
+//! than a wide all-outputs composite.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageEncoder};
+use anyhow::Context;
 use libwayshot_xcap::{output::OutputInfo, WayshotConnection};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 use tracing::{info, warn};
 
-use super::CaptureSettings;
+use super::source::{Next, Polled, ScreenSource, XcapSource};
+use super::{Capture, CaptureSettings, End};
+use crate::capture::geometry::DesktopRect;
 use crate::platform::linux::session::{self, SessionKind};
 
 /// Enumerate monitors for the dashboard's monitor picker.
@@ -48,15 +48,11 @@ pub fn start_capture(
     settings: CaptureSettings,
     generation: crate::permissions::Generation,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !settings.h264 || (cfg!(feature = "voxl") && session::detect() == SessionKind::X11),
-        "H.264 requires a voxl-enabled X11 agent"
-    );
     let lease =
         crate::permissions::command_worker(generation, crate::permissions::Module::LiveScreen)?;
     match session::detect() {
         // xcap handles X11 (and XWayland) cleanly — reuse the shared capturer.
-        SessionKind::X11 => super::start_xcap_capture(tx, stop, settings, generation),
+        SessionKind::X11 => super::start_monitor_capture(tx, stop, settings, generation),
         SessionKind::Wayland => {
             if !session::is_wlroots() {
                 anyhow::bail!(
@@ -86,7 +82,7 @@ pub fn start_capture(
 }
 
 /// Wayland capture thread body: prefer native `wlr-screencopy` (libwayshot) and
-/// fall back to `grim` on any initialisation or sustained runtime failure.
+/// fall back to `grim` when it cannot start or keeps failing.
 fn wayland_capture_thread(
     tx: mpsc::Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
@@ -94,14 +90,30 @@ fn wayland_capture_thread(
     generation: crate::permissions::Generation,
     geometry: crate::capture::geometry::CaptureSession,
 ) {
-    let want_grim_fallback = run_wayshot_loop(&tx, &stop, settings, generation, &geometry);
-    if want_grim_fallback && generation.valid() && !stop.load(Ordering::Relaxed) {
-        if !session::command_exists("grim") {
-            warn!("Native wlr-screencopy unavailable and `grim` is not installed; screen capture disabled.");
-            return;
+    let capture = Capture {
+        tx: &tx,
+        stop: &stop,
+        settings: &settings,
+        generation,
+        geometry: &geometry,
+    };
+    let native = match WayshotSource::new() {
+        Ok(mut source) => capture.stream(&mut source, DesktopWatch::new(None)),
+        Err(e) => {
+            warn!("Native wlr-screencopy unavailable: {e:#}");
+            End::SourceFailed
         }
-        info!("Screen capture: falling back to grim.");
-        run_grim_loop(&tx, &stop, settings, generation, &geometry);
+    };
+    if native != End::SourceFailed {
+        return;
+    }
+    if !session::command_exists("grim") {
+        warn!("Native wlr-screencopy unavailable and `grim` is not installed; screen capture disabled.");
+        return;
+    }
+    info!("Screen capture: falling back to grim.");
+    while capture.stream(&mut GrimSource::new(), DesktopWatch::new(None)) == End::SourceFailed {
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -136,129 +148,131 @@ fn pick_output<'a>(outputs: &'a [OutputInfo], focused: Option<&str>) -> Option<&
     outputs.first()
 }
 
-/// Native `wlr-screencopy` capture loop (libwayshot). Returns `true` if the caller
-/// should fall back to `grim` (init failed, no outputs, or sustained capture
-/// errors); `false` if it stopped cleanly or the frame channel closed.
-fn run_wayshot_loop(
-    tx: &mpsc::Sender<Vec<u8>>,
-    stop: &Arc<AtomicBool>,
-    settings: CaptureSettings,
-    generation: crate::permissions::Generation,
-    geometry: &crate::capture::geometry::CaptureSession,
-) -> bool {
-    let mut conn = match WayshotConnection::new() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("Native wlr-screencopy init failed ({e}); will try grim.");
-            return true;
-        }
-    };
-    if conn.get_all_outputs().is_empty() {
-        warn!("Native wlr-screencopy found no outputs; will try grim.");
-        return true;
+/// How often the focused output is looked up (each time spawns `hyprctl`).
+const FOCUS_CHECK: Duration = Duration::from_secs(1);
+
+/// Native `wlr-screencopy` capture (libwayshot) of the focused output.
+struct WayshotSource {
+    connection: WayshotConnection,
+    output: OutputInfo,
+    focus_checked: Instant,
+    /// The last grab failed; a monitor may have been (un)plugged.
+    stale_outputs: bool,
+    polled: Polled,
+}
+
+impl WayshotSource {
+    fn new() -> anyhow::Result<Self> {
+        let connection = WayshotConnection::new()?;
+        let output = pick_output(connection.get_all_outputs(), focused_output().as_deref())
+            .cloned()
+            .context("no outputs")?;
+        info!("Screen capture: wlr-screencopy, output {}", output.name);
+        Ok(Self {
+            connection,
+            output,
+            focus_checked: Instant::now(),
+            stale_outputs: false,
+            polled: Polled::default(),
+        })
     }
 
-    let jpeg_quality = settings.jpeg_quality.clamp(1, 100);
-    // In-process capture, so we can afford a much lower floor than grim (~25 fps).
-    let interval_ms = settings.interval_ms.max(40);
-    // Re-resolve the focused output about once per second.
-
-    let mut current: Option<OutputInfo> =
-        pick_output(conn.get_all_outputs(), focused_output().as_deref()).cloned();
-    info!(
-        "Screen capture started (wlr-screencopy/libwayshot, output={}, jpeg_q={jpeg_quality}, interval_ms={interval_ms})",
-        current.as_ref().map_or("<none>", |o| o.name.as_str()),
-    );
-
-    let mut jpeg_data: Vec<u8> = Vec::new();
-    let mut frame: u64 = 0;
-    let mut consecutive_errors: u32 = 0;
-
-    loop {
-        if stop.load(Ordering::Relaxed) || !generation.valid() || !geometry.current() {
-            info!("Screen capture stopped on demand.");
-            return false;
+    /// Follow the focused output; true when that is now another one.
+    fn refocus(&mut self) -> anyhow::Result<bool> {
+        if self.stale_outputs {
+            self.connection.refresh_outputs()?;
+            self.stale_outputs = false;
+        } else if self.focus_checked.elapsed() < FOCUS_CHECK {
+            return Ok(false);
         }
-
-        let (jpeg_quality, interval_ms) = super::tuning(stop, &settings);
-        let interval_ms = interval_ms.max(40);
-        let refresh_frames = (1000 / interval_ms).max(1);
-        // Follow the focused monitor without spawning hyprctl every frame.
-        if frame % refresh_frames == 0 {
-            if let Some(o) =
-                pick_output(conn.get_all_outputs(), focused_output().as_deref()).cloned()
-            {
-                if current.as_ref() != Some(&o) {
-                    geometry.invalidate();
-                }
-                current = Some(o);
-            }
+        self.focus_checked = Instant::now();
+        let focused = focused_output();
+        let output = pick_output(self.connection.get_all_outputs(), focused.as_deref())
+            .context("no outputs")?;
+        if *output == self.output {
+            return Ok(false);
         }
-        frame = frame.wrapping_add(1);
+        self.output = output.clone();
+        Ok(true)
+    }
+}
 
-        // Clone so the connection isn't borrowed across a possible refresh below.
-        let Some(output) = current.clone() else {
-            let _ = conn.refresh_outputs();
-            current = pick_output(conn.get_all_outputs(), focused_output().as_deref()).cloned();
-            if current.is_none() {
-                warn!("Native capture: no resolvable output; will try grim.");
-                return true;
-            }
-            continue;
-        };
-
-        match conn.screenshot_single_output(&output, false) {
-            Ok(img) => {
-                consecutive_errors = 0;
-                let rgb = img.into_rgb8();
-                jpeg_data.clear();
-                let encoder = JpegEncoder::new_with_quality(&mut jpeg_data, jpeg_quality);
-                match encoder.write_image(
-                    rgb.as_raw(),
-                    rgb.width(),
-                    rgb.height(),
-                    ExtendedColorType::Rgb8,
-                ) {
-                    Err(e) => warn!("JPEG encode error (skipping): {e}"),
-                    Ok(()) => {
-                        let Some(frame) = geometry.frame(
-                            None,
-                            None,
-                            rgb.width(),
-                            rgb.height(),
-                            std::mem::take(&mut jpeg_data),
-                        ) else {
-                            return false;
-                        };
-                        match tx.try_send(crate::permissions::tag_binary(frame, Some(generation))) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(v)) => jpeg_data = v,
-                            Err(TrySendError::Closed(_)) => {
-                                info!("Frame channel closed; stopping capture.");
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
+impl ScreenSource for WayshotSource {
+    fn next(&mut self, _wait: Duration) -> anyhow::Result<Next<'_>> {
+        if self.refocus()? {
+            self.forget();
+            return Ok(Next::Switched);
+        }
+        match self
+            .connection
+            .screenshot_single_output(&self.output, false)
+        {
+            Ok(image) => Ok(self.polled.next(image.into_rgba8())),
             Err(e) => {
-                geometry.invalidate();
-                consecutive_errors += 1;
-                if consecutive_errors <= 3 || consecutive_errors % 25 == 0 {
-                    warn!("Native capture failed (x{consecutive_errors}): {e}");
-                }
-                // A monitor may have been (un)plugged; refresh and re-resolve.
-                let _ = conn.refresh_outputs();
-                current = pick_output(conn.get_all_outputs(), focused_output().as_deref()).cloned();
-                if consecutive_errors >= 5 {
-                    warn!("Native capture failing repeatedly; will try grim.");
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(200));
+                self.stale_outputs = true;
+                Err(e.into())
             }
         }
+    }
 
-        std::thread::sleep(Duration::from_millis(interval_ms));
+    /// Wayland does not say where outputs sit in physical pixels.
+    fn place(&self) -> (Option<usize>, Option<DesktopRect>) {
+        (None, None)
+    }
+
+    fn forget(&mut self) {
+        self.polled.forget();
+    }
+
+    fn min_interval(&self) -> Duration {
+        Duration::from_millis(33)
+    }
+}
+
+/// Fallback: one `grim` process per frame, hence the slower pace.
+struct GrimSource {
+    output: Option<String>,
+    focus_checked: Instant,
+    polled: Polled,
+}
+
+impl GrimSource {
+    fn new() -> Self {
+        Self {
+            output: focused_output(),
+            focus_checked: Instant::now(),
+            polled: Polled::default(),
+        }
+    }
+}
+
+impl ScreenSource for GrimSource {
+    fn next(&mut self, _wait: Duration) -> anyhow::Result<Next<'_>> {
+        if self.focus_checked.elapsed() >= FOCUS_CHECK {
+            self.focus_checked = Instant::now();
+            let output = focused_output();
+            if output != self.output {
+                self.output = output;
+                self.forget();
+                return Ok(Next::Switched);
+            }
+        }
+        let png = grim_capture_png(self.output.as_deref())?;
+        Ok(self
+            .polled
+            .next(image::load_from_memory(&png)?.into_rgba8()))
+    }
+
+    fn place(&self) -> (Option<usize>, Option<DesktopRect>) {
+        (None, None)
+    }
+
+    fn forget(&mut self) {
+        self.polled.forget();
+    }
+
+    fn min_interval(&self) -> Duration {
+        Duration::from_millis(200)
     }
 }
 
@@ -287,102 +301,8 @@ fn grim_capture_png(output: Option<&str>) -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// Fallback capture loop: spawn `grim` per frame. Higher per-frame cost than the
-/// native path, so it enforces a higher minimum interval (~5 fps).
-fn run_grim_loop(
-    tx: &mpsc::Sender<Vec<u8>>,
-    stop: &Arc<AtomicBool>,
-    settings: CaptureSettings,
-    generation: crate::permissions::Generation,
-    geometry: &crate::capture::geometry::CaptureSession,
-) {
-    let jpeg_quality = settings.jpeg_quality.clamp(1, 100);
-    let interval_ms = settings.interval_ms.max(200);
-
-    let mut output = focused_output();
-    info!(
-        "Screen capture started (grim, output={:?}, jpeg_q={jpeg_quality}, interval_ms={interval_ms})",
-        output.as_deref().unwrap_or("<all>")
-    );
-
-    let mut jpeg_data: Vec<u8> = Vec::new();
-    let mut consecutive_errors: u32 = 0;
-    let mut frame: u64 = 0;
-
-    loop {
-        if stop.load(Ordering::Relaxed) || !generation.valid() || !geometry.current() {
-            info!("Screen capture stopped on demand.");
-            break;
-        }
-
-        let (jpeg_quality, interval_ms) = super::tuning(stop, &settings);
-        let interval_ms = interval_ms.max(200);
-        let refresh_frames = (1000 / interval_ms).max(1);
-        if frame % refresh_frames == 0 {
-            let next = focused_output();
-            if output != next {
-                geometry.invalidate();
-            }
-            output = next;
-        }
-        frame = frame.wrapping_add(1);
-
-        match grim_capture_png(output.as_deref()) {
-            Ok(png) => {
-                consecutive_errors = 0;
-                match image::load_from_memory(&png) {
-                    Ok(img) => {
-                        let rgb = img.into_rgb8();
-                        jpeg_data.clear();
-                        let encoder = JpegEncoder::new_with_quality(&mut jpeg_data, jpeg_quality);
-                        match encoder.write_image(
-                            rgb.as_raw(),
-                            rgb.width(),
-                            rgb.height(),
-                            ExtendedColorType::Rgb8,
-                        ) {
-                            Err(e) => warn!("JPEG encode error (skipping): {e}"),
-                            Ok(()) => {
-                                let Some(frame) = geometry.frame(
-                                    None,
-                                    None,
-                                    rgb.width(),
-                                    rgb.height(),
-                                    std::mem::take(&mut jpeg_data),
-                                ) else {
-                                    return;
-                                };
-                                match tx.try_send(crate::permissions::tag_binary(
-                                    frame,
-                                    Some(generation),
-                                )) {
-                                    Ok(()) => {}
-                                    Err(TrySendError::Full(v)) => jpeg_data = v,
-                                    Err(TrySendError::Closed(_)) => {
-                                        info!("Frame channel closed; stopping capture.");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => warn!("Failed to decode grim PNG (skipping): {e}"),
-                }
-            }
-            Err(e) => {
-                geometry.invalidate();
-                consecutive_errors += 1;
-                if consecutive_errors <= 3 || consecutive_errors % 25 == 0 {
-                    warn!("grim capture failed (x{consecutive_errors}): {e}");
-                }
-                if consecutive_errors >= 3 {
-                    std::thread::sleep(Duration::from_millis(1000));
-                }
-            }
-        }
-
-        std::thread::sleep(Duration::from_millis(interval_ms));
-    }
+pub(super) fn monitor_source(monitor: xcap::Monitor, index: usize) -> XcapSource {
+    XcapSource::new(monitor, index)
 }
 
 /// The Linux agent never attaches to other desktops: run one plain pass.
@@ -396,11 +316,11 @@ pub(super) fn follow_input_desktop(
 }
 
 /// No secure desktops on Linux, so the input desktop never changes.
-pub(super) struct DesktopWatch;
+pub(super) struct DesktopWatch<'a>(std::marker::PhantomData<&'a str>);
 
-impl DesktopWatch {
-    pub(super) fn new(_expected: Option<&str>) -> Self {
-        Self
+impl<'a> DesktopWatch<'a> {
+    pub(super) fn new(_expected: Option<&'a str>) -> Self {
+        Self(std::marker::PhantomData)
     }
 
     pub(super) fn changed(&mut self) -> bool {
@@ -409,7 +329,7 @@ impl DesktopWatch {
 }
 
 /// xcap on Linux exposes DPI-divided geometry; query raw RandR pixels by output ID.
-pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<crate::capture::geometry::DesktopRect> {
+pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<DesktopRect> {
     use xcb::Xid;
     let id = m.id().ok()?;
     let (conn, screen) = xcb::Connection::connect(None).ok()?;
@@ -423,7 +343,7 @@ pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<crate::capture::geometry
     let r = reply
         .monitors()
         .find(|r| r.outputs().iter().any(|o| o.resource_id() == id))?;
-    let rect = crate::capture::geometry::DesktopRect {
+    let rect = DesktopRect {
         x: r.x().into(),
         y: r.y().into(),
         physical_width: r.width().into(),

@@ -123,7 +123,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         "desktop": "windows",
         "screen_capture": "supported",
         "screen_live_tuning": "supported",
-        "screen_h264": if cfg!(feature = "voxl") { "supported" } else { "unsupported" },
+        "screen_h264": "supported",
         "audio_capture": "supported",
         "remote_input": "supported",
         "keyboard_monitor": "supported",

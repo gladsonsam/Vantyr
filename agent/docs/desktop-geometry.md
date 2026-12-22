@@ -1,9 +1,10 @@
 # Live desktop geometry contract (schema 1)
 
 This stage changes live capture/input geometry only. Module permissions and their
-`__module_generation` wire contract are unchanged. Live capture currently does
-not resize: frame dimensions come from the actual captured RGB image. Recall's
-separate thumbnail/downscale pipeline is unchanged.
+`__module_generation` wire contract are unchanged. `frame_width`/`frame_height`
+are the size of the encoded picture: JPEG keeps the captured size, video uses even
+sizes and scales desktops over 3840x2160 down to fit. Recall's separate
+thumbnail/downscale pipeline is unchanged.
 
 ## MonitorInfo JSON
 
@@ -37,6 +38,14 @@ Ordinary JPEG decoders ignore the marker. Server forwarding must preserve it;
 if the server re-encodes, it must explicitly preserve/relay this metadata.
 Internal permission envelopes are still stripped before server transmission.
 No additional WebSocket message or binary prefix is introduced.
+
+H.264 frames carry the same JSON in front of the picture instead: `H264` magic,
+a little-endian u32 length, the JSON, then one Annex B access unit. The JSON adds
+`keyframe`, `sequence` (counts every frame of a capture) and `timestamp_us`. A
+frame without `keyframe` builds on the one before it, so nothing may be dropped on
+the way: a viewer that joins late or misses one waits for the next keyframe, which
+the server requests with `live_tuning` `keyframe`. Servers that do not send
+`delta_frames` in `start_capture` get keyframes only.
 
 Control commands can add `capture_id` and `geometry_revision` copied from the
 frame being acted on. Supply both; malformed, partial, unknown or stale bindings

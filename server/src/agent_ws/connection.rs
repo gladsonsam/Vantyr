@@ -179,9 +179,10 @@ pub(super) async fn run(
                                 // reaches dashboard viewers.
                                 if state.agents.module_authorized(agent_id,crate::agents::modules::Module::Recall) {ingest_history_frame_binary(agent_id, conn_id, &frame, &state, &lease).await;}
                             } else if frame.starts_with(b"H264") {
-                                if state.agents.module_authorized(agent_id, crate::agents::modules::Module::LiveScreen)
-                                    && crate::control::capture_arbitration::valid_h264_packet(&frame) {
-                                    state.media.store_frame(agent_id, frame);
+                                if state.agents.module_authorized(agent_id, crate::agents::modules::Module::LiveScreen) {
+                                    if let Some(packet) = crate::control::video_relay::VideoPacket::parse(frame) {
+                                        state.media.accept_video(agent_id, packet);
+                                    }
                                 }
                             } else {
                                 // JPEG screenshot frame — cache for MJPEG viewers.

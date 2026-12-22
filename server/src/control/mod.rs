@@ -15,6 +15,7 @@ pub mod clipboard;
 mod live_media;
 pub mod runtime;
 pub mod sessions;
+pub(crate) mod video_relay;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()

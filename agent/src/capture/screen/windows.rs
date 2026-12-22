@@ -1,5 +1,6 @@
-//! Windows screen capture: `xcap` plus input-desktop following for the SYSTEM
-//! capture worker, so the lock/sign-in screen is captured too.
+//! Windows screen capture: desktop duplication with `xcap` screenshots as the
+//! fallback, plus input-desktop following for the SYSTEM capture worker, so the
+//! lock/sign-in screen is captured too.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -10,7 +11,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use super::duplication::Duplication;
+use super::source::{Next, ScreenSource, XcapSource};
 use super::CaptureSettings;
+use crate::capture::geometry::DesktopRect;
 
 /// Enumerate the connected monitors for the dashboard's monitor picker.
 pub fn list_monitors() -> Vec<serde_json::Value> {
@@ -24,7 +28,94 @@ pub fn start_capture(
     settings: CaptureSettings,
     generation: crate::permissions::Generation,
 ) -> anyhow::Result<()> {
-    super::start_xcap_capture(tx, stop, settings, generation)
+    super::start_monitor_capture(tx, stop, settings, generation)
+}
+
+/// Desktop duplication, falling back to screenshots of the same monitor.
+pub(super) struct MonitorSource {
+    screenshots: XcapSource,
+    duplication: Option<Duplication>,
+    /// Openings and duplications that failed since the last good frame.
+    failures: u32,
+}
+
+/// Failures in a row after which this pass keeps to screenshots.
+const MAX_DUPLICATION_FAILURES: u32 = 5;
+
+pub(super) fn monitor_source(monitor: xcap::Monitor, index: usize) -> MonitorSource {
+    MonitorSource {
+        screenshots: XcapSource::new(monitor, index),
+        duplication: None,
+        failures: 0,
+    }
+}
+
+impl MonitorSource {
+    fn open_duplication(&self) -> anyhow::Result<Duplication> {
+        let duplication = Duplication::open(self.screenshots.monitor.id()?)?;
+        let expected = self
+            .place()
+            .1
+            .map(|r| (r.physical_width, r.physical_height));
+        anyhow::ensure!(
+            expected.is_none_or(|size| size == duplication.size()),
+            "the duplicated size differs from the display's"
+        );
+        Ok(duplication)
+    }
+
+    fn duplication_failed(&mut self, error: &anyhow::Error) {
+        self.duplication = None;
+        self.failures += 1;
+        if self.failures == MAX_DUPLICATION_FAILURES {
+            warn!("Desktop duplication keeps failing; using screenshots: {error:#}");
+        } else {
+            info!("Desktop duplication unavailable: {error:#}");
+        }
+    }
+}
+
+impl ScreenSource for MonitorSource {
+    fn next(&mut self, wait: Duration) -> anyhow::Result<Next<'_>> {
+        if let Some(duplication) = self.duplication.as_mut() {
+            match duplication.wait_for_change(wait) {
+                Ok(false) => return Ok(Next::Unchanged),
+                Ok(true) => self.failures = 0,
+                // Desktop or display mode changed: open again next time.
+                Err(e) => self.duplication_failed(&e),
+            }
+            return Ok(match &self.duplication {
+                Some(duplication) => Next::Changed(duplication.picture()),
+                None => Next::Unchanged,
+            });
+        }
+        if self.failures < MAX_DUPLICATION_FAILURES {
+            match self.open_duplication() {
+                Ok(duplication) => {
+                    self.duplication = Some(duplication);
+                    // Duplication only reports changes from here on, so the first
+                    // picture is a screenshot of the desktop as it stands.
+                    self.screenshots.forget();
+                }
+                Err(e) => self.duplication_failed(&e),
+            }
+        }
+        self.screenshots.next(wait)
+    }
+
+    fn place(&self) -> (Option<usize>, Option<DesktopRect>) {
+        self.screenshots.place()
+    }
+
+    fn signals_changes(&self) -> bool {
+        self.duplication.is_some()
+    }
+
+    fn forget(&mut self) {
+        // The next picture is a full screenshot again.
+        self.duplication = None;
+        self.screenshots.forget();
+    }
 }
 
 /// SYSTEM capture worker: follow the input desktop. Attaching must happen
@@ -104,13 +195,46 @@ impl<'a> DesktopWatch<'a> {
     }
 }
 
-pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<crate::capture::geometry::DesktopRect> {
+pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<DesktopRect> {
     // xcap's Windows API uses EnumDisplaySettingsW DEVMODE dmPosition/dmPels*.
-    let r = crate::capture::geometry::DesktopRect {
+    let r = DesktopRect {
         x: m.x().ok()?,
         y: m.y().ok()?,
         physical_width: m.width().ok()?,
         physical_height: m.height().ok()?,
     };
     r.valid().then_some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build machines may have no display or no duplication; where there is one,
+    /// it has to deliver the monitor's full picture.
+    #[test]
+    fn duplication_delivers_the_whole_monitor_where_available() {
+        let Some(monitor) = xcap::Monitor::all().ok().and_then(|m| m.into_iter().next()) else {
+            println!("no monitor");
+            return;
+        };
+        let size = (monitor.width().unwrap(), monitor.height().unwrap());
+        let mut source = monitor_source(monitor, 0);
+        match source.next(Duration::from_millis(100)) {
+            Ok(Next::Changed(picture)) => {
+                assert_eq!((picture.width, picture.height), size);
+                assert_eq!(picture.pixels.len(), (size.0 * size.1 * 4) as usize);
+            }
+            Ok(_) => panic!("the first picture always counts as a change"),
+            Err(e) => println!("no screenshot: {e:#}"),
+        }
+        match source.duplication.as_mut() {
+            Some(duplication) => {
+                let changed = duplication.wait_for_change(Duration::from_millis(500));
+                println!("duplicating {size:?}, change within 500 ms: {changed:?}");
+                assert_eq!(duplication.size(), size);
+            }
+            None => println!("no desktop duplication here; screenshots are used"),
+        }
+    }
 }
