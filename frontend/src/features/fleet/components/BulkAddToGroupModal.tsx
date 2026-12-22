@@ -5,7 +5,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -61,10 +60,9 @@ export function BulkAddToGroupModal({
     <Dialog open onOpenChange={(open) => !open && !busy && onDismiss()}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Add selected agents to group</DialogTitle>
-          <DialogDescription>
-            {agentIds.length} agent{agentIds.length === 1 ? "" : "s"} will be added.
-          </DialogDescription>
+          <DialogTitle>
+            Add {agentIds.length} {agentIds.length === 1 ? "device" : "devices"} to a group
+          </DialogTitle>
         </DialogHeader>
         <div className="grid gap-4">
           {loadErr && (

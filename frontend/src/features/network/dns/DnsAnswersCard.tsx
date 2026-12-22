@@ -188,7 +188,6 @@ function DnsAnswersActions({
           <ConfirmButton
             label="Restore gateway defaults"
             title="Restore answer settings?"
-            body="Restore the gateway’s original IPv6, hosts-file and bogus-answer settings."
             confirmLabel="Restore defaults"
             disabled={locked}
             onConfirm={async () => {

@@ -20,7 +20,6 @@ import { StatStrip, StatStripDivider, StatStripItem } from "@/components/common/
 import { RowMenu } from "@/features/network/components/RowMenu";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@vantyr/ui/components/dropdown-menu";
 import { FormDialog } from "@/features/network/household/FormDialog";
-import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
 import {
   Select,
@@ -29,17 +28,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@vantyr/ui/components/select";
-import { DnsBasisGuard, DotText, Field } from "./dnsManagementShared";
+import { DnsBasisGuard, ToneText, Field } from "./dnsManagementShared";
 import { usePinnedBasis } from "./dnsEditor";
-import { errorAt, formatSecs, type DnsEditor } from "./dnsEditor";
+import { errorAt, formatSecs, slugify, type DnsEditor } from "./dnsEditor";
 
 const FORMAT_LABEL: Record<DnsListFormat, string> = { hosts: "Hosts", abp: "Adblock (ABP)" };
 
 const FORMAT_HELP =
   "Supported: hosts files, domains, wildcards, Adblock domain rules, exceptions, bounded hostname regular expressions, and supported $dnsrewrite rules. Browser context, URL paths and cosmetic rules are not supported. An unsupported rule rejects the update and keeps the last working list.";
-
-const PROVENANCE_HELP =
-  "Declared by you. Vantyr does not verify the publisher or licence, and a declaration is not a compliance check. Choose Unspecified when you do not know.";
 
 /* ---------------------------------------------------------------- status */
 
@@ -71,47 +67,47 @@ function DownloadText({ source }: { source: DnsSourceStatus }) {
   switch (source.download) {
     case "fresh":
       return (
-        <DotText tone="success">
+        <ToneText tone="success">
           <span>
             Fresh{rules}
             {fetched}
           </span>
-        </DotText>
+        </ToneText>
       );
     case "stale":
       return (
-        <DotText tone="warning">
+        <ToneText tone="warning">
           <span>
             Stale{rules}
             {fetched}
           </span>
-        </DotText>
+        </ToneText>
       );
     case "failed_with_last_good":
       return (
-        <DotText tone="warning">
+        <ToneText tone="warning">
           <span>
             Last fetch failed, using the last good copy{rules}
             {fetched}
             {error}
           </span>
-        </DotText>
+        </ToneText>
       );
     case "never_fetched":
-      return <DotText tone="muted">Not fetched yet</DotText>;
+      return <ToneText tone="muted">Not fetched yet</ToneText>;
     case "disabled":
-      return <DotText tone="muted">Disabled</DotText>;
+      return <ToneText tone="muted">Disabled</ToneText>;
     case "quarantined":
       return (
-        <DotText tone="destructive">
+        <ToneText tone="destructive">
           <span>Quarantined{error}</span>
-        </DotText>
+        </ToneText>
       );
     default:
       return (
-        <DotText tone="destructive">
+        <ToneText tone="destructive">
           <span>No usable copy{error}</span>
-        </DotText>
+        </ToneText>
       );
   }
 }
@@ -160,23 +156,28 @@ interface ListDraft {
   url: string;
   format: DnsListFormat;
   enabled: boolean;
-  interval: string;
-  maxStale: string;
+  interval: number;
+  maxStale: number | null;
   title: string;
   publisher: string;
   license: string;
 }
+
+const UNSPECIFIED = "Unspecified";
+
+/** At most two days: the gateway drops its copy after three unless told otherwise. */
+const INTERVALS = [21_600, 43_200, 86_400, 172_800];
 
 const EMPTY_DRAFT: ListDraft = {
   id: "",
   url: "",
   format: "hosts",
   enabled: true,
-  interval: "",
-  maxStale: "",
+  interval: DNS_LIMITS.defaultIntervalSecs,
+  maxStale: null,
   title: "",
-  publisher: "",
-  license: "",
+  publisher: UNSPECIFIED,
+  license: UNSPECIFIED,
 };
 
 function draftOf(source: DnsSubscriptionSource): ListDraft {
@@ -185,106 +186,24 @@ function draftOf(source: DnsSubscriptionSource): ListDraft {
     url: source.url,
     format: source.format,
     enabled: source.enabled,
-    interval: source.interval_secs != null ? String(source.interval_secs) : "",
-    maxStale: source.max_stale_secs != null ? String(source.max_stale_secs) : "",
+    interval: source.interval_secs ?? DNS_LIMITS.defaultIntervalSecs,
+    maxStale: source.max_stale_secs ?? null,
     title: source.metadata.title,
     publisher: source.metadata.publisher,
     license: source.metadata.license,
   };
 }
 
-/** Blank means "use the server default"; anything else is parsed and left to the validators. */
-function parseSecs(raw: string): number | null {
-  const t = raw.trim();
-  return t === "" ? null : Number(t);
-}
-
 function sourceOf(d: ListDraft): DnsSubscriptionSource {
-  const interval = parseSecs(d.interval);
-  const maxStale = parseSecs(d.maxStale);
   return {
     id: d.id.trim(),
     url: d.url.trim(),
     format: d.format,
     enabled: d.enabled,
-    ...(interval != null ? { interval_secs: interval } : {}),
-    ...(maxStale != null ? { max_stale_secs: maxStale } : {}),
+    ...(d.interval !== DNS_LIMITS.defaultIntervalSecs ? { interval_secs: d.interval } : {}),
+    ...(d.maxStale != null ? { max_stale_secs: d.maxStale } : {}),
     metadata: { title: d.title.trim(), publisher: d.publisher.trim(), license: d.license.trim() },
   };
-}
-
-function SecsField({
-  id,
-  label,
-  value,
-  onChange,
-  error,
-  fallback,
-}: {
-  id: string;
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  error: string | null;
-  fallback: number;
-}) {
-  const n = parseSecs(value);
-  return (
-    <Field
-      label={label}
-      id={id}
-      error={error}
-      hint={
-        n != null && Number.isInteger(n) && n > 0
-          ? `About ${formatSecs(n)}`
-          : `Seconds. Leave empty for the default (${formatSecs(fallback)}).`
-      }
-    >
-      <Input
-        id={id}
-        inputMode="numeric"
-        value={value}
-        placeholder={String(fallback)}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </Field>
-  );
-}
-
-function ProvenanceField({
-  id,
-  label,
-  value,
-  onChange,
-  error,
-  help,
-  unspecified,
-}: {
-  id: string;
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  error: string | null;
-  help?: boolean;
-  unspecified?: boolean;
-}) {
-  return (
-    <Field label={label} id={id} error={error} help={help ? PROVENANCE_HELP : undefined}>
-      <div className="flex gap-2">
-        <Input
-          id={id}
-          value={value}
-          maxLength={DNS_LIMITS.maxTextLen}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        {unspecified ? (
-          <Button type="button" variant="outline" onClick={() => onChange("Unspecified")}>
-            Unspecified
-          </Button>
-        ) : null}
-      </div>
-    </Field>
-  );
 }
 
 function ListFormFields({
@@ -298,44 +217,47 @@ function ListFormFields({
   errors: DnsFieldError[];
   mode: "add" | "edit";
 }) {
-  const set = <K extends keyof ListDraft>(key: K, value: ListDraft[K]) =>
-    setDraft({ ...draft, [key]: value });
   const err = (key: string) => errorAt(errors, `source.${key}`);
-  const show = (key: string, value: string) => (value.length > 0 ? err(key) : null);
-  const p = mode;
+  const nameError =
+    draft.title.length > 0
+      ? (err("metadata.title") ??
+        (draft.id === "" ? "Use letters or digits in the name." : err("id")))
+      : null;
+  // Keep an interval set elsewhere selectable instead of silently rounding it.
+  const intervals = [...new Set([...INTERVALS, draft.interval])].sort((a, b) => a - b);
   return (
-    <div className="grid gap-4">
+    <div className="grid gap-5">
+      <Field label="Name" id={`${mode}-list-title`} error={nameError}>
+        <Input
+          id={`${mode}-list-title`}
+          autoFocus
+          value={draft.title}
+          maxLength={DNS_LIMITS.maxTextLen}
+          onChange={(e) =>
+            setDraft({
+              ...draft,
+              title: e.target.value,
+              ...(mode === "add" ? { id: slugify(e.target.value) } : {}),
+            })
+          }
+        />
+      </Field>
       {mode === "add" ? (
         <>
-          <Field
-            label="Id"
-            id={`${p}-list-id`}
-            error={show("id", draft.id)}
-            hint="Letters, digits, _ and -. It cannot be changed later."
-          >
+          <Field label="URL" id="add-list-url" error={draft.url.length > 0 ? err("url") : null}>
             <Input
-              id={`${p}-list-id`}
-              value={draft.id}
-              maxLength={DNS_LIMITS.maxSourceIdLen}
-              onChange={(e) => set("id", e.target.value)}
-            />
-          </Field>
-          <Field
-            label="URL"
-            id={`${p}-list-url`}
-            error={show("url", draft.url)}
-            hint="HTTPS only, no username, query or fragment. Use a raw file URL, not a GitHub page."
-          >
-            <Input
-              id={`${p}-list-url`}
+              id="add-list-url"
               value={draft.url}
               placeholder="https://"
-              onChange={(e) => set("url", e.target.value)}
+              onChange={(e) => setDraft({ ...draft, url: e.target.value })}
             />
           </Field>
-          <Field label="Format" id={`${p}-list-format`} help={FORMAT_HELP}>
-            <Select value={draft.format} onValueChange={(v) => set("format", v as DnsListFormat)}>
-              <SelectTrigger id={`${p}-list-format`} className="w-full">
+          <Field label="Format" id="add-list-format" help={FORMAT_HELP}>
+            <Select
+              value={draft.format}
+              onValueChange={(v) => setDraft({ ...draft, format: v as DnsListFormat })}
+            >
+              <SelectTrigger id="add-list-format" className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -346,60 +268,24 @@ function ListFormFields({
           </Field>
         </>
       ) : (
-        <p className="text-xs text-muted-foreground">
-          The URL, id and format cannot be edited. Remove and add a new list to change the URL.
-        </p>
+        <Field label="Update every" id="edit-list-interval" error={err("interval_secs")}>
+          <Select
+            value={String(draft.interval)}
+            onValueChange={(v) => setDraft({ ...draft, interval: Number(v) })}
+          >
+            <SelectTrigger id="edit-list-interval" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {intervals.map((secs) => (
+                <SelectItem key={secs} value={String(secs)}>
+                  {formatSecs(secs)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
       )}
-      <div className="flex items-center justify-between gap-4 text-sm">
-        <label htmlFor={`${p}-list-enabled`}>Enabled</label>
-        <Switch
-          id={`${p}-list-enabled`}
-          checked={draft.enabled}
-          onCheckedChange={(c) => set("enabled", c)}
-        />
-      </div>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <SecsField
-          id={`${p}-list-interval`}
-          label="Refresh every"
-          value={draft.interval}
-          onChange={(v) => set("interval", v)}
-          error={err("interval_secs")}
-          fallback={DNS_LIMITS.defaultIntervalSecs}
-        />
-        <SecsField
-          id={`${p}-list-stale`}
-          label="Keep a copy for up to"
-          value={draft.maxStale}
-          onChange={(v) => set("maxStale", v)}
-          error={err("max_stale_secs")}
-          fallback={DNS_LIMITS.defaultMaxStaleSecs}
-        />
-      </div>
-      <ProvenanceField
-        id={`${p}-list-title`}
-        label="Title"
-        value={draft.title}
-        onChange={(v) => set("title", v)}
-        error={show("metadata.title", draft.title)}
-      />
-      <ProvenanceField
-        id={`${p}-list-publisher`}
-        label="Publisher"
-        help
-        unspecified
-        value={draft.publisher}
-        onChange={(v) => set("publisher", v)}
-        error={show("metadata.publisher", draft.publisher)}
-      />
-      <ProvenanceField
-        id={`${p}-list-license`}
-        label="Licence"
-        unspecified
-        value={draft.license}
-        onChange={(v) => set("license", v)}
-        error={show("metadata.license", draft.license)}
-      />
     </div>
   );
 }
@@ -412,14 +298,13 @@ function AddListDialog({ editor, desired }: { editor: DnsEditor; desired: DnsDes
   const errors = validateDnsSource(source);
   if (existing.some((s) => s.id === source.id)) {
     // Client-side convenience only; the server decides (identical source is a no-op, a different one 409s).
-    errors.push({ path: "source.id", message: "A list with this id already exists" });
+    errors.push({ path: "source.id", message: "A list with this name already exists" });
   }
   const full = existing.length >= DNS_LIMITS.maxSources;
   return (
     <FormDialog
       trigger="Add list"
       title="Add a filter list"
-      description="Gateways download the list themselves from this URL."
       submitLabel="Add list"
       canSubmit={errors.length === 0 && !stale}
       disabledReason={full ? `At most ${DNS_LIMITS.maxSources} lists are allowed.` : undefined}
@@ -461,18 +346,12 @@ function EditListDialog({
   // Diff against the snapshot the dialog opened with, not whatever the query shows now.
   const stored = draftOf(pinned?.config.sources.find((s) => s.id === source.id) ?? source);
   const patch: Extract<DnsOperation, { op: "set_list" }>["patch"] = {};
-  if (draft.enabled !== stored.enabled) patch.enabled = draft.enabled;
-  if (draft.interval.trim() !== stored.interval) patch.interval_secs = parseSecs(draft.interval);
-  if (draft.maxStale.trim() !== stored.maxStale) patch.max_stale_secs = parseSecs(draft.maxStale);
-  if (
-    draft.title.trim() !== stored.title ||
-    draft.publisher.trim() !== stored.publisher ||
-    draft.license.trim() !== stored.license
-  ) {
+  if (draft.interval !== stored.interval) patch.interval_secs = draft.interval;
+  if (draft.title.trim() !== stored.title) {
     patch.metadata = {
       title: draft.title.trim(),
-      publisher: draft.publisher.trim(),
-      license: draft.license.trim(),
+      publisher: stored.publisher,
+      license: stored.license,
     };
   }
   const changed = Object.keys(patch).length > 0;
@@ -539,8 +418,11 @@ function ListRow({
           </span>
         </div>
         <div className="text-[0.8125rem] text-muted-foreground">
-          {FORMAT_LABEL[source.format]} / updates every {formatSecs(interval)} / {publisher} /{" "}
-          {license}
+          {[
+            FORMAT_LABEL[source.format],
+            `updates every ${formatSecs(interval)}`,
+            ...[publisher, license].filter((v) => v !== UNSPECIFIED),
+          ].join(" / ")}
         </div>
         {note ? (
           <div
@@ -605,10 +487,7 @@ function ListRow({
               .run([{ op: "remove_list", id: source.id }], desiredVersion)
               .then(() => setRemoving(false))
           }
-        >
-          Gateways stop using this list the next time they fetch the saved configuration. This does
-          not change what a gateway has already applied.
-        </ConfirmDeleteDialog>
+        />
       </div>
     </div>
   );

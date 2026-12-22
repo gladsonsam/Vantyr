@@ -7,7 +7,7 @@ const TONE: Record<ConnectionState, { text: string; label: string }> = {
   none: { text: "text-muted-foreground", label: "Not connected" },
 };
 
-/** One connection's state as a dot and a word (no pill). */
+/** One connection's state as a coloured word (no pill). */
 export function ConnectionStatus({
   state,
   className,

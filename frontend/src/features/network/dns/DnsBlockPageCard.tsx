@@ -123,7 +123,6 @@ export function DnsBlockPageCard({
               title="Use the built-in block page?"
               confirmLabel="Use built-in"
               disabled={locked}
-              body="Removes your page text only. Cache, blocked answers, SafeSearch, lists and services stay as they are."
               onConfirm={() => reset()}
             />
           ) : null

@@ -258,7 +258,7 @@ function CertificateStep({
         </summary>
         <div className="mt-3 space-y-2">
           <p className="break-words">{handoff.certificate_subject}</p>
-          <p className="break-all font-mono text-xs">{handoff.certificate_fingerprint}</p>
+          <p className="break-all tabular-nums text-xs">{handoff.certificate_fingerprint}</p>
           <p className="text-muted-foreground">
             To remove it, delete the Vantyr profile in Apple’s VPN & Device Management settings, or
             Vantyr Home from Android’s user credentials. Remove the connection in the connection app

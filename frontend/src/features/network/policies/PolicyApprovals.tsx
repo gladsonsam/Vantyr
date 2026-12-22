@@ -148,7 +148,6 @@ function CreateApprovalDialog({
     <FormDialog
       trigger="New temporary approval"
       title="Temporary approval"
-      description="A time-limited exception saved with the policy. It is a proposal: nothing applies it until a gateway is told to use the new revision."
       submitLabel="Save approval"
       canSubmit={problem === null && !createApproval.isPending}
       onReset={reset}
@@ -210,10 +209,6 @@ function CreateApprovalDialog({
               ))}
             </SelectContent>
           </Select>
-          <p className="text-xs text-muted-foreground">
-            Never longer than your sign-in has left. After it ends the server stops counting the
-            approval; it stays in history.
-          </p>
         </div>
 
         <div className="space-y-2">
@@ -374,7 +369,7 @@ export function PolicyApprovals({ household }: { household: string }) {
                     {" / approved "}
                     <TimeAgo iso={a.approved_at} />
                     {" by "}
-                    <span className="font-mono">{a.approver.slice(0, 8)}…</span>
+                    <span className="tabular-nums">{a.approver.slice(0, 8)}…</span>
                   </p>
                   <RuleLines rules={a.rules} empty="No rules." />
                 </li>
@@ -436,11 +431,7 @@ export function PolicyApprovals({ household }: { household: string }) {
           ).finally(() => setRevoking(null));
         }}
       >
-        The approval is revoked in the server’s record straight away: the server refuses it from now
-        on, including when a gateway reads an older revision that still lists it. The new revision
-        no longer lists it; older revisions keep their copy unchanged. It does not move any
-        gateway’s desired revision, does not close a connection that is already open, and cannot be
-        undone; create a new approval to allow it again.
+        Connections already open stay open. This can’t be undone.
       </ConfirmDeleteDialog>
       <ConfirmDeleteDialog
         open={removing}
@@ -461,10 +452,7 @@ export function PolicyApprovals({ household }: { household: string }) {
             setPicked(new Set());
           })
         }
-      >
-        They are removed from the next revision only. Older revisions keep them, so the history
-        stays inspectable.
-      </ConfirmDeleteDialog>
+      />
     </SettingsSection>
   );
 }
@@ -597,10 +585,6 @@ function ApprovalSigninSession({
           </SelectContent>
         </Select>
       )}
-      <p className="text-xs text-muted-foreground">
-        The server checks that this is your exact current sign-in. Listing it here proves nothing by
-        itself.
-      </p>
     </div>
   );
 }

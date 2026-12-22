@@ -288,6 +288,8 @@ export function buildEvents(): NetworkEvent[] {
     effect: NetworkEvent["effect"],
     reason: string,
     sources: NetworkEvent["source"][],
+    /** The filter list that blocked it, for a DNS block that no access rule made. */
+    blockList?: string,
   ) =>
     rows.push(
       sources.map((source) => ({
@@ -301,6 +303,21 @@ export function buildEvents(): NetworkEvent[] {
         effect,
         reason,
         revision: 14,
+        ...(blockList && source === "dns"
+          ? {
+              dns: {
+                receivedAt: new Date().toISOString(),
+                queryType: "A",
+                protocol: "udp",
+                appliedRule: `||${domain}^`,
+                filterBlocked: true,
+                filterSourceId: "demo-ads",
+                filterSourceKind: "list" as const,
+                deniedAliasTarget: null,
+                blockListTitle: blockList,
+              },
+            }
+          : {}),
       })),
     );
   visit("Laptop", "Alex", "verified", "news.example", "allow", "Household default", [
@@ -343,9 +360,16 @@ export function buildEvents(): NetworkEvent[] {
     "Household baseline: known malware host",
     ["dns"],
   );
-  visit(UNRECOGNISED, null, "unknown", "telemetry.example", "deny", "Household baseline: tracker", [
-    "dns",
-  ]);
+  visit(
+    UNRECOGNISED,
+    null,
+    "unknown",
+    "telemetry.example",
+    "deny",
+    "Filter list",
+    ["dns"],
+    "Ads and trackers",
+  );
   visit("MacBook", "Jo", "verified", "news.example", "allow", "Household default", ["proxy"]);
   visit(
     "MacBook",

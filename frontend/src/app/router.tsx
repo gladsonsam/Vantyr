@@ -67,11 +67,18 @@ const NetworkPoliciesPage = lazy(() =>
     default: m.NetworkPoliciesPage,
   })),
 );
-const DnsManagementOutlet = lazy(() =>
-  import("@/features/network/dns/DnsLayout").then((m) => ({ default: m.DnsManagementOutlet })),
+const DnsLayout = lazy(() =>
+  import("@/features/network/dns/DnsLayout").then((m) => ({ default: m.DnsLayout })),
 );
-const DnsSettingsOutlet = lazy(() =>
-  import("@/features/network/dns/DnsLayout").then((m) => ({ default: m.DnsSettingsOutlet })),
+const DnsQueryLogPage = lazy(() =>
+  import("@/features/network/activity/NetworkActivityPage").then((m) => ({
+    default: m.DnsQueryLogPage,
+  })),
+);
+const WebRequestsPage = lazy(() =>
+  import("@/features/network/activity/NetworkActivityPage").then((m) => ({
+    default: m.WebRequestsPage,
+  })),
 );
 const NetworkBlockingPage = lazy(() =>
   import("@/features/network/blocking/NetworkBlockingPage").then((m) => ({
@@ -88,8 +95,8 @@ const DnsServicesPage = lazy(() =>
 const DnsSettingsPage = lazy(() =>
   import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsSettingsPage })),
 );
-const DnsLocalRecordsPage = lazy(() =>
-  import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsLocalRecordsPage })),
+const DnsRedirectsPage = lazy(() =>
+  import("@/features/network/dns/DnsRedirectsPage").then((m) => ({ default: m.DnsRedirectsPage })),
 );
 const DnsDevicesPage = lazy(() =>
   import("@/features/network/dns/DnsPages").then((m) => ({ default: m.DnsDevicesPage })),
@@ -147,9 +154,9 @@ const GatewayDetailPage = lazy(() =>
     default: m.GatewayDetailPage,
   })),
 );
-const NetworkActivityPage = lazy(() =>
+const LegacyActivityRoute = lazy(() =>
   import("@/features/network/activity/NetworkActivityPage").then((m) => ({
-    default: m.NetworkActivityPage,
+    default: m.LegacyActivityRoute,
   })),
 );
 const NetworkAuditPage = lazy(() =>
@@ -307,6 +314,23 @@ export function AppRoutes() {
         <Route path="/network/alerts/:householdId" element={<ScopedAlertsPage />} />
         {/* Events-only Web requests (proxy history and counts only): outside the administrator-gated layout. */}
         <Route path="/network/proxy-requests/:householdId" element={<ScopedProxyHistoryRoute />} />
+        <Route path="/network/activity" element={<LegacyActivityRoute />} />
+        <Route path="/network/blocking" element={<Navigate to="/network/dns/blocking" replace />} />
+        <Route path="/network/dns" element={<DnsLayout />}>
+          <Route index element={<DnsQueryLogPage />} />
+          <Route path="redirects" element={<DnsRedirectsPage />} />
+          <Route path="blocking" element={<NetworkBlockingPage />} />
+          <Route path="services" element={<DnsServicesPage />} />
+          <Route path="devices" element={<DnsDevicesPage />} />
+          <Route path="settings" element={<DnsSettingsPage />} />
+          <Route path="status" element={<DnsStatusSubPage />} />
+          <Route path="block-page" element={<DnsBlockPage />} />
+          <Route path="other" element={<DnsOtherPage />} />
+          {/* Earlier names of these pages. */}
+          <Route path="records" element={<Navigate to="/network/dns/redirects" replace />} />
+          <Route path="filters" element={<Navigate to="/network/dns/blocking" replace />} />
+          <Route path="*" element={<Navigate to="/network/dns" replace />} />
+        </Route>
         <Route path="/network" element={<NetworkLayout />}>
           <Route index element={<NetworkOverviewPage />} />
           <Route path="router" element={<NetworkRouterPage />} />
@@ -315,23 +339,10 @@ export function AppRoutes() {
           <Route path="gateways" element={<NetworkGatewaysPage />} />
           <Route path="gateways/:gatewayId" element={<GatewayDetailPage />} />
           <Route path="household" element={<NetworkHouseholdPage />} />
-          <Route path="activity" element={<NetworkActivityPage />} />
+          <Route path="web-requests" element={<WebRequestsPage />} />
           <Route path="alerts" element={<NetworkAlertsPage />} />
           <Route path="audit" element={<NetworkAuditPage />} />
           <Route path="access" element={<NetworkAccessPage />} />
-          <Route element={<DnsManagementOutlet />}>
-            <Route path="blocking" element={<NetworkBlockingPage />} />
-            <Route path="dns" element={<DnsSettingsOutlet />}>
-              <Route index element={<DnsStatusSubPage />} />
-              <Route path="services" element={<DnsServicesPage />} />
-              <Route path="settings" element={<DnsSettingsPage />} />
-              <Route path="records" element={<DnsLocalRecordsPage />} />
-              <Route path="devices" element={<DnsDevicesPage />} />
-              <Route path="filters" element={<NetworkBlockingPage />} />
-              <Route path="block-page" element={<DnsBlockPage />} />
-              <Route path="other" element={<DnsOtherPage />} />
-            </Route>
-          </Route>
           <Route path="proxy" element={<ProxySettingsOutlet />}>
             <Route index element={<HomeWebProtectionPage />} />
             <Route path="listener" element={<ProxyOverviewPage />} />
@@ -354,7 +365,7 @@ function LegacyNetworkRoute({ kind }: { kind: "dns" | "proxy" }) {
   const location = useLocation();
   const path =
     kind === "dns" && tail === "lists"
-      ? "/network/blocking"
+      ? "/network/dns/blocking"
       : `/network/${kind}${tail ? `/${tail}` : ""}`;
   return <Navigate replace to={path + location.search + location.hash} />;
 }

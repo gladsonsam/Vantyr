@@ -6,7 +6,6 @@ import { Card, CardContent } from "@vantyr/ui/components/card";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -98,10 +97,6 @@ export function AgentReplacementSettings({
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>Replace installation for {agentName}?</DialogTitle>
-              <DialogDescription>
-                The current install disconnects immediately. History and settings are kept. You then
-                get a one-use pairing code for the new install.
-              </DialogDescription>
             </DialogHeader>
             {error && (
               <Alert variant="destructive">
@@ -113,7 +108,7 @@ export function AgentReplacementSettings({
                 Cancel
               </Button>
               <Button variant="destructive" disabled={busy} onClick={() => void replace()}>
-                <span>Revoke and create code</span>
+                <span>Disconnect and create code</span>
                 {busy && <Spinner />}
               </Button>
             </DialogFooter>

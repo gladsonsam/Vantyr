@@ -8,7 +8,7 @@ import { HoldAction } from "@/features/network/gateways/HoldAction";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { SettingsSection } from "@/features/settings/components/SettingsLayout";
 import { purposeLabel } from "./enrollLib";
-import { StatusDot } from "./StatusDot";
+import { StatusLabel } from "./StatusLabel";
 
 function isLive(s: NetworkOwnSession): boolean {
   return !s.ended_at && new Date(s.expires_at).getTime() > Date.now();
@@ -71,7 +71,7 @@ export function SessionsSection({
               </div>
             </div>
             <div className="flex items-center gap-4">
-              <StatusDot
+              <StatusLabel
                 tone={isLive(s) ? "success" : "muted"}
                 label={isLive(s) ? "Live" : s.ended_at ? "Ended" : "Expired"}
               />

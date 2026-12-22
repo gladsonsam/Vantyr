@@ -397,7 +397,6 @@ function DeviceDnsActions({
           <ConfirmButton
             label="Restore defaults"
             title="Restore device defaults?"
-            body="Remove these overrides and restore the gateway’s original device settings."
             confirmLabel="Restore defaults"
             disabled={editor.busy || editor.conflict}
             onConfirm={reset}

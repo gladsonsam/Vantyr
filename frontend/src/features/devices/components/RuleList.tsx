@@ -14,7 +14,7 @@ function RuleLine({ rule }: { rule: PolicyRule }) {
         >
           {rule.effect === "deny" ? "Block" : "Allow"}
         </span>
-        <span className="font-mono text-[0.8125rem]">{matchText(rule.match)}</span>
+        <span className="tabular-nums">{matchText(rule.match)}</span>
       </span>
       <span className="text-muted-foreground">{rule.reason}</span>
     </li>

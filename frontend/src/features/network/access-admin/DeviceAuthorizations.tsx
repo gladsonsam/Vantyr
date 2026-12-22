@@ -14,7 +14,7 @@ import {
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { HelpTip } from "@/components/common/HelpTip";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { StatusDot } from "@/features/network/enroll/StatusDot";
+import { StatusLabel } from "@/features/network/enroll/StatusLabel";
 
 /** Pre-authorized household devices for one binding, with a paged list. */
 export function DeviceAuthorizations({
@@ -81,7 +81,7 @@ export function DeviceAuthorizations({
             >
               <span className="text-sm font-medium">{label(row.device_id)}</span>
               <span className="flex items-center gap-4 text-[0.8125rem] text-muted-foreground">
-                <StatusDot
+                <StatusLabel
                   tone={row.status === "enrolled" ? "success" : "muted"}
                   label={row.status === "enrolled" ? "Enrolled" : row.status}
                 />

@@ -237,7 +237,6 @@ function SessionStatus({
         <span
           className={`remote-session-mode${active ? " is-controlling" : ""}`}
         >
-          <span className="remote-session-dot" aria-hidden="true" />
           {active
             ? "Controlling"
             : busy

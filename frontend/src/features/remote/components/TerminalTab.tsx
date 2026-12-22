@@ -172,15 +172,7 @@ function TerminalStatusBar({
           <Spinner className="mt-0.5 shrink-0" />
         ) : status.tone === "warn" ? (
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-        ) : (
-          <span
-            className={cn(
-              "mt-[7px] size-[7px] shrink-0 rounded-full",
-              status.tone === "ok" ? "bg-success" : "bg-muted-foreground/50",
-            )}
-            aria-hidden="true"
-          />
-        )}
+        ) : null}
         <span className="min-w-0 break-words">{status.text}</span>
       </p>
       {action && (

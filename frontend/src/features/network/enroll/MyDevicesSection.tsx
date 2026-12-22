@@ -22,7 +22,7 @@ import { HoldAction } from "@/features/network/gateways/HoldAction";
 import { FormDialog } from "@/features/network/household/FormDialog";
 import { SettingsSection } from "@/features/settings/components/SettingsLayout";
 import { SELF_DEVICE_TYPE_LABEL, deviceTypeLabel } from "./enrollLib";
-import { StatusDot } from "./StatusDot";
+import { StatusLabel } from "./StatusLabel";
 
 function AddDeviceForm({ household }: { household: string }) {
   const register = useRegisterEnrollDevice(household);
@@ -33,7 +33,6 @@ function AddDeviceForm({ household }: { household: string }) {
     <FormDialog
       trigger="Add this device"
       title="Add this device"
-      description="Registers a new device under your name. It starts as unverified: nothing is routed or protected until it is set up."
       submitLabel="Add device"
       canSubmit={label.trim().length > 0}
       onSubmit={() => register.mutateAsync({ label: label.trim(), device_type: type, shared })}
@@ -117,11 +116,11 @@ export function MyDevicesSection({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-4">
-              <StatusDot
+              <StatusLabel
                 tone={d.enrollment_status === "enrolled" ? "success" : "muted"}
                 label={d.enrollment_status === "enrolled" ? "Enrolled" : d.enrollment_status}
               />
-              <StatusDot tone="muted" label="Coverage: Unverified" />
+              <StatusLabel tone="muted" label="Coverage: Unverified" />
               <HoldAction
                 icon={<Unplug />}
                 ariaLabel={`End enrollment of ${d.label}`}

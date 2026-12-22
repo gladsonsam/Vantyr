@@ -109,7 +109,7 @@ export function FleetGridView({
                 </ResourceCardField>
                 <ResourceCardField label="IP address">
                   {hasValue(row.ip) ? (
-                    <span className="font-mono text-xs" title="IP address">{row.ip}</span>
+                    <span className="tabular-nums text-xs" title="IP address">{row.ip}</span>
                   ) : (
                     <span className="text-muted-foreground">Not reported</span>
                   )}
@@ -125,7 +125,7 @@ export function FleetGridView({
                   >
                     <span
                       className={cn(
-                        "inline-flex items-center gap-1 font-mono text-xs",
+                        "inline-flex items-center gap-1 tabular-nums text-xs",
                         row.updateNeeded && "text-warning",
                       )}
                     >

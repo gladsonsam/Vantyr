@@ -151,11 +151,7 @@ export function DeviceAssignments({
                     .catch((e: unknown) => setFailure(errorText(e)))
                     .finally(() => setConfirming(false));
                 }}
-              >
-                This saves a new revision from the current one with the device assignments removed.
-                Profiles, rules, person rules and approvals stay as they are. Gateways keep using
-                whatever revision they are pinned to until you change it.
-              </ConfirmDeleteDialog>
+              />
             </div>
           ) : (
             <Button variant="ghost" size="sm" onClick={() => onChange(null)}>

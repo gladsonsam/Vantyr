@@ -27,7 +27,7 @@ mock.module(source("features/activity/useAgentActivitySessions.ts"), () => ({
   useAgentActivitySessions: () => ({ sessions: [], loading: false }),
 }));
 mock.module(source("features/agent-settings/useDeviceModuleGrants.ts"), () => ({
-  useDeviceModuleGrants: () => ({ granted: () => granted }),
+  useDeviceModuleGrants: () => ({ granted: () => granted, noneGranted: false }),
 }));
 mock.module(source("features/remote/hooks/useScreenStream.ts"), () => ({
   useScreenStream: () => ({
@@ -39,6 +39,9 @@ mock.module(source("features/remote/hooks/useScreenStream.ts"), () => ({
   }),
 }));
 mock.module(source("components/common/AppIcon.tsx"), () => ({ AppIcon: () => null }));
+mock.module(source("features/agent-detail/components/AgentVitals.tsx"), () => ({
+  AgentVitals: () => createElement("div", { "data-vitals": true }),
+}));
 mock.module(source("features/devices/components/OverviewStats.tsx"), () => ({
   OverviewDnsStats: () => null,
 }));
@@ -82,15 +85,19 @@ async function render(agentId = "pc") {
     ),
   );
 }
+function stage() {
+  return container.querySelector('section[aria-label="Screen"]');
+}
 function stageHidden() {
-  const heading = [...container.querySelectorAll("h3")].find(
-    (e) => e.textContent === "Live screen",
-  );
-  return heading?.closest("[aria-hidden]")?.getAttribute("aria-hidden");
+  return stage()?.closest("[aria-hidden]")?.getAttribute("aria-hidden");
 }
 test("shows the live screen first, and removes its stage when the device is offline", async () => {
   await render();
   expect(stageHidden()).toBe("false");
+  const vitals = container.querySelector("[data-vitals]")!;
+  expect(stage()!.compareDocumentPosition(vitals)).toBe(
+    dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+  );
   expect(container.textContent).not.toContain("Active time today");
   online = false;
   await render();

@@ -5,7 +5,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -54,9 +53,6 @@ export function AlertRuleHistoryDialog({
             <DialogTitle className="break-words">
               History / {rule ? ruleTitle(rule) : ""}
             </DialogTitle>
-            <DialogDescription>
-              {historySummary(events.length, error !== null || loading, truncated)}
-            </DialogDescription>
           </DialogHeader>
           {error && (
             <div
@@ -95,11 +91,13 @@ export function AlertRuleHistoryDialog({
             </ul>
           ) : error ? null : (
             <p className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-              No alerts yet. When this rule matches, the time, agent and matched text are recorded
-              here.
+              No alerts yet
             </p>
           )}
-          <DialogFooter className="-bottom-4">
+          {truncated ? (
+            <p className="text-sm text-muted-foreground">Older alerts may not be shown</p>
+          ) : null}
+          <DialogFooter>
             <Button variant="outline" onClick={onClose}>
               Close
             </Button>
@@ -109,12 +107,6 @@ export function AlertRuleHistoryDialog({
       <ScreenshotDialog eventId={previewEventId} onClose={() => setPreviewEventId(null)} />
     </>
   );
-}
-
-function historySummary(count: number, unknown: boolean, truncated: boolean): string {
-  if (unknown) return "Alerts this rule has raised, newest first.";
-  if (count === 0) return "Alerts this rule has raised will appear here.";
-  return `${count} ${count === 1 ? "alert" : "alerts"}, newest first${truncated ? ". Older alerts may not be shown" : ""}.`;
 }
 
 function HistoryRow({

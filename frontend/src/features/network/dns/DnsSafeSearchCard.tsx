@@ -197,7 +197,6 @@ function SafeSearchActions({
             title="Stop managing SafeSearch?"
             confirmLabel="Restore"
             disabled={locked}
-            body="Removes only this managed global default, so gateways use their own local SafeSearch setting. Cache, blocked answers, lists, services and all managed device policies stay as they are."
             onConfirm={() => reset()}
           />
         ) : null

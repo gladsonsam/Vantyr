@@ -1,13 +1,11 @@
 import { Link } from "react-router-dom";
-import { DnsSetupCard } from "./DnsSetupCard";
+import { ArrowRight } from "lucide-react";
 import { DnsDiagnosticsCard } from "./DnsDiagnosticsCard";
 import { DnsStatusPanel } from "@/features/network/dns-status/DnsStatusPanel";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
-import { DnsLocalRecordsCard } from "./DnsLocalRecordsCard";
 import { DnsBlockPageCard } from "./DnsBlockPageCard";
-import { DnsListsCard } from "./DnsListsCard";
 import { DnsPrivacyCard } from "./DnsPrivacyCard";
 import { DnsAnswersCard } from "./DnsAnswersCard";
 import { DnsAccessCard } from "./DnsAccessCard";
@@ -27,31 +25,18 @@ export function DnsStatusPage() {
   return (
     <div className="space-y-8">
       <SettingsPageHeader
-        title="DNS overview"
-        description="Set up protection, check your gateway, and test a DNS lookup."
+        title="Gateway status"
+        description="Check that your gateway is running and test a lookup."
       />
       {isAdmin ? (
         <RequireDnsManagement>
-          {({ supported, desired }) => (
-            <div className="space-y-8">
-              <DnsSetupCard desired={desired} />
-              {supported.diagnostics ? <DnsDiagnosticsCard householdId={household.id} /> : null}
-            </div>
-          )}
+          {({ supported }) =>
+            supported.diagnostics ? <DnsDiagnosticsCard householdId={household.id} /> : null
+          }
         </RequireDnsManagement>
       ) : null}
       <DnsStatusPanel householdId={household.id} canManage={isAdmin} />
     </div>
-  );
-}
-
-export function DnsListsPage() {
-  return (
-    <RequireDnsManagement>
-      {({ householdId, desired, editor }) => (
-        <DnsListsCard householdId={householdId} desired={desired} editor={editor} />
-      )}
-    </RequireDnsManagement>
   );
 }
 
@@ -60,6 +45,10 @@ export function DnsServicesPage() {
     <RequireDnsManagement>
       {({ desired, editor }) => (
         <div className="space-y-8">
+          <SettingsPageHeader
+            title="Apps and services"
+            description="Block an app or service on every device with one switch."
+          />
           <DnsServicePresets desired={desired} editor={editor} />
           <DnsServicesCard desired={desired} editor={editor} />
         </div>
@@ -81,6 +70,18 @@ export function DnsSettingsPage() {
     <RequireDnsManagement>
       {({ householdId, desired, supported, editor }) => (
         <div className="space-y-8">
+          <Link
+            to="/network/dns/status"
+            className="flex items-center justify-between gap-4 rounded-xl border border-border px-5 py-4 text-sm outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span>
+              <span className="block font-medium">Gateway status</span>
+              <span className="text-muted-foreground">
+                Check that DNS is running and test a lookup
+              </span>
+            </span>
+            <ArrowRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          </Link>
           {supported.upstream_settings ? (
             <DnsUpstreamsCard desired={desired} editor={editor} />
           ) : null}
@@ -112,25 +113,6 @@ export function DnsSettingsPage() {
   );
 }
 
-export function DnsLocalRecordsPage() {
-  return (
-    <RequireDnsManagement>
-      {({ desired, editor, supported }) => (
-        <div className="space-y-6">
-          <SettingsPageHeader
-            title="Local records"
-            description="Give an exact DNS name an address or an alias on your network."
-          />
-          {supported.local_records ? (
-            <DnsLocalRecordsCard desired={desired} editor={editor} />
-          ) : (
-            <p>Update the server and gateway to manage local records.</p>
-          )}
-        </div>
-      )}
-    </RequireDnsManagement>
-  );
-}
 export function DnsDevicesPage() {
   return (
     <RequireDnsManagement>

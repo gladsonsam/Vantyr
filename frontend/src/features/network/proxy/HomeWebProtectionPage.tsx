@@ -95,7 +95,7 @@ function Devices({ home }: { home: string }) {
       />
       <HomeWifiSelector home={home} />
       <Link
-        to="/network/activity?view=web"
+        to="/network/web-requests"
         className="inline-flex items-center gap-2 text-sm font-medium text-primary underline-offset-4 hover:underline"
       >
         Web requests
@@ -372,8 +372,8 @@ function WebProtectionConfirmation({
       }}
     >
       {confirm?.action === "replace"
-        ? "The previous connection will stop. Open the new setup on the phone to reconnect."
-        : "This stops the phone’s access. Also remove its Vantyr connection and certificate in the phone’s settings."}
+        ? "It disconnects until you open the new setup on the phone."
+        : "Also remove the Vantyr connection and certificate in the phone’s settings."}
     </ConfirmDeleteDialog>
   );
 }

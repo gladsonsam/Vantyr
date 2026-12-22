@@ -5,12 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Check, Sparkles } from "lucide-react";
 import { Avatar, AvatarFallback } from "@vantyr/ui/components/avatar";
 import { Button } from "@vantyr/ui/components/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from "@vantyr/ui/components/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@vantyr/ui/components/dialog";
 import { Input } from "@vantyr/ui/components/input";
 import { putJson, postJsonRes, errorText } from "@/api/client";
 import { networkQueries } from "@/api/queries/network";
@@ -165,9 +160,6 @@ function DevicePeopleEditor({
   return (
     <DialogContent className="sm:max-w-sm">
       <DialogTitle>Assign people</DialogTitle>
-      <DialogDescription>
-        Labels who uses {device.label}. It does not verify who is using it right now.
-      </DialogDescription>
       {persons.isPending ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
       ) : persons.isError ? (

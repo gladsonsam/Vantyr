@@ -1,4 +1,4 @@
-import { Fragment, useId, useState } from "react";
+import { Fragment, useId, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import type { NetworkEvent } from "@/features/network/runtime/types";
 import { cn, fmtDateTimePrecise } from "@/lib/utils";
@@ -11,7 +11,16 @@ import {
 } from "./evidenceLib";
 
 /** Compact query row; response facts remain separate from the policy decision. */
-export function ActivityRow({ event }: { event: NetworkEvent }) {
+export function ActivityRow({
+  event,
+  action,
+  showDevice = true,
+}: {
+  event: NetworkEvent;
+  showDevice?: boolean;
+  /** What can be done about this query. Pass null (not undefined) to keep the column. */
+  action?: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const detailId = useId();
   const {
@@ -29,19 +38,14 @@ export function ActivityRow({ event }: { event: NetworkEvent }) {
 
   return (
     <Fragment>
-      <tr
-        className={cn(
-          "border-b border-border/60 transition-colors hover:bg-muted/35",
-          decision === "deny" && "bg-destructive/5",
-        )}
-      >
+      <tr className="border-b border-border/60 transition-colors hover:bg-muted/35">
         <td
-          className="px-3 py-2.5 align-top text-xs whitespace-nowrap text-muted-foreground tabular-nums"
+          className="px-3 py-2.5 align-middle text-xs whitespace-nowrap text-muted-foreground tabular-nums"
           title={fmtDateTimePrecise(event.at)}
         >
           {time}
         </td>
-        <td className="min-w-36 max-w-64 px-3 py-2.5 align-top">
+        <td className="max-w-64 px-3 py-2.5 align-middle max-sm:w-full max-sm:max-w-0 sm:min-w-36">
           <button
             type="button"
             className="flex w-full items-center gap-2 rounded-sm text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -60,6 +64,14 @@ export function ActivityRow({ event }: { event: NetworkEvent }) {
               )}
             />
           </button>
+          <span className="block truncate text-xs text-muted-foreground sm:hidden">
+            {decision === "deny" ? (
+              <span className="text-destructive">{decisionLabel(decision)}</span>
+            ) : (
+              decisionLabel(decision)
+            )}
+            {showDevice ? <span className="ml-2">{client}</span> : null}
+          </span>
           {currentCategoryLabel ? (
             <span
               className="text-xs capitalize text-muted-foreground"
@@ -69,35 +81,36 @@ export function ActivityRow({ event }: { event: NetworkEvent }) {
             </span>
           ) : null}
         </td>
-        <td className="min-w-28 max-w-48 px-3 py-2.5 align-top">
-          <div className="truncate text-sm" title={address ?? client}>
-            {client}
-          </div>
-        </td>
-        <td className="min-w-28 max-w-48 px-3 py-2.5 align-top">
+        {showDevice ? (
+          <td className="min-w-28 max-w-48 max-sm:hidden px-3 py-2.5 align-middle">
+            <div className="truncate text-sm" title={address ?? client}>
+              {client}
+            </div>
+          </td>
+        ) : null}
+        <td className="max-w-48 px-3 py-2.5 align-middle max-sm:hidden sm:min-w-28">
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 text-xs font-medium",
-              decision === "deny"
-                ? "text-destructive"
-                : decision === "allow"
-                  ? "text-success"
-                  : "text-muted-foreground",
+              "text-sm",
+              decision === "deny" ? "font-medium text-destructive" : "text-muted-foreground",
             )}
           >
-            <span aria-hidden className="size-1.5 rounded-full bg-current" />
             {decisionLabel(decision)}
           </span>
-          {decision === "deny" && dns?.filterBlocked ? (
-            <div className="mt-0.5 truncate text-xs text-muted-foreground" title={reason}>
+          {decision === "deny" && reason ? (
+            <div className="truncate text-xs text-muted-foreground" title={reason}>
               {reason}
             </div>
           ) : null}
         </td>
+        {action !== undefined ? (
+          <td className="px-3 py-1.5 text-right align-middle whitespace-nowrap">{action}</td>
+        ) : null}
       </tr>
       {open ? (
         <ActivityDetailsRow
           detailId={detailId}
+          columns={3 + (showDevice ? 1 : 0) + (action !== undefined ? 1 : 0)}
           dns={dns}
           address={address}
           client={client}
@@ -113,6 +126,7 @@ export function ActivityRow({ event }: { event: NetworkEvent }) {
 
 function ActivityDetailsRow({
   detailId,
+  columns,
   dns,
   address,
   client,
@@ -122,6 +136,7 @@ function ActivityDetailsRow({
   currentCategory,
 }: {
   detailId: string;
+  columns: number;
   dns: import("@/features/network/runtime/types").DnsEventDetail | undefined;
   address: string | undefined;
   client: string;
@@ -132,7 +147,7 @@ function ActivityDetailsRow({
 }) {
   return (
     <tr id={detailId} className="border-b border-border bg-muted/20">
-      <td colSpan={4} className="px-5 py-4">
+      <td colSpan={columns} className="px-5 py-4">
         <dl className="grid gap-x-8 gap-y-4 text-xs sm:grid-cols-2 xl:grid-cols-4">
           {[
             ["Query type", dns?.queryType || "Not recorded"],

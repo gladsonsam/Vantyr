@@ -7,7 +7,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -65,7 +64,6 @@ export function AppBlockModal({ visible, agentId, onDismiss, onCreated }: AppBlo
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Add app block rule</DialogTitle>
-          <DialogDescription>Applies on the next policy sync.</DialogDescription>
         </DialogHeader>
         {visible && (
           <AppBlockForm

@@ -1,5 +1,5 @@
 import { AgentDnsActivity, RouterDeviceActivity } from "../components/RouterDeviceActivity";
-import type { ReactNode } from "react";
+import { StatCard } from "@/components/common/StatCard";
 import { useDevice } from "@/features/devices/deviceContext";
 import { ConnectionCard } from "@/features/devices/components/ConnectionCard";
 import { DeviceDecisions } from "@/features/devices/components/DeviceDecisions";
@@ -9,17 +9,6 @@ import { OverviewAgent } from "@/features/devices/components/OverviewAgent";
 import { OverviewDnsStats, OverviewProxyStats } from "@/features/devices/components/OverviewStats";
 import { CONNECTION_KINDS, connectedCount } from "@/features/devices/lib/deviceModel";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-
-function Figure({ label, value, hue }: { label: string; value: ReactNode; hue: string }) {
-  return (
-    <div className="min-w-0 space-y-3">
-      <div className="rounded-xl border border-border/70 bg-card/10 px-5 py-5 text-3xl font-semibold tabular-nums tracking-tight">
-        {value}
-      </div>
-      <div className={`px-1 text-base font-medium ${hue}`}>{label}</div>
-    </div>
-  );
-}
 
 /** Built from whatever the device is connected through: the figures, the connections, then what happened and what applies. */
 export function DeviceOverviewPage() {
@@ -36,6 +25,9 @@ export function DeviceOverviewPage() {
   const hasAgent = device.connections.agent.state !== "none" && device.agentId !== null;
   const showDns = hasDns && device.deviceId !== null;
   const showProxy = device.connections.proxy.state !== "none" && device.deviceId !== null;
+  // The header already says that a single healthy connection is up.
+  const showConnections =
+    present.length > 1 || present.some((kind) => device.connections[kind].state !== "connected");
   if (device.router && device.deviceId)
     return (
       <div className="space-y-8">
@@ -50,21 +42,6 @@ export function DeviceOverviewPage() {
     <div className="space-y-6">
       <DeviceOverviewFigures device={device} base={base} lastSeen={lastSeen} />
       {device.agentNetwork?.length ? <AgentDnsActivity /> : null}
-      {present.length ? (
-        <OverviewCard title="Connections">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {present.map((kind) => (
-              <ConnectionCard
-                key={kind}
-                connection={device.connections[kind]}
-                to={`${base}/${kind}`}
-                deviceId={device.deviceId}
-                deviceLabel={device.label}
-              />
-            ))}
-          </div>
-        </OverviewCard>
-      ) : null}
       {device.deviceId && (showDns || showProxy) ? (
         <div className="grid gap-5 lg:grid-cols-2">
           <DeviceDecisions
@@ -81,6 +58,21 @@ export function DeviceOverviewPage() {
             personIds={device.people.map((p) => p.person.id)}
           />
         </div>
+      ) : null}
+      {showConnections ? (
+        <OverviewCard title="Connections">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {present.map((kind) => (
+              <ConnectionCard
+                key={kind}
+                connection={device.connections[kind]}
+                to={`${base}/${kind}`}
+                deviceId={device.deviceId}
+                deviceLabel={device.label}
+              />
+            ))}
+          </div>
+        </OverviewCard>
       ) : null}
     </div>
   );
@@ -109,10 +101,10 @@ function DeviceOverviewFigures({
   if (showDns && device.deviceId) return <OverviewDnsStats deviceId={device.deviceId} />;
   if (showProxy && device.deviceId) return <OverviewProxyStats deviceId={device.deviceId} />;
   return (
-    <div className="grid grid-cols-2 gap-5 lg:grid-cols-3">
-      <Figure label="Reporting" value={`${connectedCount(device)}`} hue="text-primary" />
-      <Figure label="People" value={device.people.length} hue="text-info" />
-      <Figure
+    <div className="grid grid-cols-2 gap-3 max-lg:[&>:nth-child(3):last-child]:col-span-2 sm:gap-5 lg:grid-cols-3">
+      <StatCard label="Reporting" value={connectedCount(device)} hue="text-primary" />
+      <StatCard label="People" value={device.people.length} hue="text-info" />
+      <StatCard
         label="Last seen"
         value={lastSeen ? <TimeAgo iso={lastSeen} /> : "—"}
         hue="text-warning"

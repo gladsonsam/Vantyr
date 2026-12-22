@@ -4,7 +4,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -89,10 +88,6 @@ function AssignDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Assign r{revision} to a gateway</DialogTitle>
-          <DialogDescription>
-            This records r{revision} as the gateway’s desired revision. The gateway fetches it and
-            reports back; nothing is verified.
-          </DialogDescription>
         </DialogHeader>
         {choices.length === 0 ? (
           <p className="text-sm text-muted-foreground">No active gateway to assign to.</p>
@@ -185,7 +180,7 @@ function RevisionRow({
           <div className="text-[0.8125rem] leading-5">{status.text}</div>
           <div className="text-xs text-muted-foreground">
             {version.published_by ?? "Unknown author"} / <TimeAgo iso={version.published_at} /> /{" "}
-            <span className="font-mono" title={version.body_sha256}>
+            <span className="tabular-nums" title={version.body_sha256}>
               {shortHash(version.body_sha256)}
             </span>{" "}
             / {formatBytes(version.body_bytes)}

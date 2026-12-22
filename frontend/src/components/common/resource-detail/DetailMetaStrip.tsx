@@ -30,7 +30,7 @@ export function DetailMetaStrip({
         <div key={item.id} className="flex items-center gap-1.5 text-sm text-muted-foreground">
           {item.icon ? <item.icon className="size-4 shrink-0" /> : null}
           {item.label ? <span className="text-xs font-medium">{item.label}</span> : null}
-          <span className={cn(item.mono && "font-mono break-all select-all")}>{item.value}</span>
+          <span className={cn(item.mono && "break-all select-all")}>{item.value}</span>
         </div>
       ))}
       {children}

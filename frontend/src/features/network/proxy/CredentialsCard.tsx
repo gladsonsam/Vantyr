@@ -47,9 +47,7 @@ function CredentialMenu({
           setConfirming(false);
         }}
       >
-        This ends the sign-in and its sessions for new requests once gateways sync. A connection
-        that is already open through the proxy is not closed. It cannot be undone; issue a new
-        credential to sign in again.
+        Connections already open stay open. This can’t be undone.
       </ConfirmDeleteDialog>
     </>
   );
@@ -156,7 +154,6 @@ export function SignInCredentialsCard({
                             text.className,
                           )}
                         >
-                          <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
                           {text.label}
                         </span>
                       </div>

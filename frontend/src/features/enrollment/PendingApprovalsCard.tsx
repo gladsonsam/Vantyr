@@ -16,7 +16,6 @@ import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@vantyr/ui
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -209,10 +208,6 @@ export function PendingApprovalsCard({
           >
             <DialogHeader>
               <DialogTitle>Approve device</DialogTitle>
-              <DialogDescription>
-                Once approved it starts reporting to Vantyr. Check that the host and address below
-                are the device you are setting up.
-              </DialogDescription>
             </DialogHeader>
             {approveClaim && (
               <>
@@ -257,8 +252,6 @@ export function PendingApprovalsCard({
               {rejectClaim
                 ? [rejectClaim.hostname, rejectClaim.client_ip].filter(Boolean).join(" / ")
                 : null}
-              {rejectClaim && (rejectClaim.hostname || rejectClaim.client_ip) ? ". " : ""}
-              The agent will need to request access again before it can connect.
             </AlertDialogDescription>
           </AlertDialogHeader>
           {error && (

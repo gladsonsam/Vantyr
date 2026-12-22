@@ -7,6 +7,8 @@ import { HelpTip } from "@/components/common/HelpTip";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@vantyr/ui/components/input-group";
 import RubberSegment from "@/components/react-bits/RubberSegment";
 import { sourceSupported, unsupportedSourceText } from "@/features/network/activity/evidenceLib";
+import { ActivityTable } from "@/features/network/activity/ActivityTable";
+import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
 import { RetentionLine } from "@/features/network/activity/RetentionLine";
 import { UnavailableSection } from "@/features/network/components/AvailabilityGate";
 import { useDebouncedCommit } from "@/features/network/lib/useDebouncedCommit";
@@ -15,7 +17,7 @@ import type { Effect, EventSource } from "@/features/network/runtime/types";
 import { fmtDateTime } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 
-const PAGE = 8;
+const PAGE = 15;
 type ResultFilter = "all" | Effect;
 
 const COPY = {
@@ -159,16 +161,8 @@ function QueryLogEntries({ events }: { events: NetworkEvent[] }) {
             className="grid grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-0.5 py-2.5 text-sm sm:grid-cols-[9rem_1fr_6rem_minmax(0,12rem)]"
           >
             <span className="whitespace-nowrap text-muted-foreground">{fmtDateTime(event.at)}</span>
-            <span className="min-w-0 truncate font-mono text-[0.8125rem]">{event.subject}</span>
-            <span
-              className={cn(
-                "flex items-center gap-1.5 font-medium",
-                blocked ? "text-destructive" : "text-success",
-              )}
-            >
-              <span
-                className={cn("size-1.5 rounded-full", blocked ? "bg-destructive" : "bg-success")}
-              />
+            <span className="min-w-0 truncate tabular-nums">{event.subject}</span>
+            <span className={cn("font-medium", blocked ? "text-destructive" : "text-success")}>
               {blocked ? "Blocked" : "Allowed"}
             </span>
             <span className="col-span-3 truncate text-xs text-muted-foreground sm:col-span-1">
@@ -213,10 +207,14 @@ function QueryLogPagination({
           </span>
         ) : null}
         <Link
-          to={`/network/activity?device=${encodeURIComponent(deviceId)}&source=${source}`}
+          to={
+            source === "dns"
+              ? `/network/dns?device=${encodeURIComponent(deviceId)}`
+              : "/network/web-requests"
+          }
           className="font-medium text-primary underline-offset-4 hover:underline"
         >
-          View all activity
+          {source === "dns" ? "Open in DNS" : "All web requests"}
         </Link>
       </div>
       {page > 0 || data?.hasMore ? (
@@ -283,6 +281,7 @@ function QueryLogResults({
   source: "dns" | "proxy";
   events: NetworkEvent[];
 }) {
+  const canAct = useOptionalDnsManagement() !== null;
   if (query.data?.state === "unavailable")
     return <UnavailableSection title={copy.unavailable} reason={query.data.reason} />;
   if (query.isError) return <UnavailableSection title={copy.unavailable} reason={copy.failed} />;
@@ -290,5 +289,7 @@ function QueryLogResults({
     return <p className="py-6 text-sm text-muted-foreground">{unsupportedSourceText(source)}</p>;
   if (events.length === 0 && !query.isPending)
     return <p className="py-6 text-sm text-muted-foreground">{copy.empty}</p>;
-  return <QueryLogEntries events={events} />;
+  // Proxy rows have no DNS details to expand and no DNS rule to change.
+  if (source === "proxy") return <QueryLogEntries events={events} />;
+  return <ActivityTable events={events} busy={query.isFetching} canAct={canAct} oneDevice />;
 }

@@ -4,22 +4,6 @@ import { OsBadge } from "@/components/common/OsBadge";
 import type { FleetRow } from "@/features/fleet/types";
 import { statusTone } from "@/features/fleet/lib/statusTone";
 
-export function StatusDot({
-  row,
-  className,
-}: {
-  row: Pick<FleetRow, "online" | "status">;
-  className?: string;
-}) {
-  const tone = statusTone(row);
-  return (
-    <span
-      className={cn("inline-flex size-2 shrink-0 rounded-full", tone.dot, className)}
-      aria-hidden="true"
-    />
-  );
-}
-
 /** The status word in its hue — no chip, just coloured text. */
 export function StatusText({
   row,
@@ -35,7 +19,7 @@ export function StatusText({
 /**
  * Device glyph: the user-chosen agent icon in a tile. With `showStatus` the tile
  * carries the status hue (green active/online, amber away, grey offline) instead
- * of a separate dot or label.
+ * of a separate label.
  */
 export function DeviceIcon({
   row,

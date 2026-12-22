@@ -15,8 +15,8 @@ const H = 160;
  */
 export function QueryChart({
   series,
-  title = "Observations over time",
-  noun = "observations",
+  title = "Lookups over time",
+  noun = "lookups",
   window,
 }: {
   series: ChartSeries;
@@ -48,15 +48,11 @@ export function QueryChart({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="font-medium">{title}</h3>
         <div className="flex items-center gap-4 text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5">
-            <span className="size-2 rounded-sm bg-primary" />
-            {split ? "Allowed" : "Observations"}
-          </span>
           {split ? (
-            <span className="flex items-center gap-1.5">
-              <span className="size-2 rounded-sm bg-destructive" />
-              Blocked
-            </span>
+            <>
+              <span className="font-medium text-primary">Allowed</span>
+              <span className="font-medium text-destructive">Blocked</span>
+            </>
           ) : null}
         </div>
       </div>
@@ -209,18 +205,15 @@ function QueryChartPlot({
           <div className="mb-1 text-muted-foreground">{fmtDateTime(active.at)}</div>
           {split ? (
             <>
-              <div className="flex items-center gap-1.5 tabular-nums">
-                <span className="size-2 rounded-sm bg-primary" />
+              <div className="font-medium tabular-nums text-primary">
                 {(active.total - (active.blocked ?? 0)).toLocaleString()} allowed
               </div>
-              <div className="flex items-center gap-1.5 tabular-nums">
-                <span className="size-2 rounded-sm bg-destructive" />
+              <div className="font-medium tabular-nums text-destructive">
                 {(active.blocked ?? 0).toLocaleString()} blocked
               </div>
             </>
           ) : (
-            <div className="flex items-center gap-1.5 tabular-nums">
-              <span className="size-2 rounded-sm bg-primary" />
+            <div className="font-medium tabular-nums text-primary">
               {active.total.toLocaleString()} {noun}
             </div>
           )}

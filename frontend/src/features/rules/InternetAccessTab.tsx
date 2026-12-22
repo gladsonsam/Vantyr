@@ -105,9 +105,7 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
         onClose={() => setEnableRule(null)}
         onConfirm={() => enableRule && toggle.mutate(enableRule)}
       >
-        It has no schedule, so internet access is cut on {scopeText(enableRule)}: right away on
-        connected devices, and on offline ones when they reconnect. Their connection to Vantyr keeps
-        working.
+        Cuts internet on {scopeText(enableRule)} right away.
       </ConfirmActionDialog>
       <ConfirmDeleteDialog
         open={deleteRule !== null}
@@ -116,9 +114,7 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
         onClose={() => setDeleteRule(null)}
         onConfirm={() => deleteRule && remove.mutate(deleteRule)}
       >
-        It stops blocking {scopeText(deleteRule)} as devices get the change; offline devices when
-        they reconnect. Internet stays blocked on a device that another rule or a manual block still
-        covers. This can’t be undone.
+        This can’t be undone.
         {remove.isError && (
           <span role="alert" className="mt-2 block text-destructive">
             Couldn’t delete it: {errorText(remove.error)}

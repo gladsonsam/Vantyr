@@ -284,13 +284,11 @@ export function BlockInternetDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Block internet on {agentName}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Everything on the device loses internet access, except its
-            connection to Vantyr.{" "}
-            {online
-              ? "This takes effect right away."
-              : "The device is offline, so it applies when it reconnects."}
-          </AlertDialogDescription>
+          {online ? null : (
+            <AlertDialogDescription>
+              It’s offline, so this applies when it reconnects.
+            </AlertDialogDescription>
+          )}
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={saving}>Cancel</AlertDialogCancel>
@@ -493,10 +491,14 @@ export function DeleteRuleDialog({
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Delete block rule?</AlertDialogTitle>
-          <AlertDialogDescription>
-            {rule ? deleteConsequence(rule) : null}
-          </AlertDialogDescription>
+          <AlertDialogTitle>
+            {rule ? `Stop blocking ${rule.name || rule.exe_pattern}?` : "Delete block rule?"}
+          </AlertDialogTitle>
+          {rule && deleteConsequence(rule) ? (
+            <AlertDialogDescription>
+              {deleteConsequence(rule)}
+            </AlertDialogDescription>
+          ) : null}
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>

@@ -6,7 +6,7 @@ import { SettingRow } from "./SettingRow";
 
 type Ready<K extends keyof DnsView> = Extract<DnsView[K], { state: "ready" }>["data"];
 
-const MONO = "font-mono text-[0.8125rem]";
+const MONO = "tabular-nums";
 const NOT_REPORTED = <span className="text-sm text-muted-foreground">Not reported</span>;
 
 function addresses(list: string[] | undefined) {

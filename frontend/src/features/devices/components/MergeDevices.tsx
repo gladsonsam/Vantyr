@@ -4,12 +4,7 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { Unlink, Check, ArrowRight } from "lucide-react";
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-  DialogDescription,
-} from "@vantyr/ui/components/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@vantyr/ui/components/dialog";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
 import { postJsonRes, requestJson, csrfHeaders, errorText } from "@/api/client";
@@ -99,10 +94,6 @@ export function MergeDevicesDialog({
                 ? "Device connections"
                 : "Merge devices"}
           </DialogTitle>
-          <DialogDescription>
-            Wi-Fi and Ethernet on the same device? Keep one device with their activity together. You
-            can separate them later.
-          </DialogDescription>
           {device.members && !review ? (
             <ul className="divide-y rounded-lg border px-3">
               {device.members.map((member) => (
@@ -236,7 +227,7 @@ function MergeReview({
               {item.label}
               {item.id === device.deviceId ? " / Main device" : ""}
             </p>
-            <p className="font-mono text-xs text-muted-foreground">
+            <p className="tabular-nums text-xs text-muted-foreground">
               {item.canonical_key.match(/^[0-9a-f]{12}$/i)
                 ? item.canonical_key.match(/.{2}/g)?.join(":")
                 : item.canonical_key}

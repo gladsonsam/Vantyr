@@ -286,7 +286,7 @@ export function DnsUpstreamsCard({
             disabled={locked}
             onClick={() => change({ ...value, primary: quad9(), fallback: null })}
           >
-            Quad9 · encrypted
+            Quad9 (encrypted)
           </Button>
           <Button
             variant="outline"
@@ -455,7 +455,6 @@ export function DnsUpstreamsCard({
             <ConfirmButton
               label="Use gateway settings"
               title="Restore gateway DNS servers?"
-              body="Stop managing DNS servers here and restore the gateway’s own configuration."
               confirmLabel="Restore"
               disabled={locked}
               onConfirm={async () => {

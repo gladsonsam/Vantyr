@@ -102,7 +102,7 @@ export function ConsumeSection({
               id="consume-grant"
               value={grantId}
               onChange={(event) => setGrantId(event.target.value)}
-              className="font-mono"
+              className="tabular-nums"
               autoComplete="off"
               spellCheck={false}
             />
@@ -114,7 +114,7 @@ export function ConsumeSection({
               type="password"
               value={secret}
               onChange={(event) => setSecret(event.target.value)}
-              className="font-mono"
+              className="tabular-nums"
               autoComplete="off"
               spellCheck={false}
             />

@@ -21,7 +21,7 @@ export function OverviewDnsStats({
     return leading.length > 0 ? (
       <div className="grid grid-cols-2 gap-5">{leading}</div>
     ) : (
-      <div className="h-40" />
+      <div className="h-36" />
     );
   if (query.isError || query.data.state === "unavailable") {
     return leading.length > 0 ? <div className="grid grid-cols-2 gap-5">{leading}</div> : null;
@@ -32,12 +32,10 @@ export function OverviewDnsStats({
   // The server's own totals; per-bucket trends exist only when every bucket carries a blocked count.
   const allowed = stats.allowed ?? total - blocked;
   const split = seriesHasBlocked(stats.series);
-  const top = stats.topBlocked[0];
   return (
     <div className="space-y-3">
       <DnsStatsGrid
         leading={leading}
-        top={top}
         total={total}
         stats={stats}
         allowed={allowed}
@@ -49,25 +47,20 @@ export function OverviewDnsStats({
   );
 }
 
-/** The same four figures for a device that reaches us through the proxy and has no DNS of its own. */
+/** The same figures for a device that reaches us through the proxy and has no DNS of its own. */
 export function OverviewProxyStats({ deviceId }: { deviceId: string }) {
   const query = useProxyStatsQuery({ deviceId, range: "24h" });
-  if (query.isPending) return <div className="h-40" />;
+  if (query.isPending) return <div className="h-36" />;
   if (query.isError || query.data.state === "unavailable") return null;
   const stats = query.data.data;
   const total = stats.observations;
   const blocked = stats.blockedObservations;
   const allowed = total - blocked;
-  const top = stats.topBlocked[0];
   return (
     <div className="space-y-3">
-      <div
-        className={
-          top ? "grid grid-cols-2 gap-5 lg:grid-cols-4" : "grid grid-cols-2 gap-5 lg:grid-cols-3"
-        }
-      >
+      <div className="grid grid-cols-2 gap-3 max-lg:[&>:nth-child(3):last-child]:col-span-2 sm:gap-5 lg:grid-cols-3">
         <StatCard
-          label="Observations"
+          label="Requests"
           value={total.toLocaleString()}
           trend={stats.series.map((b) => b.total)}
           hue="text-primary"
@@ -86,19 +79,6 @@ export function OverviewProxyStats({ deviceId }: { deviceId: string }) {
           trend={stats.series.map((b) => b.blocked)}
           hue="text-destructive"
         />
-        {top ? (
-          <StatCard
-            label="Top blocked"
-            value={
-              <span title={top.domain} className="block truncate text-xl leading-9">
-                {top.domain}
-              </span>
-            }
-            delta={`seen ${top.count.toLocaleString()}×`}
-            trend={stats.series.map((b) => b.blocked)}
-            hue="text-warning"
-          />
-        ) : null}
       </div>
       <StatsWindowNote window={stats.window} />
     </div>
@@ -107,7 +87,6 @@ export function OverviewProxyStats({ deviceId }: { deviceId: string }) {
 
 function DnsStatsGrid({
   leading,
-  top,
   total,
   stats,
   allowed,
@@ -115,7 +94,6 @@ function DnsStatsGrid({
   blocked,
 }: {
   leading: ReactNode[];
-  top: import("../../network/runtime/types").DomainCount;
   total: number;
   stats: import("../../network/runtime/types").DnsStats;
   allowed: number;
@@ -123,18 +101,10 @@ function DnsStatsGrid({
   blocked: number;
 }) {
   return (
-    <div
-      className={
-        leading.length > 0
-          ? "grid grid-cols-2 gap-5 lg:grid-cols-3"
-          : top
-            ? "grid grid-cols-2 gap-5 lg:grid-cols-4"
-            : "grid grid-cols-2 gap-5 lg:grid-cols-3"
-      }
-    >
+    <div className="grid grid-cols-2 gap-3 max-lg:[&>:nth-child(3):last-child]:col-span-2 sm:gap-5 lg:grid-cols-3">
       {leading}
       <StatCard
-        label="Observations"
+        label="Lookups"
         value={total.toLocaleString()}
         trend={stats.series.map((b) => b.total)}
         hue="text-primary"
@@ -153,19 +123,6 @@ function DnsStatsGrid({
         trend={split ? stats.series.map((b) => b.blocked ?? 0) : undefined}
         hue="text-destructive"
       />
-      {top ? (
-        <StatCard
-          label="Top blocked"
-          value={
-            <span title={top.domain} className="block truncate text-xl leading-9">
-              {top.domain}
-            </span>
-          }
-          delta={`seen ${top.count.toLocaleString()}×`}
-          trend={split ? stats.series.map((b) => b.blocked ?? 0) : undefined}
-          hue="text-warning"
-        />
-      ) : null}
     </div>
   );
 }

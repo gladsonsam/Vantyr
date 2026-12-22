@@ -8,7 +8,6 @@ import { Checkbox } from "@vantyr/ui/components/checkbox";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -189,7 +188,6 @@ function RuleForm({
   const scopeKeys = useRowKeys(useWatch({ control: form.control, name: "scopes" }));
   const { control } = form;
   const { isSubmitting } = form.formState;
-  const matchMode = useWatch({ control, name: "match_mode" });
   const patternFilled = useWatch({ control, name: "pattern" }).trim() !== "";
 
   // The page behind the dialog is out of sight, so a failed save is reported here and the form stays open.
@@ -213,7 +211,6 @@ function RuleForm({
     <form className="grid gap-4" onSubmit={submit} noValidate>
       <DialogHeader>
         <DialogTitle>{heading ?? (editing ? "Edit alert rule" : "New alert rule")}</DialogTitle>
-        <DialogDescription>Raises an alert when an agent in its scope matches.</DialogDescription>
       </DialogHeader>
 
       <InputField
@@ -274,11 +271,6 @@ function RuleForm({
         label="Pattern"
         disabled={isSubmitting}
         hideError
-        description={
-          matchMode === "regex"
-            ? "Rust regex; case sensitivity follows the checkbox below."
-            : "Substring match."
-        }
       />
 
       <div className="flex flex-wrap gap-x-6 gap-y-2">
@@ -325,7 +317,6 @@ function RuleForm({
           const n = parseInt(raw, 10);
           return Number.isFinite(n) ? Math.max(0, n) : 0;
         }}
-        description="0 = fire every matching event (can be noisy)."
       />
 
       <FormField control={control} name="scopes">
@@ -450,7 +441,7 @@ function RuleForm({
         </div>
       )}
 
-      <DialogFooter className="-bottom-4">
+      <DialogFooter>
         <Button type="button" variant="outline" disabled={isSubmitting} onClick={onDismiss}>
           Cancel
         </Button>

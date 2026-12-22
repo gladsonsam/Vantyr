@@ -18,12 +18,6 @@ interface AuditRowItemProps {
   showDevice: boolean;
 }
 
-const STATUS_DOT: Record<string, string> = {
-  ok: "bg-primary",
-  error: "bg-destructive",
-  rejected: "bg-warning",
-};
-
 const TOGGLE_CLASS =
   "group/detail flex min-h-8 w-full items-start gap-1.5 rounded-md py-1 text-left text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:min-h-9";
 
@@ -46,14 +40,7 @@ export function AuditRowItem({
     showDevice && row.agent_id ? (deviceName ?? `Device ${row.agent_id.slice(0, 8)}`) : null;
 
   return (
-    <li className="relative flex flex-col gap-1 border-b border-border/60 py-3 pr-4 pl-10 last:border-b-0 hover:bg-muted/40">
-      <span
-        aria-hidden
-        className={cn(
-          "absolute top-[1.15rem] left-4 size-2 rounded-full",
-          STATUS_DOT[(row.status || "").toLowerCase()] ?? "bg-muted-foreground/50",
-        )}
-      />
+    <li className="flex flex-col gap-1 border-b border-border/60 px-4 py-3 last:border-b-0 hover:bg-muted/40">
       <div className="flex items-baseline justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
           <span className="min-w-0 break-words font-medium">{action}</span>

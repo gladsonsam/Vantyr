@@ -255,16 +255,7 @@ function LogState({
         : "Paused while you read";
   return (
     <span className="inline-flex flex-wrap items-center gap-x-2">
-      <span className="inline-flex items-center gap-1.5">
-        <span
-          className={cn(
-            "size-[7px] rounded-full",
-            live && following ? "bg-success" : "bg-muted-foreground/50",
-          )}
-          aria-hidden="true"
-        />
-        {state}
-      </span>
+      <span className={cn(live && following && "text-success")}>{state}</span>
       {!empty && <span>/ {count} / last 512 KiB</span>}
     </span>
   );

@@ -8,7 +8,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -107,9 +106,6 @@ export function AddGatewayDialog({
         <form onSubmit={(event) => void submit(event)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>Add gateway</DialogTitle>
-            <DialogDescription>
-              A gateway is a DNS or proxy worker. Next you get its worker token, shown once.
-            </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 sm:grid-cols-[10rem_minmax(0,1fr)]">
             <div className="space-y-2">

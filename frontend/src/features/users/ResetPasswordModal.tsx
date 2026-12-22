@@ -5,7 +5,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -47,15 +46,14 @@ export function ResetPasswordModal({
       >
         <DialogHeader>
           <DialogTitle className="break-words">Reset password for {name}</DialogTitle>
-          <DialogDescription>
-            {isSelf
-              ? "You will be signed out right away."
-              : `${name} will be signed out everywhere.`}{" "}
-            The new password works from the next sign-in.
-          </DialogDescription>
         </DialogHeader>
         {visible && (
-          <ResetPasswordForm onDismiss={onDismiss} onConfirm={onConfirm} onBusyChange={setBusy} />
+          <ResetPasswordForm
+            isSelf={isSelf}
+            onDismiss={onDismiss}
+            onConfirm={onConfirm}
+            onBusyChange={setBusy}
+          />
         )}
       </DialogContent>
     </Dialog>
@@ -63,10 +61,11 @@ export function ResetPasswordModal({
 }
 
 function ResetPasswordForm({
+  isSelf,
   onDismiss,
   onConfirm,
   onBusyChange,
-}: Pick<ResetPasswordModalProps, "onDismiss" | "onConfirm"> & {
+}: Pick<ResetPasswordModalProps, "isSelf" | "onDismiss" | "onConfirm"> & {
   onBusyChange: (busy: boolean) => void;
 }) {
   const form = useForm<ResetPasswordValues>({
@@ -110,7 +109,7 @@ function ResetPasswordForm({
           Cancel
         </Button>
         <Button type="submit" disabled={!isValid || isSubmitting}>
-          {isSubmitting && <Spinner />} Set password
+          {isSubmitting && <Spinner />} {isSelf ? "Set and sign out" : "Set and sign them out"}
         </Button>
       </DialogFooter>
     </form>

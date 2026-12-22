@@ -178,17 +178,11 @@ function RuntimePolicy({
                       key={exception.id}
                       className="flex items-start gap-3 px-4 py-3 text-sm transition-colors hover:bg-muted/40"
                     >
-                      <span
-                        className="mt-2 size-1.5 shrink-0 rounded-full bg-warning"
-                        aria-hidden="true"
-                      />
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-baseline justify-between gap-x-4">
                           <span>
                             <span className="font-medium">{exception.scopeLabel}</span>{" "}
-                            <span className="font-mono text-[0.8125rem]">
-                              {matchText(exception.match)}
-                            </span>
+                            <span className="tabular-nums">{matchText(exception.match)}</span>
                           </span>
                           <span className="text-xs text-muted-foreground">
                             expires <TimeAgo iso={exception.expiresAt} />

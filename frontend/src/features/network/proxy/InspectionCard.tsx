@@ -165,7 +165,7 @@ export function InspectionCard({ inspection }: { inspection: ProxyInspection }) 
                   className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm"
                 >
                   <span>
-                    <span className="font-mono text-[0.8125rem]">{exception.host}</span>
+                    <span className="tabular-nums">{exception.host}</span>
                     <span className="text-muted-foreground"> / {exception.scopeLabel}</span>
                   </span>
                   <span className="text-[0.8125rem] text-muted-foreground">

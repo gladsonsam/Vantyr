@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ChevronDown, Globe } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
@@ -10,11 +9,6 @@ import {
   DropdownMenuTrigger,
 } from "@vantyr/ui/components/dropdown-menu";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@vantyr/ui/components/tooltip";
 import type { Agent } from "@/api/types";
 import type { AgentAction } from "@/features/agent-detail/lib/agentStatus";
 import {
@@ -23,12 +17,7 @@ import {
 } from "@/features/agent-detail/lib/agentActionMeta";
 import { cn } from "@/lib/utils";
 
-const {
-  wake: WAKE,
-  lock: LOCK,
-  restart: RESTART,
-  shutdown: SHUTDOWN,
-} = AGENT_POWER_ACTION_META;
+const { wake: WAKE, lock: LOCK, restart: RESTART, shutdown: SHUTDOWN } = AGENT_POWER_ACTION_META;
 const { control: BLOCKING } = AGENT_QUICK_TOOL_META;
 
 interface AgentDetailActionsProps {
@@ -82,10 +71,7 @@ export function AgentDetailActions({
               <RESTART.icon /> {RESTART.label}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              variant="destructive"
-              onClick={() => onAction("shutdown-host")}
-            >
+            <DropdownMenuItem variant="destructive" onClick={() => onAction("shutdown-host")}>
               <SHUTDOWN.icon /> {SHUTDOWN.label}
             </DropdownMenuItem>
           </DropdownMenuContent>
@@ -102,85 +88,6 @@ export function AgentDetailActions({
         </Button>
       )}
     </div>
-  );
-}
-
-/** Terminal and Files, one click from every device tab. Labelled on wide screens, icon + tooltip below. */
-export function AgentQuickLinks({
-  base,
-  online,
-}: {
-  base: string;
-  online: boolean;
-}) {
-  const links = [
-    { tab: "terminal", ...AGENT_QUICK_TOOL_META.terminal },
-    { tab: "files", ...AGENT_QUICK_TOOL_META.files },
-  ] as const;
-  return (
-    <div className="hidden items-center gap-2 md:flex">
-      {links.map(({ tab, label, icon: Icon }) => (
-        <QuickLink
-          key={tab}
-          label={label}
-          disabledReason={online ? null : `${label} needs the device online`}
-          href={`${base}/agent?tab=${tab}`}
-        >
-          <Icon />
-          <span className="hidden xl:inline">{label}</span>
-        </QuickLink>
-      ))}
-    </div>
-  );
-}
-
-function QuickLink({
-  label,
-  href,
-  disabledReason,
-  children,
-}: {
-  label: string;
-  href: string;
-  disabledReason: string | null;
-  children: ReactNode;
-}) {
-  if (disabledReason) {
-    return (
-      <Tooltip>
-        <TooltipTrigger
-          render={<span tabIndex={0} className="inline-flex rounded-lg" />}
-        >
-          <Button
-            variant="outline"
-            disabled
-            aria-label={label}
-            className="xl:px-3.5 max-xl:size-9 max-xl:px-0"
-          >
-            {children}
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>{disabledReason}</TooltipContent>
-      </Tooltip>
-    );
-  }
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            variant="outline"
-            aria-label={label}
-            nativeButton={false}
-            className="max-xl:size-9 max-xl:px-0"
-            render={<Link to={href} />}
-          />
-        }
-      >
-        {children}
-      </TooltipTrigger>
-      <TooltipContent className="xl:hidden">{label}</TooltipContent>
-    </Tooltip>
   );
 }
 
@@ -205,22 +112,10 @@ export function AgentInternetAction({
 }: AgentInternetActionProps) {
   const label = blocked == null ? "Internet" : blocked ? "Blocked" : "Allowed";
   const tone =
-    blocked == null
-      ? "text-muted-foreground"
-      : blocked
-        ? "text-destructive"
-        : "text-success";
+    blocked == null ? "text-muted-foreground" : blocked ? "text-destructive" : "text-success";
   const face = (
     <>
-      {pending ? (
-        <Spinner />
-      ) : (
-        <span
-          className={cn("size-2 shrink-0 rounded-full bg-current", tone)}
-          aria-hidden="true"
-        />
-      )}
-      <Globe />
+      {pending ? <Spinner /> : <Globe className={tone} />}
       <span className="text-muted-foreground max-sm:hidden">Internet</span>
       <span className={cn("font-semibold", tone)}>{label}</span>
     </>
@@ -241,11 +136,7 @@ export function AgentInternetAction({
     <DropdownMenu>
       <DropdownMenuTrigger
         render={
-          <Button
-            variant="outline"
-            disabled={pending}
-            aria-label={`Internet ${label}: change`}
-          />
+          <Button variant="outline" disabled={pending} aria-label={`Internet ${label}: change`} />
         }
       >
         {face}

@@ -4,7 +4,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -63,10 +62,6 @@ export function ScheduledScriptDialog({ target, onClose, ...rest }: ScheduledScr
               ? `Edit script / ${target.script.name}`
               : "New scheduled script"}
           </DialogTitle>
-          <DialogDescription>
-            Runs on each online device in scope. A device that is offline at the time skips that
-            run.
-          </DialogDescription>
         </DialogHeader>
         {target && <ScheduledScriptFormBody target={target} onClose={onClose} {...rest} />}
       </DialogContent>
@@ -124,7 +119,6 @@ function ScheduledScriptFormBody({
           label="Script"
           rows={8}
           className="font-sans"
-          description="Runs on each device in scope, as typed."
         />
         <InputField
           control={control}
@@ -135,19 +129,13 @@ function ScheduledScriptFormBody({
           type="number"
         />
 
-        <FormField
-          control={control}
-          name="scopes"
-          label="Runs on"
-          description="Which devices run this script. Add more rows to cover several groups or agents."
-        >
+        <FormField control={control} name="scopes" label="Runs on">
           {({ field }) => (
             <ScopeRowsEditor
               rows={field.value}
               onChange={field.onChange}
               groups={groups}
               agents={agents}
-              divided={false}
             />
           )}
         </FormField>
@@ -163,7 +151,7 @@ function ScheduledScriptFormBody({
         </FormField>
       </fieldset>
       <DialogError prefix="Couldn’t save the script" message={error} />
-      <DialogFooter className="-bottom-4">
+      <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
           Cancel
         </Button>

@@ -115,18 +115,9 @@ export function ScreenViewport({
         className="screen-remote-stage"
         style={embeddedStageStyle(isMaximized, streamEnabled || selfLive, aspectRatio)}
       >
-        <div
-          style={{
-            position: "absolute",
-            inset: 0,
-            backgroundImage:
-              "radial-gradient(circle, rgba(255,255,255,0.05) 1px, transparent 1.4px)",
-            backgroundSize: "22px 22px",
-          }}
-        />
         {frames.render({ layout: "embedded", streamEnabled, visible: frameVisible, transform })}
 
-        {/* A quiet live dot while windowed; maximized, the desktop gets every pixel. The placeholder below already explains connecting and offline. */}
+        {/* A quiet live label while windowed; maximized, the desktop gets every pixel. The placeholder below already explains connecting and offline. */}
         {online && !isMaximized && (frameVisible || selfLive) && (
           <span title="Live desktop" className="remote-live-badge">
             Live

@@ -1,9 +1,10 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, matchPath, useLocation, useNavigate } from "react-router-dom";
 import {
   Boxes,
   ChevronsUpDown,
+  Globe,
   PanelLeftClose,
   History,
   LogOut,
@@ -61,15 +62,10 @@ import { useServerVersionPayload } from "@/api/serverVersionStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import type { NotificationItem } from "@/app/providers/useNotificationStore";
 import type { Agent, DashboardNavUser } from "@/api/types";
-import {
-  AGENT_TAB_META,
-  searchAgentTabs,
-} from "@/features/agent-detail/lib/agentTabNav";
+import { AGENT_TAB_META, searchAgentTabs } from "@/features/agent-detail/lib/agentTabNav";
+import { DeviceSidebarNav } from "@/features/devices/components/DeviceSidebarNav";
 import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
-import {
-  findDeviceRow,
-  hasAgentTools,
-} from "@/features/devices/lib/findDeviceRow";
+import { findDeviceRow, hasAgentTools } from "@/features/devices/lib/findDeviceRow";
 import { CommandMenu, type CommandPage } from "./CommandMenu";
 
 const COLLAPSE_KEY = "sidebar-collapsed";
@@ -102,11 +98,11 @@ interface AppShellProps {
   hideTopBar?: boolean;
 }
 
-const NOTIFICATION_DOT: Record<string, string> = {
-  success: "bg-success",
-  error: "bg-destructive",
-  warning: "bg-warning",
-  info: "bg-info",
+const NOTIFICATION_HUE: Record<string, string> = {
+  success: "text-success",
+  error: "text-destructive",
+  warning: "text-warning",
+  info: "text-foreground",
 };
 
 interface NavSection {
@@ -127,9 +123,7 @@ export function PageActions({ children }: { children: ReactNode }) {
 }
 
 const MOD_KEY =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
-    ? "⌘"
-    : "Ctrl";
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 /** ⌘K launcher; shrinks to an icon button when the sidebar is collapsed. */
 function SidebarSearch({ onOpen }: { onOpen: () => void }) {
@@ -168,12 +162,12 @@ function SidebarSearch({ onOpen }: { onOpen: () => void }) {
   );
 }
 
-/** App version in mono, hidden when the sidebar is collapsed to icons. */
+/** App version, hidden when the sidebar is collapsed to icons. */
 function SidebarVersion() {
   const version = useServerVersionPayload()?.server_version;
   if (!version) return null;
   return (
-    <div className="px-2.5 pb-1 font-mono text-[11px] text-sidebar-foreground/40 group-data-[collapsible=icon]:hidden">
+    <div className="px-2.5 pb-1 text-[11px] tabular-nums text-sidebar-foreground/40 group-data-[collapsible=icon]:hidden">
       v{version.replace(/^v/, "")}
     </div>
   );
@@ -253,25 +247,15 @@ function ShellNotifications({
               key={n.id}
               className="flex flex-wrap items-center gap-3 rounded-lg bg-card px-3 py-2 text-sm"
             >
-              <span
-                className={cn(
-                  "size-2 shrink-0 rounded-full",
-                  NOTIFICATION_DOT[n.type ?? "info"] ?? "bg-info",
-                )}
-              />
               <div className="min-w-0 flex-1">
-                <span className="font-medium">{n.header}</span>
-                {n.content && (
-                  <span className="text-muted-foreground"> / {n.content}</span>
-                )}
+                <span className={cn("font-medium", NOTIFICATION_HUE[n.type ?? "info"])}>
+                  {n.header}
+                </span>
+                {n.content && <span className="ml-2 text-muted-foreground">{n.content}</span>}
               </div>
               {n.action}
               {n.dismissible !== false && (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => onDismissNotification(n.id)}
-                >
+                <Button variant="ghost" size="xs" onClick={() => onDismissNotification(n.id)}>
                   {n.dismissLabel || (
                     <>
                       <X /> Dismiss
@@ -316,27 +300,75 @@ function navigationSections(
     {
       label: "Policy",
       items: [
-        ...(onOpenNotifications
-          ? [{ label: "Rules", path: "/rules", icon: ShieldCheck }]
-          : []),
+        ...(onOpenNotifications ? [{ label: "Rules", path: "/rules", icon: ShieldCheck }] : []),
         ...(showNetwork
-          ? [{ label: "Network", path: "/network", icon: Network }]
+          ? [
+              { label: "DNS", path: "/network/dns", icon: Globe },
+              { label: "Network", path: "/network", icon: Network },
+            ]
           : []),
-        ...(onOpenActivityLog
-          ? [{ label: "Audit log", path: "/logs", icon: ScrollText }]
-          : []),
+        ...(onOpenActivityLog ? [{ label: "Audit log", path: "/logs", icon: ScrollText }] : []),
       ],
     },
     {
       label: "Admin",
       items: [
-        ...(isAdmin && onOpenUsers
-          ? [{ label: "People", path: "/users", icon: Users }]
-          : []),
+        ...(isAdmin && onOpenUsers ? [{ label: "People", path: "/users", icon: Users }] : []),
         { label: "Settings", path: "/settings", icon: Settings2 },
       ],
     },
   ].filter((section) => section.items.length > 0);
+}
+
+/** The app's own menu, on every page outside a device. */
+function MainSidebarNav({ sections }: { sections: NavSection[] }) {
+  const { pathname } = useLocation();
+  // The longest matching path wins, so DNS (`/network/dns`) does not light up Network too.
+  const active = sections
+    .flatMap((section) => section.items.map((item) => item.path))
+    .filter((path) => (path === "/" ? pathname === "/" : pathname.startsWith(path)))
+    .sort((a, b) => b.length - a.length)[0];
+  return sections.map((section) => (
+    <SidebarGroup key={section.label}>
+      <SidebarGroupLabel>{section.label}</SidebarGroupLabel>
+      <SidebarGroupContent>
+        <SidebarMenu>
+          {section.items.map((item) => (
+            <SidebarMenuItem key={item.path}>
+              <SidebarMenuButton
+                isActive={item.path === active}
+                tooltip={item.label}
+                render={<Link to={item.path} />}
+              >
+                <item.icon />
+                <span>{item.label}</span>
+              </SidebarMenuButton>
+              {item.badge && (
+                <SidebarMenuBadge className="font-sans text-[11px] text-sidebar-foreground/55 tabular-nums">
+                  {item.badge}
+                </SidebarMenuBadge>
+              )}
+            </SidebarMenuItem>
+          ))}
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
+  ));
+}
+
+/** The device's menu while a device is open; the app's menu until its row is known. */
+function DeviceNav({ deviceKey, sections }: { deviceKey: string; sections: NavSection[] }) {
+  const { rows } = useDeviceRows();
+  const row = findDeviceRow(rows, deviceKey);
+  return row ? <DeviceSidebarNav row={row} /> : <MainSidebarNav sections={sections} />;
+}
+
+/** On a phone the menu is a sheet; choosing a page closes it. */
+function CloseMobileNavOnNavigate() {
+  const { pathname, search } = useLocation();
+  const { setOpenMobile } = useSidebar();
+  useEffect(() => setOpenMobile(false), [pathname, search, setOpenMobile]);
+  return null;
 }
 
 const EMPTY_AGENTS: NonNullable<AppShellProps["agents"]> = [];
@@ -345,7 +377,7 @@ type CommandMenuProps = Parameters<typeof CommandMenu>[0];
 
 /**
  * ⌘K on any page of a device (Overview, DNS, Proxy, every agent tool) also lists that device's
- * tools, using the same names as the device page's tabs. Only mounted on device routes, so the
+ * tools, using the same names as the device's menu. Only mounted on device routes, so the
  * device list is not loaded anywhere else.
  */
 function DeviceCommandMenu({
@@ -389,6 +421,8 @@ export function AppShell({
   hideTopBar = false,
 }: AppShellProps) {
   const { pathname } = useLocation();
+  // Inside a device the sidebar and the palette both list that device's tools.
+  const openDeviceKey = matchPath("/devices/:deviceKey/*", pathname)?.params.deviceKey;
   const navigate = useNavigate();
   const [commandOpen, setCommandOpen] = useState(false);
   const [open, setOpen] = useState(() => {
@@ -401,7 +435,8 @@ export function AppShell({
   // Tablets start with the icon rail so the page keeps its width; expanding there is not saved.
   const tablet = useMediaQuery("(min-width: 768px) and (max-width: 1279px)");
   const phone = useMediaQuery("(max-width: 767px)");
-  const [tabletOpen, setTabletOpen] = useState(false);
+  const [tabletOpen, setTabletOpen] = useState<boolean | null>(null);
+  const roomyTablet = useMediaQuery("(min-width: 1024px)");
   const changeOpen = (next: boolean) => {
     if (tablet) {
       setTabletOpen(next);
@@ -426,8 +461,6 @@ export function AppShell({
       total: totalDevices ?? agents.length,
     },
   );
-  const isActive = (path: string) =>
-    path === "/" ? pathname === "/" : pathname.startsWith(path);
   const commandPages: CommandPage[] = sections.flatMap((section) =>
     section.items.map((item) => ({
       label: item.label,
@@ -440,9 +473,6 @@ export function AppShell({
     icon: UserCog,
     onSelect: onShowPreferences,
   });
-  // Anywhere inside a device the palette also lists that device's tools.
-  const openDeviceKey = matchPath("/devices/:deviceKey/*", pathname)?.params
-    .deviceKey;
   const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null);
 
   const userLabel = currentUser
@@ -452,10 +482,12 @@ export function AppShell({
   return (
     <TooltipProvider delay={300}>
       <SidebarProvider
-        open={tablet ? tabletOpen : open}
+        // A device's menu is what you came for, so it opens with its labels where they fit.
+        open={tablet ? (tabletOpen ?? (roomyTablet && Boolean(openDeviceKey))) : open}
         onOpenChange={changeOpen}
         className="h-svh min-h-0 overflow-hidden font-sans antialiased"
       >
+        <CloseMobileNavOnNavigate />
         <Sidebar collapsible="icon" variant="inset">
           <SidebarHeader className="gap-3 p-3 group-data-[collapsible=icon]:px-2">
             <SidebarBrand />
@@ -463,32 +495,11 @@ export function AppShell({
           </SidebarHeader>
 
           <SidebarContent className="gap-2 px-1 group-data-[collapsible=icon]:px-0">
-            {sections.map((section) => (
-              <SidebarGroup key={section.label}>
-                <SidebarGroupLabel>{section.label}</SidebarGroupLabel>
-                <SidebarGroupContent>
-                  <SidebarMenu>
-                    {section.items.map((item) => (
-                      <SidebarMenuItem key={item.path}>
-                        <SidebarMenuButton
-                          isActive={isActive(item.path)}
-                          tooltip={item.label}
-                          render={<Link to={item.path} />}
-                        >
-                          <item.icon />
-                          <span>{item.label}</span>
-                        </SidebarMenuButton>
-                        {item.badge && (
-                          <SidebarMenuBadge className="font-sans text-[11px] text-sidebar-foreground/55 tabular-nums">
-                            {item.badge}
-                          </SidebarMenuBadge>
-                        )}
-                      </SidebarMenuItem>
-                    ))}
-                  </SidebarMenu>
-                </SidebarGroupContent>
-              </SidebarGroup>
-            ))}
+            {openDeviceKey ? (
+              <DeviceNav deviceKey={openDeviceKey} sections={sections} />
+            ) : (
+              <MainSidebarNav sections={sections} />
+            )}
           </SidebarContent>
 
           <AccountSidebarFooter
@@ -542,9 +553,7 @@ export function AppShell({
                     <h1 className="font-heading text-2xl font-semibold tracking-tight md:text-3xl">
                       {title}
                     </h1>
-                    {description && (
-                      <HelpTip label={`About ${title}`}>{description}</HelpTip>
-                    )}
+                    {description && <HelpTip label={`About ${title}`}>{description}</HelpTip>}
                   </div>
                   <div
                     ref={setActionsSlot}
@@ -647,9 +656,7 @@ function AccountSidebarFooter({
               <DropdownMenuGroup>
                 <DropdownMenuLabel>
                   Signed in as{" "}
-                  <span className="text-foreground">
-                    {currentUser?.username ?? "unknown"}
-                  </span>
+                  <span className="text-foreground">{currentUser?.username ?? "unknown"}</span>
                 </DropdownMenuLabel>
                 <DropdownMenuItem onClick={onShowPreferences}>
                   <UserCog /> Account settings

@@ -31,17 +31,16 @@ export function QueriesCard({ deviceId }: { deviceId: string }) {
     );
   }
   if (query.isError) {
-    return <UnavailableSection title="Observations" reason="Couldn’t load the statistics." />;
+    return <UnavailableSection title="Lookups" reason="Couldn’t load the statistics." />;
   }
   if (query.data.state === "unavailable") {
-    return <UnavailableSection title="Observations" reason={query.data.reason} />;
+    return <UnavailableSection title="Lookups" reason={query.data.reason} />;
   }
   const stats = query.data.data;
   const observed = stats.observations;
   const blocked = stats.blockedObservations;
   // The server's own totals; never derived from buckets.
   const allowed = stats.allowed ?? observed - blocked;
-  const share = observed === 0 ? 0 : (blocked / observed) * 100;
   const totals = stats.series.map((bucket) => bucket.total);
   // Trends only where per-bucket blocked counts exist (the demo); the real server sends totals only.
   const split = seriesHasBlocked(stats.series);
@@ -49,19 +48,14 @@ export function QueriesCard({ deviceId }: { deviceId: string }) {
     ? stats.series.map((bucket) => bucket.total - (bucket.blocked ?? 0))
     : undefined;
   const blockedSeries = split ? stats.series.map((bucket) => bucket.blocked ?? 0) : undefined;
-  const ratioSeries = split
-    ? stats.series.map((bucket) =>
-        bucket.total === 0 ? 0 : ((bucket.blocked ?? 0) / bucket.total) * 100,
-      )
-    : undefined;
   const pct = (part: number) => (observed === 0 ? "0%" : `${Math.round((part / observed) * 100)}%`);
 
   return (
     <div className="space-y-6">
       <RangePicker value={range} onChange={setRange} window={stats.window} />
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <StatCard
-          label="Observations"
+          label="Lookups"
           value={<Figure value={observed} />}
           trend={totals}
           hue="text-primary"
@@ -79,12 +73,6 @@ export function QueriesCard({ deviceId }: { deviceId: string }) {
           delta={pct(blocked)}
           trend={blockedSeries}
           hue="text-destructive"
-        />
-        <StatCard
-          label="Share blocked"
-          value={`${share.toFixed(1)}%`}
-          trend={ratioSeries}
-          hue="text-warning"
         />
       </div>
       <p className="flex items-center gap-1.5 text-[0.8125rem] text-muted-foreground">

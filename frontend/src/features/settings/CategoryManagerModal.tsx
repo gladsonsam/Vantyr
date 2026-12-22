@@ -18,7 +18,6 @@ import {
   AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
@@ -27,7 +26,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -130,10 +128,6 @@ export function CategoryManagerModal({ visible, onDismiss }: Props) {
         <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-[min(56rem,calc(100%-2rem))]">
           <DialogHeader>
             <DialogTitle>Manage categories</DialogTitle>
-            <DialogDescription>
-              Rename the categories from the lists, hide them from analytics, or roll several into
-              one group. Changes survive list updates and apply when you save.
-            </DialogDescription>
           </DialogHeader>
 
           <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
@@ -167,9 +161,6 @@ export function CategoryManagerModal({ visible, onDismiss }: Props) {
             <AlertDialogTitle>
               Discard {pending} unsaved {pending === 1 ? "change" : "changes"}?
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              Closing now drops the edits you haven't saved.
-            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep editing</AlertDialogCancel>

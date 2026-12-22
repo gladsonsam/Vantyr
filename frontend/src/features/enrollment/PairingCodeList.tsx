@@ -6,7 +6,6 @@ import {
   AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
@@ -231,10 +230,6 @@ export function PairingCodeList({
             <AlertDialogTitle>
               Revoke {revokeTarget ? `“${codeName(revokeTarget)}”` : "this code"}?
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              No new device can join with it after this. Devices that already joined with it stay
-              connected.
-            </AlertDialogDescription>
           </AlertDialogHeader>
           {dialogError ? (
             <Alert variant="destructive">
@@ -260,10 +255,6 @@ export function PairingCodeList({
             <AlertDialogTitle>
               Revoke {plural(revocable.length, "pairing code", "pairing codes")}?
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              Every code that still has uses left stops working, so no new device can join with
-              them. Devices that already joined stay connected.
-            </AlertDialogDescription>
           </AlertDialogHeader>
           {dialogError ? (
             <Alert variant="destructive">

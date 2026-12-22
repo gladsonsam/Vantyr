@@ -17,8 +17,6 @@ import { plural } from "./groupSummary";
 interface DeleteGroupDialogProps {
   /** The group to delete; the dialog is closed while this is null. */
   group: AgentGroup | null;
-  /** Alert rules that target the group, when the rule list has loaded. */
-  ruleCount: number | null;
   pending: boolean;
   error: string | null;
   onClose: () => void;
@@ -28,7 +26,6 @@ interface DeleteGroupDialogProps {
 /** Group removal changes inherited policy, so the consequences are stated before the confirm button. */
 export function DeleteGroupDialog({
   group,
-  ruleCount,
   pending,
   error,
   onClose,
@@ -49,15 +46,11 @@ export function DeleteGroupDialog({
       <AlertDialogContent className="sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle>Delete “{shown?.name}”?</AlertDialogTitle>
-          <AlertDialogDescription>
-            {members > 0
-              ? `${plural(members, "device")} will stop inheriting rules through this group. `
-              : "No devices are in this group. "}
-            {ruleCount
-              ? `${plural(ruleCount, "alert rule")} that target${ruleCount === 1 ? "s" : ""} it will lose that target. `
-              : "Any rule that targets it loses that target. "}
-            The devices themselves are kept. This can’t be undone.
-          </AlertDialogDescription>
+          {members > 0 ? (
+            <AlertDialogDescription>
+              {plural(members, "device")} will lose the rules from this group.
+            </AlertDialogDescription>
+          ) : null}
         </AlertDialogHeader>
         {error && (
           <Alert variant="destructive" role="alert">

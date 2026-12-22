@@ -38,10 +38,10 @@ export function NetworkOverviewPage() {
     );
   const links = [
     ...(isAdmin ? [{ to: "/network/router", label: "Router", icon: Router }] : []),
-    ...(isAdmin ? [{ to: "/network/blocking", label: "Blocking", icon: Filter }] : []),
+    ...(isAdmin ? [{ to: "/network/dns/blocking", label: "Blocking", icon: Filter }] : []),
     ...(isAdmin ? [{ to: "/network/clients", label: "Devices & applications", icon: Users }] : []),
     { to: "/network/household", label: "People", icon: Users },
-    { to: "/network/activity", label: "Query log", icon: Activity },
+    { to: "/network/dns", label: "Query log", icon: Activity },
   ];
   return (
     <div className="space-y-6">

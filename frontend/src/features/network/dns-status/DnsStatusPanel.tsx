@@ -43,15 +43,6 @@ const DOWNLOAD: Record<DnsDownloadState, { text: string; label: string }> = {
   quarantined: { text: "text-destructive", label: "Quarantined" },
 };
 
-function Dot({ className }: { className: string }) {
-  return (
-    <span
-      className={cn("size-1.5 shrink-0 rounded-full bg-current", className)}
-      aria-hidden="true"
-    />
-  );
-}
-
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
@@ -68,14 +59,9 @@ function LifecycleRow({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex items-start gap-3">
-      <span className={cn("mt-1.5 flex", tone)}>
-        <Dot className="" />
-      </span>
-      <div className="min-w-0 space-y-0.5">
-        <div className="text-sm font-medium">{title}</div>
-        {children ? <div className="text-[0.8125rem] text-muted-foreground">{children}</div> : null}
-      </div>
+    <div className="min-w-0 space-y-0.5">
+      <div className={cn("text-sm font-medium", tone)}>{title}</div>
+      {children ? <div className="text-[0.8125rem] text-muted-foreground">{children}</div> : null}
     </div>
   );
 }
@@ -101,7 +87,6 @@ function SourceRow({ source, title }: { source: DnsSourceStatus; title?: string 
           {title ? <span className="text-muted-foreground"> / {title}</span> : null}
         </div>
         <span className={cn("flex items-center gap-1.5 text-sm font-medium", state.text)}>
-          <Dot className="" />
           {state.label}
         </span>
       </div>
@@ -202,7 +187,7 @@ function GatewayStatusCard({
       <header className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border/50 px-5 py-3">
         <h3 className="text-sm font-medium">{label ?? gateway.gateway_id}</h3>
         {label ? (
-          <span className="font-mono text-xs text-muted-foreground">{gateway.gateway_id}</span>
+          <span className="tabular-nums text-xs text-muted-foreground">{gateway.gateway_id}</span>
         ) : null}
       </header>
       <div className="space-y-4 px-5 py-4">
@@ -265,13 +250,10 @@ function ReporterRow({ reporter, label }: { reporter: DnsReporter; label: string
         <span className="min-w-0 text-sm">
           <span className="font-medium">{label ?? shortId}</span>
           {label ? (
-            <span className="ml-2 font-mono text-xs text-muted-foreground">{shortId}</span>
+            <span className="ml-2 tabular-nums text-xs text-muted-foreground">{shortId}</span>
           ) : null}
         </span>
-        <span className={cn("flex items-center gap-1.5 text-sm font-medium", tone)}>
-          <Dot className="" />
-          {state}
-        </span>
+        <span className={cn("flex items-center gap-1.5 text-sm font-medium", tone)}>{state}</span>
       </div>
       {reporter.last_reporter_report_at ? (
         <p className="text-[0.8125rem] text-muted-foreground">
@@ -433,11 +415,7 @@ export function DnsStatusPanel({
           answering and filtering: management status and query reporting are separate. Check the{" "}
           <Link
             className="underline underline-offset-2"
-            to={
-              canManage
-                ? "/network/activity?source=dns"
-                : `/network/activity/${householdId}?source=dns`
-            }
+            to={canManage ? "/network/dns" : `/network/activity/${householdId}?source=dns`}
           >
             reported lookups
           </Link>{" "}
@@ -484,7 +462,7 @@ function AppliedPolicyStatus({
                 <div>Generation {applied.generation}</div>
                 <div>Filter generation {applied.filter_generation}</div>
                 <div className="break-all">Filter identity {applied.filter_identity}</div>
-                <div className="break-all font-mono">Config hash {applied.body_sha256}</div>
+                <div className="break-all tabular-nums">Config hash {applied.body_sha256}</div>
               </dl>
             </HelpTip>
           </span>

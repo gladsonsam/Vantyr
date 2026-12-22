@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, TriangleAlert } from "lucide-react";
+import { KeyRound } from "lucide-react";
 import { errorText } from "@/api";
 import { networkQueries } from "@/api/queries/network";
 import { Button } from "@vantyr/ui/components/button";
@@ -52,14 +52,13 @@ function SecretDialog({
                 Proxy sign-in secret for {issued.credential.personLabel ?? "this person"}
                 <HelpTip label="About proxy sign-in credentials">{PROXY_SIGNIN_GUIDANCE}</HelpTip>
               </DialogTitle>
-              <DialogDescription className="flex items-start gap-2 text-warning">
-                <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                You will not see this again. Copy it now; it cannot be recovered.
+              <DialogDescription className="text-warning">
+                Copy it now. It won’t be shown again.
               </DialogDescription>
             </DialogHeader>
             <div
               data-testid="issued-proxy-secret"
-              className="rounded-xl border border-border/70 bg-card/10 p-3 font-mono text-xs break-all select-all"
+              className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all"
             >
               {issued.secret}
             </div>
@@ -189,10 +188,6 @@ export function IssueCredentialDialog({
                 Issue a proxy sign-in credential
                 <HelpTip label="What is this?">{PROXY_SIGNIN_GUIDANCE}</HelpTip>
               </DialogTitle>
-              <DialogDescription>
-                Next you get its secret, shown once. Signing in with it is evidence, not proof of
-                who is using the device.
-              </DialogDescription>
             </DialogHeader>
             <div className="space-y-2">
               <Label htmlFor="proxy-cred-person">Person</Label>

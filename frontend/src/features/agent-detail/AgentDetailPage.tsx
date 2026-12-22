@@ -16,7 +16,7 @@ import type { Agent, AgentInfo, AgentLiveStatus, DashboardRole } from "@/api/typ
 import { AGENT_TAB_META, type TabKey } from "@/features/agent-detail/lib/agentTabNav";
 import { api } from "@/api";
 import { AgentDetailTabContent } from "@/features/agent-detail/components/AgentDetailTabContent";
-import { AgentSectionNav } from "@/features/agent-detail/components/AgentSectionNav";
+import { ActivityViewsNav } from "@/features/agent-detail/components/ActivityViewsNav";
 import { ScreenTab } from "@/features/remote/components/ScreenTab";
 import { useAgentActivitySessions } from "@/features/activity/useAgentActivitySessions";
 import { useResolvedAgentInfo } from "./useResolvedAgentInfo";
@@ -41,10 +41,9 @@ interface AgentDetailPageProps {
 }
 
 /**
- * The tools of one device, inside the device workspace. The device header and its top tab bar
- * (`DeviceLayout`) own identity, power and navigation between sections; this page shows the flat
- * sub-tabs of the open section and then the tool itself. Live is the only tool that shows the
- * interactive desktop, and it shows nothing else.
+ * The tools of one device. The sidebar (`DeviceSidebarNav`) picks the tool and the device header
+ * (`DeviceLayout`) owns identity and power; this page shows the tool itself. Screen is the only tool
+ * with the interactive desktop, and it shows nothing else.
  */
 export function AgentDetailPage({
   agent,
@@ -99,7 +98,7 @@ export function AgentDetailPage({
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <AgentSectionNav activeTab={activeTab} onTabChange={onTabChange} />
+      <ActivityViewsNav activeTab={activeTab} onTabChange={onTabChange} />
       <ErrorBoundary resetKey={activeTab} label={`tab:${activeTab}`}>
         {activeTab === "live" ? (
           <LiveDesktop
@@ -142,7 +141,7 @@ export function AgentDetailPage({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {agent.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Removes the agent and its history. This can't be undone.
+              Its history goes too. This can't be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

@@ -4,7 +4,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -53,7 +52,6 @@ export function InternetScheduleDialog({
           <DialogTitle className="break-words">
             Schedule / {rule ? internetRuleTitle(rule) : ""}
           </DialogTitle>
-          <DialogDescription>When this rule blocks internet access.</DialogDescription>
         </DialogHeader>
         {rule && (
           <InternetScheduleFormBody
@@ -114,7 +112,7 @@ function InternetScheduleFormBody({
         </p>
       </fieldset>
       <DialogError prefix="Couldn’t save the schedule" message={error} />
-      <DialogFooter className="-bottom-4">
+      <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
           Cancel
         </Button>

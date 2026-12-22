@@ -13,7 +13,6 @@ export function LivenessStatus({ liveness }: { liveness: GatewayLiveness }) {
   const { text, label } = LIVENESS[liveness];
   return (
     <span className={cn("inline-flex items-center gap-1.5 text-sm font-medium", text)}>
-      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
       {label}
     </span>
   );
@@ -31,7 +30,6 @@ export function EnabledStatus({ enabled }: { enabled: boolean }) {
         enabled ? "text-success" : "text-muted-foreground",
       )}
     >
-      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
       {enabled ? "Enabled" : "Disabled"}
     </span>
   );

@@ -30,7 +30,7 @@ export function KeyValueCard({
         title={title}
         className={cn(
           format === "text" && "text-sm font-medium text-foreground",
-          format === "code" && "font-mono text-sm break-all text-foreground select-all",
+          format === "code" && "tabular-nums text-sm break-all text-foreground select-all",
           stacked && "flex flex-col gap-2",
         )}
       >

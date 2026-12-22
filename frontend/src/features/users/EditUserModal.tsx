@@ -5,7 +5,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -45,9 +44,6 @@ export function EditUserModal({ user, isSelf, onDismiss, finalFocus, onSave }: E
           <DialogTitle className="break-words">
             {user ? `Edit ${userLabel(user)}` : "Edit user"}
           </DialogTitle>
-          <DialogDescription>
-            Name, username and avatar. Changing the username changes how they sign in.
-          </DialogDescription>
         </DialogHeader>
         {user ? (
           <EditUserForm

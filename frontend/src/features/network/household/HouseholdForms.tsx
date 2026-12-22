@@ -200,9 +200,6 @@ export function EditHouseholdForm({ household }: { household: NetworkHousehold }
             <option key={zone} value={zone} />
           ))}
         </datalist>
-        <p className="text-[0.8125rem] text-muted-foreground">
-          IANA name, such as Africa/Lagos or UTC.
-        </p>
       </Field>
     </FormDialog>
   );
@@ -252,7 +249,6 @@ export function AddDeviceForm({ household }: { household: string }) {
     <FormDialog
       trigger="Add device"
       title="Add device"
-      description="Devices belong to the household. Assign people afterwards, or not at all."
       submitLabel="Add device"
       canSubmit={label.trim().length > 0}
       onSubmit={() =>
@@ -400,7 +396,6 @@ export function AddConnectionForm({
     <FormDialog
       trigger="Add connection"
       title="Add connection"
-      description="Records how a device reaches Vantyr. Status stays unknown until something reports it."
       submitLabel="Add connection"
       disabledReason={devices.length === 0 ? "Add a device first." : undefined}
       canSubmit={Boolean(device)}
@@ -611,7 +606,6 @@ export function EditAssignmentForm({
       edit
       trigger="Edit"
       title={title}
-      description="To end an assignment but keep its record, set it inactive. Deleting is blocked while connections reference it."
       submitLabel="Save"
       canSubmit={changed}
       onSubmit={() =>
@@ -714,7 +708,6 @@ export function EditConnectionForm({
       edit
       trigger="Edit"
       title={title}
-      description="Status is what you enter here, not a check. A connection can be deleted once it is inactive or revoked."
       submitLabel="Save"
       canSubmit={changed}
       onSubmit={() =>

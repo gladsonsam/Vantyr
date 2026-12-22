@@ -6,7 +6,7 @@ import { EditUserModal } from "./EditUserModal";
 import { OidcIdentitiesModal } from "./OidcIdentitiesModal";
 import { ResetPasswordModal } from "./ResetPasswordModal";
 import { ConfirmUserDialog, ErrorBanner } from "./UserDialogParts";
-import { roleChangeConsequence, userLabel } from "./userDirectory";
+import { userLabel } from "./userDirectory";
 import { UserProfileCard } from "./UserProfileCard";
 import { PeopleDirectory as UsersDirectory } from "./PeopleDirectory";
 import { useUserManagement, type UserManagement } from "./useUserManagement";
@@ -166,10 +166,11 @@ function UserDialogs({ m, meId }: { m: UserManagement; meId: string }) {
         onClose={() => m.setRoleTarget(null)}
         onConfirm={() => void m.confirmRole()}
       >
-        {roleTarget &&
-          roleChangeConsequence(roleTarget.user, roleTarget.role, roleSelf).map((line) => (
-            <p key={line}>{line}</p>
-          ))}
+        {roleSelf
+          ? roleTarget?.role === "admin"
+            ? "You will be signed out."
+            : "You will be signed out and can no longer manage users."
+          : "They will be signed out."}
       </ConfirmUserDialog>
 
       <ConfirmUserDialog
@@ -184,11 +185,7 @@ function UserDialogs({ m, meId }: { m: UserManagement; meId: string }) {
         onClose={() => m.setDeleteTarget(null)}
         onConfirm={() => void m.confirmDelete()}
       >
-        <p>They are signed out now and can't sign in again. This can't be undone.</p>
-        <p>
-          Their linked identities, two-factor setup and notification subscriptions are removed. Past
-          audit records stay.
-        </p>
+        This can't be undone.
       </ConfirmUserDialog>
     </>
   );

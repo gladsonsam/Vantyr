@@ -83,8 +83,7 @@ function GroupForm({
         control={form.control}
         name="description"
         id="group-description"
-        label="Description"
-        description="Optional. Shown on the group list so others know what it is for."
+        label="Description (optional)"
         placeholder="Reception and accounts PCs"
         autoComplete="off"
         disabled={isSubmitting}

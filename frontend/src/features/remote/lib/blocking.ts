@@ -37,13 +37,11 @@ export function rulesSummary(rules: readonly AppBlockRule[]): string {
 }
 
 /** What deleting a rule changes, including where else it stops applying. */
-export function deleteConsequence(rule: AppBlockRule): string {
-  const name = rule.name || rule.exe_pattern;
+export function deleteConsequence(rule: AppBlockRule): string | null {
   const kind = resolvedScopeKind(rule);
-  if (kind === "all") return `“${name}” will stop blocking on every device, not just this one.`;
-  if (kind === "group")
-    return `“${name}” will stop blocking on every device in its group, not just this one.`;
-  return `“${name}” will stop being blocked on this device.`;
+  if (kind === "all") return "Applies to every device, not just this one.";
+  if (kind === "group") return "Applies to every device in its group, not just this one.";
+  return null;
 }
 
 /** A reported capability value as a phrase ("needs_privilege" → "needs privilege"). */

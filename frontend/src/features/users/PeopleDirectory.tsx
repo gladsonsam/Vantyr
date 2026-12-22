@@ -5,12 +5,7 @@ import { Users, Plus, RefreshCw, Search, KeyRound } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Switch } from "@/components/common/SettingsSwitch";
 import { Avatar, AvatarFallback } from "@vantyr/ui/components/avatar";
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-  DialogDescription,
-} from "@vantyr/ui/components/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@vantyr/ui/components/dialog";
 import { Input } from "@vantyr/ui/components/input";
 import { errorText, get, postJsonRes } from "@/api/client";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
@@ -262,7 +257,6 @@ function EnablePersonSigninDialog({
     >
       <DialogContent>
         <DialogTitle>Enable sign-in for {setup?.display_name}</DialogTitle>
-        <DialogDescription>Set a Vantyr password for this person.</DialogDescription>
         <form
           className="space-y-4"
           onSubmit={(event) => {
@@ -469,9 +463,6 @@ function AddPersonDialog({
     <Dialog open={addOpen} onOpenChange={setAddOpen}>
       <DialogContent>
         <DialogTitle>Add person</DialogTitle>
-        <DialogDescription>
-          Assign their devices now. Sign-in can be enabled later.
-        </DialogDescription>
         <form
           className="space-y-4"
           onSubmit={(event) => {

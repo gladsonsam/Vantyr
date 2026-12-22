@@ -62,18 +62,13 @@ interface Props extends FleetTableProps {
   otherDevices?: DeviceRow[];
 }
 
-const POWER_COPY: Record<
-  Exclude<PowerAction, "lock" | "wake">,
-  { title: string; body: string; cta: string }
-> = {
+const POWER_COPY: Record<Exclude<PowerAction, "lock" | "wake">, { title: string; cta: string }> = {
   restart: {
     title: "Restart",
-    body: "Anyone using the device will be signed out and unsaved work may be lost.",
     cta: "Restart device",
   },
   shutdown: {
     title: "Shut down",
-    body: "The device powers off. Bring it back with Wake on LAN if it is configured and reachable.",
     cta: "Shut down device",
   },
 };
@@ -364,9 +359,6 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
                 <AlertDialogTitle>
                   {POWER_COPY[powerConfirm.action].title} {powerConfirm.row.displayName}?
                 </AlertDialogTitle>
-                <AlertDialogDescription>
-                  {POWER_COPY[powerConfirm.action].body}
-                </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -454,16 +446,8 @@ function FleetSelectionBar({
 }
 
 function FleetRemovalDialog({ fleet }: { fleet: ReturnType<typeof useFleetTable> }) {
-  const {
-    deleteIds,
-    deleting,
-    setDeleteIds,
-    removalIds,
-    agents,
-    rows,
-    deleteError,
-    confirmBulkDelete,
-  } = fleet;
+  const { deleteIds, deleting, setDeleteIds, removalIds, rows, deleteError, confirmBulkDelete } =
+    fleet;
   return (
     <AlertDialog
       open={deleteIds !== null}
@@ -472,47 +456,14 @@ function FleetRemovalDialog({ fleet }: { fleet: ReturnType<typeof useFleetTable>
       <AlertDialogContent className="sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Remove {removalIds.length} device
-            {removalIds.length === 1 ? "" : "s"}?
+            Remove{" "}
+            {removalIds.length === 1
+              ? (rows.find((row) => row.id === removalIds[0])?.displayName ?? "this device")
+              : `${removalIds.length} devices`}
+            ?
           </AlertDialogTitle>
-          <AlertDialogDescription render={<div />} className="grid gap-2">
-            {(() => {
-              const onlineCount = removalIds.filter((id) => agents[id]?.online).length;
-              const names = removalIds
-                .map((id) => rows.find((row) => row.id === id)?.displayName || id)
-                .slice(0, 5);
-              return (
-                <>
-                  <p>
-                    This permanently removes{" "}
-                    {removalIds.length === 1 ? "this agent" : `these ${removalIds.length} agents`}{" "}
-                    from the server, including {removalIds.length === 1 ? "its" : "their"} telemetry
-                    history.
-                    {names.length > 0 && (
-                      <>
-                        {" "}
-                        Affected:{" "}
-                        <strong className="text-foreground break-all">{names.join(", ")}</strong>
-                        {removalIds.length > names.length && (
-                          <> and {removalIds.length - names.length} more</>
-                        )}
-                        .
-                      </>
-                    )}
-                  </p>
-                  {onlineCount > 0 && (
-                    <p>
-                      {onlineCount} of {removalIds.length === 1 ? "them is" : "them are"} currently
-                      online and will be disconnected.
-                    </p>
-                  )}
-                  <p>
-                    Deleted agents stop reconnecting and show an error until they are re-enrolled.
-                    This cannot be undone.
-                  </p>
-                </>
-              );
-            })()}
+          <AlertDialogDescription>
+            {removalIds.length === 1 ? "Its" : "Their"} history goes too. This can’t be undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
         {deleteError && (

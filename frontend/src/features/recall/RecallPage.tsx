@@ -254,16 +254,10 @@ function RecallAgentPicker({
           ) : (
             agents.map((a) => (
               <SelectItem key={a.id} value={a.id}>
-                <span
-                  aria-hidden="true"
-                  className={
-                    a.online
-                      ? "size-2 shrink-0 rounded-full bg-success"
-                      : "size-2 shrink-0 rounded-full bg-muted-foreground/50"
-                  }
-                />
                 <span className="truncate">{a.name}</span>
-                <span className="text-muted-foreground">{a.online ? "online" : "offline"}</span>
+                <span className={a.online ? "text-success" : "text-muted-foreground"}>
+                  {a.online ? "Online" : "Offline"}
+                </span>
               </SelectItem>
             ))
           )}

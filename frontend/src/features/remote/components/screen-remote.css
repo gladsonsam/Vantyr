@@ -27,23 +27,8 @@
   font-weight: 600;
   color: var(--muted-foreground);
 }
-.remote-session-mode {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-.remote-session-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--muted-foreground);
-}
 .remote-session-mode.is-controlling {
   color: var(--success);
-}
-.remote-session-mode.is-controlling .remote-session-dot {
-  background: var(--success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent);
 }
 .remote-input-hint {
   color: var(--muted-foreground);
@@ -554,14 +539,6 @@
   font-size: 11px;
   pointer-events: none;
 }
-.remote-live-badge::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  background: var(--success);
-  border-radius: 50%;
-}
-
 .remote-tools-sheet::backdrop {
   background: color-mix(in srgb, var(--background) 70%, transparent);
   backdrop-filter: blur(5px);

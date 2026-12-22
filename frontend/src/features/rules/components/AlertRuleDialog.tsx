@@ -4,7 +4,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -67,16 +66,10 @@ interface AlertRuleDialogProps {
   onClose: () => void;
 }
 
-const PATTERN_HELP: Record<string, { placeholder: string; help: string }> = {
-  url: {
-    placeholder: "e.g. youtube.com",
-    help: "Checked against every web address the agent visits.",
-  },
-  url_category: {
-    placeholder: "e.g. adult",
-    help: "The category name a visited site was filed under.",
-  },
-  keys: { placeholder: "e.g. password", help: "Checked against what is typed on the agent." },
+const PATTERN_EXAMPLE: Record<string, string> = {
+  url: "e.g. youtube.com",
+  url_category: "e.g. adult",
+  keys: "e.g. password",
 };
 
 /** Create/edit dialog for one alert rule. It cannot be dismissed while the save is in flight. */
@@ -101,7 +94,6 @@ export function AlertRuleDialog({
           <DialogTitle>
             {target?.mode === "edit" ? "Edit alert rule" : "New alert rule"}
           </DialogTitle>
-          <DialogDescription>Raises an alert when an agent in its scope matches.</DialogDescription>
         </DialogHeader>
         {target && (
           <AlertRuleFormBody
@@ -134,8 +126,6 @@ function AlertRuleFormBody({
   });
   const { control } = form;
   const channel = useWatch({ control, name: "channel" });
-  const matchMode = useWatch({ control, name: "match_mode" });
-  const pattern = PATTERN_HELP[channel] ?? PATTERN_HELP.url;
 
   const submit = form.handleSubmit((values) => {
     onSave(target.mode === "create" ? null : target.rule.id, alertRuleFormToBody(values));
@@ -171,8 +161,7 @@ function AlertRuleFormBody({
               id="alert-rule-pattern"
               label="Pattern"
               className="h-9"
-              placeholder={pattern.placeholder}
-              description={`${pattern.help} ${matchMode === "regex" ? "Rust regular-expression syntax." : "Plain text found anywhere in it."}`}
+              placeholder={PATTERN_EXAMPLE[channel] ?? PATTERN_EXAMPLE.url}
             />
             <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
               <ToggleGroupField
@@ -210,7 +199,6 @@ function AlertRuleFormBody({
               label="Threshold (%)"
               className="h-9"
               parse={parseThreshold}
-              description="Alert when the metric crosses this percentage."
             />
           </div>
         )}
@@ -223,16 +211,10 @@ function AlertRuleFormBody({
             label="Offline for (minutes)"
             className="h-9"
             parse={parseDuration}
-            description="Fire when the agent has had no contact for at least this long."
           />
         )}
 
-        <FormField
-          control={control}
-          name="scopes"
-          label="Applies to"
-          description="Which agents this rule monitors. Add more rows to cover several groups or agents."
-        >
+        <FormField control={control} name="scopes" label="Applies to">
           {({ field }) => (
             <ScopeRowsEditor
               rows={field.value}
@@ -251,7 +233,6 @@ function AlertRuleFormBody({
             label="Cooldown (seconds)"
             className="h-9"
             parse={parseCooldown}
-            description="Minimum seconds between repeated alerts for the same agent. 0 alerts on every match."
           />
           <div className="flex flex-wrap items-center gap-x-6 gap-y-3 pb-1.5">
             {channel !== "agent_offline" && (
@@ -273,7 +254,7 @@ function AlertRuleFormBody({
           Couldn’t save the rule: {error}
         </div>
       )}
-      <DialogFooter className="-bottom-4">
+      <DialogFooter>
         <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
           Cancel
         </Button>

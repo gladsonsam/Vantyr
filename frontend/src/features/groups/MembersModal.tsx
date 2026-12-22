@@ -6,7 +6,6 @@ import { Checkbox } from "@vantyr/ui/components/checkbox";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -143,16 +142,12 @@ function MembersBody({
     setQuery("");
   };
 
-  const description = group.description?.trim();
   const error = failure ?? loadError ?? null;
 
   return (
     <>
       <DialogHeader>
         <DialogTitle className="min-w-0 break-words pr-8">Members: {group.name}</DialogTitle>
-        {description && (
-          <DialogDescription className="line-clamp-2">{description}</DialogDescription>
-        )}
       </DialogHeader>
 
       <MembersNotices

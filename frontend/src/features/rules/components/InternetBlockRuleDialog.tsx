@@ -4,7 +4,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -48,9 +47,6 @@ export function InternetBlockRuleDialog({ open, onClose, ...rest }: InternetBloc
       <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>New internet block rule</DialogTitle>
-          <DialogDescription>
-            Cuts internet access for the devices in scope. Their connection to Vantyr keeps working.
-          </DialogDescription>
         </DialogHeader>
         {open && <InternetBlockRuleFormBody onClose={onClose} {...rest} />}
       </DialogContent>
@@ -86,19 +82,13 @@ function InternetBlockRuleFormBody({
           className="h-9"
           placeholder="e.g. Block school devices"
         />
-        <FormField
-          control={control}
-          name="scopes"
-          label="Blocks"
-          description="Which devices lose internet access. Add more rows to cover several groups or agents."
-        >
+        <FormField control={control} name="scopes" label="Blocks">
           {({ field }) => (
             <ScopeRowsEditor
               rows={field.value}
               onChange={field.onChange}
               groups={groups}
               agents={agents}
-              divided={false}
             />
           )}
         </FormField>
@@ -121,7 +111,7 @@ function InternetBlockRuleFormBody({
         </p>
       </fieldset>
       <DialogError prefix="Couldn’t create the rule" message={error} />
-      <DialogFooter className="-bottom-4">
+      <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
           Cancel
         </Button>

@@ -384,10 +384,12 @@ export function DnsActivityHistory({
                 onClick={() => setFilter(k)}
               >
                 <span
-                  className={`size-2 rounded-full ${k === "allowed" ? "bg-info" : k === "blocked" ? "bg-destructive" : k === "unknown" ? "bg-muted-foreground" : "bg-foreground/70"}`}
-                  aria-hidden="true"
-                />
-                {k === "all" ? "All" : k[0].toUpperCase() + k.slice(1)}{" "}
+                  className={
+                    k === "allowed" ? "text-info" : k === "blocked" ? "text-destructive" : undefined
+                  }
+                >
+                  {k === "all" ? "All" : k[0].toUpperCase() + k.slice(1)}
+                </span>{" "}
                 <span className="tabular-nums text-muted-foreground">{counts[k]}</span>
               </Button>
             ))}

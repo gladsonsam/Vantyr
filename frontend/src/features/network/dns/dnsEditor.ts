@@ -2,7 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@/api";
 import { dnsKeys, usePatchDnsManagement } from "@/api/queries/dnsManagement";
-import { validateDnsOperations, type DnsFieldError } from "@/api/dnsManagementValidation";
+import {
+  DNS_LIMITS,
+  validateDnsOperations,
+  type DnsFieldError,
+} from "@/api/dnsManagementValidation";
 import type {
   DnsDesiredView,
   DnsManagementConfig,
@@ -30,6 +34,15 @@ export function formatSecs(secs: number): string {
   if (secs >= 3_600 && secs % 3_600 === 0) return plural(secs / 3_600, "hour");
   if (secs >= 60 && secs % 60 === 0) return plural(secs / 60, "minute");
   return plural(secs, "second");
+}
+
+/** A safe id from a name: lowercase letters, digits and dashes, at most 64 characters. */
+export function slugify(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, DNS_LIMITS.maxSourceIdLen)
+    .replace(/^-+|-+$/g, "");
 }
 
 /** The first validation message for `path`, or null. */

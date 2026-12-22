@@ -70,8 +70,6 @@ export function GroupsPage() {
   const openMembersGroup = membersGroup
     ? (groups.find((g) => g.id === membersGroup.id) ?? membersGroup)
     : null;
-  const deleteRuleCount =
-    deleteGroup && data.ruleCounts ? (data.ruleCounts.get(deleteGroup.id) ?? 0) : null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -132,7 +130,6 @@ export function GroupsPage() {
 
       <DeleteGroupDialog
         group={deleteGroup}
-        ruleCount={deleteRuleCount}
         pending={removeGroup.isPending}
         error={removeGroup.isError ? messageOf(removeGroup.error) : null}
         onClose={() => setDeleteGroup(null)}

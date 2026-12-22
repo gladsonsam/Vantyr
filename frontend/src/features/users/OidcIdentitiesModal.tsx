@@ -6,7 +6,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -53,9 +52,6 @@ export function OidcIdentitiesModal({
       >
         <DialogHeader>
           <DialogTitle className="break-words">Linked identities for {name}</DialogTitle>
-          <DialogDescription>
-            Signing in through any of these identity-provider accounts opens this account.
-          </DialogDescription>
         </DialogHeader>
         {visible && (
           <OidcIdentitiesBody

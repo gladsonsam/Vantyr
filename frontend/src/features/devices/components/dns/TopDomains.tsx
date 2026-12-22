@@ -13,7 +13,7 @@ export function TopDomains({
   rows,
   tone,
   total,
-  noun = "observations",
+  noun = "lookups",
 }: {
   title: string;
   rows: DomainCount[];
@@ -56,9 +56,7 @@ export function TopDomains({
                     blocked ? "size-3.5 text-destructive" : "size-2 fill-primary text-primary",
                   )}
                 />
-                <span className="min-w-0 flex-1 truncate font-mono text-[0.8125rem]">
-                  {row.domain}
-                </span>
+                <span className="min-w-0 flex-1 truncate tabular-nums">{row.domain}</span>
                 <span
                   title={`Seen ${row.count.toLocaleString()} times`}
                   className={cn(

@@ -14,7 +14,7 @@ export function RuleList({ label, children }: { label: string; children: ReactNo
   return <ul aria-label={label}>{children}</ul>;
 }
 
-/** The rounded icon tile at the start of a row; the dot in its corner is the rule's state (mint on, grey off). */
+/** The rounded icon tile at the start of a row; its hue is the rule's state (mint on, grey off). */
 export function RuleIconTile({
   icon: Icon = Zap,
   enabled,
@@ -25,12 +25,9 @@ export function RuleIconTile({
   return (
     <span
       aria-hidden
-      className="relative flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/30 text-muted-foreground"
+      className={`flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/30 ${enabled ? "text-primary" : "text-muted-foreground"}`}
     >
       <Icon className="size-5" aria-hidden />
-      <span
-        className={`absolute -right-1 -top-1 size-2.5 rounded-full border-2 border-background ${enabled ? "bg-primary" : "bg-muted-foreground/50"}`}
-      />
     </span>
   );
 }

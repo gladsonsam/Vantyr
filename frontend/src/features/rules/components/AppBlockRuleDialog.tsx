@@ -4,7 +4,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -61,9 +60,6 @@ export function AppBlockRuleDialog({ target, onClose, ...rest }: AppBlockRuleDia
           <DialogTitle>
             {target?.mode === "edit" ? "Edit app block rule" : "New app block rule"}
           </DialogTitle>
-          <DialogDescription>
-            Closes the app each time it starts on a device in scope.
-          </DialogDescription>
         </DialogHeader>
         {target && <AppBlockRuleFormBody target={target} onClose={onClose} {...rest} />}
       </DialogContent>
@@ -105,7 +101,6 @@ function AppBlockRuleFormBody({
           label="App (EXE name)"
           className="h-9"
           placeholder="e.g. tiktok.exe"
-          description="The executable file name to close, e.g. tiktok.exe."
         />
         <div className="grid gap-5 sm:grid-cols-2">
           <ToggleGroupField
@@ -124,12 +119,7 @@ function AppBlockRuleFormBody({
             placeholder="Shown in the list"
           />
         </div>
-        <FormField
-          control={control}
-          name="scopes"
-          label="Applies to"
-          description="Which devices close this app. Add more rows to cover several groups or devices."
-        >
+        <FormField control={control} name="scopes" label="Applies to">
           {({ field }) => (
             <ScopeRowsEditor
               rows={field.value}
@@ -153,7 +143,7 @@ function AppBlockRuleFormBody({
         </RuleScheduleSection>
       </fieldset>
       <DialogError prefix="Couldn’t save the rule" message={error} />
-      <DialogFooter className="-bottom-4">
+      <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
           Cancel
         </Button>

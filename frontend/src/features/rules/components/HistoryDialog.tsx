@@ -3,7 +3,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -17,7 +16,7 @@ import { Skeleton } from "@vantyr/ui/components/skeleton";
 export function HistoryDialog({
   open,
   title,
-  summary,
+  note,
   loading,
   error,
   errorPrefix,
@@ -29,7 +28,8 @@ export function HistoryDialog({
 }: {
   open: boolean;
   title: string;
-  summary: string;
+  /** Shown under the list, e.g. when only the latest entries are listed. */
+  note?: string;
   loading: boolean;
   /** Why the history could not be loaded, when it could not. */
   error: string | null;
@@ -50,7 +50,6 @@ export function HistoryDialog({
       <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-[min(48rem,calc(100%-2rem))]">
         <DialogHeader>
           <DialogTitle className="break-words">{title}</DialogTitle>
-          <DialogDescription>{summary}</DialogDescription>
         </DialogHeader>
         {error && (
           <div
@@ -74,7 +73,8 @@ export function HistoryDialog({
             {emptyText}
           </p>
         )}
-        <DialogFooter className="-bottom-4">
+        {note ? <p className="text-sm text-muted-foreground">{note}</p> : null}
+        <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose}>
             Close
           </Button>

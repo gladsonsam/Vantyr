@@ -1,13 +1,6 @@
 import { useCallback, useState } from "react";
-import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  EllipsisVertical,
-  Link2,
-  Search,
-  Trash2,
-  UsersRound,
-} from "lucide-react";
+import { EllipsisVertical, Link2, Search, Trash2, UsersRound } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   AlertDialog,
@@ -28,11 +21,6 @@ import {
 } from "@vantyr/ui/components/dropdown-menu";
 import { Kbd, KbdGroup } from "@vantyr/ui/components/kbd";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@vantyr/ui/components/tooltip";
 import { api } from "@/api";
 import { ruleKeys, ruleQueries } from "@/api/queries/rules";
 import { useAgents } from "@/app/providers/useAgents";
@@ -43,9 +31,7 @@ import { WakeDialog } from "@/components/common/WakeDialog";
 import {
   AgentDetailActions,
   AgentInternetAction,
-  AgentQuickLinks,
 } from "@/features/agent-detail/components/AgentDetailActions";
-import { AGENT_QUICK_TOOL_META } from "@/features/agent-detail/lib/agentActionMeta";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import type { AgentAction } from "@/features/agent-detail/lib/agentStatus";
 import { useResolvedAgentInfo } from "@/features/agent-detail/useResolvedAgentInfo";
@@ -59,28 +45,17 @@ import { DevicePeopleDialog } from "./DevicePeople";
 import { MergeDevicesDialog } from "./MergeDevices";
 import { RemoveDeviceDialog } from "./RemoveDevice";
 
-const { icon: TerminalIcon } = AGENT_QUICK_TOOL_META.terminal;
-const { icon: FilesIcon } = AGENT_QUICK_TOOL_META.files;
-
 const MOD_KEY =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
-    ? "⌘"
-    : "Ctrl";
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 type Dialogs = "people" | "merge" | "remove" | null;
 
 /**
- * The device header's quick actions, on every tab of the device: Terminal and Files, the internet
- * status, Power (or Wake on LAN), the ⌘K search and a ⋯ menu for the rest. Agent devices get all of
- * it; a device without an agent only gets the ⋯ menu (people, merge, remove).
+ * What you can do to the device from any of its pages: the internet switch, Power (or Wake on LAN)
+ * and a ⋯ menu for the rest. The tools themselves are in the sidebar. A device without an agent only
+ * gets the ⋯ menu (people, merge, remove).
  */
-export function DeviceHeaderActions({
-  device,
-  rows,
-}: {
-  device: DeviceRow;
-  rows: DeviceRow[];
-}) {
+export function DeviceHeaderActions({ device, rows }: { device: DeviceRow; rows: DeviceRow[] }) {
   const base = `/devices/${device.key}`;
   const [dialog, setDialog] = useState<Dialogs>(null);
   const canAssign = useCanAssignPeople(device);
@@ -90,59 +65,13 @@ export function DeviceHeaderActions({
   return (
     <div className="flex flex-wrap items-center gap-2">
       {agentId ? <AgentActions agentId={agentId} base={base} /> : null}
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Search tools and devices"
-              onClick={openCommandMenu}
-              className="max-sm:hidden"
-            />
-          }
-        >
-          <Search />
-        </TooltipTrigger>
-        <TooltipContent>
-          Search{" "}
-          <KbdGroup>
-            <Kbd>{MOD_KEY}</Kbd>
-            <Kbd>K</Kbd>
-          </KbdGroup>
-        </TooltipContent>
-      </Tooltip>
       <DropdownMenu>
         <DropdownMenuTrigger
-          render={
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="More device actions"
-            />
-          }
+          render={<Button variant="ghost" size="icon" aria-label="More device actions" />}
         >
           <EllipsisVertical />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
-          {agentId ? (
-            <>
-              {/* Terminal and Files sit in the header from md up; below that they live here. */}
-              <DropdownMenuItem
-                className="md:hidden"
-                render={<Link to={`${base}/agent?tab=terminal`} />}
-              >
-                <TerminalIcon /> {AGENT_QUICK_TOOL_META.terminal.label}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                className="md:hidden"
-                render={<Link to={`${base}/agent?tab=files`} />}
-              >
-                <FilesIcon /> {AGENT_QUICK_TOOL_META.files.label}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator className="md:hidden" />
-            </>
-          ) : null}
           {canAssign ? (
             <DropdownMenuItem onClick={() => setDialog("people")}>
               <UsersRound /> Assign people…
@@ -150,8 +79,7 @@ export function DeviceHeaderActions({
           ) : null}
           {canMerge ? (
             <DropdownMenuItem onClick={() => setDialog("merge")}>
-              <Link2 />{" "}
-              {device.members ? "Device connections…" : "Merge devices…"}
+              <Link2 /> {device.members ? "Device connections…" : "Merge devices…"}
             </DropdownMenuItem>
           ) : null}
           <DropdownMenuItem onClick={openCommandMenu}>
@@ -164,10 +92,7 @@ export function DeviceHeaderActions({
           {canRemove ? (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem
-                variant="destructive"
-                onClick={() => setDialog("remove")}
-              >
+              <DropdownMenuItem variant="destructive" onClick={() => setDialog("remove")}>
                 <Trash2 /> Remove device…
               </DropdownMenuItem>
             </>
@@ -175,41 +100,25 @@ export function DeviceHeaderActions({
         </DropdownMenuContent>
       </DropdownMenu>
       {dialog === "people" ? (
-        <DevicePeopleDialog
-          device={device}
-          open
-          onOpenChange={() => setDialog(null)}
-        />
+        <DevicePeopleDialog device={device} open onOpenChange={() => setDialog(null)} />
       ) : null}
       {dialog === "merge" ? (
-        <MergeDevicesDialog
-          device={device}
-          rows={rows}
-          open
-          onOpenChange={() => setDialog(null)}
-        />
+        <MergeDevicesDialog device={device} rows={rows} open onOpenChange={() => setDialog(null)} />
       ) : null}
       {dialog === "remove" ? (
-        <RemoveDeviceDialog
-          device={device}
-          open
-          onOpenChange={() => setDialog(null)}
-        />
+        <RemoveDeviceDialog device={device} open onOpenChange={() => setDialog(null)} />
       ) : null}
     </div>
   );
 }
 
-/** Terminal, Files, Internet and Power for the device's agent. */
+/** Internet and Power for the device's agent. */
 function AgentActions({ agentId, base }: { agentId: string; base: string }) {
   const { user } = useSession();
   const { agents, agentInfo, send } = useAgents();
   const { info, warning, error } = useNotifications();
   const agent = agents[agentId];
-  const { resolvedInfo } = useResolvedAgentInfo(
-    agentId,
-    agentInfo[agentId] ?? null,
-  );
+  const { resolvedInfo } = useResolvedAgentInfo(agentId, agentInfo[agentId] ?? null);
   const queryClient = useQueryClient();
   const role = user?.role ?? null;
   const [pendingAction, setPendingAction] = useState<AgentAction | null>(null);
@@ -222,15 +131,10 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
     select: (res) => Boolean(res.blocked),
   });
   const policy = useMutation({
-    mutationFn: (blocked: boolean) =>
-      api.agentInternetBlockedPut(agentId, { blocked }),
-    onSuccess: (result) =>
-      queryClient.setQueryData(ruleKeys.internetBlocked(agentId), result),
+    mutationFn: (blocked: boolean) => api.agentInternetBlockedPut(agentId, { blocked }),
+    onSuccess: (result) => queryClient.setQueryData(ruleKeys.internetBlocked(agentId), result),
     onError: (e) =>
-      error(
-        "Internet change failed",
-        String((e as { message?: string })?.message ?? e),
-      ),
+      error("Internet change failed", String((e as { message?: string })?.message ?? e)),
     onSettled: () => setConfirmBlock(false),
   });
 
@@ -253,10 +157,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
         return;
       }
       const settle = () =>
-        setTimeout(
-          () => setPendingAction((prev) => (prev === action ? null : prev)),
-          800,
-        );
+        setTimeout(() => setPendingAction((prev) => (prev === action ? null : prev)), 800);
       if (action === "request-info") {
         setPendingAction(action);
         send({
@@ -297,17 +198,13 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       cmd: { type: restart ? "RestartHost" : "ShutdownHost" },
     });
     warning(restart ? "Restart sent" : "Shutdown sent", agentName);
-    setTimeout(
-      () => setPendingAction((prev) => (prev === action ? null : prev)),
-      800,
-    );
+    setTimeout(() => setPendingAction((prev) => (prev === action ? null : prev)), 800);
   };
 
   if (!agent) return null;
   const isViewer = role === "viewer";
   return (
     <>
-      <AgentQuickLinks base={base} online={agent.online} />
       <AgentInternetAction
         base={base}
         blocked={internet.data ?? null}
@@ -319,10 +216,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       <AgentDetailActions
         agent={agent}
         isViewer={isViewer}
-        systemControlAvailable={capabilityAvailable(
-          resolvedInfo,
-          "system_control",
-        )}
+        systemControlAvailable={capabilityAvailable(resolvedInfo, "system_control")}
         pendingAction={pendingAction}
         onAction={runAction}
       />
@@ -346,9 +240,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
         }}
       />
       <AlertDialog
-        open={
-          confirmAction === "restart-host" || confirmAction === "shutdown-host"
-        }
+        open={confirmAction === "restart-host" || confirmAction === "shutdown-host"}
         onOpenChange={(open) => {
           if (!open) setConfirmAction(null);
         }}
@@ -360,11 +252,6 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
                 ? `Restart ${agentName}?`
                 : `Shut down ${agentName}?`}
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirmAction === "restart-host"
-                ? "Unsaved work may be lost."
-                : "You may need Wake on LAN to bring it back."}
-            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -378,18 +265,14 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Block internet on {agentName}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Everything on the device loses internet access, except its
-              connection to Vantyr.{" "}
-              {agentOnline
-                ? "This takes effect right away."
-                : "The device is offline, so it applies when it reconnects."}
-            </AlertDialogDescription>
+            {agentOnline ? null : (
+              <AlertDialogDescription>
+                It’s offline, so this applies when it reconnects.
+              </AlertDialogDescription>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={policy.isPending}>
-              Cancel
-            </AlertDialogCancel>
+            <AlertDialogCancel disabled={policy.isPending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               disabled={policy.isPending}

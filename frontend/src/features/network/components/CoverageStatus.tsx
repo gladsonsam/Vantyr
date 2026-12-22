@@ -18,7 +18,6 @@ const VERIFICATION_TONE: Record<Verification, { text: string; label: string }> =
 function Status({ text, label, className }: { text: string; label: string; className?: string }) {
   return (
     <span className={cn("inline-flex items-center gap-1.5 text-sm font-medium", text, className)}>
-      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
       {label}
     </span>
   );

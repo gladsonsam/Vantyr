@@ -7,7 +7,7 @@ import { WakeDialog } from "@/components/common/WakeDialog";
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Plus } from "lucide-react";
+import { Network, Plus, TriangleAlert } from "lucide-react";
 import { api } from "@/api";
 import { enrollmentKeys, enrollmentQueries } from "@/api/queries/enrollment";
 import type { PendingAgentClaim } from "@/features/enrollment/PendingApprovalsCard";
@@ -23,7 +23,6 @@ import {
   useFleetPreferences,
 } from "@/features/fleet/lib/fleetPreferences";
 import type { TabKey } from "@/features/agent-detail/lib/agentTabNav";
-import { cn } from "@/lib/utils";
 import { useAgents } from "@/app/providers/useAgents";
 import { useSession } from "@/app/providers/useSession";
 import { usePageHeader } from "@/app/shell/usePageHeader";
@@ -127,13 +126,11 @@ export function OverviewPage() {
         {(hasHousehold || partialError) && (
           <Popover>
             <PopoverTrigger render={<Button variant="outline" />}>
-              <span
-                className={cn(
-                  "size-2 rounded-full",
-                  partialError ? "bg-warning" : "bg-success",
-                )}
-                aria-hidden="true"
-              />
+              {partialError ? (
+                <TriangleAlert className="text-warning" aria-hidden="true" />
+              ) : (
+                <Network aria-hidden="true" />
+              )}
               Network
             </PopoverTrigger>
             <PopoverContent className="w-80">

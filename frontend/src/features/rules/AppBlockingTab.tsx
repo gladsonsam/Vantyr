@@ -80,10 +80,7 @@ export function AppBlockingTab({ groups, agents }: AppBlockingTabProps) {
         onClose={() => setDeleteRule(null)}
         onConfirm={() => deleteRule && remove.mutate(deleteRule)}
       >
-        {deleteRule?.exe_pattern} stops being closed on{" "}
-        {deleteRule ? appBlockScopeLabels(deleteRule, groups, agentsById).join(", ") : ""} as
-        devices get the change; offline devices when they reconnect. What it already closed stays in
-        Events, but this rule’s own history can no longer be opened. This can’t be undone.
+        Its history goes too. This can’t be undone.
         {remove.isError && (
           <span role="alert" className="mt-2 block text-destructive">
             Couldn’t delete it: {errorText(remove.error)}

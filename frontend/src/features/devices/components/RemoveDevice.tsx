@@ -3,12 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trash2, Undo2 } from "lucide-react";
 import { z } from "zod";
 import { Button } from "@vantyr/ui/components/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-  DialogDescription,
-} from "@vantyr/ui/components/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@vantyr/ui/components/dialog";
 import {
   AlertDialog,
   AlertDialogContent,
@@ -53,12 +48,7 @@ export function RemoveDeviceDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Remove {device.label}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Removes it from your device list and keeps its history. It won’t disconnect or block it.
-            {device.members
-              ? ` This includes its ${device.members.length} linked connections.`
-              : ""}
-          </AlertDialogDescription>
+          <AlertDialogDescription>Its history is kept.</AlertDialogDescription>
         </AlertDialogHeader>
         {mutation.isError ? (
           <p role="alert" className="text-sm text-destructive">
@@ -154,7 +144,6 @@ export function RemovedDevices() {
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogTitle>Removed devices</DialogTitle>
-          <DialogDescription>Restore a device to show it again.</DialogDescription>
           {query.isPending ? (
             <p className="text-sm text-muted-foreground">Loading…</p>
           ) : query.isError ? (

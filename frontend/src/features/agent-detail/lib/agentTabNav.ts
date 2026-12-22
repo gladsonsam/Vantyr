@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   Globe,
   Package,
+  FileCode,
   FileText,
   Settings,
   ShieldBan,
@@ -44,42 +45,50 @@ export function isTabKey(value: string | null): value is TabKey {
 
 type AgentTabIcon = LucideIcon;
 
-/**
- * Every agent tool belongs to one of five top-level sections of the device workspace. The sections
- * are the device page's tab bar; the tools inside a section are its flat sub-tabs. The URL stays
- * `?tab=<TabKey>`, so every tool keeps its address.
- */
-export type AgentSectionId = "live" | "activity" | "monitor" | "manage" | "settings";
-
-export const AGENT_SECTION_ORDER: AgentSectionId[] = [
-  "live",
+/** Six views of the same history. They share one sidebar entry (Activity) and one row of tabs. */
+export const ACTIVITY_VIEWS: TabKey[] = [
   "activity",
-  "monitor",
-  "manage",
-  "settings",
+  "urls",
+  "windows",
+  "keys",
+  "alerts",
+  "analytics",
 ];
 
-export const AGENT_SECTION_SUBTABS: Record<AgentSectionId, TabKey[]> = {
-  live: ["live"],
-  activity: ["activity", "recall", "analytics"],
-  monitor: ["urls", "windows", "keys", "alerts"],
-  manage: ["control", "software", "files", "scripts", "terminal", "specs", "logs"],
-  settings: ["settings"],
-};
+export interface AgentNavGroup {
+  /** No heading for the first group: what you look at most needs no title. */
+  label: string | null;
+  tabs: TabKey[];
+}
 
-export const AGENT_SECTION_META: Record<AgentSectionId, { label: string; icon: AgentTabIcon }> = {
-  live: { label: "Live", icon: Monitor },
-  activity: { label: "Activity", icon: Activity },
-  monitor: { label: "Monitor", icon: Globe },
-  manage: { label: "Manage", icon: Cpu },
-  settings: { label: "Settings", icon: Settings },
-};
+/**
+ * The device's sidebar: every tool in plain sight, one click away. `activity` stands for all of
+ * `ACTIVITY_VIEWS`. The URL stays `?tab=<TabKey>`, so every tool keeps its address.
+ */
+export const AGENT_NAV_GROUPS: AgentNavGroup[] = [
+  { label: null, tabs: ["live", "activity", "recall"] },
+  { label: "Control", tabs: ["control", "files", "terminal", "scripts", "software"] },
+  { label: "System", tabs: ["specs", "logs", "settings"] },
+];
 
-export function agentSectionFromTabKey(tab: TabKey): AgentSectionId {
-  for (const section of AGENT_SECTION_ORDER) {
-    if (AGENT_SECTION_SUBTABS[section].includes(tab)) return section;
-  }
-  return "activity";
+/** The sidebar entry that is open for a tool. */
+export function agentNavTab(tab: TabKey): TabKey {
+  return ACTIVITY_VIEWS.includes(tab) ? "activity" : tab;
+}
+
+/** The sidebar's name for an entry; the other names come from `AGENT_TAB_META`. */
+export function agentNavLabel(tab: TabKey): string {
+  return tab === "activity" ? "Activity" : AGENT_TAB_META[tab].label;
+}
+
+/** Every tool, in sidebar order. */
+const TAB_ORDER: TabKey[] = AGENT_NAV_GROUPS.flatMap((group) =>
+  group.tabs.flatMap((tab) => (tab === "activity" ? ACTIVITY_VIEWS : [tab])),
+);
+
+function groupLabel(tab: TabKey): string {
+  if (ACTIVITY_VIEWS.includes(tab)) return "activity";
+  return (AGENT_NAV_GROUPS.find((group) => group.tabs.includes(tab))?.label ?? "").toLowerCase();
 }
 
 /** Agent page tab from the `?tab=` query value. */
@@ -99,9 +108,9 @@ interface AgentTabDefinition {
 
 export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
   live: {
-    label: "Live desktop",
+    label: "Screen",
     hint: "Watch and control the screen",
-    keywords: ["screen", "remote", "view", "control", "desktop"],
+    keywords: ["live", "remote", "view", "control", "desktop"],
     icon: Monitor,
   },
   activity: {
@@ -117,9 +126,9 @@ export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
     icon: History,
   },
   analytics: {
-    label: "Analytics",
+    label: "Usage",
     hint: "Browsing time and top sites",
-    keywords: ["usage", "charts", "categories", "stats", "reports"],
+    keywords: ["analytics", "charts", "categories", "stats", "reports"],
     icon: BarChart3,
   },
   urls: {
@@ -135,15 +144,15 @@ export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
     icon: Keyboard,
   },
   windows: {
-    label: "App windows",
+    label: "Apps",
     hint: "Which apps and windows were in use",
-    keywords: ["apps", "programs", "focus", "titles"],
+    keywords: ["windows", "programs", "focus", "titles"],
     icon: LayoutGrid,
   },
   alerts: {
-    label: "Rule events",
+    label: "Alerts",
     hint: "Alerts raised by rules",
-    keywords: ["alerts", "events", "triggers", "notifications"],
+    keywords: ["rule", "events", "triggers", "notifications"],
     icon: Zap,
   },
   specs: {
@@ -165,10 +174,10 @@ export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
     icon: FolderOpen,
   },
   scripts: {
-    label: "Run scripts",
+    label: "Scripts",
     hint: "Run commands on the device",
     keywords: ["scripts", "powershell", "bash", "command", "automation", "run"],
-    icon: Terminal,
+    icon: FileCode,
   },
   control: {
     label: "Blocking",
@@ -216,7 +225,7 @@ function tokenScore(tab: TabKey, token: string): number | null {
   if (label.startsWith(token)) return 0;
   if (wordStarts(label, token)) return 1;
   if (label.includes(token)) return 2;
-  const group = AGENT_SECTION_META[agentSectionFromTabKey(tab)].label.toLowerCase();
+  const group = groupLabel(tab);
   const loose = `${meta.keywords.join(" ")} ${meta.hint}`.toLowerCase();
   if (wordStarts(loose, token)) return 3;
   if (wordStarts(group, token)) return 4;
@@ -227,10 +236,9 @@ function tokenScore(tab: TabKey, token: string): number | null {
 /** Tools matching every word of `query`, best match first (catalog order breaks ties). Empty query → no filtering. */
 export function searchAgentTabs(query: string): TabKey[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0)
-    return AGENT_SECTION_ORDER.flatMap((section) => AGENT_SECTION_SUBTABS[section]);
+  if (tokens.length === 0) return TAB_ORDER;
   const ranked: { tab: TabKey; score: number; order: number }[] = [];
-  AGENT_SECTION_ORDER.flatMap((section) => AGENT_SECTION_SUBTABS[section]).forEach((tab, order) => {
+  TAB_ORDER.forEach((tab, order) => {
     let score = 0;
     for (const token of tokens) {
       const s = tokenScore(tab, token);

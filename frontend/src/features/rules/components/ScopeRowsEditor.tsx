@@ -18,20 +18,15 @@ export function ScopeRowsEditor({
   onChange,
   groups,
   agents,
-  divided = true,
 }: {
   rows: ScopeFormRow[];
   onChange: (rows: ScopeFormRow[]) => void;
   groups: AgentGroup[];
   agents: Agent[];
-  /** Draw a hairline under each row. */
-  divided?: boolean;
 }) {
   const groupOptions = groups.map((g) => ({ label: g.name, value: g.id }));
   const agentOptions = agents.map((a) => ({ label: a.name, value: a.id }));
-  const rowClass = divided
-    ? "flex flex-wrap items-center gap-2 border-b border-border/60 pb-3"
-    : "flex flex-wrap items-center gap-2";
+  const rowClass = "flex flex-wrap items-center gap-2";
 
   const rowKeys = useRowKeys(rows);
   return (
@@ -86,7 +81,7 @@ export function ScopeRowsEditor({
       <Button
         type="button"
         variant="ghost"
-        className="self-start pointer-coarse:h-9"
+        className="-ml-3 self-start pointer-coarse:h-9"
         onClick={() => onChange([...rows, emptyScopeRow()])}
       >
         <Plus /> Add scope

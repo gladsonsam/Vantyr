@@ -37,8 +37,8 @@ export function Field({
   );
 }
 
-/** Coloured text with a leading dot; never a chip. */
-export function DotText({
+/** Status as coloured text; never a chip. */
+export function ToneText({
   tone,
   children,
 }: {
@@ -51,12 +51,7 @@ export function DotText({
     destructive: "text-destructive",
     muted: "text-muted-foreground",
   }[tone];
-  return (
-    <span className={`inline-flex items-center gap-1.5 ${color}`}>
-      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
-      {children}
-    </span>
-  );
+  return <span className={`inline-flex items-center gap-1.5 ${color}`}>{children}</span>;
 }
 
 /**

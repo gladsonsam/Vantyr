@@ -5,7 +5,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -51,9 +50,6 @@ export function CreateUserModal({
       >
         <DialogHeader>
           <DialogTitle>Create user</DialogTitle>
-          <DialogDescription>
-            They sign in with this username and a temporary password.
-          </DialogDescription>
         </DialogHeader>
         {visible && (
           <CreateUserForm onDismiss={onDismiss} onCreate={onCreate} onBusyChange={setBusy} />

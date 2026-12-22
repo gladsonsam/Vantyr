@@ -32,7 +32,6 @@ interface Props {
   online: boolean;
   sessions: Session[];
   loading: boolean;
-  lastSeen: string;
   onReview: () => void;
   hasMore: boolean;
   loadingMore: boolean;
@@ -46,7 +45,6 @@ export function OverviewHistory({
   online,
   sessions,
   loading,
-  lastSeen,
   onReview,
   hasMore,
   loadingMore,
@@ -180,11 +178,6 @@ export function OverviewHistory({
         </div>
       }
     >
-      {!online ? (
-        <div className="text-sm text-muted-foreground">
-          Offline · Last seen {lastSeen}
-        </div>
-      ) : null}
       <div className="grid min-w-0 gap-6 lg:grid-cols-2">
         <section aria-label="Activity sessions" className="min-w-0 space-y-3">
           {loading ? (
@@ -257,8 +250,8 @@ export function OverviewHistory({
                     {prettyAppLabel({
                       exeName: session.appName,
                       appDisplay: session.appDisplayName,
-                    })}{" "}
-                    · {formatDuration(session.duration)}
+                    })}
+                    <span className="ml-2 tabular-nums">{formatDuration(session.duration)}</span>
                   </span>
                 </span>
               </Button>
@@ -305,8 +298,8 @@ export function OverviewHistory({
                 dateTime={current.captured_at}
                 className="text-xs text-muted-foreground"
               >
-                {timeIn(timezone, current.captured_at)} · Display{" "}
-                {current.monitor + 1}
+                {timeIn(timezone, current.captured_at)}
+                {current.monitor > 0 ? `, display ${current.monitor + 1}` : null}
               </time>
             ) : null}
           </div>

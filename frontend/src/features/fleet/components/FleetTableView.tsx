@@ -181,7 +181,7 @@ export function FleetTableView({
                         </span>
 
                         {hasValue(row.ip) ? (
-                          <span className="truncate font-mono">{row.ip}</span>
+                          <span className="truncate tabular-nums">{row.ip}</span>
                         ) : (
                           <span className="truncate">No IP reported</span>
                         )}
@@ -231,7 +231,9 @@ export function FleetTableView({
                   <TableCell className="hidden @4xl:table-cell">
                     <div className="flex items-center gap-1.5">
                       {row.version ? (
-                        <span className="font-mono text-xs">v{normalizeVersion(row.version)}</span>
+                        <span className="tabular-nums text-xs">
+                          v{normalizeVersion(row.version)}
+                        </span>
                       ) : (
                         <span className="font-sans text-xs text-muted-foreground">Unknown</span>
                       )}

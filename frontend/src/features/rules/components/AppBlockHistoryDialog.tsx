@@ -26,18 +26,13 @@ export function AppBlockHistoryDialog({
   });
   const events = historyQuery.data ?? NO_EVENTS;
   const error = historyQuery.isError ? errorText(historyQuery.error) : null;
-  const unknown = error !== null || historyQuery.isPending;
   const count = events.length;
 
   return (
     <HistoryDialog
       open={rule !== null}
       title={`History / ${rule ? appBlockTitle(rule) : ""}`}
-      summary={
-        unknown || count === 0
-          ? "Each time this rule closed an app, newest first."
-          : `${count} ${count === 1 ? "closure" : "closures"}, newest first${count >= HISTORY_LIMIT ? `. Only the latest ${HISTORY_LIMIT} are shown` : ""}.`
-      }
+      note={count >= HISTORY_LIMIT ? `Showing the latest ${HISTORY_LIMIT}` : undefined}
       loading={historyQuery.isPending && rule !== null}
       error={error}
       errorPrefix="Couldn’t load this rule’s history"

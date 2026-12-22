@@ -38,12 +38,9 @@ import {
 } from "./HouseholdForms";
 import { KIND_LABEL, ROLE_LABEL, STATUS_TONE, TYPE_LABEL } from "./labels";
 
-function Dot({ text, label }: { text: string; label: string }) {
+function Status({ text, label }: { text: string; label: string }) {
   return (
-    <span className={`inline-flex items-center gap-1.5 text-sm font-medium ${text}`}>
-      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
-      {label}
-    </span>
+    <span className={`inline-flex items-center gap-1.5 text-sm font-medium ${text}`}>{label}</span>
   );
 }
 
@@ -186,7 +183,7 @@ function AssignmentsSection({
             layout="switch"
           >
             <div className="flex items-center gap-2">
-              <Dot
+              <Status
                 text={a.active ? "text-success" : "text-muted-foreground"}
                 label={a.active ? "Active" : "Inactive"}
               />
@@ -230,7 +227,7 @@ function ConnectionRow({
         <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-3 text-sm font-medium">
             {KIND_LABEL[connection.kind]}
-            <Dot {...tone} />
+            <Status {...tone} />
           </div>
           <div className="text-[0.8125rem] text-muted-foreground">
             Last seen <TimeAgo iso={connection.last_seen_at} />

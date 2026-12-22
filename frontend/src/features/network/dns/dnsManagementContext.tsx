@@ -1,20 +1,11 @@
-import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Navigate } from "react-router-dom";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { Button } from "@vantyr/ui/components/button";
 import { useDnsManagement } from "@/api/queries/dnsManagement";
-import type { DnsDesiredView, DnsSupportedView } from "@/api/types";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
-import { CONFLICT_MESSAGE, useDnsEditor, type DnsEditor } from "./dnsEditor";
-
-interface DnsManagement {
-  householdId: string;
-  desired: DnsDesiredView | null;
-  supported: DnsSupportedView;
-  editor: DnsEditor;
-}
-
-const Context = createContext<DnsManagement | null>(null);
+import { CONFLICT_MESSAGE, useDnsEditor } from "./dnsEditor";
+import { DnsManagementContext, useOptionalDnsManagement, type DnsManagement } from "./useDnsConfig";
 
 /**
  * One saved config and one editor for every DNS sub-page, so a conflict, a message or an unsaved draft is
@@ -23,9 +14,15 @@ const Context = createContext<DnsManagement | null>(null);
  */
 export function DnsManagementProvider({
   householdId,
+  optional = false,
+  quiet = false,
   children,
 }: {
   householdId: string;
+  /** Render the page even while the saved config is loading or could not be loaded. */
+  optional?: boolean;
+  /** Leave out the shared "Saved" line, for a page that shows each result where it was made. */
+  quiet?: boolean;
   children: ReactNode;
 }) {
   const query = useDnsManagement(householdId);
@@ -37,14 +34,14 @@ export function DnsManagementProvider({
     [householdId, desired, supported, editor],
   );
 
-  if (query.isPending) {
+  if (query.isPending && !optional) {
     return (
       <div className="flex items-center justify-center gap-2 rounded-xl border border-border/70 bg-card/10 py-12 text-sm text-muted-foreground">
         <Spinner /> Loading…
       </div>
     );
   }
-  if (query.isError) {
+  if (query.isError && !optional) {
     return (
       <LoadFailedCard
         message="Couldn’t load the DNS configuration."
@@ -53,7 +50,7 @@ export function DnsManagementProvider({
     );
   }
   return (
-    <Context.Provider value={context}>
+    <DnsManagementContext.Provider value={context}>
       <div className="space-y-6">
         {editor.conflict ? (
           <div
@@ -73,14 +70,14 @@ export function DnsManagementProvider({
             {editor.error}
           </p>
         ) : null}
-        {editor.message ? (
+        {editor.message && !quiet ? (
           <p role="status" className="text-sm text-muted-foreground">
             {editor.message}
           </p>
         ) : null}
         {children}
       </div>
-    </Context.Provider>
+    </DnsManagementContext.Provider>
   );
 }
 
@@ -89,7 +86,7 @@ export function RequireDnsManagement({
 }: {
   children: (management: DnsManagement) => ReactNode;
 }) {
-  const management = useContext(Context);
+  const management = useOptionalDnsManagement();
   if (!management) return <Navigate to="/network/dns" replace />;
   return <>{children(management)}</>;
 }

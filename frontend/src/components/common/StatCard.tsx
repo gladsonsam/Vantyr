@@ -3,8 +3,8 @@ import { Sparkline } from "@/components/common/Sparkline";
 import { cn } from "@/lib/utils";
 
 /**
- * An outlined figure card: the number top left, a small delta top right, a trend line across the
- * bottom, and the label in the card's hue underneath. `hue` is a text-* class (e.g. text-info).
+ * One figure: its name, the number with a quiet detail beside it, and a trend line along the bottom
+ * edge. `hue` is a text-* class (e.g. text-info) and colours the line only.
  */
 export function StatCard({
   label,
@@ -23,21 +23,21 @@ export function StatCard({
   hue: string;
 }) {
   return (
-    <div className="min-w-0 space-y-3">
-      <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
-        <div className={cn("flex items-start justify-between gap-2 px-5 pt-5", hue)}>
-          <div className="min-w-0 truncate text-3xl font-semibold tabular-nums tracking-tight text-foreground">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/10">
+      <div className="space-y-1 px-5 pt-4 pb-5">
+        <div className="text-sm text-muted-foreground">{label}</div>
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <span className="truncate text-2xl font-semibold tabular-nums tracking-tight">
             {value}
-          </div>
-          {delta ? <span className="text-sm font-medium tabular-nums">{delta}</span> : null}
+          </span>
+          {delta ? (
+            <span className="text-sm tabular-nums text-muted-foreground">{delta}</span>
+          ) : null}
         </div>
-        {trend ? (
-          <Sparkline values={trend} max={trendMax} className={cn("mt-4 block h-16 w-full", hue)} />
-        ) : (
-          <div className="h-5" />
-        )}
       </div>
-      <div className={cn("px-1 text-base font-medium", hue)}>{label}</div>
+      {trend ? (
+        <Sparkline values={trend} max={trendMax} className={cn("mt-auto block h-14 w-full", hue)} />
+      ) : null}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Check, Dices, ExternalLink, EyeOff, ShieldCheck, Trash2 } from "lucide-react";
+import { ArrowRight, Check, Dices, ExternalLink, EyeOff, ShieldCheck, Trash2 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
 import { Switch } from "@/components/common/SettingsSwitch";
@@ -14,10 +14,13 @@ import type {
   DnsSubscriptionSource,
   DnsBlockingList,
 } from "@/api/types";
-import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
 import { DnsCustomRulesCard } from "@/features/network/dns/DnsCustomRulesCard";
 import { DnsListsCard } from "@/features/network/dns/DnsListsCard";
 import { RequireDnsManagement } from "@/features/network/dns/dnsManagementContext";
+import {
+  customBlockedDomains,
+  setCustomBlockedDomains,
+} from "@/features/network/dns/dnsQuickRules";
 import type { DnsEditor } from "@/features/network/dns/dnsEditor";
 import { CategorySetup } from "./CategorySetup";
 
@@ -106,37 +109,9 @@ function BlockingControls({
       void status.refetch();
     }
   };
-  const customService = desired?.config.catalog?.services.find(
-    (service) => service.id === "custom-domains",
-  );
-  const customDomains = customService?.domains ?? [];
+  const customDomains = customBlockedDomains(desired);
   const saveDomains = async (domains: typeof customDomains) => {
-    const otherServices =
-      desired?.config.catalog?.services.filter((service) => service.id !== "custom-domains") ?? [];
-    const selectedServices =
-      desired?.config.selected_services.filter((id) => id !== "custom-domains") ?? [];
-    const services = domains.length
-      ? [
-          ...otherServices,
-          {
-            id: "custom-domains",
-            label: "Websites you block",
-            version: String(version + 1),
-            domains,
-          },
-        ]
-      : otherServices;
-    const ok = await editor.run(
-      [
-        { op: "set_catalog", catalog: { version: `local-${version + 1}`, services } },
-        {
-          op: "select_services",
-          ids: domains.length ? [...selectedServices, "custom-domains"] : selectedServices,
-        },
-      ],
-      version,
-    );
-    if (ok) setDomain("");
+    if (await editor.run(setCustomBlockedDomains(desired, domains), version)) setDomain("");
   };
   const addDomain = (event: FormEvent) => {
     event.preventDefault();
@@ -146,7 +121,6 @@ function BlockingControls({
   };
   return (
     <div className="space-y-6">
-      <SettingsPageHeader title="Blocking" />
       <RecommendedBlocking
         editor={editor}
         catalog={catalog}
@@ -223,14 +197,16 @@ function BlockingControls({
           </ul>
         ) : null}
       </section>
-      <p className="text-sm">
-        <Link
-          to="/network/activity?source=dns&decision=deny"
-          className="text-primary underline-offset-4 hover:underline"
-        >
-          View blocked activity
-        </Link>
-      </p>
+      <Link
+        to="/network/dns/services"
+        className="flex items-center justify-between gap-4 rounded-xl border border-border px-4 py-4 text-sm outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span>
+          <span className="block font-medium">Apps and services</span>
+          <span className="text-muted-foreground">Block popular apps with one switch</span>
+        </span>
+        <ArrowRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      </Link>
       {customRules ? <DnsCustomRulesCard desired={desired} editor={editor} /> : null}
       <details className="rounded-xl border border-border px-4 py-3">
         <summary className="cursor-pointer text-sm font-medium">Lists & updates</summary>

@@ -79,7 +79,7 @@ export function ConfirmUserDialog({
   finalFocus?: () => HTMLElement | null;
   error: string | null;
   errorPrefix: string;
-  children: ReactNode;
+  children?: ReactNode;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -96,9 +96,7 @@ export function ConfirmUserDialog({
       >
         <AlertDialogHeader>
           <AlertDialogTitle className="break-words">{title}</AlertDialogTitle>
-          <AlertDialogDescription render={<div className="flex flex-col gap-2" />}>
-            {children}
-          </AlertDialogDescription>
+          {children ? <AlertDialogDescription>{children}</AlertDialogDescription> : null}
         </AlertDialogHeader>
         <DialogError prefix={errorPrefix} message={error} />
         <AlertDialogFooter>

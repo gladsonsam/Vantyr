@@ -1,4 +1,3 @@
-import { TriangleAlert } from "lucide-react";
 import { errorText } from "@/api";
 import type { NetworkSetupGrantIssued } from "@/api/types";
 import { Button } from "@vantyr/ui/components/button";
@@ -51,21 +50,20 @@ export function SecretDialog({
                   device against your dashboard sign-in session.
                 </HelpTip>
               </DialogTitle>
-              <DialogDescription className="flex items-start gap-2 text-warning">
-                <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                Shown once. You will not see this secret again.
+              <DialogDescription className="text-warning">
+                Copy it now. It won’t be shown again.
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-3">
               <div>
                 <div className="mb-1 text-xs text-muted-foreground">Grant id</div>
-                <div className="rounded-xl border border-border/70 bg-card/10 p-3 font-mono text-xs break-all select-all">
+                <div className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all">
                   {issued.grant_id}
                 </div>
               </div>
               <div>
                 <div className="mb-1 text-xs text-muted-foreground">Secret</div>
-                <div className="rounded-xl border border-border/70 bg-card/10 p-3 font-mono text-xs break-all select-all">
+                <div className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all">
                   {issued.secret}
                 </div>
               </div>
@@ -78,7 +76,6 @@ export function SecretDialog({
                 {left > 0 ? formatCountdown(left) : "Expired"}
               </KeyValueCard>
             </KeyValueGrid>
-            <p className="text-[0.8125rem] text-muted-foreground">{issued.note}</p>
             <div className="flex flex-wrap gap-2">
               <CopyTextButton text={issued.secret} label="Copy secret" />
               <CopyTextButton text={issued.grant_id} label="Copy grant id" />

@@ -66,20 +66,3 @@ export function createdOn(createdAt: string): { short: string; full: string } | 
     full: date.toLocaleString(),
   };
 }
-
-/** What a role change does, for the confirmation: the new access and that the person is signed out. */
-export function roleChangeConsequence(
-  user: DashboardUser,
-  role: DashboardRole,
-  isSelf: boolean,
-): string[] {
-  const description = ROLE_OPTIONS.find((o) => o.value === role)?.description ?? "";
-  const lines = [description];
-  lines.push(
-    isSelf
-      ? "You will be signed out right away and sign back in with the new role."
-      : `${userLabel(user)} will be signed out everywhere and sign back in with the new role.`,
-  );
-  if (isSelf && role !== "admin") lines.push("You will no longer be able to manage users.");
-  return lines;
-}

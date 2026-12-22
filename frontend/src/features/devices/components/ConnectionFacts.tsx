@@ -56,6 +56,7 @@ export function ConnectionFacts({
             ),
           },
           { id: "seen", label: seenLabel, value: <TimeAgo iso={connection.lastSeenAt} /> },
+          ...(children ? [{ id: "action", label: "", value: children }] : []),
         ]}
       />
     );

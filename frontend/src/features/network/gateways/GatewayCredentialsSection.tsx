@@ -8,7 +8,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -41,7 +40,6 @@ function credentialState(credential: NetworkGatewayCredential): {
 function RequestDialog({
   kind,
   title,
-  description,
   triggerContent,
   triggerDisabled,
   submitLabel,
@@ -52,7 +50,6 @@ function RequestDialog({
 }: {
   kind: NetworkGateway["kind"];
   title: string;
-  description: string;
   triggerContent: ReactNode;
   triggerDisabled?: boolean;
   submitLabel: string;
@@ -77,7 +74,6 @@ function RequestDialog({
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <CredentialRequestFields
           values={values}
@@ -178,7 +174,6 @@ export function GatewayCredentialsSection({
           <RequestDialog
             kind={gateway.kind}
             title="Issue worker token"
-            description="The token is shown once. Existing tokens keep working until they expire or are revoked. Request each command the worker needs."
             triggerContent={
               <>
                 <Plus /> Issue token
@@ -218,10 +213,7 @@ export function GatewayCredentialsSection({
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex items-center gap-2 text-sm font-medium">
-                    <span className={`flex items-center gap-1.5 ${state.text}`}>
-                      <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-                      {state.label}
-                    </span>
+                    <span className={`flex items-center gap-1.5 ${state.text}`}>{state.label}</span>
                     <span className="text-muted-foreground">
                       / {credential.allowed_commands.join(", ")}
                     </span>
@@ -243,7 +235,6 @@ export function GatewayCredentialsSection({
                     <RequestDialog
                       kind={gateway.kind}
                       title="Rotate worker token"
-                      description="Issues a replacement token, shown once. Choose its commands and expiry; the previous token's commands are pre-checked. The old token keeps working until it expires or is revoked."
                       triggerContent={
                         <>
                           <RefreshCw /> Rotate

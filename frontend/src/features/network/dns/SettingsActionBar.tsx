@@ -74,7 +74,8 @@ export function ConfirmButton({
 }: {
   label: string;
   title: string;
-  body: ReactNode;
+  /** One short sentence, only when the title doesn't say it all. */
+  body?: ReactNode;
   confirmLabel: string;
   disabled?: boolean;
   onConfirm: () => void | Promise<unknown>;

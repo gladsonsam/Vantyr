@@ -33,11 +33,7 @@ export function ScriptRunHistoryDialog({
     <HistoryDialog
       open={script !== null}
       title={`Run history / ${script?.name ?? ""}`}
-      summary={
-        error !== null || query.isPending || count === 0
-          ? "Each run on each device, newest first."
-          : `${count} ${count === 1 ? "run" : "runs"}, newest first${count >= HISTORY_LIMIT ? `. Only the latest ${HISTORY_LIMIT} are shown` : ""}.`
-      }
+      note={count >= HISTORY_LIMIT ? `Showing the latest ${HISTORY_LIMIT}` : undefined}
       loading={query.isPending && script !== null}
       error={error}
       errorPrefix="Couldn’t load this script’s runs"

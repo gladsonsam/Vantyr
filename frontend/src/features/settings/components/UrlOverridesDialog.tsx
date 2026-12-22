@@ -7,7 +7,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -126,10 +125,6 @@ export function UrlOverridesDialog({
       <DialogContent className="max-h-[90svh] overflow-y-auto sm:max-w-[min(42rem,calc(100%-2rem))]">
         <DialogHeader>
           <DialogTitle>URL category overrides</DialogTitle>
-          <DialogDescription>
-            An override pins a domain, or every URL starting with a prefix, to a category. Overrides
-            win over the downloaded lists and survive list updates.
-          </DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col gap-6">

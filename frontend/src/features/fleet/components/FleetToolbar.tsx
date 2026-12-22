@@ -16,7 +16,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -358,9 +357,6 @@ function SaveFleetViewDialog({
         >
           <DialogHeader>
             <DialogTitle>Save view</DialogTitle>
-            <DialogDescription>
-              Saves the current search, status, favorites, sort and layout.
-            </DialogDescription>
           </DialogHeader>
           <Field>
             <FieldLabel htmlFor="fleet-view-name">View name</FieldLabel>

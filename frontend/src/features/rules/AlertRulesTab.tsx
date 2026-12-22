@@ -23,7 +23,7 @@ import { AlertRuleList, type AlertRuleAction } from "./components/AlertRuleList"
 import { useAlertRuleHistory } from "./hooks/useAlertRuleHistory";
 import { useAlertRuleMutations } from "./hooks/useAlertRuleMutations";
 import { useAlertRuleSearch } from "./hooks/useAlertRuleSearch";
-import { ruleCountSummary, ruleTitle, scopeLabels } from "./lib/alertRuleSummary";
+import { ruleCountSummary, ruleTitle } from "./lib/alertRuleSummary";
 
 const NO_RULES: AlertRule[] = [];
 
@@ -75,7 +75,6 @@ export function AlertRulesTab({ groups, agents }: AlertRulesTabProps) {
     <AlertRuleDialogs
       groups={groups}
       agents={agents}
-      agentsById={agentsById}
       ruleDialog={ruleDialog}
       saving={save.isPending}
       saveError={save.isError ? errorText(save.error) : null}
@@ -300,7 +299,6 @@ function Notice({ message, onDismiss }: { message: string; onDismiss: () => void
 function AlertRuleDialogs({
   groups,
   agents,
-  agentsById,
   ruleDialog,
   saving,
   saveError,
@@ -317,7 +315,6 @@ function AlertRuleDialogs({
 }: {
   groups: AgentGroup[];
   agents: Agent[];
-  agentsById: Record<string, Agent>;
   ruleDialog: AlertRuleDialogTarget;
   saving: boolean;
   saveError: string | null;
@@ -350,10 +347,7 @@ function AlertRuleDialogs({
         onClose={onCloseDelete}
         onConfirm={onDelete}
       >
-        It stops applying right away to{" "}
-        {deleteRule ? scopeLabels(deleteRule.scopes, groups, agentsById).join(", ") : ""}. Alerts it
-        already raised stay in Events, but its own history can no longer be opened. This can’t be
-        undone.
+        Its history goes too. This can’t be undone.
         {deleteError && (
           <span role="alert" className="mt-2 block text-destructive">
             Couldn’t delete it: {deleteError}

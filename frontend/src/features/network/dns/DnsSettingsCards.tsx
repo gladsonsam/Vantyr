@@ -45,12 +45,12 @@ export function FilteringCard({ filtering }: { filtering: Ready<"filtering"> }) 
   return (
     <Panel title="Allow and block rules">
       <SettingRow label="Always allowed">
-        <span className="font-mono text-[0.8125rem]">
+        <span className="tabular-nums">
           {filtering.allow.length === 0 ? "None" : filtering.allow.map(matchText).join(", ")}
         </span>
       </SettingRow>
       <SettingRow label="Blocked by rule">
-        <span className="font-mono text-[0.8125rem]">
+        <span className="tabular-nums">
           {filtering.block.length === 0 ? "None" : filtering.block.map(matchText).join(", ")}
         </span>
       </SettingRow>
@@ -148,7 +148,7 @@ export function AccessCard({
         label="Who may ask"
         help="Read-only. Editing the allowed address ranges is not available on this server yet."
       >
-        <span className="font-mono text-[0.8125rem]">
+        <span className="tabular-nums">
           {access.allowedClients.length === 0 ? "None listed" : access.allowedClients.join(", ")}
         </span>
       </SettingRow>

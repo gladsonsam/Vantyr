@@ -161,13 +161,13 @@ function DiagnosticResult({
     <div role="status" className="space-y-2 rounded-lg border border-border p-4 text-sm">
       <p className="font-medium">
         {result.outcome === "answered"
-          ? `${result.response_code ?? "Response"} · ${result.elapsed_ms} ms`
+          ? `${result.response_code ?? "Response"} in ${result.elapsed_ms} ms`
           : result.outcome === "timed_out"
             ? "The DNS lookup timed out."
             : "The gateway could not complete this DNS check."}
       </p>
       {result.answers.length ? (
-        <ul className="space-y-1 break-all font-mono text-xs">
+        <ul className="space-y-1 break-all tabular-nums text-xs">
           {result.answers.map((answer, i) => (
             <li key={answerKeys[i]}>{answer}</li>
           ))}

@@ -4,8 +4,8 @@ import { errorText } from "@/api";
 import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -31,7 +31,6 @@ export function FormDialog({
   open: controlledOpen,
   onOpenChange,
   title,
-  description,
   submitLabel,
   canSubmit,
   disabledReason,
@@ -48,7 +47,6 @@ export function FormDialog({
   /** An edit dialog: a quiet ghost trigger with a pencil instead of the outlined add button. */
   edit?: boolean;
   title: string;
-  description?: string;
   submitLabel: string;
   canSubmit: boolean;
   /** Shown instead of the form fields when something the form needs doesn't exist yet. */
@@ -110,11 +108,10 @@ export function FormDialog({
       )}
       <DialogContent className="flex flex-col gap-0 overflow-hidden p-0 sm:max-w-md">
         <form onSubmit={(event) => void submit(event)} className="flex min-h-0 flex-1 flex-col">
-          <DialogHeader className="shrink-0 px-4 pt-4 pr-12 pb-3">
+          <DialogHeader className="shrink-0 px-6 pt-6 pr-14 pb-5">
             <DialogTitle>{title}</DialogTitle>
-            {description ? <DialogDescription>{description}</DialogDescription> : null}
           </DialogHeader>
-          <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto px-4 pt-1 pb-5">
+          <div className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto px-6 pt-1 pb-6">
             {disabledReason ? (
               <p className="text-sm text-muted-foreground">{disabledReason}</p>
             ) : (
@@ -132,7 +129,10 @@ export function FormDialog({
             ) : null}
             {footerExtra}
           </div>
-          <DialogFooter className="static m-0 shrink-0">
+          <DialogFooter className="static m-0 shrink-0 pt-0">
+            <DialogClose render={<Button type="button" variant="outline" disabled={busy} />}>
+              Cancel
+            </DialogClose>
             <Button type="submit" disabled={!canSubmit || busy || Boolean(disabledReason)}>
               {busy ? <Spinner /> : null}
               {submitLabel}

@@ -197,7 +197,6 @@ export function DnsAccessCard({
             <ConfirmButton
               label="Use gateway settings"
               title="Restore gateway access settings?"
-              body="Stop managing access here and restore the gateway’s own settings."
               confirmLabel="Restore"
               disabled={locked}
               onConfirm={async () => {

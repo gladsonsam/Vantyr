@@ -19,7 +19,7 @@ import { HelpTip } from "@/components/common/HelpTip";
 import { QueryError } from "@/features/network/components/QueryError";
 import { PageLoading } from "@/features/network/components/PageLoading";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { StatusDot } from "@/features/network/enroll/StatusDot";
+import { StatusLabel } from "@/features/network/enroll/StatusLabel";
 import { FormDialog } from "@/features/network/household/FormDialog";
 import { HoldAction } from "@/features/network/gateways/HoldAction";
 import { SettingsSection } from "@/features/settings/components/SettingsLayout";
@@ -43,7 +43,6 @@ function AddBindingForm({
     <FormDialog
       trigger="Map a person"
       title="Map a person to a dashboard user"
-      description="The user will be able to enroll their own devices as this person, once they also hold the enrollment grant."
       submitLabel="Create mapping"
       disabledReason={
         persons.length === 0 ? "Add a person on the Household page first." : undefined
@@ -95,7 +94,7 @@ function AddBindingForm({
               value={userId}
               onChange={(event) => setUserId(event.target.value)}
               placeholder="Dashboard user id"
-              className="font-mono"
+              className="tabular-nums"
             />
             <p className="text-xs text-muted-foreground">
               The user list isn’t available to your account, so enter the user’s id.
@@ -161,7 +160,7 @@ export function BindingsSection({ household }: { household: string }) {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-4">
-                <StatusDot
+                <StatusLabel
                   tone={b.active ? "success" : "muted"}
                   label={b.active ? "Active" : "Revoked"}
                 />

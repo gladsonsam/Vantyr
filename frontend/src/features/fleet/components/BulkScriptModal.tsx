@@ -5,7 +5,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -65,11 +64,9 @@ export function BulkScriptModal({ agentIds, onDismiss }: BulkScriptModalProps) {
     <Dialog open onOpenChange={(open) => !open && !running && onDismiss()}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Run script on selected agents</DialogTitle>
-          <DialogDescription>
-            Runs once on {agentIds.length} {agentIds.length === 1 ? "device" : "devices"}, 2 minute
-            limit.
-          </DialogDescription>
+          <DialogTitle>
+            Run script on {agentIds.length} {agentIds.length === 1 ? "device" : "devices"}
+          </DialogTitle>
         </DialogHeader>
         <div className="grid gap-4">
           {remoteOk === false && (

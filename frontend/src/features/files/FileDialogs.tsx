@@ -96,9 +96,7 @@ export function DeleteFilesDialog({
       >
         <AlertDialogHeader>
           <AlertDialogTitle className="wrap-break-word">Delete {subject}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            This deletes {names.length === 1 ? "it" : "them"} from the device. It can't be undone.
-          </AlertDialogDescription>
+          <AlertDialogDescription>This can't be undone.</AlertDialogDescription>
         </AlertDialogHeader>
         {names.length > 1 || location ? (
           <div className="flex max-h-32 flex-col gap-1 overflow-y-auto rounded-lg bg-muted/50 px-3 py-2 text-[13px]">

@@ -24,6 +24,20 @@ export function RemoteStatus({
       : "Remote session needs attention"
     : "Session status";
   const detail = error || note || "Ready to view.";
+  // Nothing wrong: one quiet line, not a box. The slot keeps its height so an error moves nothing.
+  if (!error)
+    return (
+      <div ref={statusRef} className="remote-status-slot">
+        <p
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          className="truncate px-1 text-xs text-muted-foreground"
+        >
+          {note}
+        </p>
+      </div>
+    );
   return (
     <div ref={statusRef} className="remote-status-slot">
       <Alert

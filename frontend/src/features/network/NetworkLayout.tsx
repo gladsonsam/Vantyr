@@ -3,8 +3,6 @@ import { Link, Outlet, useLocation } from "react-router-dom";
 import {
   Activity,
   Bell,
-  Filter,
-  Globe,
   Home,
   KeyRound,
   LayoutDashboard,
@@ -34,7 +32,7 @@ const SECTIONS = [
   { id: "overview", to: "/network", label: "Overview", icon: LayoutDashboard },
   { id: "policies", to: "/network/policies", label: "Policies", icon: ShieldCheck },
   { id: "gateways", to: "/network/gateways", label: "Gateways", icon: Server },
-  { id: "activity", to: "/network/activity", label: "Query log", icon: Activity },
+  { id: "requests", to: "/network/web-requests", label: "Web requests", icon: Activity },
   { id: "household", to: "/network/household", label: "People & devices", icon: Home },
   { id: "audit", to: "/network/audit", label: "Audit", icon: ScrollText },
 ] as const;
@@ -55,9 +53,6 @@ function SectionNav() {
   const primary = [
     SECTIONS[0],
     ...(isAdmin ? [{ id: "router", to: "/network/router", label: "Router", icon: Router }] : []),
-    ...(isAdmin
-      ? [{ id: "blocking", to: "/network/blocking", label: "Blocking", icon: Filter }]
-      : []),
     ...(isAdmin ? [{ id: "clients", to: "/network/clients", label: "Devices", icon: Home }] : []),
     { ...SECTIONS[4], label: "People" },
     SECTIONS[3],
@@ -65,14 +60,7 @@ function SectionNav() {
   ];
   const advanced = [
     { ...SECTIONS[2], label: "Connections" },
-    ...(isAdmin
-      ? [
-          { id: "dns", to: "/network/dns", label: "DNS settings", icon: Globe },
-          SECTIONS[1],
-          SECTIONS[5],
-          ACCESS_SECTION,
-        ]
-      : []),
+    ...(isAdmin ? [SECTIONS[1], SECTIONS[5], ACCESS_SECTION] : []),
   ];
   const advancedPage = advanced.some((item) => pathname.startsWith(item.to));
   return (
@@ -80,7 +68,7 @@ function SectionNav() {
       <SettingsNavLinks items={primary} label="Network sections" />
       <details open={advancedPage || undefined} className="px-2">
         <summary className="cursor-pointer py-2 text-sm text-muted-foreground hover:text-foreground">
-          Advanced settings
+          Advanced
         </summary>
         <div className="mt-2">
           <SettingsNavLinks items={advanced} label="Advanced network settings" />
@@ -165,11 +153,14 @@ export function NetworkArea({
   title,
   description,
   nav,
+  navPlacement = "side",
   outlet = <Outlet />,
 }: {
   title: string;
   description: string;
   nav: ReactNode;
+  /** "top" for a few sections in one row of tabs above the page. */
+  navPlacement?: "side" | "top";
   outlet?: ReactNode;
 }) {
   usePageHeader({ title, description });
@@ -216,7 +207,14 @@ export function NetworkArea({
       return (
         <NetworkScopeContext.Provider value={access.household}>
           <HouseholdRuntime householdId={access.household.id}>
-            <SettingsArea nav={nav}>{outlet}</SettingsArea>
+            {navPlacement === "top" ? (
+              <div className="space-y-6">
+                {nav}
+                {outlet}
+              </div>
+            ) : (
+              <SettingsArea nav={nav}>{outlet}</SettingsArea>
+            )}
           </HouseholdRuntime>
         </NetworkScopeContext.Provider>
       );

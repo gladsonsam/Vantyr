@@ -36,7 +36,7 @@ function PasteLinkForm() {
         onChange={(event) => setValue(event.target.value)}
         placeholder="Paste an enrollment link or household id"
         aria-label="Enrollment link or household id"
-        className="font-mono"
+        className="tabular-nums"
       />
       <Button type="submit" disabled={!id}>
         Open

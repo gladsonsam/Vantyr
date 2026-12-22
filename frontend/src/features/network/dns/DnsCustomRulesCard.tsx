@@ -76,7 +76,6 @@ export function DnsCustomRulesCard({
             <ConfirmButton
               label="Remove custom rules"
               title="Remove all custom rules?"
-              body="Your filter lists and household access rules stay active."
               confirmLabel="Remove rules"
               disabled={locked}
               onConfirm={async () => {

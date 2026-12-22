@@ -30,7 +30,8 @@ export function ConfirmActionDialog({
   title: string;
   confirmLabel: string;
   destructive?: boolean;
-  children: ReactNode;
+  /** Only what the title can't say, in one short sentence. Leave it out when the title is enough. */
+  children?: ReactNode;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -44,7 +45,7 @@ export function ConfirmActionDialog({
       <AlertDialogContent className="sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle className="break-words">{title}</AlertDialogTitle>
-          <AlertDialogDescription>{children}</AlertDialogDescription>
+          {children ? <AlertDialogDescription>{children}</AlertDialogDescription> : null}
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>

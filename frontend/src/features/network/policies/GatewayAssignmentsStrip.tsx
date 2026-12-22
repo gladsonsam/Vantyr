@@ -13,21 +13,6 @@ function reportedLabel(raw: string | null): string {
   return n !== null ? `r${n}` : (raw ?? "none");
 }
 
-function Dot({ tone }: { tone: "ok" | "warn" | "idle" | "bad" }) {
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "mt-[0.4rem] size-1.5 shrink-0 rounded-full",
-        tone === "ok" && "bg-success",
-        tone === "warn" && "bg-warning",
-        tone === "bad" && "bg-destructive",
-        tone === "idle" && "bg-muted-foreground/60",
-      )}
-    />
-  );
-}
-
 function Line({
   tone,
   children,
@@ -36,8 +21,7 @@ function Line({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-start gap-2 text-[0.8125rem] leading-5">
-      <Dot tone={tone} />
+    <div className="text-[0.8125rem] leading-5">
       <span
         className={cn(
           "min-w-0",

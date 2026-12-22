@@ -23,8 +23,8 @@ import {
   SelectValue,
 } from "@vantyr/ui/components/select";
 import { DnsBasisGuard, Field } from "./dnsManagementShared";
-import { usePinnedBasis } from "./dnsEditor";
-import { errorAt, type DnsEditor } from "./dnsEditor";
+
+import { errorAt, slugify, usePinnedBasis, type DnsEditor } from "./dnsEditor";
 
 const CATALOG_HELP =
   "This is a catalog of domains that you define. Vantyr ships no list of apps or sites. Blocking domains cannot prove which app is making a request, and it does not block every request an app makes (other domains, CDNs, or apps that use their own DNS).";
@@ -87,15 +87,6 @@ function catalogWith(
   };
 }
 
-/** A safe id from a name: lowercase letters, digits and dashes, at most 64 characters. */
-function slugify(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, DNS_LIMITS.maxSourceIdLen);
-}
-
 function ServiceFormFields({
   draft,
   setDraft,
@@ -111,7 +102,6 @@ function ServiceFormFields({
   const set = <K extends keyof ServiceDraft>(key: K, value: ServiceDraft[K]) =>
     setDraft({ ...draft, [key]: value });
   const err = (key: string) => errorAt(errors, `catalog.services[0].${key}`);
-  const show = (key: string, value: string) => (value.length > 0 ? err(key) : null);
   const setDomain = (i: number, next: DnsServiceDomain) =>
     set(
       "domains",
@@ -123,16 +113,15 @@ function ServiceFormFields({
   const nameError =
     draft.label.length > 0
       ? (err("label") ??
-        (mode === "add" && err("id") ? "Use letters or digits in the name." : null))
+        (draft.id === ""
+          ? "Use letters or digits in the name."
+          : mode === "add"
+            ? err("id")
+            : null))
       : null;
   return (
     <div className="grid gap-5">
-      <Field
-        label="Name"
-        id={`${mode}-svc-label`}
-        error={nameError}
-        hint="What you will see in the list, for example “Video site”."
-      >
+      <Field label="Name" id={`${mode}-svc-label`} error={nameError}>
         <Input
           id={`${mode}-svc-label`}
           autoFocus
@@ -142,19 +131,14 @@ function ServiceFormFields({
         />
       </Field>
       <div className="space-y-2">
-        <div>
-          <p className="text-sm font-medium">Websites to block</p>
-          <p className="text-[0.8125rem] text-muted-foreground">
-            Type each address, like example.com, with no https:// or path. By default a domain also
-            blocks everything under it, such as www.example.com.
-          </p>
-        </div>
+        <p className="text-sm font-medium">Websites to block</p>
         {draft.domains.map((d, i) => {
           const msg = d.value.length > 0 ? err(`domains[${i}].value`) : null;
           return (
             <div key={domainKeys[i]} className="space-y-1">
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2 sm:flex-nowrap">
                 <Input
+                  className="min-w-0 flex-1"
                   aria-label={`Website ${i + 1}`}
                   value={d.value}
                   placeholder="example.com"
@@ -166,7 +150,10 @@ function ServiceFormFields({
                     setDomain(i, { type: v as DnsServiceDomain["type"], value: d.value })
                   }
                 >
-                  <SelectTrigger aria-label={`Website ${i + 1} scope`} className="w-44 shrink-0">
+                  <SelectTrigger
+                    aria-label={`Website ${i + 1} scope`}
+                    className="order-last w-full shrink-0 sm:order-none sm:w-44"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -174,21 +161,22 @@ function ServiceFormFields({
                     <SelectItem value="exact">This name only</SelectItem>
                   </SelectContent>
                 </Select>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={`Remove website ${i + 1}`}
-                  disabled={draft.domains.length <= 1}
-                  onClick={() =>
-                    set(
-                      "domains",
-                      draft.domains.filter((_, j) => j !== i),
-                    )
-                  }
-                >
-                  <X />
-                </Button>
+                {draft.domains.length > 1 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={`Remove website ${i + 1}`}
+                    onClick={() =>
+                      set(
+                        "domains",
+                        draft.domains.filter((_, j) => j !== i),
+                      )
+                    }
+                  >
+                    <X />
+                  </Button>
+                ) : null}
               </div>
               {msg ? (
                 <p role="alert" className="text-xs text-destructive">
@@ -213,53 +201,6 @@ function ServiceFormFields({
           Add another
         </Button>
       </div>
-      <details className="group rounded-lg border border-border/70">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5 text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-          <ChevronRight
-            className="size-4 text-muted-foreground transition-transform group-open:rotate-90"
-            aria-hidden="true"
-          />
-          More details (optional)
-        </summary>
-        <div className="grid gap-4 border-t border-border/60 p-4">
-          <Field
-            label="Version"
-            id={`${mode}-svc-version`}
-            error={show("version", draft.version)}
-            hint="Your own revision marker. Leave as 1 if unsure."
-          >
-            <Input
-              id={`${mode}-svc-version`}
-              value={draft.version}
-              onChange={(e) => set("version", e.target.value)}
-            />
-          </Field>
-          <Field label="Where the list came from" id={`${mode}-svc-source`} error={err("source")}>
-            <Input
-              id={`${mode}-svc-source`}
-              value={draft.source}
-              maxLength={DNS_LIMITS.maxFieldLen}
-              onChange={(e) => set("source", e.target.value)}
-            />
-          </Field>
-          <Field label="Notes" id={`${mode}-svc-evidence`} error={err("evidence")}>
-            <Input
-              id={`${mode}-svc-evidence`}
-              value={draft.evidence}
-              maxLength={DNS_LIMITS.maxFieldLen}
-              onChange={(e) => set("evidence", e.target.value)}
-            />
-          </Field>
-          <Field label="Licence" id={`${mode}-svc-license`} error={err("license")}>
-            <Input
-              id={`${mode}-svc-license`}
-              value={draft.license}
-              maxLength={DNS_LIMITS.maxFieldLen}
-              onChange={(e) => set("license", e.target.value)}
-            />
-          </Field>
-        </div>
-      </details>
     </div>
   );
 }
@@ -289,7 +230,7 @@ function ServiceDialog({
   if (!service && catalog?.services.some((s) => s.id === next.id)) {
     errors.push({
       path: "catalog.services[0].id",
-      message: "A service with this id already exists",
+      message: "A service with this name already exists",
     });
   }
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -314,8 +255,7 @@ function ServiceDialog({
     <FormDialog
       edit={mode === "edit"}
       trigger={mode === "edit" ? "Edit" : "Add service"}
-      title={service ? `Edit ${service.label}` : "Define a service"}
-      description="Domains you choose to block. This is your own definition; Vantyr does not verify it."
+      title={service ? `Edit ${service.label}` : "Add a service"}
       submitLabel={service ? "Save" : "Add service"}
       canSubmit={errors.length === 0 && !stale}
       disabledReason={full ? `At most ${DNS_LIMITS.maxServices} services are allowed.` : undefined}
@@ -392,8 +332,7 @@ function ServiceRow({
           <div className="min-w-0 space-y-0.5">
             <div className="text-sm font-medium">{service.label}</div>
             <div className="text-[0.8125rem] text-muted-foreground">
-              {service.id} / version {service.version} / {service.domains.length}{" "}
-              {service.domains.length === 1 ? "domain" : "domains"}
+              {service.domains.length} {service.domains.length === 1 ? "domain" : "domains"}
             </div>
           </div>
         </div>
@@ -439,7 +378,6 @@ function CatalogVersionDialog({
       edit
       trigger="Edit version"
       title="Catalog version"
-      description="Your own revision marker for this set of definitions."
       submitLabel="Save"
       canSubmit={message === null && trimmed !== catalog.version && !stale}
       onSubmit={async () => {
@@ -580,7 +518,7 @@ function ServiceDomains({
 }) {
   return (
     <div id={detailId} className="mt-3 space-y-2 pl-7 text-[0.8125rem]">
-      <ul className="space-y-0.5 font-mono text-xs">
+      <ul className="space-y-0.5 tabular-nums text-xs">
         {service.domains.map((d, i) => (
           <li key={domainKeys[i]}>
             <span className="inline-block w-14 font-sans text-muted-foreground">{d.type}</span>

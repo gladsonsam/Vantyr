@@ -18,7 +18,7 @@ import { useRuleListView } from "./hooks/useRuleListView";
 import { useScheduledScriptMutations } from "./hooks/useScheduledScriptMutations";
 import { useScheduledScriptRuns } from "./hooks/useScheduledScriptRuns";
 import { useSchedulerTimezone } from "./hooks/useSchedulerTimezone";
-import { enabledCount, ruleScopeLabels, shellLabel } from "./lib/ruleSummary";
+import { enabledCount, ruleScopeLabels } from "./lib/ruleSummary";
 
 interface ScheduledScriptsTabProps {
   groups: AgentGroup[];
@@ -93,9 +93,7 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
         onClose={() => setRunScript(null)}
         onConfirm={() => runScript && trigger.mutate(runScript)}
       >
-        It is sent right away to {scopeText(runScript)} and runs in{" "}
-        {runScript ? shellLabel(runScript.shell) : ""} on each online device. Offline devices skip
-        it. Each device reports its result afterwards, in Run history.
+        Runs on {scopeText(runScript)}. Offline devices skip it.
       </ConfirmActionDialog>
       <ConfirmDeleteDialog
         open={deleteScript !== null}
@@ -104,8 +102,7 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
         onClose={() => setDeleteScript(null)}
         onConfirm={() => deleteScript && remove.mutate(deleteScript)}
       >
-        It stops running on {scopeText(deleteScript)}. A run already sent isn’t recalled, and its
-        run history can no longer be opened. This can’t be undone.
+        Its run history goes too. This can’t be undone.
         {remove.isError && (
           <span role="alert" className="mt-2 block text-destructive">
             Couldn’t delete it: {errorText(remove.error)}

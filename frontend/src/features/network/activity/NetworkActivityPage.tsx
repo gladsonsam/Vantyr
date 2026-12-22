@@ -1,8 +1,10 @@
 import { lazy, Suspense, useContext, useId, useMemo, useState, type ReactNode } from "react";
-import { Link, useHref, useParams, useSearchParams } from "react-router-dom";
+import { Link, Navigate, useHref, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { Activity, Pause, Play, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
+import { Tabs, TabsList, TabsTrigger } from "@vantyr/ui/components/tabs";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@vantyr/ui/components/popover";
 import {
   Select,
   SelectContent,
@@ -26,9 +28,9 @@ import {
   unavailableRuntime,
 } from "@/features/network/runtime/NetworkRuntimeSource";
 import { useDnsStatsQuery } from "@/features/network/runtime/useRuntimeQueries";
-import type { Effect, NetworkEvent } from "@/features/network/runtime/types";
-import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
-import { ActivityRow } from "./ActivityRow";
+import type { DnsStats, Effect, NetworkEvent } from "@/features/network/runtime/types";
+import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
+import { ActivityTable } from "./ActivityTable";
 import { eventDecision } from "./evidenceLib";
 import { RetentionLine } from "./RetentionLine";
 import { useActivityEvents, useResetActivityEvents } from "./useActivityEvents";
@@ -91,14 +93,27 @@ function ActivityViews({
   );
 }
 
-export function NetworkActivityPage() {
+/** The first page of DNS: what the devices on the network looked up, newest first. */
+export function DnsQueryLogPage() {
+  return <NetworkDnsActivity />;
+}
+
+/** The websites people opened through the web proxy. DNS has its own query log. */
+export function WebRequestsPage() {
   const home = useNetworkHousehold();
   const admin = useNetworkAdmin(home.id);
   return (
-    <ActivityViews home={home.id} scoped={!admin}>
-      <NetworkDnsActivity />
-    </ActivityViews>
+    <Suspense fallback={<PageLoading />}>
+      <WebRequests householdId={home.id} scoped={!admin} />
+    </Suspense>
   );
+}
+
+/** `/network/activity` held both logs; its links and filters still open the right one. */
+export function LegacyActivityRoute() {
+  const { search } = useLocation();
+  const web = new URLSearchParams(search).get("view") === "web";
+  return <Navigate replace to={web ? "/network/web-requests" : `/network/dns${search}`} />;
 }
 
 function NetworkDnsActivity() {
@@ -206,10 +221,6 @@ function ActivityContent({
     scoped && !list.data && isApiError(list.error) && [401, 403, 404].includes(list.error.status);
   return (
     <div className="space-y-5">
-      <ActivityLogHeader refresh={refresh} list={list} live={live} setLive={setLive} />
-
-      {<ActivityLogStats counts={counts} />}
-
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-52 flex-1">
           <Search
@@ -217,8 +228,8 @@ function ActivityContent({
             className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
           />
           <Input
-            aria-label="Filter by domain"
-            placeholder="Filter by domain…"
+            aria-label="Search websites"
+            placeholder="Search websites…"
             className="pl-9"
             value={draft}
             maxLength={128}
@@ -229,20 +240,8 @@ function ActivityContent({
             }}
           />
         </div>
-        <Select value={decision} onValueChange={(value) => setDecision(value as "all" | Effect)}>
-          <SelectTrigger className="w-44" aria-label="Query result">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All queries</SelectItem>
-            <SelectItem value="allow">Allowed</SelectItem>
-            <SelectItem value="deny">Blocked</SelectItem>
-          </SelectContent>
-        </Select>
-        <ActivityLogFilters
-          deviceOptions={deviceOptions}
-          device={device}
-          setDevice={setDevice}
+        <DeviceFilter options={deviceOptions} device={device} setDevice={setDevice} />
+        <MoreFilters
           id={id}
           fromValue={fromValue}
           live={live}
@@ -252,20 +251,47 @@ function ActivityContent({
           rangeProblem={rangeProblem}
           pageSize={pageSize}
           setPageSize={setPageSize}
+          scopedLink={scopedLink}
         />
-        {filtered ? (
-          <Button variant="ghost" onClick={clear}>
-            Clear
-          </Button>
-        ) : null}
+        <Button
+          variant="outline"
+          size="icon"
+          onClick={refresh}
+          disabled={list.isFetching}
+          aria-label="Refresh"
+          title="Refresh"
+        >
+          <RefreshCw
+            className={list.isFetching ? "animate-spin motion-reduce:animate-none" : undefined}
+          />
+        </Button>
+        <Button
+          variant={live ? "default" : "outline"}
+          aria-pressed={live}
+          title="Show new queries as they arrive"
+          onClick={() => setLive(!live)}
+        >
+          {live ? <Pause /> : <Play />}
+          {live ? "Pause" : "Live"}
+        </Button>
       </div>
-      <ActivityLogSummary
-        events={events}
-        live={live}
-        firstData={firstData}
-        list={list}
-        lastActivity={lastActivity}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <Tabs value={decision} onValueChange={(value) => setDecision(value as "all" | Effect)}>
+            <TabsList aria-label="Result">
+              <TabsTrigger value="all">All</TabsTrigger>
+              <TabsTrigger value="deny">Blocked</TabsTrigger>
+              <TabsTrigger value="allow">Allowed</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          {filtered ? (
+            <Button variant="ghost" size="sm" onClick={clear}>
+              Clear
+            </Button>
+          ) : null}
+        </div>
+        <LogSummary counts={counts} lastActivity={lastActivity} failed={live && list.isError} />
+      </div>
       {
         <ActivityLogResults
           permissionDenied={permissionDenied}
@@ -287,18 +313,7 @@ function ActivityContent({
         </p>
       ) : null}
       {<LoadOlderQueries live={live} list={list} />}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
-        {firstData ? <RetentionLine page={firstData} /> : <span>Query history</span>}
-        {scopedLink ? (
-          <Link to={scopedLink} className="underline-offset-4 hover:underline">
-            Shareable events page
-          </Link>
-        ) : null}
-      </div>
-      <p className="text-xs text-muted-foreground">
-        Client names come from local DNS or device inventory. Names and addresses don’t identify a
-        person. Live queries can take a few seconds to arrive.
-      </p>
+      {firstData ? <RetentionLine page={firstData} /> : null}
     </div>
   );
 }
@@ -321,98 +336,81 @@ function loadedDnsEvents(
   return events;
 }
 
-function ActivityLogHeader({
-  refresh,
-  list,
-  live,
-  setLive,
+/** One line on the last day, so the table starts near the top of the page. */
+function LogSummary({
+  counts,
+  lastActivity,
+  failed,
 }: {
-  refresh: () => void;
-  list: import("@tanstack/react-query").UseInfiniteQueryResult<
-    import("@tanstack/query-core").InfiniteData<
-      import("@/features/network/runtime/types").Availability<
-        import("@/features/network/runtime/types").EventsPage
-      >,
-      unknown
-    >,
-    Error
-  >;
-  live: boolean;
-  setLive: import("react").Dispatch<import("react").SetStateAction<boolean>>;
+  counts: DnsStats | undefined;
+  lastActivity: string | undefined;
+  failed: boolean;
 }) {
   return (
-    <SettingsPageHeader
-      title="Query log"
-      description="DNS requests from your network."
-      actions={
-        <div className="flex gap-2">
-          <Button
-            variant="outline"
-            onClick={refresh}
-            disabled={list.isFetching}
-            aria-label="Refresh query log"
-          >
-            <RefreshCw
-              className={
-                list.isFetching ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"
-              }
-            />
-            Refresh
-          </Button>
-          <Button
-            variant={live ? "default" : "outline"}
-            aria-pressed={live}
-            onClick={() => setLive(!live)}
-          >
-            {live ? <Pause className="size-4" /> : <Play className="size-4" />}
-            {live ? "Pause live" : "Live"}
-          </Button>
-        </div>
-      }
-    />
+    <p className="text-sm text-muted-foreground tabular-nums" role="status">
+      {failed ? <span className="text-warning">Live update failed. Retrying. </span> : null}
+      {counts ? (
+        <>
+          <span className="text-foreground">{counts.observations.toLocaleString()}</span> lookups in
+          24 hours,{" "}
+          <span className="text-destructive">{counts.blockedObservations.toLocaleString()}</span>{" "}
+          blocked
+        </>
+      ) : null}
+      {lastActivity ? (
+        <span className="max-sm:hidden">
+          {counts ? ". " : ""}Last one <TimeAgo iso={lastActivity} />
+        </span>
+      ) : null}
+    </p>
   );
 }
 
-function ActivityLogStats({
-  counts,
-}: {
-  counts: import("@/features/network/runtime/types").DnsStats | undefined;
-}) {
-  if (counts)
-    return (
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-y border-border py-3 text-sm tabular-nums">
-        <span className="text-xs text-muted-foreground">Last 24 hours</span>
-        <span>
-          <strong className="font-semibold">{counts.observations.toLocaleString()}</strong>{" "}
-          <span className="text-muted-foreground">queries</span>
-        </span>
-        <span>
-          <strong className="font-semibold text-destructive">
-            {counts.blockedObservations.toLocaleString()}
-          </strong>{" "}
-          <span className="text-muted-foreground">blocked</span>
-        </span>
-        {counts.allowed !== undefined ? (
-          <span>
-            <strong className="font-semibold">{counts.allowed.toLocaleString()}</strong>{" "}
-            <span className="text-muted-foreground">allowed</span>
-          </span>
-        ) : null}
-        {counts.unknownDecisions ? (
-          <span>
-            {counts.unknownDecisions.toLocaleString()}{" "}
-            <span className="text-muted-foreground">unknown</span>
-          </span>
-        ) : null}
-      </div>
-    );
-  return null;
-}
-
-function ActivityLogFilters({
-  deviceOptions,
+function DeviceFilter({
+  options,
   device,
   setDevice,
+}: {
+  options: DeviceOption[] | null;
+  device: string;
+  setDevice: (value: string) => void;
+}) {
+  if (!options)
+    return (
+      <Input
+        aria-label="Device ID"
+        className="w-44"
+        value={device === "all" ? "" : device}
+        placeholder="Device ID"
+        onChange={(e) => setDevice(e.target.value || "all")}
+      />
+    );
+  return (
+    <Select
+      value={device}
+      onValueChange={(v) => setDevice(v as string)}
+      items={[
+        { value: "all", label: "All devices" },
+        ...options.map((row) => ({ value: row.id, label: row.label })),
+      ]}
+    >
+      <SelectTrigger className="w-44" aria-label="Device">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="all">All devices</SelectItem>
+        {options.map((row) => (
+          <SelectItem key={row.key} value={row.id}>
+            {row.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+/** Time range and page size: needed now and then, so they stay out of the way. */
+function MoreFilters({
   id,
   fromValue,
   live,
@@ -422,52 +420,27 @@ function ActivityLogFilters({
   rangeProblem,
   pageSize,
   setPageSize,
+  scopedLink,
 }: {
-  deviceOptions: DeviceOption[] | null;
-  device: string;
-  setDevice: import("react").Dispatch<import("react").SetStateAction<string>>;
   id: string;
   fromValue: string;
   live: boolean;
-  setFromValue: import("react").Dispatch<import("react").SetStateAction<string>>;
+  setFromValue: (value: string) => void;
   toValue: string;
-  setToValue: import("react").Dispatch<import("react").SetStateAction<string>>;
+  setToValue: (value: string) => void;
   rangeProblem: boolean | "" | undefined;
   pageSize: string;
-  setPageSize: import("react").Dispatch<import("react").SetStateAction<string>>;
+  setPageSize: (value: string) => void;
+  scopedLink: string | null;
 }) {
   return (
-    <details className="group relative">
-      <summary className="flex h-9 cursor-pointer list-none items-center gap-2 rounded-md border border-input px-3 text-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring">
-        <SlidersHorizontal className="size-4" />
-        Filters
-      </summary>
-      <div className="absolute top-11 right-0 z-20 grid w-80 gap-4 rounded-xl border border-border bg-popover p-4 shadow-lg">
-        <label className="grid gap-1.5 text-xs text-muted-foreground">
-          Device
-          {deviceOptions ? (
-            <Select value={device} onValueChange={(v) => setDevice(v as string)}>
-              <SelectTrigger aria-label="Device">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All devices</SelectItem>
-                {deviceOptions.map((row) => (
-                  <SelectItem key={row.key} value={row.id}>
-                    {row.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Input
-              aria-label="Device ID"
-              value={device === "all" ? "" : device}
-              placeholder="Optional device ID"
-              onChange={(e) => setDevice(e.target.value || "all")}
-            />
-          )}
-        </label>
+    <Popover>
+      <PopoverTrigger
+        render={<Button variant="outline" size="icon" aria-label="Time range and more" />}
+      >
+        <SlidersHorizontal />
+      </PopoverTrigger>
+      <PopoverContent align="end" className="grid w-80 gap-4 p-4">
         <label htmlFor={`${id}-from`} className="grid gap-1.5 text-xs text-muted-foreground">
           From
           <Input
@@ -489,7 +462,7 @@ function ActivityLogFilters({
           />
         </label>
         {live ? (
-          <p className="text-xs text-muted-foreground">Pause live to browse a date range.</p>
+          <p className="text-xs text-muted-foreground">Pause live to pick a time range.</p>
         ) : null}
         {rangeProblem ? (
           <p role="alert" className="text-xs text-destructive">
@@ -511,56 +484,13 @@ function ActivityLogFilters({
             </SelectContent>
           </Select>
         </label>
-      </div>
-    </details>
-  );
-}
-
-function ActivityLogSummary({
-  events,
-  live,
-  firstData,
-  list,
-  lastActivity,
-}: {
-  events: NetworkEvent[];
-  live: boolean;
-  firstData: import("@/features/network/runtime/types").EventsPage | undefined;
-  list: import("@tanstack/react-query").UseInfiniteQueryResult<
-    import("@tanstack/query-core").InfiniteData<
-      import("@/features/network/runtime/types").Availability<
-        import("@/features/network/runtime/types").EventsPage
-      >,
-      unknown
-    >,
-    Error
-  >;
-  lastActivity: string | undefined;
-}) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-      <span>
-        {events.length.toLocaleString()}{" "}
-        {live
-          ? "latest queries"
-          : firstData?.total != null
-            ? `of ${firstData.total.toLocaleString()} queries`
-            : "queries"}
-      </span>
-      <span role="status">
-        {live
-          ? list.isError
-            ? "Live update failed / retrying"
-            : "Live / refreshes every 3 seconds"
-          : "Live paused"}
-        {lastActivity ? (
-          <>
-            {" "}
-            / Last received <TimeAgo iso={lastActivity} />
-          </>
+        {scopedLink ? (
+          <Link to={scopedLink} className="text-xs underline-offset-4 hover:underline">
+            Page to share with people who only see the log
+          </Link>
         ) : null}
-      </span>
-    </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -595,6 +525,7 @@ function ActivityLogResults({
   clear: () => void;
   scoped: boolean;
 }) {
+  const canAct = useOptionalDnsManagement() !== null;
   if (permissionDenied)
     return (
       <EmptyState
@@ -633,36 +564,18 @@ function ActivityLogResults({
               Clear filters
             </Button>
           ) : !scoped ? (
-            <Button variant="outline" nativeButton={false} render={<Link to="/dns" />}>
+            <Button
+              variant="outline"
+              nativeButton={false}
+              render={<Link to="/network/dns/status" />}
+            >
               Check DNS status
             </Button>
           ) : undefined
         }
       />
     );
-  return (
-    <div className="overflow-x-auto rounded-xl border border-border" aria-busy={list.isFetching}>
-      <table className="w-full min-w-[520px] border-collapse text-left">
-        <caption className="sr-only">
-          Network activity, newest first. Expand a domain for technical details.
-        </caption>
-        <thead className="border-b border-border bg-muted/35 text-xs font-medium text-muted-foreground">
-          <tr>
-            {["Time", "Domain", "Client", "Status"].map((label) => (
-              <th key={label} scope="col" className="px-3 py-3 font-medium">
-                {label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {events.map((event) => (
-            <ActivityRow key={event.id} event={event} />
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
+  return <ActivityTable events={events} busy={list.isFetching} canAct={canAct} />;
 }
 
 function LoadOlderQueries({

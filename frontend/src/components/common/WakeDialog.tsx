@@ -1,11 +1,5 @@
 import { useState } from "react";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-} from "@vantyr/ui/components/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@vantyr/ui/components/dialog";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
 
@@ -37,11 +31,7 @@ export function WakeDialog({
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Send Wake-on-LAN packet</DialogTitle>
-          <DialogDescription>
-            The server sends directly to the selected destination. Sending a packet does not confirm
-            awakening; wait for the agent to come online.
-          </DialogDescription>
+          <DialogTitle>Wake device</DialogTitle>
         </DialogHeader>
         <form
           className="grid gap-4"
@@ -58,7 +48,7 @@ export function WakeDialog({
           }}
         >
           <label className="grid gap-2">
-            IPv4 broadcast address
+            Broadcast address
             <Input
               value={broadcast}
               onChange={(event) => setBroadcast(event.target.value)}
@@ -79,19 +69,13 @@ export function WakeDialog({
               disabled={sending}
             />
           </label>
-          <p className="text-sm text-muted-foreground">
-            Keep the defaults for the existing same-VLAN behavior. For another VLAN, enter that
-            subnet’s broadcast address. Its router must support and allow directed broadcasts, and
-            firewalls must permit the UDP traffic. For a fleet selection, this destination applies
-            to every selected device; send separately for each VLAN.
-          </p>
           {(!validAddress || !validPort) && (
             <p role="alert" className="text-sm text-destructive">
-              Enter an IPv4 address without leading zeros and a UDP port from 1 to 65535.
+              Enter an IPv4 address and a port from 1 to 65535.
             </p>
           )}
           <Button type="submit" disabled={sending || !validAddress || !validPort}>
-            {sending ? "Sending…" : "Send packet"}
+            {sending ? "Sending…" : "Wake"}
           </Button>
         </form>
       </DialogContent>

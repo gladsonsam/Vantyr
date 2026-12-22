@@ -26,7 +26,8 @@ export function ConfirmDeleteDialog({
   title: string;
   /** The confirm button's text. Say what happens ("Revoke"), not just "Delete". */
   confirmLabel?: string;
-  children: ReactNode;
+  /** Only what the title can't say, in one short sentence. Leave it out when the title is enough. */
+  children?: ReactNode;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -37,10 +38,10 @@ export function ConfirmDeleteDialog({
         if (!open && !pending) onClose();
       }}
     >
-      <AlertDialogContent className="rounded-xl border border-border/70 sm:max-w-md">
+      <AlertDialogContent className="sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{children}</AlertDialogDescription>
+          {children ? <AlertDialogDescription>{children}</AlertDialogDescription> : null}
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>

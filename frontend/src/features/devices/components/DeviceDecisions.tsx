@@ -31,7 +31,7 @@ export function DeviceDecisions({
   source?: EventSource;
   limit?: number;
   title?: string;
-  /** A short card of dot, domain and time; blocked rows are coloured. */
+  /** A short card of domain and time; blocked rows say so. */
   compact?: boolean;
   /** Where "View all" goes, in compact mode. */
   viewAllTo?: string;
@@ -95,21 +95,10 @@ export function DeviceDecisions({
                   aria-label={`${blocked ? "Blocked" : "Allowed"} ${event.subject}`}
                   className="flex items-center gap-3 py-3 text-base first:pt-0 last:pb-0"
                 >
-                  <span
-                    className={cn(
-                      "size-2 shrink-0 rounded-full",
-                      blocked ? "bg-destructive" : "bg-success",
-                    )}
-                    aria-hidden="true"
-                  />
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 truncate font-mono text-sm",
-                      blocked && "text-destructive",
-                    )}
-                  >
-                    {event.subject}
-                  </span>
+                  <span className="min-w-0 flex-1 truncate text-sm">{event.subject}</span>
+                  {blocked ? (
+                    <span className="shrink-0 text-sm font-medium text-destructive">Blocked</span>
+                  ) : null}
                   <span className="shrink-0 text-sm text-muted-foreground">
                     <TimeAgo iso={event.at} />
                   </span>
@@ -154,7 +143,7 @@ export function DeviceDecisions({
                     >
                       {event.effect === "deny" ? "Blocked" : "Allowed"}
                     </span>
-                    <span className="font-mono text-[0.8125rem]">{event.subject}</span>
+                    <span className="tabular-nums">{event.subject}</span>
                   </span>
                   <span className="text-muted-foreground">
                     {source ? null : `${SOURCE_LABEL[event.source]} / `}

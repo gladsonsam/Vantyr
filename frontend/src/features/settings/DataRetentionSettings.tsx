@@ -85,10 +85,7 @@ function ShorteningDialog({
       <AlertDialogContent className="sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle>Delete older data automatically?</AlertDialogTitle>
-          <AlertDialogDescription>
-            These limits are shorter than what is saved now. Data older than the new limit is
-            deleted for good and cannot be recovered.
-          </AlertDialogDescription>
+          <AlertDialogDescription>This can’t be undone.</AlertDialogDescription>
         </AlertDialogHeader>
         <ul className="flex flex-col gap-1 text-sm">
           {form.shortened.map(({ key, label }) => (

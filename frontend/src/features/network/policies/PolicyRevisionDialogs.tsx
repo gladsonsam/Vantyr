@@ -3,7 +3,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -60,9 +59,6 @@ export function ViewRevisionDialog({
       <DialogContent className={CONTENT}>
         <DialogHeader>
           <DialogTitle>Revision {revision}</DialogTitle>
-          <DialogDescription>
-            A saved proposal. It says nothing about what any gateway has applied.
-          </DialogDescription>
         </DialogHeader>
         {query.isPending ? (
           <Loading />
@@ -108,10 +104,6 @@ export function CompareRevisionDialog({
       <DialogContent className={CONTENT}>
         <DialogHeader>
           <DialogTitle>Compare r{revision}</DialogTitle>
-          <DialogDescription>
-            A readable summary of what differs between two saved revisions. It is not a patch and
-            changes nothing.
-          </DialogDescription>
         </DialogHeader>
         {others.length === 0 ? (
           <p className="text-sm text-muted-foreground">

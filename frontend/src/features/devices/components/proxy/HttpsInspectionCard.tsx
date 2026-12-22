@@ -90,7 +90,7 @@ export function HttpsInspectionCard({ label }: { label: string }) {
         </Row>
         {exceptions.length > 0 ? (
           <Row label="Skipped for this device">
-            <span className="min-w-0 truncate font-mono text-[0.8125rem]">
+            <span className="min-w-0 truncate tabular-nums">
               {exceptions.map((e) => e.host).join(", ")}
               <span className="ml-2 font-sans text-xs font-normal text-muted-foreground">
                 until <TimeAgo iso={exceptions[0].expiresAt} />

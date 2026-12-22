@@ -1,4 +1,4 @@
-import { Download, TriangleAlert } from "lucide-react";
+import { Download } from "lucide-react";
 import type { NetworkGatewayKind } from "@/api/types";
 import { Button } from "@vantyr/ui/components/button";
 import {
@@ -56,16 +56,22 @@ export function IssuedTokenDialog({
                 <HelpTip label="About worker tokens">
                   This token lets the gateway worker call Vantyr. It is not a person’s proxy sign-in
                   credential and not a dashboard session. Only its hash is stored.
+                  {issued.gatewayKind === "dns" ? (
+                    <>
+                      {" "}
+                      Put it in a private (mode 0600) file. Managing DNS from here needs the worker
+                      started with --dns-management; its query log needs --dns-events FILE.
+                    </>
+                  ) : null}
                 </HelpTip>
               </DialogTitle>
-              <DialogDescription className="flex items-start gap-2 text-warning">
-                <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                You will not see this again. Copy or download it now.
+              <DialogDescription className="text-warning">
+                Copy it now. It won’t be shown again.
               </DialogDescription>
             </DialogHeader>
             <div
               data-testid="issued-token"
-              className="rounded-xl border border-border/70 bg-card/10 p-3 font-mono text-xs break-all select-all"
+              className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all"
             >
               {issued.token}
             </div>
@@ -77,21 +83,6 @@ export function IssuedTokenDialog({
                 {issued.commands.join(", ")}
               </KeyValueCard>
             </KeyValueGrid>
-            {issued.gatewayKind === "dns" &&
-            issued.commands.some(
-              (c) => c === "read_dns_management" || c === "report_dns_status",
-            ) ? (
-              <p className="text-sm text-muted-foreground">
-                Run the DNS worker with a private (mode 0600) credential file and --dns-management
-                (usually together with --subscriptions). Management reports are not heartbeats.
-              </p>
-            ) : null}
-            {issued.gatewayKind === "dns" && issued.commands.includes("report_dns_events") ? (
-              <p className="text-sm text-muted-foreground">
-                Reporting stays off until the operator sets a private (mode 0600) options file,
-                passes --dns-events FILE and uses a credential with this scope.
-              </p>
-            ) : null}
             <div className="flex flex-wrap gap-2">
               <CopyTextButton text={issued.token} label="Copy token" />
               <Button

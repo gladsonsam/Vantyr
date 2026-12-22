@@ -114,7 +114,7 @@ function Row({
           <dl className="grid gap-3 text-sm sm:grid-cols-2">
             <div>
               <dt className="text-xs text-muted-foreground">Observed address</dt>
-              <dd className="break-all font-mono text-xs">
+              <dd className="break-all tabular-nums text-xs">
                 {event.origin}
                 {event.path}
               </dd>

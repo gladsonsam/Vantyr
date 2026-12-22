@@ -410,7 +410,7 @@ function SinkholeAddressFields({
           <Input
             aria-label="Sinkhole IPv4 address"
             aria-invalid={err("deny.ipv4") ? true : undefined}
-            className="h-8 w-40 font-mono text-[0.8125rem]"
+            className="h-8 w-40 tabular-nums"
             placeholder="IPv4, e.g. 0.0.0.0"
             value={form.ipv4}
             disabled={locked}
@@ -426,7 +426,7 @@ function SinkholeAddressFields({
           <Input
             aria-label="Sinkhole IPv6 address"
             aria-invalid={err("deny.ipv6") ? true : undefined}
-            className="h-8 w-48 font-mono text-[0.8125rem]"
+            className="h-8 w-48 tabular-nums"
             placeholder="IPv6, e.g. ::"
             value={form.ipv6}
             disabled={locked}
@@ -500,7 +500,6 @@ function DnsRuntimeActions({
             title="Reset cache and blocked answers?"
             confirmLabel="Reset"
             disabled={locked}
-            body="Restore the cache and blocked-answer defaults. DNS servers, devices, filtering rules and SafeSearch settings are preserved."
             onConfirm={() => reset()}
           />
         ) : null

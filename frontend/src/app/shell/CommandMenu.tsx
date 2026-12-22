@@ -14,7 +14,6 @@ import {
 import type { Agent } from "@/api/types";
 import { searchAgentTabs, type TabKey } from "@/features/agent-detail/lib/agentTabNav";
 import { OPEN_COMMAND_MENU_EVENT } from "./openCommandMenu";
-import { StatusDot } from "@/features/fleet/components/FleetStatus";
 
 export interface CommandPage {
   label: string;
@@ -143,14 +142,7 @@ export function CommandMenu({
                     value={`${agent.name ?? ""} ${agent.id}`}
                     onSelect={() => run(() => onSelectAgent(agent.id))}
                   >
-                    <StatusDot
-                      row={{
-                        online: agent.online,
-                        status: agent.online ? "connected" : "offline",
-                      }}
-                    />
                     <span className="truncate">{agent.name?.trim() || agent.id}</span>
-                    {/* The dot carries the status for sighted users; only the exception is spelled out. */}
                     <CommandShortcut>
                       {agent.online ? <span className="sr-only">online</span> : "offline"}
                     </CommandShortcut>

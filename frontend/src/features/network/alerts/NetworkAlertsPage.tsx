@@ -397,7 +397,6 @@ function Alerts({ home, admin }: { home: string; admin: boolean }) {
           if (deleting) remove.mutate(deleting);
         }}
       >
-        Future matches will stop. Retained history stays until its normal expiry.
         {remove.isError && (
           <span role="alert" className="mt-2 block text-destructive">
             {errorText(remove.error)}
@@ -619,7 +618,7 @@ function AlertWatchFields({
       )}
       {!categories.isPending && !categories.isError && !categories.data?.classifier_enabled ? (
         <Link
-          to="/network/blocking"
+          to="/network/dns/blocking"
           className="block text-sm text-primary underline underline-offset-4"
         >
           Set up website categories

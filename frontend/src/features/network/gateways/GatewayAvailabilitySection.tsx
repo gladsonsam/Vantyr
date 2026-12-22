@@ -18,9 +18,6 @@ const SWITCH = {
   thumbOnColor: "var(--primary-foreground)",
 } as const;
 
-const DISABLE_COPY =
-  "The gateway stops being able to fetch policy or heartbeat. Credentials are not revoked.";
-
 /** Rename a gateway from its detail page. Label edits stay allowed for a revoked gateway. */
 function RenameGatewayDialog({
   household,
@@ -123,7 +120,7 @@ export function GatewayAvailabilitySection({
         onClose={() => setConfirming(false)}
         onConfirm={() => setEnabled(false)}
       >
-        {DISABLE_COPY}
+        It stops getting policy updates.
       </ConfirmActionDialog>
     </SettingsSection>
   );

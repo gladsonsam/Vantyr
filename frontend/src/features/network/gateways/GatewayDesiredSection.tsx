@@ -12,7 +12,6 @@ import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -124,10 +123,6 @@ export function GatewayDesiredSection({
             <DialogTitle>
               Assign {choice === null ? "" : revisionLabel(Number(choice))} to {gateway.label}?
             </DialogTitle>
-            <DialogDescription>
-              This sets the desired revision. The gateway reports what it applied; Vantyr doesn’t
-              verify it.
-            </DialogDescription>
           </DialogHeader>
           {error ? (
             <p role="alert" className="text-sm text-destructive">

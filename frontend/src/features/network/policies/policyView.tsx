@@ -45,13 +45,8 @@ function scheduleText(schedule: NetworkPolicyRule["schedule"]): string | null {
 const effectText = (e: NetworkPolicyEffect) => (e === "allow" ? "Allow" : "Block");
 const effectColor = (e: NetworkPolicyEffect) =>
   e === "allow" ? "text-success" : "text-destructive";
-const effectDot = (e: NetworkPolicyEffect) => (e === "allow" ? "bg-success" : "bg-destructive");
 
 // ── Shared bits ─────────────────────────────────────────────────────────────
-
-function Dot({ className }: { className: string }) {
-  return <span className={`mt-2 size-1.5 shrink-0 rounded-full ${className}`} aria-hidden="true" />;
-}
 
 /** One rule: coloured action, what it matches, and any schedule or reason. */
 function RuleText({ rule }: { rule: NetworkPolicyRule }) {
@@ -59,7 +54,7 @@ function RuleText({ rule }: { rule: NetworkPolicyRule }) {
   return (
     <span className="min-w-0 break-words">
       <span className={`font-medium ${effectColor(rule.effect)}`}>{effectText(rule.effect)}</span>{" "}
-      <span className="font-mono text-[0.8125rem]">{matcherText(rule.matcher)}</span>
+      <span className="tabular-nums">{matcherText(rule.matcher)}</span>
       {schedule ? <span className="text-muted-foreground"> / {schedule}</span> : null}
       {rule.reason ? <span className="text-muted-foreground"> / {rule.reason}</span> : null}
     </span>
@@ -71,8 +66,7 @@ export function RuleLines({ rules, empty }: { rules: NetworkPolicyRule[]; empty:
   return (
     <ul className="space-y-1.5 text-sm">
       {rules.map((rule) => (
-        <li key={rule.id} className="flex items-start gap-3">
-          <Dot className={effectDot(rule.effect)} />
+        <li key={rule.id}>
           <RuleText rule={rule} />
         </li>
       ))}
@@ -106,7 +100,7 @@ export function PolicyBodyView({ view }: { view: NetworkPolicyView }) {
         </div>
         <div>
           Content hash{" "}
-          <span className="font-mono" title={view.body_sha256}>
+          <span className="tabular-nums" title={view.body_sha256}>
             {shortHash(view.body_sha256)}
           </span>{" "}
           (content integrity only; it says nothing about what any gateway applied)
@@ -171,9 +165,7 @@ function PersonRulesReadout({ rules }: { rules: Record<string, NetworkPolicyRule
       <h4 className="text-sm font-medium">Rules for a person</h4>
       {people.map(([personId, list]) => (
         <div key={personId} className="space-y-2 rounded-xl border border-border/70 px-4 py-3">
-          <div className="font-mono text-[0.8125rem] text-muted-foreground">
-            Person {personId.slice(0, 8)}…
-          </div>
+          <div className="tabular-nums text-muted-foreground">Person {personId.slice(0, 8)}…</div>
           <RuleLines rules={list} empty="No rules." />
         </div>
       ))}
@@ -202,12 +194,12 @@ function ExceptionsReadout({ exceptions }: { exceptions: NetworkPolicyException[
       </p>
       {exceptions.map((e) => (
         <div key={e.id} className="space-y-2 rounded-xl border border-border/70 px-4 py-3">
-          <div className="font-mono text-[0.8125rem] text-muted-foreground break-all">{e.id}</div>
+          <div className="tabular-nums text-muted-foreground break-all">{e.id}</div>
           <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-sm">
             <dt className="text-muted-foreground">Applies to</dt>
-            <dd className="font-mono break-all">{exceptionScopeText(e.scope)}</dd>
+            <dd className="tabular-nums break-all">{exceptionScopeText(e.scope)}</dd>
             <dt className="text-muted-foreground">Approved by</dt>
-            <dd className="font-mono break-all">{e.approver}</dd>
+            <dd className="tabular-nums break-all">{e.approver}</dd>
             <dt className="text-muted-foreground">Approved</dt>
             <dd>{e.approved_at}</dd>
             <dt className="text-muted-foreground">Expires</dt>
@@ -250,9 +242,7 @@ function AssignmentsReadout({
         <ul className="divide-y divide-border/50 rounded-lg border border-border/60">
           {rows.map(([device, name]) => (
             <li key={device} className="flex justify-between gap-3 px-4 py-2 text-sm">
-              <span className="font-mono text-[0.8125rem] text-muted-foreground">
-                {device.slice(0, 8)}…
-              </span>
+              <span className="tabular-nums text-muted-foreground">{device.slice(0, 8)}…</span>
               <span>{name}</span>
             </li>
           ))}
@@ -264,11 +254,10 @@ function AssignmentsReadout({
 
 // ── A semantic diff ─────────────────────────────────────────────────────────
 
-function Count({ label, value, dot }: { label: string; value: number; dot: string }) {
+function Count({ label, value, hue }: { label: string; value: number; hue: string }) {
   return (
     <div className="flex items-center gap-2 text-sm">
-      <span className={`size-1.5 rounded-full ${dot}`} aria-hidden="true" />
-      <span className="font-medium tabular-nums">{value}</span>
+      <span className={`font-medium tabular-nums ${hue}`}>{value}</span>
       <span className="text-muted-foreground">{label}</span>
     </div>
   );
@@ -315,8 +304,7 @@ function AssignmentsLine({ change }: { change: NetworkPolicySettingChange }) {
   const after = readAssignments(change.after);
   const label = SETTING_LABEL.device_profile_assignments;
   const row = (content: React.ReactNode) => (
-    <li className="flex items-start gap-3 text-sm">
-      <Dot className="bg-warning" />
+    <li className="text-sm">
       <span className="min-w-0 break-words">
         <span className="font-medium">{label}</span>
         {content}
@@ -361,7 +349,7 @@ function AssignmentsLine({ change }: { change: NetworkPolicySettingChange }) {
       ) : null}
       {shown.map((m) => (
         <span key={m.id} className="block pl-3 text-[0.8125rem] text-muted-foreground">
-          <span className="font-mono">{shortDevice(m.id)}</span>{" "}
+          <span className="tabular-nums">{shortDevice(m.id)}</span>{" "}
           {m.from === null
             ? `assigned to “${m.to}”`
             : m.to === null
@@ -400,8 +388,7 @@ function SettingLine({ change }: { change: NetworkPolicySettingChange }) {
     const added = after.filter((n) => !beforeNames.has(n));
     const removed = before.filter((n) => !afterNames.has(n));
     return (
-      <li className="flex items-start gap-3 text-sm">
-        <Dot className="bg-warning" />
+      <li className="text-sm">
         <span>
           <span className="font-medium">{label}</span>
           {added.length > 0 ? (
@@ -418,8 +405,7 @@ function SettingLine({ change }: { change: NetworkPolicySettingChange }) {
     );
   }
   return (
-    <li className="flex items-start gap-3 text-sm">
-      <Dot className="bg-warning" />
+    <li className="text-sm">
       <span className="min-w-0 break-words">
         <span className="font-medium">{label}</span>{" "}
         <span className="text-muted-foreground">{plainValue(change.field, change.before)}</span>
@@ -433,8 +419,7 @@ function SettingLine({ change }: { change: NetworkPolicySettingChange }) {
 function RuleChangeLine({ change }: { change: NetworkPolicyRuleChange }) {
   if (change.change === "changed") {
     return (
-      <li className="flex items-start gap-3 text-sm">
-        <Dot className="bg-warning" />
+      <li className="text-sm">
         <div className="min-w-0 space-y-0.5">
           <div className="font-medium text-warning">Changed</div>
           {change.before ? (
@@ -454,13 +439,12 @@ function RuleChangeLine({ change }: { change: NetworkPolicyRuleChange }) {
   const added = change.change === "added";
   const rule = added ? change.after : change.before;
   return (
-    <li className="flex items-start gap-3 text-sm">
-      <Dot className={added ? "bg-success" : "bg-destructive"} />
+    <li className="text-sm">
       <div className="min-w-0">
         <span className={`font-medium ${added ? "text-success" : "text-destructive"}`}>
           {added ? "Added" : "Removed"}
         </span>{" "}
-        {rule ? <RuleText rule={rule} /> : <span className="font-mono">{change.id}</span>}
+        {rule ? <RuleText rule={rule} /> : <span className="tabular-nums">{change.id}</span>}
       </div>
     </li>
   );
@@ -493,8 +477,8 @@ export function PolicyDiffView({ diff }: { diff: NetworkPolicyDiff }) {
         </div>
         {rollbackNote ? <div>{rollbackNote}</div> : null}
         <div>
-          Content hashes <span className="font-mono">{shortHash(diff.from.body_sha256)}</span> →{" "}
-          <span className="font-mono">{shortHash(diff.to.body_sha256)}</span> (content integrity
+          Content hashes <span className="tabular-nums">{shortHash(diff.from.body_sha256)}</span> →{" "}
+          <span className="tabular-nums">{shortHash(diff.to.body_sha256)}</span> (content integrity
           only)
         </div>
       </div>
@@ -508,14 +492,10 @@ export function PolicyDiffView({ diff }: { diff: NetworkPolicyDiff }) {
       ) : (
         <>
           <div className="flex flex-wrap gap-x-6 gap-y-2">
-            <Count label="added" value={counts.added_rules} dot="bg-success" />
-            <Count label="removed" value={counts.removed_rules} dot="bg-destructive" />
-            <Count label="changed" value={counts.changed_rules} dot="bg-warning" />
-            <Count
-              label="settings changed"
-              value={counts.changed_settings}
-              dot="bg-muted-foreground"
-            />
+            <Count label="added" value={counts.added_rules} hue="text-success" />
+            <Count label="removed" value={counts.removed_rules} hue="text-destructive" />
+            <Count label="changed" value={counts.changed_rules} hue="text-warning" />
+            <Count label="settings changed" value={counts.changed_settings} hue="text-foreground" />
           </div>
           <p className="text-xs text-muted-foreground">
             {plural(counts.total_rules_from, "rule")} in r{diff.from.revision},{" "}

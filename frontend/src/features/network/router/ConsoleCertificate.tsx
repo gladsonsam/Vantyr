@@ -35,7 +35,7 @@ export function ConsoleCertificate({
       </dl>
       <details className="text-sm">
         <summary className="cursor-pointer text-muted-foreground">Fingerprint</summary>
-        <p className="mt-2 break-all font-mono text-xs">{review.sha256}</p>
+        <p className="mt-2 break-all tabular-nums text-xs">{review.sha256}</p>
       </details>
       {review.usable ? (
         <div className="flex flex-wrap items-center gap-3">

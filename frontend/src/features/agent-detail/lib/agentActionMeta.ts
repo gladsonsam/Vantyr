@@ -38,12 +38,12 @@ export type AgentQuickToolKey = Extract<
 >;
 
 export const AGENT_QUICK_TOOL_META: Record<AgentQuickToolKey, AgentActionMeta> = {
-  live: { label: "Live screen", icon: MonitorPlay },
-  activity: { label: "Activity timeline", icon: Activity },
+  live: { label: "Screen", icon: MonitorPlay },
+  activity: { label: "Activity", icon: Activity },
   terminal: { label: "Terminal", icon: SquareTerminal },
   files: { label: "Files", icon: FolderOpen },
   control: { label: "Blocking", icon: ShieldBan },
-  scripts: { label: "Run scripts", icon: FileCode },
+  scripts: { label: "Scripts", icon: FileCode },
   software: { label: "Software", icon: Package },
   settings: { label: "Settings", icon: Settings },
 };
