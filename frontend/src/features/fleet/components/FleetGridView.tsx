@@ -109,7 +109,9 @@ export function FleetGridView({
                 </ResourceCardField>
                 <ResourceCardField label="IP address">
                   {hasValue(row.ip) ? (
-                    <span className="tabular-nums text-xs" title="IP address">{row.ip}</span>
+                    <span className="tabular-nums text-xs" title="IP address">
+                      {row.ip}
+                    </span>
                   ) : (
                     <span className="text-muted-foreground">Not reported</span>
                   )}

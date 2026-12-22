@@ -21,13 +21,7 @@ export function DeviceOverviewPage() {
     .filter((at): at is string => Boolean(at))
     .sort()
     .pop();
-  const hasDns = device.connections.dns.state !== "none";
   const hasAgent = device.connections.agent.state !== "none" && device.agentId !== null;
-  const showDns = hasDns && device.deviceId !== null;
-  const showProxy = device.connections.proxy.state !== "none" && device.deviceId !== null;
-  // The header already says that a single healthy connection is up.
-  const showConnections =
-    present.length > 1 || present.some((kind) => device.connections[kind].state !== "connected");
   if (device.router && device.deviceId)
     return (
       <div className="space-y-8">
@@ -42,39 +36,65 @@ export function DeviceOverviewPage() {
     <div className="space-y-6">
       <DeviceOverviewFigures device={device} base={base} lastSeen={lastSeen} />
       {device.agentNetwork?.length ? <AgentDnsActivity /> : null}
-      {device.deviceId && (showDns || showProxy) ? (
-        <div className="grid gap-5 lg:grid-cols-2">
-          <DeviceDecisions
-            deviceId={device.deviceId}
-            limit={5}
-            compact
-            className="h-full"
-            viewAllTo={hasDns ? `${base}/dns` : undefined}
-          />
-          <DeviceRules
-            deviceId={device.deviceId}
-            summary
-            className="h-full"
-            personIds={device.people.map((p) => p.person.id)}
-          />
-        </div>
-      ) : null}
-      {showConnections ? (
-        <OverviewCard title="Connections">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {present.map((kind) => (
-              <ConnectionCard
-                key={kind}
-                connection={device.connections[kind]}
-                to={`${base}/${kind}`}
-                deviceId={device.deviceId}
-                deviceLabel={device.label}
-              />
-            ))}
-          </div>
-        </OverviewCard>
-      ) : null}
+      <DeviceFiltering device={device} base={base} />
+      <DeviceConnections device={device} base={base} present={present} />
     </div>
+  );
+}
+
+/** Recent decisions and the rules behind them, for a device whose DNS or web traffic is filtered. */
+function DeviceFiltering({ device, base }: { device: ReturnType<typeof useDevice>; base: string }) {
+  const hasDns = device.connections.dns.state !== "none";
+  const hasProxy = device.connections.proxy.state !== "none";
+  if (!device.deviceId || !(hasDns || hasProxy)) return null;
+  return (
+    <div className="grid gap-5 lg:grid-cols-2">
+      <DeviceDecisions
+        deviceId={device.deviceId}
+        limit={5}
+        compact
+        className="h-full"
+        viewAllTo={hasDns ? `${base}/dns` : undefined}
+      />
+      <DeviceRules
+        deviceId={device.deviceId}
+        summary
+        className="h-full"
+        personIds={device.people.map((p) => p.person.id)}
+      />
+    </div>
+  );
+}
+
+function DeviceConnections({
+  device,
+  base,
+  present,
+}: {
+  device: ReturnType<typeof useDevice>;
+  base: string;
+  present: (typeof CONNECTION_KINDS)[number][];
+}) {
+  // The header already says that a single healthy connection is up.
+  if (
+    present.length <= 1 &&
+    present.every((kind) => device.connections[kind].state === "connected")
+  )
+    return null;
+  return (
+    <OverviewCard title="Connections">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {present.map((kind) => (
+          <ConnectionCard
+            key={kind}
+            connection={device.connections[kind]}
+            to={`${base}/${kind}`}
+            deviceId={device.deviceId}
+            deviceLabel={device.label}
+          />
+        ))}
+      </div>
+    </OverviewCard>
   );
 }
 

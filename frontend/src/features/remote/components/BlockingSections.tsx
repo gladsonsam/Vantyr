@@ -34,13 +34,7 @@ import { cn } from "@/lib/utils";
 const SECTION = "overflow-hidden rounded-xl border border-border/80 bg-card/55";
 const ROW_PADDING = "px-4 sm:px-5";
 
-function Problem({
-  children,
-  retry,
-}: {
-  children: string;
-  retry?: () => void;
-}) {
+function Problem({ children, retry }: { children: string; retry?: () => void }) {
   return (
     <div
       role="alert"
@@ -103,13 +97,9 @@ export function InternetSection({
               {/* The last word and the (?) never separate, so the (?) cannot float off alone. */}
               <span className="whitespace-nowrap">
                 {titleTail}
-                <HelpTip
-                  label="About internet blocking"
-                  className="ml-1 inline-flex align-middle"
-                >
-                  Blocks everything except Vantyr itself, so you can still
-                  manage the device. Rules for groups or the whole fleet are on
-                  the{" "}
+                <HelpTip label="About internet blocking" className="ml-1 inline-flex align-middle">
+                  Blocks everything except Vantyr itself, so you can still manage the device. Rules
+                  for groups or the whole fleet are on the{" "}
                   <RouterLink
                     to="/rules?tab=internet-access"
                     className="text-primary hover:underline"
@@ -207,13 +197,7 @@ function InternetAction({
   );
 }
 
-function InternetIcon({
-  known,
-  blocked,
-}: {
-  known: boolean;
-  blocked: boolean;
-}) {
+function InternetIcon({ known, blocked }: { known: boolean; blocked: boolean }) {
   const Icon = blocked ? GlobeLock : Globe;
   return (
     <span
@@ -292,11 +276,7 @@ export function BlockInternetDialog({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={saving}>Cancel</AlertDialogCancel>
-          <AlertDialogAction
-            variant="destructive"
-            disabled={saving}
-            onClick={onConfirm}
-          >
+          <AlertDialogAction variant="destructive" disabled={saving} onClick={onConfirm}>
             {saving && <Spinner />} Block internet
           </AlertDialogAction>
         </AlertDialogFooter>
@@ -353,23 +333,14 @@ export function AppRulesSection({
         <Button
           variant="outline"
           disabled={!available}
-          title={
-            available ? undefined : "App blocking is unavailable on this device"
-          }
+          title={available ? undefined : "App blocking is unavailable on this device"}
           onClick={onAdd}
         >
           <Plus /> Add rule
         </Button>
       </div>
       {note && (
-        <p
-          className={cn(
-            "-mt-1 pb-3 text-[13px] text-muted-foreground",
-            ROW_PADDING,
-          )}
-        >
-          {note}
-        </p>
+        <p className={cn("-mt-1 pb-3 text-[13px] text-muted-foreground", ROW_PADDING)}>{note}</p>
       )}
       {error && (
         <div className={cn("pb-3", ROW_PADDING)}>
@@ -392,16 +363,9 @@ export function AppRulesSection({
         </ul>
       ) : (
         <div
-          className={cn(
-            "flex items-center gap-2 py-8 text-sm text-muted-foreground",
-            ROW_PADDING,
-          )}
+          className={cn("flex items-center gap-2 py-8 text-sm text-muted-foreground", ROW_PADDING)}
         >
-          {loading ? (
-            <Spinner />
-          ) : (
-            <Ban className="size-4" aria-hidden="true" />
-          )}
+          {loading ? <Spinner /> : <Ban className="size-4" aria-hidden="true" />}
           {loading ? "Loading rules…" : "No apps are blocked on this device."}
         </div>
       )}
@@ -444,9 +408,7 @@ function RuleRow({
         <AppIcon agentId={agentId} exeName={rule.exe_pattern} size={20} />
       </span>
       <div className={cn("min-w-0 flex-1", !rule.enabled && "opacity-60")}>
-        <p className="font-sans text-[13px] leading-5 font-medium break-all">
-          {rule.exe_pattern}
-        </p>
+        <p className="font-sans text-[13px] leading-5 font-medium break-all">{rule.exe_pattern}</p>
         <p className="text-xs break-words text-muted-foreground">{detail}</p>
       </div>
       <Switch
@@ -495,9 +457,7 @@ export function DeleteRuleDialog({
             {rule ? `Stop blocking ${rule.name || rule.exe_pattern}?` : "Delete block rule?"}
           </AlertDialogTitle>
           {rule && deleteConsequence(rule) ? (
-            <AlertDialogDescription>
-              {deleteConsequence(rule)}
-            </AlertDialogDescription>
+            <AlertDialogDescription>{deleteConsequence(rule)}</AlertDialogDescription>
           ) : null}
         </AlertDialogHeader>
         <AlertDialogFooter>

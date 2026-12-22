@@ -166,8 +166,8 @@
 .screen-remote-maximized {
   height: 100dvh !important;
   height: min(100dvh, var(--remote-viewport-height, 100dvh)) !important;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right)
-    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   box-sizing: border-box;
 }
 .screen-remote-maximized .screen-remote-stage {
@@ -347,10 +347,7 @@
 }
 @media (max-height: 480px) {
   .remote-tools-sheet {
-    max-height: min(
-      calc(100dvh - 16px),
-      calc(var(--remote-viewport-height, 100dvh) - 16px)
-    );
+    max-height: min(calc(100dvh - 16px), calc(var(--remote-viewport-height, 100dvh) - 16px));
   }
   .remote-tools-backdrop {
     padding-block: 8px;
@@ -609,10 +606,7 @@
   top: calc(env(safe-area-inset-top) + 28px);
   left: max(8px, env(safe-area-inset-left));
   right: auto;
-  width: min(
-    760px,
-    calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right))
-  );
+  width: min(760px, calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right)));
   max-height: calc(var(--remote-viewport-height, 100dvh) - 56px);
   overflow-y: auto;
   overscroll-behavior: contain;

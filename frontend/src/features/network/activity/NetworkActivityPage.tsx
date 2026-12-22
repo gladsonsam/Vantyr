@@ -28,7 +28,12 @@ import {
   unavailableRuntime,
 } from "@/features/network/runtime/NetworkRuntimeSource";
 import { useDnsStatsQuery } from "@/features/network/runtime/useRuntimeQueries";
-import type { DnsStats, Effect, NetworkEvent } from "@/features/network/runtime/types";
+import type {
+  Availability,
+  DnsStats,
+  Effect,
+  NetworkEvent,
+} from "@/features/network/runtime/types";
 import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
 import { ActivityTable } from "./ActivityTable";
 import { eventDecision } from "./evidenceLib";
@@ -151,6 +156,68 @@ export function ScopedActivityRoute() {
   return <ScopedActivityPage householdId={householdId} />;
 }
 
+/** Links use either the policy effect or the word the page shows. */
+function decisionParam(value: string | null): "all" | Effect {
+  if (value === "deny" || value === "blocked") return "deny";
+  if (value === "allow" || value === "allowed") return "allow";
+  return "all";
+}
+
+function readyData<T>(value: Availability<T> | undefined): T | undefined {
+  return value?.state === "ready" ? value.data : undefined;
+}
+
+function isAccessError(error: unknown): boolean {
+  return isApiError(error) && [401, 403, 404].includes(error.status);
+}
+
+function RefreshControls({
+  refreshing,
+  onRefresh,
+  live,
+  setLive,
+}: {
+  refreshing: boolean;
+  onRefresh: () => void;
+  live: boolean;
+  setLive: (live: boolean) => void;
+}) {
+  return (
+    <>
+      <Button
+        variant="outline"
+        size="icon"
+        onClick={onRefresh}
+        disabled={refreshing}
+        aria-label="Refresh"
+        title="Refresh"
+      >
+        <RefreshCw className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} />
+      </Button>
+      <Button
+        variant={live ? "default" : "outline"}
+        aria-pressed={live}
+        title="Show new queries as they arrive"
+        onClick={() => setLive(!live)}
+      >
+        {live ? <Pause /> : <Play />}
+        {live ? "Pause" : "Live"}
+      </Button>
+    </>
+  );
+}
+
+function StaleQueriesNotice({ onRetry }: { onRetry: () => void }) {
+  return (
+    <p role="alert" className="text-sm text-destructive">
+      Couldn’t refresh. Showing the last received queries.{" "}
+      <button type="button" onClick={onRetry} className="underline underline-offset-4">
+        Retry
+      </button>
+    </p>
+  );
+}
+
 function ActivityContent({
   deviceOptions,
   scopedLink,
@@ -163,14 +230,7 @@ function ActivityContent({
   const id = useId();
   const [params] = useSearchParams();
   const [live, setLive] = useState(false);
-  const [decision, setDecision] = useState<"all" | Effect>(() => {
-    const value = params.get("decision");
-    return value === "deny" || value === "blocked"
-      ? "deny"
-      : value === "allow" || value === "allowed"
-        ? "allow"
-        : "all";
-  });
+  const [decision, setDecision] = useState(() => decisionParam(params.get("decision")));
   const [device, setDevice] = useState(() => params.get("device") ?? "all");
   const [draft, setDraft] = useState(() => params.get("q") ?? "");
   const [search, setSearch] = useState(draft);
@@ -189,8 +249,7 @@ function ActivityContent({
       decision,
       deviceId: DEVICE_ID.test(device) ? device : undefined,
       search: search.trim() || undefined,
-      from: rangeProblem || live ? undefined : from,
-      to: rangeProblem || live ? undefined : to,
+      ...(rangeProblem || live ? null : { from, to }),
       limit: Number(pageSize),
     }),
     [decision, device, search, from, to, rangeProblem, live, pageSize],
@@ -212,13 +271,13 @@ function ActivityContent({
     setFromValue("");
     setToValue("");
   };
-  const first = list.data?.pages[0];
-  const events = loadedDnsEvents(list.data?.pages ?? [], decision);
-  const counts = stats.data?.state === "ready" ? stats.data.data : undefined;
-  const firstData = first?.state === "ready" ? first.data : undefined;
+  const pages = list.data?.pages ?? [];
+  const first = pages[0];
+  const events = loadedDnsEvents(pages, decision);
+  const counts = readyData(stats.data);
+  const firstData = readyData(first);
   const lastActivity = firstData?.lastIngestAt ?? counts?.lastIngestAt;
-  const permissionDenied =
-    scoped && !list.data && isApiError(list.error) && [401, 403, 404].includes(list.error.status);
+  const permissionDenied = scoped && !list.data && isAccessError(list.error);
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -253,27 +312,12 @@ function ActivityContent({
           setPageSize={setPageSize}
           scopedLink={scopedLink}
         />
-        <Button
-          variant="outline"
-          size="icon"
-          onClick={refresh}
-          disabled={list.isFetching}
-          aria-label="Refresh"
-          title="Refresh"
-        >
-          <RefreshCw
-            className={list.isFetching ? "animate-spin motion-reduce:animate-none" : undefined}
-          />
-        </Button>
-        <Button
-          variant={live ? "default" : "outline"}
-          aria-pressed={live}
-          title="Show new queries as they arrive"
-          onClick={() => setLive(!live)}
-        >
-          {live ? <Pause /> : <Play />}
-          {live ? "Pause" : "Live"}
-        </Button>
+        <RefreshControls
+          refreshing={list.isFetching}
+          onRefresh={refresh}
+          live={live}
+          setLive={setLive}
+        />
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
@@ -304,14 +348,7 @@ function ActivityContent({
           scoped={scoped}
         />
       }
-      {list.isError && list.data ? (
-        <p role="alert" className="text-sm text-destructive">
-          Couldn’t refresh. Showing the last received queries.{" "}
-          <button type="button" onClick={refresh} className="underline underline-offset-4">
-            Retry
-          </button>
-        </p>
-      ) : null}
+      {list.isError && list.data ? <StaleQueriesNotice onRetry={refresh} /> : null}
       {<LoadOlderQueries live={live} list={list} />}
       {firstData ? <RetentionLine page={firstData} /> : null}
     </div>
@@ -507,19 +544,13 @@ function ActivityLogResults({
   permissionDenied: boolean;
   list: import("@tanstack/react-query").UseInfiniteQueryResult<
     import("@tanstack/query-core").InfiniteData<
-      import("@/features/network/runtime/types").Availability<
-        import("@/features/network/runtime/types").EventsPage
-      >,
+      Availability<import("@/features/network/runtime/types").EventsPage>,
       unknown
     >,
     Error
   >;
   refresh: () => void;
-  first:
-    | import("@/features/network/runtime/types").Availability<
-        import("@/features/network/runtime/types").EventsPage
-      >
-    | undefined;
+  first: Availability<import("@/features/network/runtime/types").EventsPage> | undefined;
   events: NetworkEvent[];
   filtered: boolean;
   clear: () => void;
@@ -585,9 +616,7 @@ function LoadOlderQueries({
   live: boolean;
   list: import("@tanstack/react-query").UseInfiniteQueryResult<
     import("@tanstack/query-core").InfiniteData<
-      import("@/features/network/runtime/types").Availability<
-        import("@/features/network/runtime/types").EventsPage
-      >,
+      Availability<import("@/features/network/runtime/types").EventsPage>,
       unknown
     >,
     Error

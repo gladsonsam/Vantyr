@@ -14,10 +14,7 @@ import {
 } from "lucide-react";
 import type { useImmersiveChrome } from "@/features/remote/hooks/useImmersiveChrome";
 import { RemoteStatus } from "./RemoteStatus";
-import {
-  RemoteSoftwareKeyboard,
-  type RemoteKeyboardHandle,
-} from "./RemoteSoftwareKeyboard";
+import { RemoteSoftwareKeyboard, type RemoteKeyboardHandle } from "./RemoteSoftwareKeyboard";
 
 /**
  * The four primary live-screen actions (take/release control, software keyboard, more tools,
@@ -234,14 +231,8 @@ function SessionStatus({
   return (
     <div className="remote-session-status">
       {!immersive && (
-        <span
-          className={`remote-session-mode${active ? " is-controlling" : ""}`}
-        >
-          {active
-            ? "Controlling"
-            : busy
-              ? "Someone else is controlling"
-              : "Viewing"}
+        <span className={`remote-session-mode${active ? " is-controlling" : ""}`}>
+          {active ? "Controlling" : busy ? "Someone else is controlling" : "Viewing"}
         </span>
       )}
       {hint && (
@@ -256,11 +247,7 @@ function SessionStatus({
 const IMMERSIVE_PANEL_ID = "remote-fullscreen-controls";
 
 /** Small corner tab that reveals the maximized view's controls; it never covers the top edge. */
-function ImmersiveHandle({
-  chrome,
-}: {
-  chrome: NonNullable<ToolbarProps["immersive"]>;
-}) {
+function ImmersiveHandle({ chrome }: { chrome: NonNullable<ToolbarProps["immersive"]> }) {
   return (
     <Button
       {...chrome.handle}
@@ -287,9 +274,7 @@ function ControlButton({ control }: Pick<ToolbarProps, "control">) {
     <Button
       type="button"
       variant={control.active ? "secondary" : "default"}
-      data-short-label={
-        control.active ? "Release" : control.acquiring ? "Wait…" : "Control"
-      }
+      data-short-label={control.active ? "Release" : control.acquiring ? "Wait…" : "Control"}
       className={`remote-control-button${control.active ? " is-controlling" : ""}`}
       aria-label={controlLabel}
       aria-pressed={control.active}
@@ -299,11 +284,7 @@ function ControlButton({ control }: Pick<ToolbarProps, "control">) {
     >
       <MousePointer2 aria-hidden="true" />
       <span>
-        {control.active
-          ? "Release control"
-          : control.acquiring
-            ? "Requesting…"
-            : "Take control"}
+        {control.active ? "Release control" : control.acquiring ? "Requesting…" : "Take control"}
       </span>
     </Button>
   );
@@ -331,11 +312,7 @@ function FullscreenControlButton({ control }: Pick<ToolbarProps, "control">) {
 
 function AudioButton({ audio }: Pick<ToolbarProps, "audio">) {
   if (!audio.show) return null;
-  const text = audio.connecting
-    ? "Connecting…"
-    : audio.active
-      ? "Sound on"
-      : "Sound off";
+  const text = audio.connecting ? "Connecting…" : audio.active ? "Sound on" : "Sound off";
   const title = audio.awaitingGesture ? "Click to enable sound" : undefined;
   const label = audio.connecting
     ? "Cancel desktop audio"
@@ -354,20 +331,14 @@ function AudioButton({ audio }: Pick<ToolbarProps, "audio">) {
       className="remote-tool"
       onClick={audio.onToggle}
     >
-      {audio.active ? (
-        <Volume2 aria-hidden="true" />
-      ) : (
-        <VolumeX aria-hidden="true" />
-      )}
+      {audio.active ? <Volume2 aria-hidden="true" /> : <VolumeX aria-hidden="true" />}
       <span className="remote-tool-label">{text}</span>
     </Button>
   );
 }
 
 function MaximizeButton({ maximize }: Pick<ToolbarProps, "maximize">) {
-  const maximizeLabel = maximize.maximized
-    ? "Exit fullscreen"
-    : "Maximize view";
+  const maximizeLabel = maximize.maximized ? "Exit fullscreen" : "Maximize view";
   return (
     <Button
       type="button"
@@ -379,11 +350,7 @@ function MaximizeButton({ maximize }: Pick<ToolbarProps, "maximize">) {
       className="remote-tool"
       onClick={maximize.onToggle}
     >
-      {maximize.maximized ? (
-        <Minimize2 aria-hidden="true" />
-      ) : (
-        <Maximize2 aria-hidden="true" />
-      )}
+      {maximize.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
       <span className="remote-tool-label remote-fullscreen-label">
         {maximize.maximized ? "Exit fullscreen" : "Fullscreen"}
       </span>

@@ -65,11 +65,9 @@ export function ActivityRow({
             />
           </button>
           <span className="block truncate text-xs text-muted-foreground sm:hidden">
-            {decision === "deny" ? (
-              <span className="text-destructive">{decisionLabel(decision)}</span>
-            ) : (
-              decisionLabel(decision)
-            )}
+            <span className={decision === "deny" ? "text-destructive" : undefined}>
+              {decisionLabel(decision)}
+            </span>
             {showDevice ? <span className="ml-2">{client}</span> : null}
           </span>
           {currentCategoryLabel ? (
@@ -88,21 +86,7 @@ export function ActivityRow({
             </div>
           </td>
         ) : null}
-        <td className="max-w-48 px-3 py-2.5 align-middle max-sm:hidden sm:min-w-28">
-          <span
-            className={cn(
-              "text-sm",
-              decision === "deny" ? "font-medium text-destructive" : "text-muted-foreground",
-            )}
-          >
-            {decisionLabel(decision)}
-          </span>
-          {decision === "deny" && reason ? (
-            <div className="truncate text-xs text-muted-foreground" title={reason}>
-              {reason}
-            </div>
-          ) : null}
-        </td>
+        <DecisionCell decision={decision} reason={reason} />
         {action !== undefined ? (
           <td className="px-3 py-1.5 text-right align-middle whitespace-nowrap">{action}</td>
         ) : null}
@@ -121,6 +105,33 @@ export function ActivityRow({
         />
       ) : null}
     </Fragment>
+  );
+}
+
+function DecisionCell({
+  decision,
+  reason,
+}: {
+  decision: ReturnType<typeof eventDecision>;
+  reason: string;
+}) {
+  const blocked = decision === "deny";
+  return (
+    <td className="max-w-48 px-3 py-2.5 align-middle max-sm:hidden sm:min-w-28">
+      <span
+        className={cn(
+          "text-sm",
+          blocked ? "font-medium text-destructive" : "text-muted-foreground",
+        )}
+      >
+        {decisionLabel(decision)}
+      </span>
+      {blocked && reason ? (
+        <div className="truncate text-xs text-muted-foreground" title={reason}>
+          {reason}
+        </div>
+      ) : null}
+    </td>
   );
 }
 

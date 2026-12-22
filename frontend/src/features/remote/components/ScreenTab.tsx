@@ -200,25 +200,10 @@ export function ScreenTab({
   const { disable: disableInput } = input;
   useRemoteInputRejection(agentId, disableInput, releaseLease, setInputError);
 
-  useEffect(() => {
-    const expire = () => {
-      disableInput();
-      releaseLease();
-      setClipboardOpen(false);
-    };
-    const storage = (event: StorageEvent) => {
-      if (event.key === null || event.key === "vantyr-server-settings") expire();
-    };
-    const unsubscribeExpiry = onSessionExpired(expire);
-    window.addEventListener("storage", storage);
-    return () => {
-      unsubscribeExpiry();
-      window.removeEventListener("storage", storage);
-    };
-  }, [disableInput, releaseLease, setClipboardOpen]);
-
+  useReleaseOnSessionExpiry(disableInput, releaseLease, setClipboardOpen);
   useViewportHeight(containerRef);
 
+  const maximized = fullscreen || pseudoFs;
   const sendNotification = (title: string, message: string) => {
     if (!input.enabledNow()) return false;
     ctrl({ type: "Notify", title, message });
@@ -237,10 +222,11 @@ export function ScreenTab({
     verifiedFrame,
     remoteInputAvailable,
   });
-  const errorText = input.inputError || lease.error || audio.error;
+  const controlError = input.inputError || lease.error;
+  const errorText = controlError || audio.error;
 
   const canReconnect = [
-    frames.failed || isStalled || Boolean(lease.error || input.inputError),
+    [frames.failed, isStalled, controlError].some(Boolean),
     online,
     streamEnabled,
     !blockedByRole,
@@ -266,7 +252,7 @@ export function ScreenTab({
       online={online}
       blockedByRole={blockedByRole}
       streamEnabled={streamEnabled}
-      maximized={fullscreen || pseudoFs}
+      maximized={maximized}
       onMaximize={() => toggleMaximized(releaseHeldInput)}
       shortcutHint={keyboardCapture.hint}
       fullscreenTitle={keyboardCapture.fullscreenTitle}
@@ -829,6 +815,28 @@ function useRemoteInputRejection(
         : "Remote input rejected. Check module permissions.",
     );
   });
+}
+function useReleaseOnSessionExpiry(
+  disableInput: () => void,
+  releaseLease: () => void,
+  setClipboardOpen: (open: boolean) => void,
+) {
+  useEffect(() => {
+    const expire = () => {
+      disableInput();
+      releaseLease();
+      setClipboardOpen(false);
+    };
+    const storage = (event: StorageEvent) => {
+      if (event.key === null || event.key === "vantyr-server-settings") expire();
+    };
+    const unsubscribeExpiry = onSessionExpired(expire);
+    window.addEventListener("storage", storage);
+    return () => {
+      unsubscribeExpiry();
+      window.removeEventListener("storage", storage);
+    };
+  }, [disableInput, releaseLease, setClipboardOpen]);
 }
 function useViewportHeight(container: RefObject<HTMLDivElement | null>) {
   useEffect(() => {

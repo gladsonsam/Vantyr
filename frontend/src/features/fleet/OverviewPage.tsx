@@ -1,8 +1,4 @@
-import {
-  Popover,
-  PopoverTrigger,
-  PopoverContent,
-} from "@vantyr/ui/components/popover";
+import { Popover, PopoverTrigger, PopoverContent } from "@vantyr/ui/components/popover";
 import { WakeDialog } from "@/components/common/WakeDialog";
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -35,31 +31,20 @@ const NO_CLAIMS: PendingAgentClaim[] = [];
 export function OverviewPage() {
   const navigate = useNavigate();
   const { user: currentUser } = useSession();
-  const {
-    agents,
-    liveStatus,
-    agentInfo,
-    agentInfoReceivedAtMs,
-    initialized,
-    refresh,
-  } = useAgents();
+  const { agents, liveStatus, agentInfo, agentInfoReceivedAtMs, initialized, refresh } =
+    useAgents();
   const fleetActions = useFleetActions();
   const [wakeIds, setWakeIds] = useState<string[]>([]);
   const { rows: deviceRows, hasHousehold, partialError } = useDeviceRows();
   // Devices that connect without an agent share the grid with the agent devices.
-  const agentless = deviceRows.filter(
-    (row) => row.origin === "household" && row.agentId === null,
-  );
+  const agentless = deviceRows.filter((row) => row.origin === "household" && row.agentId === null);
   const loadingAgents = !initialized;
   const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const queryClient = useQueryClient();
   const refreshDevices = async () => {
-    await Promise.all([
-      refresh(),
-      queryClient.invalidateQueries({ queryKey: ["network"] }),
-    ]);
+    await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["network"] })]);
   };
   const isAdmin = currentUser?.role === "admin";
   const claimsQuery = useQuery({
@@ -88,10 +73,7 @@ export function OverviewPage() {
     await queryClient.invalidateQueries({ queryKey: enrollmentKeys.claims() });
   };
 
-  const approveEnrollmentClaim = async (
-    claim: PendingAgentClaim,
-    agentName: string,
-  ) => {
+  const approveEnrollmentClaim = async (claim: PendingAgentClaim, agentName: string) => {
     if (!isAdmin) return;
     await api.approveAgentEnrollmentClaim(claim.id, { agent_name: agentName });
     await loadEnrollmentClaims();
@@ -140,11 +122,7 @@ export function OverviewPage() {
                     ? "Some network data could not be loaded. The device list may be incomplete."
                     : "Agent, router and DNS sources are available."}
                 </AlertDescription>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void refreshDevices()}
-                >
+                <Button variant="outline" size="sm" onClick={() => void refreshDevices()}>
                   Refresh sources
                 </Button>
               </Alert>
@@ -169,11 +147,7 @@ export function OverviewPage() {
         <Alert variant="destructive">
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
             <span>Couldn't check for devices waiting for approval.</span>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void loadEnrollmentClaims()}
-            >
+            <Button variant="outline" size="sm" onClick={() => void loadEnrollmentClaims()}>
               Try again
             </Button>
           </AlertDescription>
@@ -222,10 +196,7 @@ export function OverviewPage() {
         }}
         onSend={(opts) => fleetActions.wake(wakeIds, opts)}
       />
-      <AddAgentModal
-        visible={addAgentOpen}
-        onDismiss={() => setAddAgentOpen(false)}
-      />
+      <AddAgentModal visible={addAgentOpen} onDismiss={() => setAddAgentOpen(false)} />
     </>
   );
 }

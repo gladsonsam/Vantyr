@@ -168,9 +168,7 @@ section[aria-label="Recall controls"] > p[role="status"] {
   column-gap: 0.5rem;
   row-gap: 0.25rem;
 }
-section[aria-label="Recall controls"]
-  > p[role="status"]
-  > span:not(:last-child)::after {
+section[aria-label="Recall controls"] > p[role="status"] > span:not(:last-child)::after {
   content: "·";
   margin-left: 0.5rem;
   color: color-mix(in srgb, var(--muted-foreground) 70%, transparent);

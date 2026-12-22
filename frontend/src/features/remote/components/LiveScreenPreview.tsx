@@ -35,13 +35,12 @@ export function LiveScreenPreview({
   offline: ReactNode;
   onStateChange?: (state: LiveScreenPreviewState) => void;
 }) {
-  const isOperator = dashboardRole === "operator" || dashboardRole === "admin";
-  const blockedByRole = !isOperator && dashboardRole !== "viewer";
-  const screenAvailable = capabilityAvailable(agentInfo, "screen_capture");
-  const grants = useDeviceModuleGrants(agentId, isOperator && online);
-  // The server refuses a stream the device hasn't granted, so don't start one that can only fail.
-  const liveScreenOff = grants.granted("live_screen") === false;
-  const streamEnabled = online && screenAvailable && !liveScreenOff && !blockedByRole;
+  const { blockedByRole, screenAvailable, liveScreenOff, streamEnabled } = useScreenAccess(
+    agentId,
+    online,
+    agentInfo,
+    dashboardRole,
+  );
   const onBeforeDisplay = useCallback(() => {}, []);
   const stream = useScreenStream({
     agentId,
@@ -52,35 +51,26 @@ export function LiveScreenPreview({
     videoEnabled: capabilityStatus(agentInfo, "screen_h264") === "supported",
   });
   const { frames, streaming, error } = stream;
-  const frameVisible = streamEnabled && streaming && !error && !stream.stalled;
-  const showPicture =
-    frameVisible || (streamEnabled && frames.selfLive && !error && !stream.stalled);
+  const healthy = streamEnabled && !error && !stream.stalled;
+  const frameVisible = healthy && streaming;
+  const showPicture = healthy && (streaming || frames.selfLive);
 
   const waitScope = `${agentId}:${stream.session}:${streamEnabled}:${showPicture}:${error}`;
-  const [wait, setWait] = useState({ scope: waitScope, timedOut: false });
-  if (wait.scope !== waitScope) setWait({ scope: waitScope, timedOut: false });
-  const timedOut = wait.scope === waitScope && wait.timedOut;
-  useEffect(() => {
-    if (!streamEnabled || showPicture || error) return;
-    const timer = window.setTimeout(() => setWait({ scope: waitScope, timedOut: true }), 12_000);
-    return () => window.clearTimeout(timer);
-  }, [waitScope, streamEnabled, showPicture, error]);
+  const timedOut = useWaitTimeout(waitScope, streamEnabled && !showPicture && !error);
 
+  const failed = Boolean(error || stream.stalled || timedOut);
   const message = previewMessage({
     showPicture,
     online,
     blockedByRole,
     screenAvailable,
     liveScreenOff,
-    error: Boolean(error || stream.stalled || timedOut),
+    error: failed,
   });
-
-  const status = showPicture
-    ? "live"
-    : !streamEnabled || error || stream.stalled || timedOut
-      ? "unavailable"
-      : "connecting";
+  const status = previewStatus(showPicture, !streamEnabled || failed);
   useEffect(() => {
+    // The stream hook owns this state; the parent only mirrors it to lay out around the picture.
+    // react-doctor-disable-next-line react-doctor/no-pass-data-to-parent, react-doctor/no-pass-live-state-to-parent, react-doctor/no-prop-callback-in-effect
     onStateChange?.({ status, message });
   }, [status, message, onStateChange]);
 
@@ -103,6 +93,44 @@ export function LiveScreenPreview({
       ) : null}
     </div>
   );
+}
+
+/** Whether this viewer, device and its granted modules allow a picture at all. */
+function useScreenAccess(
+  agentId: string,
+  online: boolean,
+  agentInfo: AgentInfo | null | undefined,
+  dashboardRole: DashboardRole | null,
+) {
+  const isOperator = dashboardRole === "operator" || dashboardRole === "admin";
+  const blockedByRole = !isOperator && dashboardRole !== "viewer";
+  const screenAvailable = capabilityAvailable(agentInfo, "screen_capture");
+  const grants = useDeviceModuleGrants(agentId, isOperator && online);
+  // The server refuses a stream the device hasn't granted, so don't start one that can only fail.
+  const liveScreenOff = grants.granted("live_screen") === false;
+  return {
+    blockedByRole,
+    screenAvailable,
+    liveScreenOff,
+    streamEnabled: online && screenAvailable && !liveScreenOff && !blockedByRole,
+  };
+}
+
+/** Whether this wait has gone on too long; a new scope starts a new wait. */
+function useWaitTimeout(scope: string, waiting: boolean): boolean {
+  const [wait, setWait] = useState({ scope, timedOut: false });
+  if (wait.scope !== scope) setWait({ scope, timedOut: false });
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setTimeout(() => setWait({ scope, timedOut: true }), 12_000);
+    return () => window.clearTimeout(timer);
+  }, [scope, waiting]);
+  return wait.scope === scope && wait.timedOut;
+}
+
+function previewStatus(live: boolean, unavailable: boolean): LiveScreenPreviewState["status"] {
+  if (live) return "live";
+  return unavailable ? "unavailable" : "connecting";
 }
 
 function previewMessage({

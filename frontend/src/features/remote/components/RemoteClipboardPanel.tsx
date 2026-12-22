@@ -5,10 +5,7 @@ import { api, isApiError } from "@/api";
 import { useRemoteEnvironment } from "@/features/remote/hooks/useRemoteEnvironment";
 import type { DeviceModuleStatus } from "@/api/types";
 
-import {
-  CLIPBOARD_TIMEOUT_MS,
-  clipboardTextFits,
-} from "@/features/remote/lib/remoteClipboard";
+import { CLIPBOARD_TIMEOUT_MS, clipboardTextFits } from "@/features/remote/lib/remoteClipboard";
 import { onSessionExpired } from "@/api/sessionExpiry";
 import { useWsBus } from "@/app/providers/useWsEvent";
 import type { WsEvent } from "@/api/types";
@@ -32,10 +29,8 @@ function authorized(status: DeviceModuleStatus): boolean {
 function operationError(error: unknown): string {
   if (isApiError(error)) {
     if (error.status === 413) return "Text exceeds 64 KiB.";
-    if (error.status === 403 || error.status === 409)
-      return "Access denied or control ended.";
-    if (error.status === 501 || error.status === 503)
-      return "Device clipboard unavailable.";
+    if (error.status === 403 || error.status === 409) return "Access denied or control ended.";
+    if (error.status === 501 || error.status === 503) return "Device clipboard unavailable.";
   }
   return "Clipboard request failed.";
 }
@@ -54,11 +49,7 @@ export function RemoteClipboardPanel(props: ClipboardPanelProps) {
     />
   );
 }
-function ClipboardContent({
-  agentId,
-  controlToken,
-  supported,
-}: ClipboardPanelProps) {
+function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelProps) {
   const { clipboardNote, clipboardSentMessage } = useRemoteEnvironment();
   const wsBus = useWsBus();
   const [draft, setDraft] = useState("");
@@ -109,20 +100,13 @@ function ClipboardContent({
         }
       }, CLIPBOARD_TIMEOUT_MS);
       try {
-        const [user, status] = await Promise.all([
-          api.me(),
-          api.agentModules(agentId),
-        ]);
+        const [user, status] = await Promise.all([api.me(), api.agentModules(agentId)]);
         if (!alive.current || request !== generation.current) return;
         if (owner.current !== null && owner.current !== user.id) {
           invalidate();
           return;
         }
-        if (
-          !user.id ||
-          !["operator", "admin"].includes(user.role) ||
-          !authorized(status)
-        ) {
+        if (!user.id || !["operator", "admin"].includes(user.role) || !authorized(status)) {
           invalidate();
           setMessage("Authorize the Clipboard text module on the device.");
           return;
@@ -144,8 +128,7 @@ function ClipboardContent({
       if (document.hidden) invalidate();
     };
     const storage = (event: StorageEvent) => {
-      if (event.key === null || event.key === "vantyr-server-settings")
-        invalidate();
+      if (event.key === null || event.key === "vantyr-server-settings") invalidate();
     };
     const serverEvent = (event: WsEvent) => {
       if (
@@ -204,11 +187,7 @@ function ClipboardContent({
       setBusy(null);
       setError("Request timed out. Check the device before retrying.");
     }, CLIPBOARD_TIMEOUT_MS);
-    controller.signal.addEventListener(
-      "abort",
-      () => window.clearTimeout(timer),
-      { once: true },
-    );
+    controller.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
     try {
       await task(controller.signal, current);
     } catch (failure) {
@@ -222,10 +201,7 @@ function ClipboardContent({
     }
   };
   const verifyOperation = async (current: () => boolean) => {
-    const [user, status] = await Promise.all([
-      api.me(),
-      api.agentModules(agentId),
-    ]);
+    const [user, status] = await Promise.all([api.me(), api.agentModules(agentId)]);
     if (!current()) return false;
     if (
       user.id !== owner.current ||
@@ -259,8 +235,7 @@ function ClipboardContent({
         setDraft(text);
         setMessage("Loaded. Send it to the device.");
       } catch {
-        if (current())
-          setMessage("Browser clipboard denied. Paste or type text instead.");
+        if (current()) setMessage("Browser clipboard denied. Paste or type text instead.");
       }
     });
   const send = () => {
@@ -292,8 +267,7 @@ function ClipboardContent({
         signal,
       );
       if (!current() || !(await verifyOperation(current))) return;
-      if (reply.ok !== true || typeof reply.text !== "string")
-        throw new Error("Invalid reply");
+      if (reply.ok !== true || typeof reply.text !== "string") throw new Error("Invalid reply");
       if (!clipboardTextFits(reply.text)) {
         oversized();
         return;
@@ -322,12 +296,8 @@ function ClipboardContent({
     <section className="remote-clipboard-panel" aria-label="Text clipboard">
       <p>64 KiB max. Nothing transfers automatically.</p>
       {clipboardNote && <p role="note">{clipboardNote}</p>}
-      {!supported && (
-        <p role="status">Clipboard not supported on this device.</p>
-      )}
-      {supported && !ready && !message && !error && (
-        <p role="status">Verifying permission…</p>
-      )}
+      {!supported && <p role="status">Clipboard not supported on this device.</p>}
+      {supported && !ready && !message && !error && <p role="status">Verifying permission…</p>}
       <Button
         type="button"
         variant="outline"
@@ -362,12 +332,7 @@ function ClipboardContent({
       <Button type="button" disabled={disabled || isComposing} onClick={send}>
         Send to device
       </Button>
-      <Button
-        type="button"
-        variant="outline"
-        disabled={disabled}
-        onClick={fetchDevice}
-      >
+      <Button type="button" variant="outline" disabled={disabled} onClick={fetchDevice}>
         Fetch from device
       </Button>
       {received !== null && (
@@ -413,10 +378,7 @@ function ClipboardContent({
   );
 }
 
-function scheduleClipboardDeadline(
-  callback: () => void,
-  delay: number,
-): () => void {
+function scheduleClipboardDeadline(callback: () => void, delay: number): () => void {
   const timer = window.setTimeout(callback, delay);
   return () => window.clearTimeout(timer);
 }

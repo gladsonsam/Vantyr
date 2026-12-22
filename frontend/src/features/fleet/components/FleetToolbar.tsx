@@ -35,11 +35,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@vantyr/ui/components/dropdown-menu";
-import {
-  Field,
-  FieldDescription,
-  FieldLabel,
-} from "@vantyr/ui/components/field";
+import { Field, FieldDescription, FieldLabel } from "@vantyr/ui/components/field";
 import { Input } from "@vantyr/ui/components/input";
 import {
   InputGroup,
@@ -55,10 +51,7 @@ import type {
   FleetStatusFilter,
   SavedFleetView,
 } from "@/features/fleet/lib/fleetPreferences";
-import {
-  DEFAULT_FLEET_SORT,
-  type FleetSort,
-} from "@/features/fleet/lib/fleetSort";
+import { DEFAULT_FLEET_SORT, type FleetSort } from "@/features/fleet/lib/fleetSort";
 
 const SORT_LABELS: Record<FleetSort["key"], string> = {
   connectivity: "Connectivity",
@@ -68,16 +61,11 @@ const SORT_LABELS: Record<FleetSort["key"], string> = {
   agent_version: "Agent version",
 };
 
-function directionLabel(
-  key: FleetSort["key"],
-  direction: FleetSort["direction"],
-) {
-  if (key === "connectivity")
-    return direction === "asc" ? "Online first" : "Offline first";
+function directionLabel(key: FleetSort["key"], direction: FleetSort["direction"]) {
+  if (key === "connectivity") return direction === "asc" ? "Online first" : "Offline first";
   if (key === "last_seen" || key === "first_seen")
     return direction === "asc" ? "Oldest first" : "Newest first";
-  if (key === "agent_version")
-    return direction === "asc" ? "Lowest first" : "Highest first";
+  if (key === "agent_version") return direction === "asc" ? "Lowest first" : "Highest first";
   return direction === "asc" ? "A–Z" : "Z–A";
 }
 
@@ -137,10 +125,8 @@ export function FleetToolbar({
   );
   const trimmed = name.trim();
   const full =
-    preferences.views.length >= 20 &&
-    !preferences.views.some((view) => view.name === trimmed);
-  const canSave =
-    ready && Boolean(trimmed) && !full && current.search.length <= 512;
+    preferences.views.length >= 20 && !preferences.views.some((view) => view.name === trimmed);
+  const canSave = ready && Boolean(trimmed) && !full && current.search.length <= 512;
 
   useEffect(() => {
     tabsScroller.current
@@ -159,11 +145,7 @@ export function FleetToolbar({
             value={current.status}
             onValueChange={(value) => onStatus(value as FleetStatusFilter)}
           >
-            <TabsList
-              variant="line"
-              aria-label="Device status"
-              className="h-11! w-max gap-2 p-0"
-            >
+            <TabsList variant="line" aria-label="Device status" className="h-11! w-max gap-2 p-0">
               {STATUS_TABS.map((tab) => (
                 <TabsTrigger
                   key={tab.value}
@@ -276,10 +258,7 @@ export function FleetToolbar({
 
           {extraActions}
           {extraActions && (
-            <div
-              className="hidden h-5 w-px bg-border/70 md:block"
-              aria-hidden="true"
-            />
+            <div className="hidden h-5 w-px bg-border/70 md:block" aria-hidden="true" />
           )}
 
           {/* The table never renders on phones (useFleetTable forces the grid there),
@@ -332,9 +311,7 @@ function SaveFleetViewDialog({
   full,
 }: {
   saveOpen: boolean;
-  setSaveOpen: import("react").Dispatch<
-    import("react").SetStateAction<boolean>
-  >;
+  setSaveOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
   canSave: boolean;
   onSave: (name: string) => void;
   trimmed: string;
@@ -374,11 +351,7 @@ function SaveFleetViewDialog({
             </FieldDescription>
           </Field>
           <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setSaveOpen(false)}
-            >
+            <Button type="button" variant="outline" onClick={() => setSaveOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={!canSave}>
@@ -402,12 +375,7 @@ function FleetSortMenu({
     <DropdownMenu>
       <DropdownMenuTrigger
         render={
-          <Button
-            variant="outline"
-            size="default"
-            aria-label="Sort devices"
-            title="Sort devices"
-          />
+          <Button variant="outline" size="default" aria-label="Sort devices" title="Sort devices" />
         }
       >
         <ArrowDownUp />
@@ -423,9 +391,7 @@ function FleetSortMenu({
           <DropdownMenuLabel>Sort by</DropdownMenuLabel>
           <DropdownMenuRadioGroup
             value={current.sort.key}
-            onValueChange={(key) =>
-              onSort({ ...current.sort, key: key as FleetSort["key"] })
-            }
+            onValueChange={(key) => onSort({ ...current.sort, key: key as FleetSort["key"] })}
           >
             {(Object.keys(SORT_LABELS) as FleetSort["key"][]).map((key) => (
               <DropdownMenuRadioItem key={key} value={key}>
@@ -468,9 +434,7 @@ function SavedFleetViewsMenu({
   ready: boolean;
   preferences: FleetPreferences;
   onApply: (view: SavedFleetView) => void;
-  setSaveOpen: import("react").Dispatch<
-    import("react").SetStateAction<boolean>
-  >;
+  setSaveOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
   onRemove: (name: string) => void;
 }) {
   return (
@@ -493,9 +457,7 @@ function SavedFleetViewsMenu({
         <DropdownMenuGroup>
           <DropdownMenuLabel>Saved views</DropdownMenuLabel>
           {preferences.views.length === 0 ? (
-            <div className="px-1.5 py-1 text-xs text-muted-foreground">
-              No saved views yet.
-            </div>
+            <div className="px-1.5 py-1 text-xs text-muted-foreground">No saved views yet.</div>
           ) : (
             preferences.views.map((view) => (
               <DropdownMenuItem key={view.name} onClick={() => onApply(view)}>

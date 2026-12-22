@@ -20,6 +20,16 @@ interface Pending extends CaptureScope {
   kind: "acquire" | "heartbeat";
   sentAt: number;
 }
+function sameScope(
+  a: CaptureScope | null,
+  b: Omit<CaptureScope, "captureSession"> & { captureSession: string | null },
+) {
+  return (
+    a?.agentId === b.agentId &&
+    a.captureSession === b.captureSession &&
+    a.captureIdentity === b.captureIdentity
+  );
+}
 export function useRemoteControlLease(
   agentId: string,
   enabled: boolean,
@@ -134,9 +144,7 @@ export function useRemoteControlLease(
   useEffect(() => {
     const fail = (message: string) => setError(message, agentId, captureSession, captureIdentity);
     const ownsScope = (value: CaptureScope) =>
-      value.agentId === agentId &&
-      value.captureSession === captureSession &&
-      value.captureIdentity === captureIdentity;
+      sameScope(value, { agentId, captureSession, captureIdentity });
     // A click may read a newly committed display before React renders its
     // identity. Retain that matching request, but cancel any superseded scope.
     if (pending.current && !ownsScope(pending.current)) cancelPending();
@@ -357,11 +365,11 @@ export function useRemoteControlLease(
       });
     }
   }, [enabled]);
+  const rendered = { agentId, captureSession, captureIdentity };
   const token =
     enabled &&
-    grant?.agentId === agentId &&
-    grant.captureSession === captureSession &&
-    grant.captureIdentity === captureIdentity &&
+    grant &&
+    sameScope(grant, rendered) &&
     // oxlint-disable-next-line react/purity -- lease-expiry freshness guard evaluated at render; the 500 ms interval effect is the authoritative expiry path and a ticking clock state would only add renders.
     grant.deadline > performance.now()
       ? grant.token
@@ -369,10 +377,7 @@ export function useRemoteControlLease(
   return {
     token,
     reconnectRequired: rejectedSession !== null && rejectedSession === captureSession,
-    acquiring:
-      acquiringScope?.agentId === agentId &&
-      acquiringScope.captureSession === captureSession &&
-      acquiringScope.captureIdentity === captureIdentity,
+    acquiring: sameScope(acquiringScope, rendered),
     error:
       feedback?.agentId === agentId &&
       feedback.captureSession === captureSession &&

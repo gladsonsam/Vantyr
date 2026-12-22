@@ -10,13 +10,7 @@ import {
 import { ChevronDown, X } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 
-export function RemoteToolGroup({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
+export function RemoteToolGroup({ title, children }: { title: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const id = useId();
   return (

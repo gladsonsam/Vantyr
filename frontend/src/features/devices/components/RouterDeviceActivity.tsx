@@ -148,19 +148,7 @@ export function RouterDeviceActivity({ deviceId }: { deviceId: string }) {
   });
   if (q.isPending) return <div className="min-h-64 animate-pulse rounded-xl bg-muted/30" />;
   if (!site || !device)
-    return (
-      <section className="min-h-64">
-        <Alert role="status">
-          <AlertTitle>
-            {q.isError ? "Router activity unavailable" : "No recent router activity"}
-          </AlertTitle>
-          {q.isError ? <AlertDescription>{errorText(q.error)}</AlertDescription> : null}
-          <Button variant="outline" size="sm" onClick={() => void q.refetch()}>
-            Try again
-          </Button>
-        </Alert>
-      </section>
-    );
+    return <NoRouterActivity error={q.error} onRetry={() => void q.refetch()} />;
   const down = device.applications.reduce((n, a) => n + a.received_bytes, 0),
     up = device.applications.reduce((n, a) => n + a.transmitted_bytes, 0);
   return (
@@ -175,14 +163,7 @@ export function RouterDeviceActivity({ deviceId }: { deviceId: string }) {
         refresh={refresh}
       />
       <div className="h-20 overflow-auto" aria-live="polite">
-        {refresh.isError || q.isError ? (
-          <Alert role="status">
-            <AlertTitle>
-              {q.isError ? "Showing saved router activity" : "Refresh failed"}
-            </AlertTitle>
-            <AlertDescription>{errorText(refresh.error ?? q.error)}</AlertDescription>
-          </Alert>
-        ) : null}
+        <RouterActivityError queryError={q.error} refreshError={refresh.error} />
       </div>
       <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
         <span>
@@ -227,6 +208,39 @@ export function RouterDeviceActivity({ deviceId }: { deviceId: string }) {
         ) : null}
       </div>
     </section>
+  );
+}
+
+function NoRouterActivity({ error, onRetry }: { error: Error | null; onRetry: () => void }) {
+  return (
+    <section className="min-h-64">
+      <Alert role="status">
+        <AlertTitle>
+          {error ? "Router activity unavailable" : "No recent router activity"}
+        </AlertTitle>
+        {error ? <AlertDescription>{errorText(error)}</AlertDescription> : null}
+        <Button variant="outline" size="sm" onClick={onRetry}>
+          Try again
+        </Button>
+      </Alert>
+    </section>
+  );
+}
+
+function RouterActivityError({
+  queryError,
+  refreshError,
+}: {
+  queryError: Error | null;
+  refreshError: Error | null;
+}) {
+  const error = refreshError ?? queryError;
+  if (!error) return null;
+  return (
+    <Alert role="status">
+      <AlertTitle>{queryError ? "Showing saved router activity" : "Refresh failed"}</AlertTitle>
+      <AlertDescription>{errorText(error)}</AlertDescription>
+    </Alert>
   );
 }
 

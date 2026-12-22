@@ -24,11 +24,13 @@ export function combineAgentNetwork(
   now = Date.now(),
   identities: { agent_id: string; macs: string[] }[] = [],
 ): DeviceRow[] {
+  const identityByAgent = new Map(identities.map((i) => [i.agent_id, i]));
   const hidden = new Set<string>();
   const replacements = new Map<string, DeviceRow>();
-  for (const agent of rows.filter((row) => row.agentId)) {
+  for (const agent of rows) {
+    if (!agent.agentId) continue;
     const evidence = bindings.filter((b) => b.agent_id === agent.agentId);
-    const identity = identities.find((i) => i.agent_id === agent.agentId);
+    const identity = identityByAgent.get(agent.agentId);
     if (!evidence.length && !identity?.macs.length) continue;
     const dnsSeen = evidence
       .map((b) => b.last_dns_seen)
