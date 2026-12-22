@@ -6,32 +6,25 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
 } from "react";
-import { ChevronLeft, ChevronRight, Maximize, Pause, Play, TextSelect } from "lucide-react";
+import { Maximize, Pause, Play, SkipBack, SkipForward, TextSelect } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
-import { HelpTip } from "@/components/common/HelpTip";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { ToggleGroup, ToggleGroupItem } from "@vantyr/ui/components/toggle-group";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { api } from "@/api";
 import type { ActivityPoint, HistoryMonitor, OcrWord, ScreenFrame } from "@/api/types";
 import { RecallFilmstrip } from "./RecallFilmstrip";
-import { advancePlayhead, frameIndexAt } from "@/features/recall/lib/recallPlayback";
+import { advancePlayhead, frameIndexAt, GAP_MS } from "@/features/recall/lib/recallPlayback";
 import { RecallScrubber } from "./RecallScrubber";
-import { formatDuration, shortDateIn, timeWithSecondsIn } from "@/features/recall/lib/recallFormat";
+import { momentIn, timeIn, zoneNote } from "@/features/recall/lib/recallFormat";
 
-/**
- * Playback speeds as *time compression*, not as frame cadence.
- *
- * The player this replaces advanced one frame per tick, so an overnight gap played
- * at exactly the same speed as a busy minute and the speed control said nothing
- * about how much history you were covering. Rates are history-seconds per
- * wall-second, labelled as what they actually do.
- */
+/** Playback speeds: seconds of history per second of watching, not a frame cadence. */
 const SPEEDS = [
-  { id: "1m", text: "1m/s", label: "1 minute of history per second", rate: 60 },
-  { id: "5m", text: "5m/s", label: "5 minutes of history per second", rate: 300 },
-  { id: "30m", text: "30m/s", label: "30 minutes of history per second", rate: 1800 },
+  { value: "1m", label: "Slow", title: "A minute of history per second", rate: 60 },
+  { value: "5m", label: "Normal", title: "5 minutes of history per second", rate: 300 },
+  { value: "30m", label: "Fast", title: "30 minutes of history per second", rate: 1800 },
 ];
 
 /** Playback tick. Fixed and short; the *rate* decides how much history each tick covers. */
@@ -63,6 +56,8 @@ interface RecallPlayerProps {
   emptyMessage?: string;
   /** A clicked hit may share time/monitor with another keyframe. */
   selectedFrameId?: number | null;
+  /** Actions on the moment shown: go to a time, bookmark, link. */
+  tools?: ReactNode;
 }
 
 /**
@@ -87,13 +82,14 @@ export function RecallPlayer({
   onMonitorChange,
   emptyMessage,
   selectedFrameId,
+  tools,
 }: RecallPlayerProps) {
   const [playing, setPlaying] = useState(false);
   const [speedId, setSpeedId] = useState("5m");
   const [showText, setShowText] = useState(false);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
-  const rate = useMemo(() => SPEEDS.find((s) => s.id === speedId)?.rate ?? 300, [speedId]);
+  const rate = useMemo(() => SPEEDS.find((s) => s.value === speedId)?.rate ?? 300, [speedId]);
 
   /** Frame timestamps, cached: every seek and every playback tick binary-searches them. */
   const times = useMemo(() => frames.map((f) => new Date(f.captured_at).getTime()), [frames]);
@@ -195,10 +191,16 @@ export function RecallPlayer({
   });
 
   const controlsDisabled = loading || frames.length === 0;
-  const monitorId = String(monitor ?? monitors[0]?.monitor ?? 0);
+  const seek = (ms: number) => {
+    setPlaying(false);
+    onSeek(ms);
+  };
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border/80 bg-card/55">
+    <section
+      aria-label="Player"
+      className="overflow-hidden rounded-xl border border-border/70 bg-card/40"
+    >
       <RecallPlayerStage
         agentId={agentId}
         current={current}
@@ -212,23 +214,54 @@ export function RecallPlayer({
         emptyMessage={emptyMessage}
       />
 
-      {/* Transport */}
-      <div className="recall-transport bg-muted/50 px-3.5 py-2.5">
-        <PlayerControls
-          playing={playing}
-          disabled={controlsDisabled}
-          speedId={speedId}
-          onSpeedChange={setSpeedId}
-          monitors={monitors}
-          monitorId={monitorId}
-          onMonitorChange={onMonitorChange}
-          canSelectText={Boolean(current?.has_ocr)}
-          showText={showText}
-          onTogglePlay={togglePlay}
-          onStep={step}
-          onToggleText={() => setShowText((v) => !v)}
-          onFullscreen={toggleFullscreen}
-        />
+      <div className="flex min-w-0 flex-col gap-3 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Transport
+            playing={playing}
+            disabled={controlsDisabled}
+            onTogglePlay={togglePlay}
+            onStep={step}
+          />
+          <div className="flex min-w-0 flex-1 basis-60 items-center gap-4">
+            <PlaybackClock
+              current={current}
+              loading={loading}
+              timezone={timezone}
+              playheadMs={playheadMs}
+            />
+            {current && !loading ? (
+              <RecallCaptureContext agentId={agentId} context={current.context} />
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {monitors.length > 1 ? (
+              <SegmentToggle
+                label="Display"
+                value={String(monitor ?? "")}
+                onChange={(value) => onMonitorChange(Number(value))}
+                options={monitors.map((m) => ({
+                  value: String(m.monitor),
+                  label: `Display ${m.monitor + 1}`,
+                }))}
+              />
+            ) : null}
+            <SegmentToggle
+              label="Playback speed"
+              value={speedId}
+              onChange={setSpeedId}
+              options={SPEEDS}
+            />
+            <div className="flex items-center">
+              {tools}
+              <ViewTools
+                canSelectText={Boolean(current?.has_ocr)}
+                showText={showText}
+                onToggleText={() => setShowText((v) => !v)}
+                onFullscreen={toggleFullscreen}
+              />
+            </div>
+          </div>
+        </div>
 
         <RecallScrubber
           agentId={agentId}
@@ -236,173 +269,105 @@ export function RecallPlayer({
           fromMs={fromMs}
           toMs={toMs}
           playheadMs={playheadMs}
-          onSeek={(ms) => {
-            setPlaying(false);
-            onSeek(ms);
-          }}
+          onSeek={seek}
           activity={activity}
           timezone={timezone}
           disabled={controlsDisabled}
         />
 
-        <div className="mt-2.5">
-          <RecallFilmstrip
-            agentId={agentId}
-            frames={frames}
-            playheadMs={playheadMs}
-            onSeek={(ms) => {
-              setPlaying(false);
-              onSeek(ms);
-            }}
-            timezone={timezone}
-          />
-        </div>
+        <RecallFilmstrip
+          agentId={agentId}
+          frames={frames}
+          playheadMs={playheadMs}
+          onSeek={seek}
+          timezone={timezone}
+        />
       </div>
+    </section>
+  );
+}
+
+function Transport({
+  playing,
+  disabled,
+  onTogglePlay,
+  onStep,
+}: {
+  playing: boolean;
+  disabled: boolean;
+  onTogglePlay: () => void;
+  onStep: (delta: number) => void;
+}) {
+  return (
+    <div className="flex items-center gap-1">
+      <Button
+        variant="ghost"
+        size="icon"
+        onClick={() => onStep(-1)}
+        disabled={disabled}
+        aria-label="Previous capture"
+        title="Previous (←)"
+      >
+        <SkipBack />
+      </Button>
+      <Button
+        size="icon-lg"
+        className="rounded-full"
+        onClick={onTogglePlay}
+        disabled={disabled}
+        aria-label={playing ? "Pause" : "Play"}
+        title={playing ? "Pause (space)" : "Play (space)"}
+      >
+        {playing ? <Pause /> : <Play />}
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
+        onClick={() => onStep(1)}
+        disabled={disabled}
+        aria-label="Next capture"
+        title="Next (→)"
+      >
+        <SkipForward />
+      </Button>
     </div>
   );
 }
 
-interface PlayerControlsProps {
-  playing: boolean;
-  disabled: boolean;
-  speedId: string;
-  onSpeedChange: (id: string) => void;
-  monitors: HistoryMonitor[];
-  monitorId: string;
-  onMonitorChange: (monitor: number) => void;
-  canSelectText: boolean;
-  showText: boolean;
-  onTogglePlay: () => void;
-  onStep: (delta: number) => void;
-  onToggleText: () => void;
-  onFullscreen: () => void;
-}
-/** Play, step, speed, display, text selection and fullscreen on one wrapping row. */
-function PlayerControls({
-  playing,
-  disabled,
-  speedId,
-  onSpeedChange,
-  monitors,
-  monitorId,
-  onMonitorChange,
+function ViewTools({
   canSelectText,
   showText,
-  onTogglePlay,
-  onStep,
   onToggleText,
   onFullscreen,
-}: PlayerControlsProps) {
+}: {
+  canSelectText: boolean;
+  showText: boolean;
+  onToggleText: () => void;
+  onFullscreen: () => void;
+}) {
   return (
-    <div className="mb-2 flex flex-wrap items-center gap-2">
+    <>
       <Button
-        onClick={onTogglePlay}
-        disabled={disabled}
-        aria-label={playing ? "Pause (space)" : "Play (space)"}
-        className="min-w-24"
+        variant={showText ? "secondary" : "ghost"}
+        size="icon"
+        onClick={onToggleText}
+        disabled={!canSelectText}
+        aria-pressed={showText}
+        aria-label="Select text"
+        title={canSelectText ? "Select text (T)" : "No text on this capture"}
       >
-        {playing ? <Pause /> : <Play />}
-        {playing ? "Pause" : "Play"}
+        <TextSelect />
       </Button>
-      <div className="flex items-center gap-1">
-        <Button
-          variant="outline"
-          size="icon"
-          className="size-9"
-          onClick={() => onStep(-1)}
-          disabled={disabled}
-          aria-label="Previous frame"
-          title="Previous capture (←)"
-        >
-          <ChevronLeft />
-        </Button>
-        <Button
-          variant="outline"
-          size="icon"
-          className="size-9"
-          onClick={() => onStep(1)}
-          disabled={disabled}
-          aria-label="Next frame"
-          title="Next capture (→)"
-        >
-          <ChevronRight />
-        </Button>
-      </div>
-      <ToggleGroup
-        size="sm"
-        spacing={0}
-        className="rounded-lg bg-muted/70 p-0.5"
-        aria-label="Playback speed"
-        value={[speedId]}
-        onValueChange={(value) => {
-          if (value[0]) onSpeedChange(value[0]);
-        }}
+      <Button
+        variant="ghost"
+        size="icon"
+        onClick={onFullscreen}
+        aria-label="Full screen"
+        title="Full screen (F)"
       >
-        {SPEEDS.map((s) => (
-          <ToggleGroupItem
-            key={s.id}
-            value={s.id}
-            aria-label={s.label}
-            title={s.label}
-            className="rounded-md! px-2.5 font-sans aria-pressed:bg-background"
-          >
-            {s.text}
-          </ToggleGroupItem>
-        ))}
-      </ToggleGroup>
-      {monitors.length > 1 && (
-        <ToggleGroup
-          size="sm"
-          spacing={0}
-          className="max-w-full flex-wrap rounded-lg bg-muted/70 p-0.5"
-          aria-label="Display"
-          value={[monitorId]}
-          onValueChange={(value) => {
-            if (value[0] != null) onMonitorChange(Number(value[0]));
-          }}
-        >
-          {monitors.map((m) => (
-            <ToggleGroupItem
-              key={m.monitor}
-              value={String(m.monitor)}
-              aria-label={`Display ${m.monitor + 1}`}
-              className="rounded-md! px-2.5 aria-pressed:bg-background"
-            >
-              Display {m.monitor + 1}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-      )}
-      <div className="ml-auto flex items-center gap-1">
-        <Button
-          variant="outline"
-          className="h-9"
-          onClick={onToggleText}
-          disabled={!canSelectText}
-          aria-label={showText ? "Hide selectable text (t)" : "Select text on this frame (t)"}
-          title={
-            canSelectText ? "Select text on this capture" : "No text was read from this capture"
-          }
-        >
-          <TextSelect />
-          <span className="max-sm:sr-only">{showText ? "Done" : "Select text"}</span>
-        </Button>
-        <Button
-          variant="outline"
-          size="icon"
-          className="size-9"
-          onClick={onFullscreen}
-          aria-label="Fullscreen (f)"
-          title="Fullscreen (f)"
-        >
-          <Maximize />
-        </Button>
-        <HelpTip label="Keyboard shortcuts">
-          Space play/pause / ←/→ previous/next capture / J/L back/forward 1 minute / F fullscreen /
-          T select text
-        </HelpTip>
-      </div>
-    </div>
+        <Maximize />
+      </Button>
+    </>
   );
 }
 
@@ -555,26 +520,19 @@ function RecallPlayerStage({
   }, [blobUrl, showText]);
 
   return (
-    <>
-      {" "}
-      {/* Stage */}
+    <div className="bg-black">
+      {/* As wide as the page, but never so tall that the timeline under it leaves the screen. */}
       <div
         ref={stageRef}
-        style={{
-          position: "relative",
-          width: "100%",
-          aspectRatio: "16 / 9",
-          background: "#000",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
+        data-stage=""
+        className="relative mx-auto flex aspect-video items-center justify-center bg-black"
+        style={{ width: "min(100%, max(20rem, calc((100dvh - 25rem) * 16 / 9)))" }}
       >
         {loading ? (
           <Spinner className="size-8" aria-label="Loading screen history" />
         ) : blobUrl && failedUrl === blobUrl ? (
           <p className="px-4 text-center text-sm text-muted-foreground">
-            This captured image could not be loaded.
+            Couldn’t load this capture
           </p>
         ) : blobUrl ? (
           // The wrapper shrink-wraps the letterboxed image so the word overlay
@@ -649,66 +607,44 @@ function RecallPlayerStage({
           </div>
         ) : (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">
-            {emptyMessage ?? "No screen history in this range yet."}
+            {emptyMessage ?? "Nothing recorded in this time."}
           </p>
         )}
 
-        <PlaybackClock
-          current={current}
-          loading={loading}
-          timezone={timezone}
-          playheadMs={playheadMs}
-        />
-      </div>
-      {current && !loading && readyUrl === blobUrl && failedUrl !== blobUrl && (
-        <div className="recall-player-context">
-          <RecallCaptureContext context={current.context} />
+        {/* The controls are out of sight in full screen, so the time moves onto the picture. */}
+        <div className="pointer-events-none absolute bottom-3 left-3 hidden rounded-lg bg-black/60 px-3 py-1.5 [[data-stage]:fullscreen_&]:block">
+          <PlaybackClock
+            current={current}
+            loading={loading}
+            timezone={timezone}
+            playheadMs={playheadMs}
+          />
         </div>
-      )}
-    </>
+      </div>
+    </div>
   );
 }
+
+/** When the capture on screen was taken, or that nothing was recorded where the playhead is. */
 function PlaybackClock({
   current,
   loading,
   timezone,
   playheadMs,
 }: Pick<PlayerStageProps, "current" | "loading" | "timezone" | "playheadMs">) {
+  if (!current || loading) return null;
+  const at = Date.parse(current.captured_at);
+  const zone = zoneNote(timezone, at);
   return (
-    <>
-      {" "}
-      {/* Playhead clock, over the frame so it stays readable in fullscreen. */}
-      {current && !loading && (
-        <div
-          style={{
-            position: "absolute",
-            left: 8,
-            right: 8,
-            width: "fit-content",
-            maxWidth: "calc(100% - 16px)",
-            bottom: 12,
-            padding: "4px 9px",
-            borderRadius: 7,
-            background: "rgba(0,0,0,0.62)",
-            fontSize: 12,
-            color: "#eceef1",
-            pointerEvents: "none",
-          }}
-          className="font-sans tabular-nums"
-        >
-          <div>
-            Captured {shortDateIn(timezone, Date.parse(current!.captured_at))} /{" "}
-            {timeWithSecondsIn(timezone, Date.parse(current!.captured_at))}
-          </div>
-          <div>
-            Playhead {timeWithSecondsIn(timezone, playheadMs)}
-            {playheadMs - Date.parse(current!.captured_at) > MIN_HOLD_MS &&
-              ` / last capture ${formatDuration((playheadMs - Date.parse(current!.captured_at)) / 1000)} earlier`}
-            {playheadMs < Date.parse(current!.captured_at) && " / first capture is later"}
-          </div>
-        </div>
-      )}
-    </>
+    <span className="flex shrink-0 items-baseline gap-2 text-sm font-medium tabular-nums">
+      {momentIn(timezone, at, true)}
+      {zone ? <span className="font-normal text-muted-foreground">{zone}</span> : null}
+      {Math.abs(playheadMs - at) > GAP_MS ? (
+        <span className="font-normal text-muted-foreground">
+          Nothing at {timeIn(timezone, new Date(playheadMs).toISOString())}
+        </span>
+      ) : null}
+    </span>
   );
 }
 

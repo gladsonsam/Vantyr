@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Smartphone, Unplug } from "lucide-react";
+import { Unplug } from "lucide-react";
 import { errorText } from "@/api";
 import { useEndEnrolledDevice, useRegisterEnrollDevice } from "@/api/queries/network";
 import {
@@ -17,12 +17,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@vantyr/ui/components/select";
-import { HelpTip } from "@/components/common/HelpTip";
-import { HoldAction } from "@/features/network/gateways/HoldAction";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { humanizeName } from "@/features/logs/auditActions";
+import { RowActions } from "@/features/network/components/RowActions";
 import { FormDialog } from "@/features/network/household/FormDialog";
-import { SettingsSection } from "@/features/settings/components/SettingsLayout";
 import { SELF_DEVICE_TYPE_LABEL, deviceTypeLabel } from "./enrollLib";
-import { StatusLabel } from "./StatusLabel";
 
 function AddDeviceForm({ household }: { household: string }) {
   const register = useRegisterEnrollDevice(household);
@@ -31,9 +30,9 @@ function AddDeviceForm({ household }: { household: string }) {
   const [shared, setShared] = useState(false);
   return (
     <FormDialog
-      trigger="Add this device"
-      title="Add this device"
-      submitLabel="Add device"
+      trigger="Add device"
+      title="Add a device"
+      submitLabel="Add"
       canSubmit={label.trim().length > 0}
       onSubmit={() => register.mutateAsync({ label: label.trim(), device_type: type, shared })}
       onReset={() => {
@@ -49,7 +48,7 @@ function AddDeviceForm({ household }: { household: string }) {
           value={label}
           onChange={(event) => setLabel(event.target.value)}
           maxLength={80}
-          placeholder="e.g. Jo’s phone"
+          placeholder="Jo’s phone"
           autoFocus
         />
       </div>
@@ -77,16 +76,12 @@ function AddDeviceForm({ household }: { household: string }) {
         <Label htmlFor="enroll-shared" className="font-normal">
           Shared with other people
         </Label>
-        <HelpTip label="About shared devices">
-          On a shared device a sign-in cannot tell who is using it right now, so it is never treated
-          as proof of the person at the screen.
-        </HelpTip>
       </div>
     </FormDialog>
   );
 }
 
-/** The devices enrolled under the signed-in person. */
+/** The devices this person added, with adding and removing one. */
 export function MyDevicesSection({
   household,
   devices,
@@ -96,49 +91,40 @@ export function MyDevicesSection({
 }) {
   const end = useEndEnrolledDevice(household);
   return (
-    <SettingsSection
-      title="My devices"
-      icon={<Smartphone />}
-      description="Devices you have enrolled. Coverage is unverified until a device is set up."
-      action={<AddDeviceForm household={household} />}
-    >
-      {devices.length === 0 ? (
-        <p className="px-5 py-4 text-sm text-muted-foreground">
-          You haven’t enrolled a device yet. Add this device to get started.
-        </p>
-      ) : (
-        devices.map((d) => (
-          <div key={d.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-            <div className="min-w-0">
-              <div className="text-sm font-semibold">{d.label}</div>
-              <div className="text-[0.8125rem] text-muted-foreground">
-                {deviceTypeLabel(d.device_type)} / {d.shared ? "Shared" : "Personal"}
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-4">
-              <StatusLabel
-                tone={d.enrollment_status === "enrolled" ? "success" : "muted"}
-                label={d.enrollment_status === "enrolled" ? "Enrolled" : d.enrollment_status}
-              />
-              <StatusLabel tone="muted" label="Coverage: Unverified" />
-              <HoldAction
-                icon={<Unplug />}
-                ariaLabel={`End enrollment of ${d.label}`}
-                doneLabel="Ended"
-                disabled={end.isPending}
-                onHold={() => end.mutate(d.id)}
-              >
-                Hold to end enrollment
-              </HoldAction>
-            </div>
-          </div>
-        ))
-      )}
+    <SectionCard rows title="Your devices" action={<AddDeviceForm household={household} />}>
       {end.isError ? (
         <p role="alert" className="px-5 py-3 text-sm text-destructive">
           {errorText(end.error)}
         </p>
       ) : null}
-    </SettingsSection>
+      {devices.length === 0 ? <SectionEmpty>No devices yet</SectionEmpty> : null}
+      {devices.map((d) => {
+        const ready = d.enrollment_status === "enrolled";
+        return (
+          <div key={d.id} className="flex min-h-13 items-center gap-4 px-5 py-2 text-sm">
+            <span className="min-w-0 flex-1 truncate font-medium">{d.label}</span>
+            <span className="text-muted-foreground max-sm:hidden">
+              {deviceTypeLabel(d.device_type)}
+              {d.shared ? ", shared" : ""}
+            </span>
+            <span className={ready ? "text-success" : "text-muted-foreground"}>
+              {ready ? "Ready" : humanizeName(d.enrollment_status)}
+            </span>
+            <RowActions
+              name={d.label}
+              actions={[
+                {
+                  label: "Remove",
+                  icon: <Unplug />,
+                  disabled: end.isPending,
+                  confirm: { title: `Remove ${d.label}?`, detail: "It is also signed out." },
+                  onSelect: () => end.mutateAsync(d.id).catch(() => undefined),
+                },
+              ]}
+            />
+          </div>
+        );
+      })}
+    </SectionCard>
   );
 }

@@ -1,4 +1,5 @@
-import { Link, Outlet, useLocation } from "react-router-dom";
+import { PageOutlet } from "@/app/shell/PageOutlet";
+import { Link, useLocation } from "react-router-dom";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { NetworkArea } from "@/features/network/NetworkLayout";
@@ -37,7 +38,7 @@ function DnsTabs() {
               className={cn(
                 "flex h-10 shrink-0 items-center border-b-2 px-2 text-sm font-medium outline-none sm:px-3.5 focus-visible:bg-muted/60",
                 current
-                  ? "border-primary text-foreground"
+                  ? "border-primary text-primary"
                   : "border-transparent text-muted-foreground hover:text-foreground",
               )}
             >
@@ -60,7 +61,7 @@ export function DnsManagementOutlet() {
       optional={/^\/network\/dns\/?$/.test(pathname)}
       quiet={/^\/network\/dns(\/redirects)?\/?$/.test(pathname)}
     >
-      <Outlet />
+      <PageOutlet />
     </DnsManagementScope>
   );
 }
@@ -70,7 +71,6 @@ export function DnsLayout() {
   return (
     <NetworkArea
       title="DNS"
-      description="See what your devices look up, send names where you want, and choose what to block."
       nav={<DnsTabs />}
       navPlacement="top"
       outlet={<DnsManagementOutlet />}

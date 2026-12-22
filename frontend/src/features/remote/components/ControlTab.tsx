@@ -7,50 +7,25 @@ import { ruleKeys, ruleQueries } from "@/api/queries/rules";
 import type { AgentInfo, AppBlockRule } from "@/api/types";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import { AppBlockModal } from "./AppBlockModal";
-import {
-  AppRulesSection,
-  BlockInternetDialog,
-  DeleteRuleDialog,
-  InternetSection,
-} from "./BlockingSections";
+import { AppRulesSection, DeleteRuleDialog, InternetNotice } from "./BlockingSections";
 
 interface ControlTabProps {
   agentId: string;
   agentName: string;
-  agentOnline: boolean;
   isAdmin: boolean;
   agentInfo?: AgentInfo | null;
-  sendWsMessage: (msg: unknown) => void;
 }
 
 const NO_RULES: AppBlockRule[] = [];
 
 const toRules = (r: { rules: AppBlockRule[] }) => r.rules;
 
-/** Blocking: the device's internet policy and the apps that are closed on it (admins only). */
-export function ControlTab({
-  agentId,
-  agentName,
-  agentOnline,
-  isAdmin,
-  agentInfo,
-}: ControlTabProps) {
+/** Blocking: the apps that are closed on this device (admins only). Internet is in the header. */
+export function ControlTab({ agentId, agentName, isAdmin, agentInfo }: ControlTabProps) {
   const queryClient = useQueryClient();
-  const [confirmingBlock, setConfirmingBlock] = useState(false);
-
-  // ── Internet access ──────────────────────────────────────────────────────────
-  // Same key as the agent vitals card, so a change here updates both. The state shown is only ever
-  // what the server last confirmed.
+  // Same key as the internet switch in the device header, which is where it is changed.
   const netQuery = useQuery(ruleQueries.internetBlocked(agentId));
-  const netPolicy = useMutation({
-    mutationFn: (vars: { agentId: string; blocked: boolean }) =>
-      api.agentInternetBlockedPut(vars.agentId, { blocked: vars.blocked }),
-    onSuccess: (r, vars) => queryClient.setQueryData(ruleKeys.internetBlocked(vars.agentId), r),
-  });
-  const setInternetBlocked = (blocked: boolean) =>
-    netPolicy.mutate({ agentId, blocked }, { onSettled: () => setConfirmingBlock(false) });
 
-  // ── App blocking ─────────────────────────────────────────────────────────────
   const rulesQuery = useQuery({ ...ruleQueries.appBlockRulesForAgent(agentId), select: toRules });
   const rules = rulesQuery.data ?? NO_RULES;
   // Toggle/delete failures; cleared when the list is reloaded (another agent, or a rule was added).
@@ -106,25 +81,16 @@ export function ControlTab({
     );
   }
 
-  const networkAvailable = capabilityAvailable(agentInfo, "network_blocking");
   const appBlockAvailable = capabilityAvailable(agentInfo, "app_blocking");
-  const netStatus = netQuery.data;
 
   return (
     <div className="flex flex-col gap-4">
-      <InternetSection
-        loading={netQuery.isPending}
-        loadFailed={netQuery.isError}
-        blocked={netStatus?.blocked ?? false}
-        source={netStatus?.source ?? null}
-        saving={netPolicy.isPending}
-        available={networkAvailable}
-        online={agentOnline}
+      <InternetNotice
+        failed={netQuery.isError}
+        blocked={netQuery.data?.blocked ?? false}
+        source={netQuery.data?.source ?? null}
         info={agentInfo}
-        error={netPolicy.error ? errorText(netPolicy.error) : null}
         onReload={() => void netQuery.refetch()}
-        onAllow={() => setInternetBlocked(false)}
-        onAskBlock={() => setConfirmingBlock(true)}
       />
 
       <AppRulesSection
@@ -148,15 +114,6 @@ export function ControlTab({
         agentName={agentName}
         onDismiss={() => setShowModal(false)}
         onCreated={reloadRules}
-      />
-
-      <BlockInternetDialog
-        open={confirmingBlock}
-        agentName={agentName}
-        online={agentOnline}
-        saving={netPolicy.isPending}
-        onCancel={() => setConfirmingBlock(false)}
-        onConfirm={() => setInternetBlocked(true)}
       />
 
       <DeleteRuleDialog

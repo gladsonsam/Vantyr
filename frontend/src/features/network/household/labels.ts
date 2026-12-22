@@ -28,12 +28,12 @@ export const ROLE_LABEL: Record<NetworkAssignmentRole, string> = {
 
 export const KIND_LABEL: Record<NetworkConnectionKind, string> = {
   dns: "DNS",
-  proxy: "Proxy",
-  agent: "Agent link",
+  proxy: "Web proxy",
+  agent: "Agent",
 };
 
 export const STATUS_TONE: Record<NetworkConnectionStatus, { text: string; label: string }> = {
-  active: { text: "text-success", label: "Active (reported)" },
+  active: { text: "text-success", label: "Active" },
   inactive: { text: "text-muted-foreground", label: "Inactive" },
   stale: { text: "text-warning", label: "Stale" },
   error: { text: "text-destructive", label: "Error" },

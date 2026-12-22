@@ -1,6 +1,6 @@
+import { ActionNotice } from "@/components/common/ActionNotice";
 import { useMemo, useState, type RefObject } from "react";
 import { Search, X } from "lucide-react";
-import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import { Button } from "@vantyr/ui/components/button";
 import { Checkbox } from "@vantyr/ui/components/checkbox";
 import {
@@ -18,7 +18,6 @@ import {
 } from "@vantyr/ui/components/input-group";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@vantyr/ui/components/tabs";
-import { HelpTip } from "@/components/common/HelpTip";
 import type { Agent, AgentGroup } from "@/api/types";
 import { cn } from "@/lib/utils";
 import { plural } from "./groupSummary";
@@ -147,7 +146,7 @@ function MembersBody({
   return (
     <>
       <DialogHeader>
-        <DialogTitle className="min-w-0 break-words pr-8">Members: {group.name}</DialogTitle>
+        <DialogTitle className="min-w-0 break-words pr-8">{group.name} members</DialogTitle>
       </DialogHeader>
 
       <MembersNotices
@@ -170,20 +169,14 @@ function MembersBody({
           onValueChange={(value) => changeTab(value as Tab)}
           className="gap-3"
         >
-          <div className="flex items-center gap-1.5">
-            <TabsList className="min-w-0 flex-1">
-              <TabsTrigger value="members" className="pointer-coarse:h-9">
-                In group ({members.length})
-              </TabsTrigger>
-              <TabsTrigger value="add" className="pointer-coarse:h-9">
-                Add devices ({available.length})
-              </TabsTrigger>
-            </TabsList>
-            <HelpTip>
-              Devices in a group inherit the alert rules that target it. Changes are saved as soon
-              as you remove a device or add your selection.
-            </HelpTip>
-          </div>
+          <TabsList className="w-full">
+            <TabsTrigger value="members" className="pointer-coarse:h-9">
+              In group ({members.length})
+            </TabsTrigger>
+            <TabsTrigger value="add" className="pointer-coarse:h-9">
+              Add devices ({available.length})
+            </TabsTrigger>
+          </TabsList>
           {showSearch && <DeviceSearch query={query} onChange={setQuery} />}
           <TabsContent value="members">
             <MemberRows
@@ -238,16 +231,16 @@ function MembersNotices({
   return (
     <>
       {error && (
-        <Alert variant="destructive" role="alert">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 break-words">{error}</span>
-            {canRetry && (
+        <ActionNotice
+          title={error}
+          action={
+            canRetry && (
               <Button variant="outline" size="sm" onClick={onRetry}>
                 Try again
               </Button>
-            )}
-          </AlertDescription>
-        </Alert>
+            )
+          }
+        />
       )}
       {outcome && (
         <p
@@ -313,7 +306,7 @@ function MemberRows({
       );
     return (
       <ListEmpty
-        text="No devices are in this group yet."
+        text="No devices in this group"
         action={canAdd ? { label: "Add devices", run: onAddDevices } : undefined}
       />
     );
@@ -372,11 +365,7 @@ function AvailableRows({
           action={{ label: "Clear search", run: onClearSearch }}
         />
       );
-    return (
-      <ListEmpty
-        text={noDevices ? "No devices are enrolled yet." : "Every device is already in this group."}
-      />
-    );
+    return <ListEmpty text={noDevices ? "No devices yet" : "Every device is in this group"} />;
   }
   const chosenSet = new Set(chosen);
   const shownChosen = rows.filter((p) => chosenSet.has(p.id)).length;
@@ -437,9 +426,7 @@ function MembersFooter({
     <DialogFooter className="flex-col sm:flex-row sm:items-center">
       {count > 0 && (
         <div className="order-1 flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="text-sm whitespace-nowrap">
-            {count} selected <span className="text-muted-foreground">/ not added yet</span>
-          </span>
+          <span className="text-sm whitespace-nowrap">{count} selected</span>
           <Button
             variant="ghost"
             size="sm"
@@ -484,7 +471,7 @@ function ListEmpty({
   action?: { label: string; run: () => void };
 }) {
   return (
-    <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-foreground/[0.12] px-4 py-8 text-center text-sm text-muted-foreground">
+    <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-sm text-muted-foreground">
       <p>{text}</p>
       {action && (
         <Button variant="outline" size="sm" className="pointer-coarse:h-9" onClick={action.run}>

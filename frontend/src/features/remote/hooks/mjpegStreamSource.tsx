@@ -76,33 +76,17 @@ export function useMjpegFrameSource({
     detectsStalls: true,
     selfLive: false,
     stop,
-    render: ({ layout, streamEnabled, visible, transform }) =>
-      layout === "embedded" ? (
-        streamEnabled &&
-        streamUrl && (
-          <canvas
-            ref={canvasRef}
-            role="img"
-            aria-label="Agent screen"
-            style={{
-              transform,
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              objectFit: "contain",
-              display: visible ? "block" : "none",
-            }}
-          />
-        )
-      ) : (
+    render: ({ streamEnabled, visible, transform }) =>
+      streamEnabled &&
+      streamUrl && (
         <canvas
           ref={canvasRef}
           role="img"
           aria-label="Agent screen"
-          className="vantyr-screen-image"
           style={{
             transform,
+            position: "absolute",
+            inset: 0,
             width: "100%",
             height: "100%",
             objectFit: "contain",

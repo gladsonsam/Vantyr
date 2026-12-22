@@ -1,5 +1,7 @@
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import { Monitor } from "lucide-react";
+import { DeviceStill } from "@/features/devices/components/DeviceStill";
+import type { DevicePicture } from "@/features/devices/lib/devicePicture";
 import type { RemoteInput } from "@/features/remote/hooks/useRemoteInput";
 import type { FrameSource } from "@/features/remote/lib/screenStreamSource";
 
@@ -37,11 +39,9 @@ function InputOverlay({
 
 /**
  * The live screen container: the frame (from the stream source), its status overlays and the
- * input overlay, plus `children` (toolbar, dialogs) inside the same fullscreen tree. `embedded`
- * is the agent page's panel; `card` the standalone screen card's viewer.
+ * input overlay, plus `children` (toolbar, dialogs) inside the same fullscreen tree.
  */
 export function ScreenViewport({
-  layout,
   containerRef,
   onFocusLeave,
   frames,
@@ -53,10 +53,11 @@ export function ScreenViewport({
   pseudoFs,
   transform,
   placeholder,
+  still,
+  failed,
   input,
   children,
 }: {
-  layout: "embedded" | "card";
   containerRef: RefObject<HTMLDivElement | null>;
   /** Focus moved out of the viewer. */
   onFocusLeave: () => void;
@@ -68,8 +69,12 @@ export function ScreenViewport({
   fullscreen: boolean;
   pseudoFs: boolean;
   transform: string;
-  /** Embedded placeholder before the first frame: headline and optional detail lines. */
-  placeholder: { title: string; detail?: string; window?: string };
+  /** Shown before the first frame: headline and optional detail lines. */
+  placeholder: { title: string; detail?: string };
+  /** Stands in for the picture until the first live frame. */
+  still?: { picture: DevicePicture; name: string };
+  /** No live picture is coming; without a still the stage shrinks to its message. */
+  failed: boolean;
   input: ViewportInput;
   children: ReactNode;
 }) {
@@ -77,54 +82,41 @@ export function ScreenViewport({
     if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onFocusLeave();
   };
 
-  const placeholderContent = (
-    <ScreenPlaceholder visible={!frameVisible && !frames.selfLive} placeholder={placeholder} />
-  );
-
-  if (layout === "card") {
-    return (
-      <div
-        ref={containerRef}
-        onBlur={onBlur}
-        className={`screen-remote-panel vantyr-screen-viewer${fullscreen ? " vantyr-screen-viewer-fullscreen screen-remote-maximized" : ""}${pseudoFs ? " screen-remote-maximized" : ""}`}
-        style={cardPanelStyle(pseudoFs)}
-      >
-        <div
-          className="vantyr-screen-frame screen-remote-stage"
-          style={cardStageStyle(fullscreen || pseudoFs, aspectRatio)}
-        >
-          {frames.render({ layout: "card", streamEnabled, visible: frameVisible, transform })}
-          {placeholderContent}
-          <InputOverlay input={input} />
-        </div>
-        {children}
-      </div>
-    );
-  }
+  const live = frameVisible || frames.selfLive;
 
   const isMaximized = fullscreen || pseudoFs;
-  const selfLive = frames.selfLive;
   return (
     <div
       ref={containerRef}
       onBlur={onBlur}
-      className={`screen-remote-panel flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-card${isMaximized ? " screen-remote-maximized" : ""}${isMaximized ? " bg-black!" : ""}`}
-      style={embeddedPanelStyle(isMaximized, pseudoFs)}
+      className={`screen-remote-panel flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border/70 bg-card${isMaximized ? " screen-remote-maximized" : ""}${isMaximized ? " border-0! bg-black!" : ""}`}
+      style={panelStyle(isMaximized, pseudoFs)}
     >
       <div
         className="screen-remote-stage"
-        style={embeddedStageStyle(isMaximized, streamEnabled || selfLive, aspectRatio)}
+        data-shared="screen"
+        data-live={live || undefined}
+        style={stageStyle(
+          isMaximized,
+          frames.selfLive || Boolean(still) || (streamEnabled && !failed),
+          aspectRatio,
+        )}
       >
-        {frames.render({ layout: "embedded", streamEnabled, visible: frameVisible, transform })}
+        {frames.render({ streamEnabled, visible: frameVisible, transform })}
 
-        {/* A quiet live label while windowed; maximized, the desktop gets every pixel. The placeholder below already explains connecting and offline. */}
-        {online && !isMaximized && (frameVisible || selfLive) && (
+        <BeforeLive
+          still={still}
+          live={live}
+          connecting={streamEnabled && !failed}
+          placeholder={placeholder}
+        />
+
+        {/* A quiet live label while windowed; maximized, the desktop gets every pixel. The placeholder above already explains connecting and offline. */}
+        {online && !isMaximized && live && (
           <span title="Live desktop" className="remote-live-badge">
             Live
           </span>
         )}
-
-        {placeholderContent}
 
         <InputOverlay input={input} />
       </div>
@@ -134,12 +126,42 @@ export function ScreenViewport({
   );
 }
 
+/**
+ * What the stage shows without a live frame: the last still. The words come when there is none, or
+ * over it when there is a problem; while it connects the picture says enough.
+ */
+function BeforeLive({
+  still,
+  live,
+  connecting,
+  placeholder,
+}: {
+  still: { picture: DevicePicture; name: string } | undefined;
+  live: boolean;
+  connecting: boolean;
+  placeholder: { title: string; detail?: string };
+}) {
+  return (
+    <>
+      {still ? (
+        <DeviceStill
+          {...still}
+          hidden={live}
+          dimmed={!connecting}
+          className="bg-[#0a0b0d] object-contain"
+        />
+      ) : null}
+      <ScreenPlaceholder visible={!live && !(still && connecting)} placeholder={placeholder} />
+    </>
+  );
+}
+
 function ScreenPlaceholder({
   visible,
   placeholder,
 }: {
   visible: boolean;
-  placeholder: { title: string; detail?: string; window?: string };
+  placeholder: { title: string; detail?: string };
 }) {
   if (!visible) return null;
   return (
@@ -147,31 +169,10 @@ function ScreenPlaceholder({
       <Monitor size={28} aria-hidden="true" />
       <strong>{placeholder.title}</strong>
       {placeholder.detail && <span>{placeholder.detail}</span>}
-      {placeholder.window && <span>{placeholder.window}</span>}
     </div>
   );
 }
-function cardPanelStyle(pseudoFs: boolean): CSSProperties {
-  return {
-    position: "relative",
-    ...(pseudoFs
-      ? ({
-          position: "fixed",
-          inset: 0,
-          zIndex: 3000,
-          display: "flex",
-          flexDirection: "column",
-          width: "100vw",
-        } as const)
-      : {}),
-  };
-}
-function cardStageStyle(maximized: boolean, aspectRatio: string | null): CSSProperties | undefined {
-  return maximized
-    ? undefined
-    : { aspectRatio: aspectRatio ?? "16 / 9", maxHeight: "70vh", minHeight: 160 };
-}
-function embeddedPanelStyle(maximized: boolean, pseudoFs: boolean): CSSProperties {
+function panelStyle(maximized: boolean, pseudoFs: boolean): CSSProperties {
   return {
     flex: "1 1 0",
     ...(maximized ? { borderRadius: 0 } : {}),
@@ -180,7 +181,7 @@ function embeddedPanelStyle(maximized: boolean, pseudoFs: boolean): CSSPropertie
       : {}),
   };
 }
-function embeddedStageStyle(
+function stageStyle(
   maximized: boolean,
   active: boolean,
   aspectRatio: string | null,
@@ -193,7 +194,8 @@ function embeddedStageStyle(
       : active
         ? {
             aspectRatio: aspectRatio ?? "16 / 9",
-            maxHeight: "max(160px, min(calc(100dvh - 312px), 820px))",
+            // Leaves the first cards in sight; Fullscreen is one press away.
+            maxHeight: "max(160px, min(66svh, 860px))",
           }
         : { height: 160 }),
     background: "#0a0b0d",

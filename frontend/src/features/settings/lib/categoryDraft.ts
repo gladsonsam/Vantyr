@@ -167,7 +167,7 @@ export function groupSelectOptions(groups: CustomGroup[]): { value: string; labe
   const opts = groups
     .filter((g) => !g.deleted)
     .map((g) => ({ value: String(g.id ?? `new:${g.key}`), label: g.label }));
-  return [{ value: NO_GROUP, label: "— No group —" }, ...opts];
+  return [{ value: NO_GROUP, label: "No group" }, ...opts];
 }
 
 /** The select value showing a category's group, falling back to "no group" for a deleted one. */

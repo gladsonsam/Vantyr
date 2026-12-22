@@ -1,6 +1,11 @@
-import { ArrowDown, ArrowUp, Search, X } from "lucide-react";
+import { Search, SlidersHorizontal, X } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
-import { Checkbox } from "@vantyr/ui/components/checkbox";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from "@vantyr/ui/components/dropdown-menu";
 import {
   InputGroup,
   InputGroupAddon,
@@ -15,6 +20,14 @@ import {
   SelectValue,
 } from "@vantyr/ui/components/select";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
+import type { AuditScope } from "./auditRows";
+
+const SCOPE_OPTIONS: { value: AuditScope; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "auth", label: "Sign-ins" },
+  { value: "operator", label: "Actions" },
+];
 
 const STATUS_OPTIONS = [
   { label: "All outcomes", value: "all" },
@@ -24,7 +37,9 @@ const STATUS_OPTIONS = [
 ];
 
 interface AuditToolbarProps {
-  summary: string;
+  /** Left out where there is only one kind of record. */
+  scope: AuditScope | undefined;
+  onScope: (scope: AuditScope) => void;
   query: string;
   onQuery: (query: string) => void;
   status: string;
@@ -37,52 +52,47 @@ interface AuditToolbarProps {
   onRefresh: () => void;
 }
 
-/** What is listed, then the ways to narrow it: search, outcome, page views and order; refresh sits beside the count. */
-export function AuditToolbar(props: AuditToolbarProps) {
-  const {
-    summary,
-    query,
-    onQuery,
-    status,
-    onStatus,
-    showViews,
-    onShowViews,
-    newestFirst,
-    onToggleOrder,
-    refreshing,
-    onRefresh,
-  } = props;
-  const OrderIcon = newestFirst ? ArrowDown : ArrowUp;
+/** The ways to narrow the log, in the card's first row; the rarely used ones sit behind the options button. */
+export function AuditToolbar({
+  scope,
+  onScope,
+  query,
+  onQuery,
+  status,
+  onStatus,
+  showViews,
+  onShowViews,
+  newestFirst,
+  onToggleOrder,
+  refreshing,
+  onRefresh,
+}: AuditToolbarProps) {
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <InputGroup className="h-9 min-w-0 basis-full sm:w-64 sm:basis-auto">
-          <InputGroupAddon>
-            <Search />
+    <div className="flex flex-wrap items-center gap-3 px-5 py-3">
+      <InputGroup className="h-9 min-w-0 basis-full sm:w-64 sm:basis-auto">
+        <InputGroupAddon>
+          <Search />
+        </InputGroupAddon>
+        <InputGroupInput
+          aria-label="Search audit log"
+          placeholder="Search"
+          value={query}
+          onChange={(event) => onQuery(event.target.value)}
+        />
+        {query && (
+          <InputGroupAddon align="inline-end">
+            <InputGroupButton size="icon-xs" aria-label="Clear search" onClick={() => onQuery("")}>
+              <X />
+            </InputGroupButton>
           </InputGroupAddon>
-          <InputGroupInput
-            aria-label="Search audit log"
-            placeholder="Search action, user, device, IP or detail"
-            value={query}
-            onChange={(event) => onQuery(event.target.value)}
-          />
-          {query && (
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                size="icon-xs"
-                aria-label="Clear search"
-                onClick={() => onQuery("")}
-              >
-                <X />
-              </InputGroupButton>
-            </InputGroupAddon>
-          )}
-        </InputGroup>
+        )}
+      </InputGroup>
+      {scope && (
+        <SegmentToggle label="Kind" value={scope} options={SCOPE_OPTIONS} onChange={onScope} />
+      )}
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         <Select value={status} onValueChange={(next) => onStatus(next ?? "all")}>
-          <SelectTrigger
-            aria-label="Filter by outcome"
-            className="w-40 max-sm:h-9 pointer-coarse:h-9"
-          >
+          <SelectTrigger aria-label="Filter by outcome" className="mr-1 w-36 pointer-coarse:h-9">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -93,32 +103,34 @@ export function AuditToolbar(props: AuditToolbarProps) {
             ))}
           </SelectContent>
         </Select>
-        <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-muted-foreground pointer-coarse:min-h-9">
-          <Checkbox
-            checked={showViews}
-            onCheckedChange={(checked) => onShowViews(checked === true)}
-            aria-label="Show page views"
-          />
-          Page views
-        </label>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="text-muted-foreground pointer-coarse:h-9"
-            aria-label={
-              newestFirst ? "Newest first. Show oldest first" : "Oldest first. Show newest first"
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-muted-foreground hover:text-foreground pointer-coarse:size-9"
+                aria-label="View options"
+                title="View options"
+              />
             }
-            onClick={onToggleOrder}
           >
-            <OrderIcon /> {newestFirst ? "Newest" : "Oldest"}
-          </Button>
-          <RefreshButton onClick={onRefresh} loading={refreshing} label="Refresh audit log" />
-        </div>
+            <SlidersHorizontal />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-44">
+            <DropdownMenuCheckboxItem
+              checked={showViews}
+              onCheckedChange={(checked) => onShowViews(checked)}
+            >
+              Page views
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem checked={!newestFirst} onCheckedChange={onToggleOrder}>
+              Oldest first
+            </DropdownMenuCheckboxItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <RefreshButton onClick={onRefresh} loading={refreshing} label="Refresh audit log" />
       </div>
-      <p role="status" className="min-w-0 text-sm text-muted-foreground tabular-nums">
-        {summary}
-      </p>
     </div>
   );
 }

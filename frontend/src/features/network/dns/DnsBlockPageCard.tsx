@@ -1,12 +1,11 @@
-import { useMemo, useState } from "react";
-import { PanelTop } from "lucide-react";
+import { useState } from "react";
 import { Button } from "@vantyr/ui/components/button";
 import { Textarea } from "@vantyr/ui/components/textarea";
-import { BLOCK_PAGE_MAX_BYTES, validateBlockPageHtml } from "@/api/dnsManagementValidation";
+import { validateBlockPageHtml } from "@/api/dnsManagementValidation";
 import type { DnsDesiredView } from "@/api/types";
 import { SettingsSection } from "@/features/network/components/SettingsSection";
 import type { DnsEditor } from "./dnsEditor";
-import { ConfirmButton, SettingsActionBar } from "./SettingsActionBar";
+import { DRAFT_OVERWRITES, ResetMenu, SettingsActionBar } from "./SettingsActionBar";
 
 /** Starting points. They are ordinary snippets: after saving, the server's own cleaned copy is shown. */
 const PRESETS = [
@@ -24,8 +23,6 @@ const PRESETS = [
   },
 ] as const;
 
-const utf8Len = (s: string) => new TextEncoder().encode(s).length;
-
 /**
  * The preview is an isolated document: no scripts, no network, no access to this page. It is only an
  * approximation (the real page sits in a fixed shell that Vantyr controls), and it is never put into
@@ -38,7 +35,6 @@ function previewDocument(html: string) {
 /**
  * The text of the page shown when a blocked name is sent to a Vantyr page. Only plain structural text is
  * allowed: the server removes links, images, styles, forms and scripts and keeps its own cleaned copy.
- * This is an ordinary http page. It says nothing about https sites, which show a browser error.
  */
 export function DnsBlockPageCard({
   desired,
@@ -56,7 +52,6 @@ export function DnsBlockPageCard({
   const moved = dirty && draft.basis !== version;
   const locked = editor.busy || editor.conflict;
   const problem = dirty ? validateBlockPageHtml(text) : null;
-  const bytes = useMemo(() => utf8Len(text), [text]);
   const change = (next: string) => setDraft({ text: next, basis: draft?.basis ?? version });
 
   const save = async () => {
@@ -71,135 +66,82 @@ export function DnsBlockPageCard({
   return (
     <SettingsSection
       title="Block page"
-      icon={<PanelTop />}
-      help="The text shown when a blocked name is sent to a Vantyr page instead of failing. It only works for plain http sites: secure (https) sites show the browser's own error, and some browsers upgrade to https first. The page can't tell which site, device or person asked."
+      help="Only http sites can show it. Secure (https) sites show the browser’s own error. Links, images, styles and scripts are removed."
+      action={
+        managed ? (
+          <ResetMenu
+            name="Block page"
+            label="Use the built-in page"
+            title="Use the built-in block page?"
+            confirmLabel="Use built-in page"
+            disabled={locked}
+            onConfirm={reset}
+          />
+        ) : null
+      }
     >
-      <div className="space-y-4 px-5 py-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm text-muted-foreground">Start from</span>
-          {PRESETS.map((preset) => (
-            <Button
-              key={preset.name}
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={locked}
-              onClick={() => change(preset.html)}
-            >
-              {preset.name}
-            </Button>
-          ))}
+      <div
+        role="group"
+        aria-label="Start from a template"
+        className="flex flex-wrap gap-2 px-5 py-3"
+      >
+        {PRESETS.map((preset) => (
+          <Button
+            key={preset.name}
+            variant="outline"
+            size="sm"
+            disabled={locked}
+            onClick={() => change(preset.html)}
+          >
+            {preset.name}
+          </Button>
+        ))}
+      </div>
+      <div className="grid gap-5 px-5 py-4 lg:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <Textarea
+            aria-label="Page text"
+            value={text}
+            disabled={locked}
+            spellCheck={false}
+            aria-invalid={problem ? true : undefined}
+            placeholder="<h1>This site is blocked</h1>"
+            className="min-h-64 flex-1 font-mono text-[0.8125rem]"
+            onChange={(e) => change(e.target.value)}
+          />
+          {problem ? (
+            <p role="alert" className="text-xs text-destructive">
+              {problem}
+            </p>
+          ) : null}
         </div>
-        <BlockPageEditor
-          text={text}
-          locked={locked}
-          problem={problem}
-          change={change}
-          bytes={bytes}
-          managed={managed}
-        />
+        <BlockPagePreview text={text} />
       </div>
       <SettingsActionBar
         dirty={dirty}
-        warning={
-          moved
-            ? `The saved settings changed to v${version} after you started editing (from v${draft.basis}). Your text is kept; saving replaces the saved page text.`
-            : undefined
-        }
-        note={
-          managed
-            ? "Saved. Gateways show it only if their page listener is on; this does not prove it is live."
-            : "Not set: gateways use Vantyr’s built-in page."
-        }
+        warning={moved ? DRAFT_OVERWRITES : undefined}
         onDiscard={() => setDraft(null)}
         onSave={() => void save()}
-        saveLabel={moved ? `Save over v${version}` : "Save"}
         saveDisabled={!dirty || problem !== null}
         busy={locked}
-        secondary={
-          managed ? (
-            <ConfirmButton
-              label="Use built-in page"
-              title="Use the built-in block page?"
-              confirmLabel="Use built-in"
-              disabled={locked}
-              onConfirm={() => reset()}
-            />
-          ) : null
-        }
       />
     </SettingsSection>
   );
 }
 
-function BlockPageEditor({
-  text,
-  locked,
-  problem,
-  change,
-  bytes,
-  managed,
-}: {
-  text: string;
-  locked: boolean;
-  problem: string | null;
-  change: (next: string) => void;
-  bytes: number;
-  managed: boolean;
-}) {
+function BlockPagePreview({ text }: { text: string }) {
+  if (text.trim() === "")
+    return (
+      <p className="flex min-h-64 items-center justify-center rounded-lg bg-[#161616] px-4 text-sm text-muted-foreground">
+        Vantyr’s built-in page
+      </p>
+    );
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
-      <div className="space-y-1.5">
-        <label htmlFor="block-page-text" className="text-sm font-medium">
-          Page text
-        </label>
-        <Textarea
-          id="block-page-text"
-          value={text}
-          disabled={locked}
-          rows={10}
-          spellCheck={false}
-          aria-invalid={problem ? true : undefined}
-          placeholder="<h1>This site is blocked</h1>"
-          className="min-h-56 font-mono text-[0.8125rem]"
-          onChange={(e) => change(e.target.value)}
-        />
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>
-            Headings, paragraphs, lists, bold, italic, code and quotes. Links, images, styles, forms
-            and scripts are removed.
-          </span>
-          <span className={bytes > BLOCK_PAGE_MAX_BYTES ? "text-destructive" : undefined}>
-            {bytes.toLocaleString("en")} / {BLOCK_PAGE_MAX_BYTES.toLocaleString("en")} bytes
-          </span>
-        </div>
-        {problem ? (
-          <p role="alert" className="text-xs text-destructive">
-            {problem}
-          </p>
-        ) : null}
-      </div>
-      <div className="space-y-1.5">
-        <p className="text-sm font-medium">Preview</p>
-        {text.trim() === "" ? (
-          <div className="flex h-[17rem] items-center justify-center rounded-lg border border-dashed border-border/70 px-4 text-center text-sm text-muted-foreground">
-            {managed
-              ? "Write some text to preview it."
-              : "Vantyr’s built-in page is used until you save your own text."}
-          </div>
-        ) : (
-          <iframe
-            title="Block page preview"
-            sandbox=""
-            srcDoc={previewDocument(text)}
-            className="h-[17rem] w-full rounded-lg border border-border/70 bg-[#161616]"
-          />
-        )}
-        <p className="text-xs text-muted-foreground">
-          Approximate. The real page uses a fixed Vantyr layout, and saving shows the cleaned text
-          the server kept.
-        </p>
-      </div>
-    </div>
+    <iframe
+      title="Block page preview"
+      sandbox=""
+      srcDoc={previewDocument(text)}
+      className="h-full min-h-64 w-full rounded-lg bg-[#161616]"
+    />
   );
 }

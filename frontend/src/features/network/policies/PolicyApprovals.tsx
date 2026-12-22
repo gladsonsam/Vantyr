@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
+import { Undo2 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { Timer } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button } from "@vantyr/ui/components/button";
 import { Checkbox } from "@vantyr/ui/components/checkbox";
@@ -12,6 +12,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@vantyr/ui/components/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
 import { errorText, isApiError } from "@/api";
 import {
   networkQueries,
@@ -23,36 +31,20 @@ import type {
   NetworkPolicyActionKind,
   NetworkPolicyException,
   NetworkPolicyExceptionScope,
-  PolicyApprovalResult,
-  PolicyDetachResult,
 } from "@/api/types";
 import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
-import { HelpTip } from "@/components/common/HelpTip";
-import { SettingsCardBody, SettingsSection } from "@/features/network/components/SettingsSection";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { RowActions } from "@/features/network/components/RowActions";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { FormDialog } from "@/features/network/household/FormDialog";
 import { useNow } from "@/features/network/lib/useNow";
 import { RuleList } from "./RuleEditor";
 import { ruleIssue, toApiRule, type EditorRule } from "./policyDraft";
-import { RuleLines } from "./policyView";
-
-/**
- * What the record itself says. "Not expired" is NOT "usable": whether an approval still counts also depends on
- * its approver's exact sign-in, binding and grant staying valid, which only the server can check, and which
- * leaves these stored fields unchanged when it ends.
- */
-type State = "unexpired" | "expired" | "revoked";
-
-function stateOf(approval: NetworkPolicyException, now: number): State {
-  if (approval.revoked_at) return "revoked";
-  return new Date(approval.expires_at).getTime() > now ? "unexpired" : "expired";
-}
-
-const STATE_TEXT: Record<State, { label: string; className: string }> = {
-  unexpired: { label: "Not expired", className: "text-foreground" },
-  expired: { label: "Expired", className: "text-muted-foreground" },
-  revoked: { label: "Revoked", className: "text-warning" },
-};
+import { approvalScopeText, rulesSummary } from "./policyViewLib";
+import {
+  useHouseholdNames,
+  type HouseholdNames,
+} from "@/features/network/components/useHouseholdNames";
 
 const DURATIONS = [
   { secs: 900, label: "15 minutes" },
@@ -61,46 +53,18 @@ const DURATIONS = [
   { secs: 24 * 3600, label: "24 hours" },
 ] as const;
 
-/** A readable message for a failed approval step: the server's text, plus what usually fixes a 403 or 409. */
+/** The most approvals the server removes in one go. */
+const MAX_REMOVE = 64;
+
+/** A readable message for a failed approval step: the server's text, plus what usually fixes it. */
 function failure(error: unknown): string {
-  const text = errorText(error);
   if (isApiError(error) && error.status === 403) {
-    return `${text}. Approving needs your own current identity-provider sign-in on an enrolled personal device; a local administrator can manage permanent rules but not approve.`;
+    return `${errorText(error)}. Sign in on one of your own devices to approve.`;
   }
   if (isApiError(error) && error.status === 409) {
-    return `${text}. Reload the current policy and try again; nothing was saved.`;
+    return `${errorText(error)}. Nothing was saved. Try again.`;
   }
-  return text;
-}
-
-function ScopeText({
-  scope,
-  devices,
-  persons,
-}: {
-  scope: NetworkPolicyExceptionScope;
-  devices: Map<string, string>;
-  persons: Map<string, string>;
-}) {
-  const short = (id: string) => `${id.slice(0, 8)}…`;
-  if ("device" in scope) return <>Device {devices.get(scope.device) ?? short(scope.device)}</>;
-  if ("person" in scope) return <>Person {persons.get(scope.person) ?? short(scope.person)}</>;
-  const { device_id, action } = scope.device_action;
-  return (
-    <>
-      {action === "http" ? "Web requests" : action === "dns" ? "DNS lookups" : action} on{" "}
-      {devices.get(device_id) ?? short(device_id)}
-    </>
-  );
-}
-
-/** What a saved approval change did, in words that never say it is applied. */
-function Outcome({ message }: { message: string }) {
-  return (
-    <p role="status" className="text-[0.8125rem] text-muted-foreground">
-      {message}
-    </p>
-  );
+  return errorText(error);
 }
 
 function CreateApprovalDialog({
@@ -110,7 +74,7 @@ function CreateApprovalDialog({
 }: {
   household: string;
   headRevision: number;
-  onSaved: (message: string) => void;
+  onSaved: (revision: number) => void;
 }) {
   const { createApproval } = usePolicyMutations(household);
   const sessions = useOwnSessions(household);
@@ -146,9 +110,9 @@ function CreateApprovalDialog({
 
   return (
     <FormDialog
-      trigger="New temporary approval"
-      title="Temporary approval"
-      submitLabel="Save approval"
+      trigger="Add"
+      title="Add a temporary approval"
+      submitLabel="Add"
       canSubmit={problem === null && !createApproval.isPending}
       onReset={reset}
       onSubmit={async () => {
@@ -157,7 +121,7 @@ function CreateApprovalDialog({
         const chosen = (sessions.data?.sessions ?? []).find((s) => s.id === sessionId);
         if (!chosen || chosen.ended_at || new Date(chosen.expires_at).getTime() <= Date.now()) {
           setSessionId("");
-          throw new Error("That sign-in has ended. Choose a current verified sign-in.");
+          throw new Error("That sign-in has ended. Choose another one.");
         }
         try {
           const result = await createApproval.mutateAsync({
@@ -167,7 +131,7 @@ function CreateApprovalDialog({
             duration_secs: duration,
             expected_revision: headRevision,
           });
-          onSaved(describeApproval(result));
+          if (result.policy_changed) onSaved(result.revision);
         } catch (e) {
           throw new Error(failure(e), { cause: e });
         }
@@ -232,207 +196,200 @@ function CreateApprovalDialog({
   );
 }
 
-function describeRevoke(result: PolicyApprovalResult): string {
-  return result.policy_changed
-    ? `Revoked. The server refuses this approval from now on, and revision ${result.revision} no longer lists it; that does not move any gateway’s desired revision.`
-    : `Already revoked; nothing changed (revision ${result.revision}).`;
+/** When it ends, or that it already has. Whether it still counts is only known to the server. */
+function ApprovalState({ approval, now }: { approval: NetworkPolicyException; now: number }) {
+  if (approval.revoked_at)
+    return (
+      <span className="text-muted-foreground">
+        Revoked <TimeAgo iso={approval.revoked_at} />
+      </span>
+    );
+  if (Date.parse(approval.expires_at) > now)
+    return (
+      <span className="font-medium text-success">
+        Ends <TimeAgo iso={approval.expires_at} />
+      </span>
+    );
+  return (
+    <span className="text-muted-foreground">
+      Ended <TimeAgo iso={approval.expires_at} />
+    </span>
+  );
 }
 
-function describeApproval(result: PolicyApprovalResult): string {
-  return result.policy_changed
-    ? `Saved as revision ${result.revision}. Not applied: assign that revision to a gateway from History.`
-    : `No change to the policy (revision ${result.revision}${result.ledger_changed ? "; the approval record changed" : ""}).`;
+function ApprovalsTable({
+  approvals,
+  names,
+  now,
+  picked,
+  onPick,
+  onRevoke,
+}: {
+  approvals: NetworkPolicyException[];
+  names: HouseholdNames;
+  now: number;
+  picked: ReadonlySet<string>;
+  onPick: (id: string, on: boolean) => void;
+  onRevoke: (approval: NetworkPolicyException) => Promise<void>;
+}) {
+  return (
+    <Table className="[&_td]:px-5 [&_th]:px-5">
+      <TableHeader>
+        <TableRow className="hover:bg-transparent">
+          <TableHead className="w-px">
+            <span className="sr-only">Select</span>
+          </TableHead>
+          <TableHead>For</TableHead>
+          <TableHead className="hidden w-full sm:table-cell">Rules</TableHead>
+          <TableHead className="text-right">State</TableHead>
+          <TableHead>
+            <span className="sr-only">Actions</span>
+          </TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {approvals.map((approval) => {
+          const scope = approvalScopeText(approval.scope, names);
+          const rules = rulesSummary(approval.rules);
+          const live = !approval.revoked_at && Date.parse(approval.expires_at) > now;
+          return (
+            <TableRow key={approval.id}>
+              <TableCell>
+                <Checkbox
+                  aria-label={`Select the approval for ${scope}`}
+                  checked={picked.has(approval.id)}
+                  onCheckedChange={(on) => onPick(approval.id, on)}
+                />
+              </TableCell>
+              <TableCell className="font-medium whitespace-nowrap">{scope}</TableCell>
+              <TableCell
+                className="hidden max-w-0 truncate text-muted-foreground sm:table-cell"
+                title={rules}
+              >
+                {rules}
+              </TableCell>
+              <TableCell className="text-right whitespace-nowrap">
+                <ApprovalState approval={approval} now={now} />
+              </TableCell>
+              <TableCell className="w-px">
+                {live ? (
+                  <RowActions
+                    name={`the approval for ${scope}`}
+                    actions={[
+                      {
+                        label: "Revoke",
+                        icon: <Undo2 />,
+                        confirm: {
+                          title: "Revoke this approval?",
+                          detail: "Connections that are already open stay open.",
+                        },
+                        onSelect: () => onRevoke(approval),
+                      },
+                    ]}
+                  />
+                ) : null}
+              </TableCell>
+            </TableRow>
+          );
+        })}
+      </TableBody>
+    </Table>
+  );
 }
 
-function describeDetach(result: PolicyDetachResult): string {
-  return result.policy_changed
-    ? `Removed ${result.detached_ids.length} approval${result.detached_ids.length === 1 ? "" : "s"} from revision ${result.revision}. Not applied until a gateway is told to use it.`
-    : `Nothing to remove (revision ${result.revision} unchanged).`;
-}
-
-/**
- * Temporary approvals saved in the current policy revision. An approval is a time-limited exception
- * that only counts while its approver's exact sign-in lives; after that the server stops counting it but it stays
- * in history. Every action here saves a proposal: none applies anything or moves a gateway.
- */
-export function PolicyApprovals({ household }: { household: string }) {
+/** Time-limited exceptions to the policy. Adding, revoking or removing one saves a new revision. */
+export function PolicyApprovals({
+  household,
+  onSaved,
+}: {
+  household: string;
+  onSaved: (revision: number) => void;
+}) {
   const current = usePolicyCurrent(household);
   const { revokeApproval, detachApprovals } = usePolicyMutations(household);
-  const devices = useQuery(networkQueries.devices(household));
-  const persons = useQuery(networkQueries.persons(household));
-  const [message, setMessage] = useState<string | null>(null);
+  const names = useHouseholdNames(household);
   const [error, setError] = useState<string | null>(null);
-  const [revoking, setRevoking] = useState<NetworkPolicyException | null>(null);
-  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [removing, setRemoving] = useState(false);
   // Approvals end on their own: the clock refreshes with new data and exactly when the next one ends.
   const now = useNow((current.data?.policy.policy.exceptions ?? []).map((a) => a.expires_at));
 
-  const deviceLabels = useMemo(
-    () => new Map((devices.data?.devices ?? []).map((d) => [d.id, d.label])),
-    [devices.data],
-  );
-  const personLabels = useMemo(
-    () => new Map((persons.data?.persons ?? []).map((p) => [p.id, p.display_name])),
-    [persons.data],
-  );
-
   if (current.isPending) return null;
   if (current.isError) {
+    // With no policy saved yet there is nothing an approval could be added to.
+    if (isApiError(current.error) && current.error.status === 404) return null;
     return (
-      <SettingsSection title="Temporary approvals" icon={<Timer />}>
-        <SettingsCardBody>
-          <p className="text-sm text-muted-foreground">
-            Couldn’t load the current policy, so approvals can’t be shown.
-          </p>
-        </SettingsCardBody>
-      </SettingsSection>
+      <SectionCard rows title="Temporary approvals">
+        <SectionEmpty>Couldn’t load the approvals.</SectionEmpty>
+      </SectionCard>
     );
   }
-  const view = current.data.policy;
-  const headRevision = view.revision;
-  const approvals = view.policy.exceptions;
+  const headRevision = current.data.policy.revision;
+  const approvals = current.data.policy.policy.exceptions;
 
-  const run = async <T,>(task: () => Promise<T>, describe: (r: T) => string) => {
+  const run = async (task: () => Promise<{ policy_changed: boolean; revision: number }>) => {
     setError(null);
-    setMessage(null);
     try {
-      setMessage(describe(await task()));
+      const result = await task();
+      if (result.policy_changed) onSaved(result.revision);
     } catch (e) {
       setError(failure(e));
     }
   };
+  const pick = (id: string, on: boolean) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
 
   return (
-    <SettingsSection
+    <SectionCard
+      rows
       title="Temporary approvals"
-      icon={<Timer />}
-      help="A temporary approval is a time-limited exception saved in the policy. It counts only while the approver’s exact sign-in, binding and grant stay valid, which only the server can check, so “not expired” here does not mean it is usable. Creating, revoking or removing one saves a new revision and none moves a gateway; revoking also takes effect in the server’s approval record at once."
       action={
-        <CreateApprovalDialog
-          household={household}
-          headRevision={headRevision}
-          onSaved={setMessage}
-        />
-      }
-    >
-      <SettingsCardBody className="space-y-4">
-        {approvals.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No temporary approvals in the current revision (r{headRevision}).
-          </p>
-        ) : (
-          <ul className="divide-y divide-border/50 rounded-lg border border-border/60">
-            {approvals.map((a) => {
-              const st = stateOf(a, now);
-              return (
-                <li key={a.id} className="space-y-2 px-4 py-3">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      {
-                        <Checkbox
-                          aria-label={`Select approval ${a.id.slice(0, 8)} to remove`}
-                          checked={picked.has(a.id)}
-                          onCheckedChange={(on) =>
-                            setPicked((prev) => {
-                              const next = new Set(prev);
-                              if (on) next.add(a.id);
-                              else next.delete(a.id);
-                              return next;
-                            })
-                          }
-                        />
-                      }
-                      <span className="text-sm font-medium">
-                        <ScopeText scope={a.scope} devices={deviceLabels} persons={personLabels} />
-                      </span>
-                      <span className={`text-sm font-medium ${STATE_TEXT[st].className}`}>
-                        {STATE_TEXT[st].label}
-                      </span>
-                    </div>
-                    {st === "unexpired" ? (
-                      <Button variant="outline" size="sm" onClick={() => setRevoking(a)}>
-                        Revoke
-                      </Button>
-                    ) : null}
-                  </div>
-                  <p className="text-[0.8125rem] text-muted-foreground">
-                    {a.revoked_at ? (
-                      <>
-                        Revoked <TimeAgo iso={a.revoked_at} />
-                      </>
-                    ) : (
-                      <>
-                        {st === "unexpired" ? "Ends" : "Ended"} <TimeAgo iso={a.expires_at} />
-                      </>
-                    )}
-                    {" / approved "}
-                    <TimeAgo iso={a.approved_at} />
-                    {" by "}
-                    <span className="tabular-nums">{a.approver.slice(0, 8)}…</span>
-                  </p>
-                  <RuleLines rules={a.rules} empty="No rules." />
-                </li>
-              );
-            })}
-          </ul>
-        )}
-
-        {approvals.length > 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="max-w-xl text-[0.8125rem] text-muted-foreground">
-              Select approvals to remove from the next revision. The server removes only ones that
-              can no longer be used and refuses any that still can, so an approval whose sign-in has
-              ended can be removed even though it is not expired here. Older revisions keep them for
-              inspection.
-            </p>
+        <>
+          {picked.size > 0 ? (
             <Button
               variant="outline"
               size="sm"
-              disabled={picked.size === 0 || picked.size > 64}
+              disabled={picked.size > MAX_REMOVE}
+              title={picked.size > MAX_REMOVE ? `At most ${MAX_REMOVE} at a time` : undefined}
               onClick={() => setRemoving(true)}
             >
-              Remove selected ({picked.size})
+              Remove {picked.size}
             </Button>
-          </div>
-        ) : null}
-
-        {error ? (
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-          </p>
-        ) : null}
-        {message ? <Outcome message={message} /> : null}
-        <p className="text-xs text-muted-foreground">
-          Approvals are saved with revision r{headRevision}.{" "}
-          <HelpTip label="About saved approvals">
-            Saved is not applied: a gateway uses a revision only after you set it as that gateway’s
-            desired revision, and the proxy does not receive policy changes yet. Revoking is
-            different: it takes effect in the server’s approval record at once, so the server
-            refuses that approval from then on, even if a gateway reads an older revision that still
-            lists it. It does not move any gateway’s desired revision or close a connection that is
-            already open, and this page cannot show whether traffic enforcement has changed.
-          </HelpTip>
+          ) : null}
+          <CreateApprovalDialog
+            household={household}
+            headRevision={headRevision}
+            onSaved={onSaved}
+          />
+        </>
+      }
+    >
+      {error ? (
+        <p role="alert" className="px-5 py-3 text-sm font-medium text-destructive">
+          {error}
         </p>
-      </SettingsCardBody>
-
-      <ConfirmDeleteDialog
-        open={revoking !== null}
-        pending={revokeApproval.isPending}
-        title="Revoke this approval?"
-        confirmLabel="Revoke"
-        onClose={() => setRevoking(null)}
-        onConfirm={() => {
-          const target = revoking;
-          if (!target) return;
-          void run(
-            () => revokeApproval.mutateAsync({ id: target.id, expectedRevision: headRevision }),
-            describeRevoke,
-          ).finally(() => setRevoking(null));
-        }}
-      >
-        Connections already open stay open. This can’t be undone.
-      </ConfirmDeleteDialog>
+      ) : null}
+      {approvals.length === 0 ? (
+        <SectionEmpty>No temporary approvals</SectionEmpty>
+      ) : (
+        <ApprovalsTable
+          approvals={approvals}
+          names={names}
+          now={now}
+          picked={picked}
+          onPick={pick}
+          onRevoke={(approval) =>
+            run(() =>
+              revokeApproval.mutateAsync({ id: approval.id, expectedRevision: headRevision }),
+            )
+          }
+        />
+      )}
       <ConfirmDeleteDialog
         open={removing}
         pending={detachApprovals.isPending}
@@ -440,20 +397,20 @@ export function PolicyApprovals({ household }: { household: string }) {
         confirmLabel="Remove"
         onClose={() => setRemoving(false)}
         onConfirm={() =>
-          void run(
-            () =>
-              detachApprovals.mutateAsync({
-                expected_revision: headRevision,
-                approval_ids: [...picked],
-              }),
-            describeDetach,
+          void run(() =>
+            detachApprovals.mutateAsync({
+              expected_revision: headRevision,
+              approval_ids: [...picked],
+            }),
           ).finally(() => {
             setRemoving(false);
             setPicked(new Set());
           })
         }
-      />
-    </SettingsSection>
+      >
+        Only approvals that have ended can be removed.
+      </ConfirmDeleteDialog>
+    </SectionCard>
   );
 }
 
@@ -484,7 +441,7 @@ function ApprovalScopeFields({
 }) {
   return (
     <div className="space-y-2">
-      <Label htmlFor="approval-kind">It covers</Label>
+      <Label htmlFor="approval-kind">Who or what</Label>
       <Select value={kind} onValueChange={(v) => setKind((v as typeof kind) ?? "device")}>
         <SelectTrigger id="approval-kind" className="w-full">
           <SelectValue />
@@ -492,7 +449,7 @@ function ApprovalScopeFields({
         <SelectContent>
           <SelectItem value="device">A device</SelectItem>
           <SelectItem value="person">A person</SelectItem>
-          <SelectItem value="device_action">One kind of traffic on a device</SelectItem>
+          <SelectItem value="device_action">One kind of traffic</SelectItem>
         </SelectContent>
       </Select>
       {kind === "person" ? (
@@ -555,16 +512,15 @@ function ApprovalSigninSession({
 }) {
   return (
     <div className="space-y-2">
-      <Label htmlFor="approval-session">Your current verified sign-in</Label>
+      <Label htmlFor="approval-session">Approve as</Label>
       {live.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          You have no current verified sign-in on a personal device in this household. Enrol your
-          device and sign in through your identity provider first.{" "}
+          Sign in on one of your own devices first.{" "}
           <Link
             className="text-primary underline-offset-4 hover:underline"
             to={`/network/enroll/${household}`}
           >
-            Open enrollment
+            Set up a device
           </Link>
         </p>
       ) : (
@@ -576,10 +532,7 @@ function ApprovalSigninSession({
             {live.map((s) => (
               <SelectItem key={s.id} value={s.id}>
                 {s.person_display_name} on{" "}
-                {deviceList.find((d) => d.id === s.device_id)?.label ??
-                  `device ${s.device_id.slice(0, 8)}…`}
-                {" / until "}
-                {new Date(s.expires_at).toLocaleString()}
+                {deviceList.find((d) => d.id === s.device_id)?.label ?? "an unknown device"}
               </SelectItem>
             ))}
           </SelectContent>
@@ -611,7 +564,7 @@ function approvalFormProblem(
   ruleProblem: string | null,
 ) {
   return !sessionId
-    ? "Choose your current verified sign-in."
+    ? "Choose a sign-in."
     : !scope
       ? "Choose what the approval covers."
       : ruleCount === 0

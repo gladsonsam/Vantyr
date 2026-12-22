@@ -1,16 +1,16 @@
-import { Clock, ShieldBan, History, Pencil, Users } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
+import { History, Pencil, ShieldBan } from "lucide-react";
 import { AppIcon } from "@/components/common/AppIcon";
 import type { Agent, AgentGroup, AppBlockRule } from "@/api/types";
 import { appBlockTitle } from "../hooks/useAppBlockMutations";
-import { appBlockScopeLabels, scheduleCaption, scheduleLabels } from "../lib/ruleSummary";
-import { RuleDeleteMenu, RuleFact, RuleList, RuleRow } from "./RuleListRow";
+import { appBlockScopeLabels, scheduleLabels } from "../lib/ruleSummary";
+import { RuleAction, RuleMenu, RuleRow, RuleTable } from "./RuleListRow";
 
 export type AppBlockAction = "history" | "edit" | "delete";
 
-const MATCH_LABEL = { exact: "Exact name", contains: "Name contains" } as const;
+const appText = (rule: AppBlockRule) =>
+  rule.match_mode === "contains" ? `Contains “${rule.exe_pattern}”` : rule.exe_pattern;
 
-/** One row per app block rule: whether it is on, which app, where it applies and when. */
+/** One row per app block rule: which app, where it applies and when. */
 export function AppBlockList({
   rules,
   groups,
@@ -30,12 +30,9 @@ export function AppBlockList({
   onAction: (rule: AppBlockRule, action: AppBlockAction) => void;
 }) {
   return (
-    <RuleList label="App block rules">
+    <RuleTable label="App block rules" columns={["Name", "App", "Applies to", "When"]}>
       {rules.map((r) => {
         const title = appBlockTitle(r);
-        const scopes = appBlockScopeLabels(r, groups, agentsById);
-        const when = scheduleLabels(r.schedules);
-        const scheduled = Boolean(r.schedules?.length);
         return (
           <RuleRow
             key={r.id}
@@ -45,50 +42,37 @@ export function AppBlockList({
             switchDisabled={switchesDisabled}
             onToggle={() => onToggle(r)}
             title={title}
-            lead={
-              <>
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  {contextAgentId && (
-                    <AppIcon agentId={contextAgentId} exeName={r.exe_pattern} size={16} />
-                  )}
-                  <span className="min-w-0 break-all font-sans text-xs">{r.exe_pattern}</span>
-                </span>
-                <span className="text-xs">{MATCH_LABEL[r.match_mode] ?? r.match_mode}</span>
-              </>
-            }
-            state={!r.enabled && "Off, not blocking"}
-            facts={
-              <>
-                <RuleFact icon={Users} title={scopes.join(", ")}>
-                  {scopes.join(", ")}
-                </RuleFact>
-                <RuleFact icon={Clock} title={scheduleCaption(r.schedules)}>
-                  {when.join(", ")}
-                  {scheduled && " / device time"}
-                </RuleFact>
-              </>
-            }
+            facts={[
+              {
+                column: "App",
+                text: appText(r),
+                content: (
+                  <span className="inline-flex max-w-full items-center gap-2 align-middle">
+                    {contextAgentId && (
+                      <AppIcon agentId={contextAgentId} exeName={r.exe_pattern} size={16} />
+                    )}
+                    <span className="truncate">{appText(r)}</span>
+                  </span>
+                ),
+              },
+              {
+                column: "Applies to",
+                text: appBlockScopeLabels(r, groups, agentsById).join(", "),
+              },
+              { column: "When", text: scheduleLabels(r.schedules).join(", ") },
+            ]}
             actions={
               <>
-                <Button
-                  variant="outline"
-                  className="pointer-coarse:h-9"
-                  aria-label={`Closed-app history for ${title}`}
-                  onClick={() => onAction(r, "history")}
-                >
-                  <History /> History
-                </Button>
-                <Button
-                  variant="ghost"
-                  className="pointer-coarse:h-9"
-                  aria-label={`Edit ${title}`}
+                <RuleAction
+                  icon={Pencil}
+                  label={`Edit ${title}`}
                   onClick={() => onAction(r, "edit")}
-                >
-                  <Pencil /> Edit
-                </Button>
-                <RuleDeleteMenu
+                />
+                <RuleMenu
                   title={title}
-                  deleteLabel="Delete rule…"
+                  items={[
+                    { icon: History, label: "History", onClick: () => onAction(r, "history") },
+                  ]}
                   onDelete={() => onAction(r, "delete")}
                 />
               </>
@@ -96,6 +80,6 @@ export function AppBlockList({
           />
         );
       })}
-    </RuleList>
+    </RuleTable>
   );
 }

@@ -18,13 +18,11 @@ import type { ProfileValues } from "./userProfile";
 
 interface UserAvatarFieldsProps {
   control: Control<ProfileValues>;
-  /** Hint beside the username label (who may use it, what changing it does). */
-  usernameHint: string;
   disabled?: boolean;
 }
 
 /** Full name, username and avatar (photo or icon) of one account. A photo that can't be read is reported right here. */
-export function UserAvatarFields({ control, usernameHint, disabled }: UserAvatarFieldsProps) {
+export function UserAvatarFields({ control, disabled }: UserAvatarFieldsProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const labelId = useId();
   const [photoBusy, setPhotoBusy] = useState(false);
@@ -59,12 +57,10 @@ export function UserAvatarFields({ control, usernameHint, disabled }: UserAvatar
           control={control}
           name="display_name"
           id="avatar-full-name"
-          label="Full name"
-          placeholder="e.g. Jane Doe"
+          label="Full name (optional)"
           className="h-9"
           disabled={disabled}
           autoComplete="off"
-          description="Shown in the top bar and user lists instead of the username. Optional."
         />
         <InputField
           control={control}
@@ -74,7 +70,6 @@ export function UserAvatarFields({ control, usernameHint, disabled }: UserAvatar
           className="h-9"
           disabled={disabled}
           autoComplete="off"
-          description={usernameHint}
         />
       </div>
       <div role="group" aria-labelledby={labelId} className="flex flex-col gap-3">

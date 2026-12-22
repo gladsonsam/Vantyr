@@ -1,24 +1,25 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
-import { act, createElement } from "react";
+import { act, createElement, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
 const source = (path: string) => new URL(`../../frontend/src/${path}`, import.meta.url).pathname;
 let online = true;
-let streaming = true;
-let failed = false;
-let granted = true;
+let mounts: string[] = [];
+let picture: { src: string; at: number } | null = null;
+const still = { src: "data:image/jpeg;base64,", at: 0 };
 const agent = { id: "pc", online: true, last_seen: "2026-12-03T01:38:00Z" };
 mock.module(source("app/providers/useAgents.ts"), () => ({
   useAgents: () => ({
-    agents: { pc: { ...agent, online }, other: { ...agent, online } },
+    agents: { pc: { ...agent, online }, other: { ...agent, id: "other", online } },
     agentInfo: {},
     liveStatus: {},
+    send: () => {},
   }),
 }));
 mock.module(source("app/providers/useSession.ts"), () => ({
-  useSession: () => ({ user: { role: "admin" } }),
+  useSession: () => ({ user: { id: "admin", role: "admin" } }),
 }));
 mock.module(source("features/agent-detail/useResolvedAgentInfo.ts"), () => ({
   useResolvedAgentInfo: () => ({ resolvedInfo: null }),
@@ -27,16 +28,19 @@ mock.module(source("features/activity/useAgentActivitySessions.ts"), () => ({
   useAgentActivitySessions: () => ({ sessions: [], loading: false }),
 }));
 mock.module(source("features/agent-settings/useDeviceModuleGrants.ts"), () => ({
-  useDeviceModuleGrants: () => ({ granted: () => granted, noneGranted: false }),
+  useDeviceModuleGrants: () => ({ granted: () => true, noneGranted: false }),
 }));
-mock.module(source("features/remote/hooks/useScreenStream.ts"), () => ({
-  useScreenStream: () => ({
-    session: "stream",
-    streaming,
-    error: failed,
-    stalled: false,
-    frames: { selfLive: false, render: () => null },
-  }),
+mock.module(source("features/remote/components/ScreenTab.tsx"), () => ({
+  ScreenTab: ({ agentId, streamActive }: { agentId: string; streamActive: boolean }) => {
+    useEffect(() => {
+      mounts.push(agentId);
+    }, [agentId]);
+    return createElement("div", { "data-screen": agentId, "data-streaming": streamActive });
+  },
+}));
+mock.module(source("features/devices/lib/devicePicture.ts"), () => ({
+  useDevicePicture: () => picture,
+  rememberPicture: () => {},
 }));
 mock.module(source("components/common/AppIcon.tsx"), () => ({ AppIcon: () => null }));
 mock.module(source("features/agent-detail/components/AgentVitals.tsx"), () => ({
@@ -63,12 +67,13 @@ beforeEach(() => {
     HTMLElement: dom.window.HTMLElement,
     IS_REACT_ACT_ENVIRONMENT: true,
   });
+  // jsdom has no media queries or animations; this is the reduced-motion path.
+  window.matchMedia = (() => ({ matches: true })) as unknown as typeof window.matchMedia;
   container = document.getElementById("app") as HTMLDivElement;
   root = createRoot(container);
   online = true;
-  streaming = true;
-  failed = false;
-  granted = true;
+  mounts = [];
+  picture = null;
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -89,11 +94,12 @@ function stage() {
   return container.querySelector('section[aria-label="Screen"]');
 }
 function stageHidden() {
-  return stage()?.closest("[aria-hidden]")?.getAttribute("aria-hidden");
+  const screen = stage();
+  return screen ? screen.closest("[inert]") !== null : undefined;
 }
 test("shows the live screen first, and removes its stage when the device is offline", async () => {
   await render();
-  expect(stageHidden()).toBe("false");
+  expect(stageHidden()).toBe(false);
   const vitals = container.querySelector("[data-vitals]")!;
   expect(stage()!.compareDocumentPosition(vitals)).toBe(
     dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
@@ -104,56 +110,46 @@ test("shows the live screen first, and removes its stage when the device is offl
   expect(stageHidden()).toBeUndefined();
   expect(container.textContent).toContain("Review history");
 });
-test("failed capture collapses the screen without hiding history; retry reopens the stage", async () => {
-  streaming = false;
-  failed = true;
-  await render();
-  expect(stageHidden()).toBe("true");
-  expect(container.textContent).toContain("Couldn’t reach the screen.");
-  streaming = true;
-  failed = false;
-  const retry = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("Retry"),
-  )!;
-  await act(async () => retry.click());
-  expect(stageHidden()).toBe("false");
-});
 test("reviewing history stays in place across reconnects, and clears when switching devices", async () => {
   await render();
   await act(async () => (container.querySelector("[data-review]") as HTMLButtonElement).click());
-  expect(stageHidden()).toBe("true");
+  expect(stageHidden()).toBe(true);
   online = false;
   await render();
   online = true;
   await render();
-  expect(stageHidden()).toBe("true");
+  expect(stageHidden()).toBe(true);
   expect(container.textContent).toContain("Show live screen");
   await render("other");
-  expect(stageHidden()).toBe("false");
+  expect(stageHidden()).toBe(false);
 });
 
-test("a device with live screen disabled goes directly to history", async () => {
-  granted = false;
+test("the screen stops streaming while history is reviewed, without starting over", async () => {
   await render();
-  expect(stageHidden()).toBe("true");
-  expect(container.textContent).toContain("Live screen is off on this device.");
-  expect(container.textContent).toContain("Review history");
+  const streaming = () => stage()!.querySelector("[data-screen]")!.getAttribute("data-streaming");
+  expect(streaming()).toBe("true");
+  await act(async () => (container.querySelector("[data-review]") as HTMLButtonElement).click());
+  expect(streaming()).toBe("false");
+  const back = [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "Show live screen",
+  )!;
+  await act(async () => back.click());
+  expect(streaming()).toBe("true");
+  expect(mounts).toEqual(["pc"]);
 });
 
-test("a stream that never supplies a picture falls back to history and can recover", async () => {
-  streaming = false;
-  let expire: (() => void) | undefined;
-  const original = window.setTimeout.bind(window);
-  window.setTimeout = ((handler: TimerHandler, delay?: number, ...args: unknown[]) => {
-    if (delay === 12_000 && typeof handler === "function") expire = handler as () => void;
-    return original(handler, delay, ...args);
-  }) as typeof window.setTimeout;
+test("another device gets its own screen, never the last one's control", async () => {
   await render();
-  expect(stageHidden()).toBe("false");
-  expect(expire).toBeDefined();
-  await act(async () => expire!());
-  expect(stageHidden()).toBe("true");
-  streaming = true;
+  await render("other");
+  expect(mounts).toEqual(["pc", "other"]);
+});
+
+test("an offline device shows its last screen, until history is reviewed", async () => {
+  picture = still;
+  online = false;
   await render();
-  expect(stageHidden()).toBe("false");
+  const last = () => container.querySelector('section[aria-label="Last screen"]');
+  expect(last()).not.toBeNull();
+  await act(async () => (container.querySelector("[data-review]") as HTMLButtonElement).click());
+  expect(last()).toBeNull();
 });

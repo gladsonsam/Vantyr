@@ -1,26 +1,33 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Ban } from "lucide-react";
+import { ArrowLeft, Ban, Server } from "lucide-react";
 import { errorText } from "@/api";
-import { networkQueries, toGatewayObservation, useGatewayMutations } from "@/api/queries/network";
+import {
+  networkQueries,
+  toGatewayObservation,
+  useGatewayMutations,
+  type GatewayStatus,
+} from "@/api/queries/network";
+import { ActionNotice } from "@/components/common/ActionNotice";
 import { EmptyState } from "@/components/common/EmptyState";
+import { SectionCard } from "@/components/common/SectionCard";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { PageLoading } from "@/features/network/components/PageLoading";
 import { QueryError } from "@/features/network/components/QueryError";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
-import { GatewayAvailabilitySection } from "./GatewayAvailabilitySection";
+import { SettingsPageHeader, SettingsRow } from "@/features/settings/components/SettingsLayout";
+import { cn } from "@/lib/utils";
+import { GatewayEnabledRow, RenameGatewayDialog } from "./GatewayControls";
 import { GatewayCredentialsSection } from "./GatewayCredentialsSection";
-import { GatewayDesiredSection } from "./GatewayDesiredSection";
+import { GatewayPolicyRow } from "./GatewayPolicyRow";
 import { GatewayReportsSection } from "./GatewayReportsSection";
-import { gatewayLiveness } from "./gatewayStatusLib";
-import { EnabledStatus, LivenessStatus } from "./gatewayStatus";
+import { GATEWAY_KIND_LABEL, gatewayState } from "./gatewayStatusLib";
 import { HoldAction } from "./HoldAction";
 import { IssuedTokenDialog, type IssuedToken } from "./IssuedTokenDialog";
 
-/** One gateway: desired versus reported policy, worker tokens and recent reports. */
+/** One gateway: how it is doing, which policy it runs, its tokens and recent reports. */
 export function GatewayDetailPage() {
   const { gatewayId = "" } = useParams();
   const household = useNetworkHousehold();
@@ -60,10 +67,7 @@ export function GatewayDetailPage() {
     return (
       <div className="space-y-6">
         {back}
-        <EmptyState
-          title="Gateway not found"
-          description="It may belong to another household or no longer exist."
-        />
+        <EmptyState title="Gateway not found" icon={<Server />} iconVariant="icon" />
       </div>
     );
   }
@@ -79,48 +83,40 @@ export function GatewayDetailPage() {
     }
   };
 
+  const status: GatewayStatus = { gateway, observation, desired: desired.data?.desired ?? null };
+  const canChange = isAdmin && !gateway.revoked_at;
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {back}
       <SettingsPageHeader
         title={gateway.label}
-        description={
-          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span>{gateway.kind === "dns" ? "DNS gateway" : "Proxy gateway"}</span>
-            <EnabledStatus enabled={gateway.enabled} />
-            <LivenessStatus liveness={gatewayLiveness(gateway)} />
-            <span>
-              Last report <TimeAgo iso={gateway.last_seen_at} />
-            </span>
-          </span>
-        }
         actions={
-          isAdmin && !gateway.revoked_at ? (
-            <HoldAction
-              icon={<Ban className="size-4" />}
-              ariaLabel={`Hold to revoke gateway ${gateway.label}`}
-              doneLabel="Revoked"
-              disabled={revoke.isPending}
-              onHold={() => void revokeGateway()}
-            >
-              Hold to revoke gateway
-            </HoldAction>
+          isAdmin ? (
+            <>
+              <RenameGatewayDialog household={household.id} gateway={gateway} />
+              {canChange ? (
+                <HoldAction
+                  icon={<Ban className="size-4" />}
+                  ariaLabel={`Hold to revoke gateway ${gateway.label}`}
+                  doneLabel="Revoked"
+                  disabled={revoke.isPending}
+                  onHold={() => void revokeGateway()}
+                >
+                  Hold to revoke
+                </HoldAction>
+              ) : null}
+            </>
           ) : null
         }
       />
-      {error ? (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
+      {error ? <ActionNotice title="Couldn’t revoke the gateway">{error}</ActionNotice> : null}
+      {gateway.revoked_at ? (
+        <ActionNotice tone="info" title="This gateway was revoked for good">
+          Add a new gateway to replace it.
+        </ActionNotice>
       ) : null}
-      <GatewayAvailabilitySection household={household.id} gateway={gateway} isAdmin={isAdmin} />
-      <GatewayDesiredSection
-        household={household.id}
-        gateway={gateway}
-        desired={desired.data?.desired ?? null}
-        observation={observation}
-        isAdmin={isAdmin}
-      />
+      <GatewayStatusCard household={household.id} status={status} canChange={canChange} />
       <GatewayCredentialsSection
         household={household.id}
         gateway={gateway}
@@ -130,5 +126,38 @@ export function GatewayDetailPage() {
       <GatewayReportsSection household={household.id} gatewayId={gateway.id} />
       <IssuedTokenDialog issued={issued} onClose={() => setIssued(null)} />
     </div>
+  );
+}
+
+function GatewayStatusCard({
+  household,
+  status,
+  canChange,
+}: {
+  household: string;
+  status: GatewayStatus;
+  canChange: boolean;
+}) {
+  const { gateway } = status;
+  const state = gatewayState(status);
+  return (
+    <SectionCard rows label="Status">
+      <SettingsRow
+        label={GATEWAY_KIND_LABEL[gateway.kind]}
+        description={
+          gateway.last_seen_at ? (
+            <>
+              Last seen <TimeAgo iso={gateway.last_seen_at} />
+            </>
+          ) : undefined
+        }
+        error={state.problem}
+        layout="switch"
+      >
+        <span className={cn("text-sm font-medium", state.tone)}>{state.label}</span>
+      </SettingsRow>
+      <GatewayPolicyRow household={household} status={status} canAssign={canChange} />
+      {canChange ? <GatewayEnabledRow household={household} gateway={gateway} /> : null}
+    </SectionCard>
   );
 }

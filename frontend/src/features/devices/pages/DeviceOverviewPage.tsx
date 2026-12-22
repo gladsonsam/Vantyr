@@ -1,134 +1,70 @@
-import { AgentDnsActivity, RouterDeviceActivity } from "../components/RouterDeviceActivity";
-import { StatCard } from "@/components/common/StatCard";
 import { useDevice } from "@/features/devices/deviceContext";
-import { ConnectionCard } from "@/features/devices/components/ConnectionCard";
+import { ConnectionsCard } from "@/features/devices/components/ConnectionsCard";
 import { DeviceDecisions } from "@/features/devices/components/DeviceDecisions";
 import { DeviceRules } from "@/features/devices/components/DeviceRules";
-import { OverviewCard } from "@/features/devices/components/OverviewCard";
+import { DnsRequestsCard } from "@/features/devices/components/DnsRequestsCard";
 import { OverviewAgent } from "@/features/devices/components/OverviewAgent";
 import { OverviewDnsStats, OverviewProxyStats } from "@/features/devices/components/OverviewStats";
-import { CONNECTION_KINDS, connectedCount } from "@/features/devices/lib/deviceModel";
-import { TimeAgo } from "@/features/network/components/TimeAgo";
+import { TrafficCard } from "@/features/devices/components/TrafficCard";
+import { CONNECTION_KINDS, type DeviceRow } from "@/features/devices/lib/deviceModel";
 
-/** Built from whatever the device is connected through: the figures, the connections, then what happened and what applies. */
+/** What the device is doing, then its network use, then the rules on it. Sections without data stay out. */
 export function DeviceOverviewPage() {
   const device = useDevice();
   const base = `/devices/${device.key}`;
-  // Only the connections this device has; a device that connects another way is not missing anything.
-  const present = CONNECTION_KINDS.filter((kind) => device.connections[kind].state !== "none");
-  const lastSeen = present
-    .map((kind) => device.connections[kind].lastSeenAt)
-    .filter((at): at is string => Boolean(at))
-    .sort()
-    .pop();
-  const hasAgent = device.connections.agent.state !== "none" && device.agentId !== null;
-  if (device.router && device.deviceId)
-    return (
-      <div className="space-y-8">
-        {hasAgent && device.agentId ? (
-          <OverviewAgent agentId={device.agentId} base={base} dnsDeviceId={null} />
-        ) : null}
-        <RouterDeviceActivity deviceId={device.deviceId} />
-        {device.agentNetwork?.length ? <AgentDnsActivity /> : null}
-      </div>
-    );
+  const agentId = device.connections.agent.state !== "none" ? device.agentId : null;
+  const byAddress = Boolean(device.agentNetwork?.length);
+  const hasDns = device.connections.dns.state !== "none" && device.deviceId !== null;
   return (
     <div className="space-y-6">
-      <DeviceOverviewFigures device={device} base={base} lastSeen={lastSeen} />
-      {device.agentNetwork?.length ? <AgentDnsActivity /> : null}
-      <DeviceFiltering device={device} base={base} />
-      <DeviceConnections device={device} base={base} present={present} />
+      {agentId ? (
+        <OverviewAgent
+          agentId={agentId}
+          base={base}
+          dnsDeviceId={hasDns && !byAddress && !device.router ? device.deviceId : null}
+        />
+      ) : (
+        <NetworkFigures device={device} />
+      )}
+      {device.router && device.deviceId ? <TrafficCard deviceId={device.deviceId} /> : null}
+      {byAddress || device.router ? (
+        <DnsRequestsCard key={device.key} by={byAddress ? "agent" : "router"} />
+      ) : null}
+      {device.router ? null : <Filtering device={device} base={base} />}
+      <Connections device={device} base={base} />
     </div>
   );
 }
 
-/** Recent decisions and the rules behind them, for a device whose DNS or web traffic is filtered. */
-function DeviceFiltering({ device, base }: { device: ReturnType<typeof useDevice>; base: string }) {
+/** Lookups or requests over the last day, whichever way the device reaches us. */
+function NetworkFigures({ device }: { device: DeviceRow }) {
+  if (!device.deviceId || device.router) return null;
+  if (device.connections.dns.state !== "none")
+    return <OverviewDnsStats deviceId={device.deviceId} />;
+  if (device.connections.proxy.state !== "none")
+    return <OverviewProxyStats deviceId={device.deviceId} />;
+  return null;
+}
+
+function Filtering({ device, base }: { device: DeviceRow; base: string }) {
   const hasDns = device.connections.dns.state !== "none";
   const hasProxy = device.connections.proxy.state !== "none";
   if (!device.deviceId || !(hasDns || hasProxy)) return null;
   return (
-    <div className="grid gap-5 lg:grid-cols-2">
+    <div className="grid items-start gap-6 lg:grid-cols-2">
       <DeviceDecisions
         deviceId={device.deviceId}
-        limit={5}
-        compact
-        className="h-full"
-        viewAllTo={hasDns ? `${base}/dns` : undefined}
+        limit={6}
+        viewAllTo={hasDns ? `${base}/dns` : `${base}/proxy`}
       />
-      <DeviceRules
-        deviceId={device.deviceId}
-        summary
-        className="h-full"
-        personIds={device.people.map((p) => p.person.id)}
-      />
+      <DeviceRules deviceId={device.deviceId} />
     </div>
   );
 }
 
-function DeviceConnections({
-  device,
-  base,
-  present,
-}: {
-  device: ReturnType<typeof useDevice>;
-  base: string;
-  present: (typeof CONNECTION_KINDS)[number][];
-}) {
-  // The header already says that a single healthy connection is up.
-  if (
-    present.length <= 1 &&
-    present.every((kind) => device.connections[kind].state === "connected")
-  )
-    return null;
-  return (
-    <OverviewCard title="Connections">
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {present.map((kind) => (
-          <ConnectionCard
-            key={kind}
-            connection={device.connections[kind]}
-            to={`${base}/${kind}`}
-            deviceId={device.deviceId}
-            deviceLabel={device.label}
-          />
-        ))}
-      </div>
-    </OverviewCard>
-  );
-}
-
-function DeviceOverviewFigures({
-  device,
-  base,
-  lastSeen,
-}: {
-  device: ReturnType<typeof useDevice>;
-  base: string;
-  lastSeen: string | undefined;
-}) {
-  const hasAgent = device.connections.agent.state !== "none" && device.agentId !== null;
-  const showDns = device.connections.dns.state !== "none" && device.deviceId !== null;
-  const showProxy = device.connections.proxy.state !== "none" && device.deviceId !== null;
-  if (hasAgent && device.agentId)
-    return (
-      <OverviewAgent
-        agentId={device.agentId}
-        base={base}
-        dnsDeviceId={showDns && !device.agentNetwork?.length ? device.deviceId : null}
-      />
-    );
-  if (showDns && device.deviceId) return <OverviewDnsStats deviceId={device.deviceId} />;
-  if (showProxy && device.deviceId) return <OverviewProxyStats deviceId={device.deviceId} />;
-  return (
-    <div className="grid grid-cols-2 gap-3 max-lg:[&>:nth-child(3):last-child]:col-span-2 sm:gap-5 lg:grid-cols-3">
-      <StatCard label="Reporting" value={connectedCount(device)} hue="text-primary" />
-      <StatCard label="People" value={device.people.length} hue="text-info" />
-      <StatCard
-        label="Last seen"
-        value={lastSeen ? <TimeAgo iso={lastSeen} /> : "—"}
-        hue="text-warning"
-      />
-    </div>
-  );
+/** Worth a card only when there is something to compare; the header already has the overall status. */
+function Connections({ device, base }: { device: DeviceRow; base: string }) {
+  const kinds = CONNECTION_KINDS.filter((kind) => device.connections[kind].state !== "none");
+  if (kinds.length < 2) return null;
+  return <ConnectionsCard device={device} base={base} kinds={kinds} />;
 }

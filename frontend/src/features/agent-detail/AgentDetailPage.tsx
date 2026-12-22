@@ -1,5 +1,5 @@
 import { notifyAgentRemoved } from "@/api/agentEvents";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -10,14 +10,12 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@vantyr/ui/components/alert-dialog";
-import { Alert, AlertTitle } from "@vantyr/ui/components/alert";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import type { Agent, AgentInfo, AgentLiveStatus, DashboardRole } from "@/api/types";
-import { AGENT_TAB_META, type TabKey } from "@/features/agent-detail/lib/agentTabNav";
+import type { Agent, AgentInfo, DashboardRole } from "@/api/types";
+import type { TabKey } from "@/features/agent-detail/lib/agentTabNav";
 import { api } from "@/api";
 import { AgentDetailTabContent } from "@/features/agent-detail/components/AgentDetailTabContent";
 import { ActivityViewsNav } from "@/features/agent-detail/components/ActivityViewsNav";
-import { ScreenTab } from "@/features/remote/components/ScreenTab";
 import { useAgentActivitySessions } from "@/features/activity/useAgentActivitySessions";
 import { useResolvedAgentInfo } from "./useResolvedAgentInfo";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
@@ -25,7 +23,6 @@ import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 interface AgentDetailPageProps {
   agent: Agent;
   agentInfo: AgentInfo | null;
-  liveStatus?: AgentLiveStatus;
   sendWsMessage: (msg: unknown) => void;
   onNotifyInfo: (header: string, content?: string) => void;
   onNotifyError: (header: string, content?: string) => void;
@@ -37,18 +34,15 @@ interface AgentDetailPageProps {
   isAdmin?: boolean;
   onOpenAgentGroups?: () => void;
   dashboardRole?: DashboardRole | null;
-  dashboardAccountId?: string | null;
 }
 
 /**
  * The tools of one device. The sidebar (`DeviceSidebarNav`) picks the tool and the device header
- * (`DeviceLayout`) owns identity and power; this page shows the tool itself. Screen is the only tool
- * with the interactive desktop, and it shows nothing else.
+ * (`DeviceLayout`) owns identity and power; this page shows the tool itself.
  */
 export function AgentDetailPage({
   agent,
   agentInfo,
-  liveStatus,
   sendWsMessage,
   onNotifyInfo,
   onNotifyError,
@@ -59,7 +53,6 @@ export function AgentDetailPage({
   isAdmin = false,
   onOpenAgentGroups,
   dashboardRole = null,
-  dashboardAccountId = null,
 }: AgentDetailPageProps) {
   const [timelineHighlight, setTimelineHighlight] = useState<string | null>(null);
   const [confirmDeleteAgent, setConfirmDeleteAgent] = useState(false);
@@ -67,16 +60,6 @@ export function AgentDetailPage({
   const { resolvedInfo } = useResolvedAgentInfo(agent.id, agentInfo);
   const { sessions, loading, loadingMore, hasMoreOlder, loadMoreOlderActivity, loadActivityData } =
     useAgentActivitySessions(agent.id, activeTab);
-
-  // The browser tab and history list name the agent and the tool, not just "Vantyr".
-  const toolLabel = AGENT_TAB_META[activeTab].label;
-  useEffect(() => {
-    const previous = document.title;
-    document.title = `${toolLabel} / ${agent.name} / Vantyr`;
-    return () => {
-      document.title = previous;
-    };
-  }, [agent.name, toolLabel]);
 
   const effectiveHighlightTimestamp = timelineHighlight ?? highlightTimestamp ?? null;
 
@@ -100,40 +83,29 @@ export function AgentDetailPage({
     <div className="flex min-w-0 flex-col gap-4">
       <ActivityViewsNav activeTab={activeTab} onTabChange={onTabChange} />
       <ErrorBoundary resetKey={activeTab} label={`tab:${activeTab}`}>
-        {activeTab === "live" ? (
-          <LiveDesktop
-            agent={agent}
-            dashboardAccountId={dashboardAccountId}
-            dashboardRole={dashboardRole}
-            sendWsMessage={sendWsMessage}
-            resolvedInfo={resolvedInfo}
-            liveStatus={liveStatus}
-          />
-        ) : (
-          <AgentDetailTabContent
-            tab={activeTab}
-            agent={agent}
-            dashboardRole={dashboardRole}
-            sendWsMessage={sendWsMessage}
-            onNotifyInfo={onNotifyInfo}
-            onNotifyError={onNotifyError}
-            isAdmin={isAdmin}
-            onOpenAgentGroups={onOpenAgentGroups}
-            onDeleteAgent={isAdmin ? () => setConfirmDeleteAgent(true) : undefined}
-            resolvedInfo={resolvedInfo}
-            sessions={sessions}
-            activityLoading={loading}
-            activityLoadingMore={loadingMore}
-            activityHasMoreOlder={hasMoreOlder}
-            onLoadMoreActivity={loadMoreOlderActivity}
-            onRefreshActivity={loadActivityData}
-            highlightTimestamp={effectiveHighlightTimestamp}
-            onViewTimelineFromAlerts={(timestamp) => {
-              setTimelineHighlight(timestamp);
-              onTabChange("activity");
-            }}
-          />
-        )}
+        <AgentDetailTabContent
+          tab={activeTab}
+          agent={agent}
+          dashboardRole={dashboardRole}
+          sendWsMessage={sendWsMessage}
+          onNotifyInfo={onNotifyInfo}
+          onNotifyError={onNotifyError}
+          isAdmin={isAdmin}
+          onOpenAgentGroups={onOpenAgentGroups}
+          onDeleteAgent={isAdmin ? () => setConfirmDeleteAgent(true) : undefined}
+          resolvedInfo={resolvedInfo}
+          sessions={sessions}
+          activityLoading={loading}
+          activityLoadingMore={loadingMore}
+          activityHasMoreOlder={hasMoreOlder}
+          onLoadMoreActivity={loadMoreOlderActivity}
+          onRefreshActivity={loadActivityData}
+          highlightTimestamp={effectiveHighlightTimestamp}
+          onViewTimelineFromAlerts={(timestamp) => {
+            setTimelineHighlight(timestamp);
+            onTabChange("activity");
+          }}
+        />
       </ErrorBoundary>
 
       <AlertDialog open={confirmDeleteAgent} onOpenChange={setConfirmDeleteAgent}>
@@ -156,46 +128,6 @@ export function AgentDetailPage({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
-  );
-}
-
-/** The full interactive desktop. Offline there is nothing to stream, so it says so instead. */
-function LiveDesktop({
-  agent,
-  dashboardAccountId,
-  dashboardRole,
-  sendWsMessage,
-  resolvedInfo,
-  liveStatus,
-}: {
-  agent: Agent;
-  dashboardAccountId: string | null;
-  dashboardRole: DashboardRole | null;
-  sendWsMessage: (msg: unknown) => void;
-  resolvedInfo: AgentInfo | null;
-  liveStatus: AgentLiveStatus | undefined;
-}) {
-  if (!agent.online)
-    return (
-      <Alert>
-        <AlertTitle>{agent.name} is offline, so there is no screen to show.</AlertTitle>
-      </Alert>
-    );
-  return (
-    <div className="flex flex-col gap-3 [&>.screen-remote-panel]:flex-[0_0_auto]!">
-      <ScreenTab
-        key={`${agent.id}:${dashboardAccountId ?? "unverified"}`}
-        embedded
-        agentId={agent.id}
-        sendWsMessage={sendWsMessage}
-        dashboardRole={dashboardRole}
-        streamActive={agent.online}
-        online={agent.online}
-        agentInfo={resolvedInfo}
-        placeholderTitle={liveStatus?.window}
-        placeholderSub={liveStatus?.app}
-      />
     </div>
   );
 }

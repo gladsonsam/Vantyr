@@ -1,9 +1,8 @@
 import { useState } from "react";
-import { ListFilter } from "lucide-react";
 import { Textarea } from "@vantyr/ui/components/textarea";
 import type { DnsDesiredView } from "@/api/types";
 import { SettingsSection } from "@/features/network/components/SettingsSection";
-import { ConfirmButton, SettingsActionBar } from "./SettingsActionBar";
+import { DRAFT_STALE, ResetMenu, SettingsActionBar } from "./SettingsActionBar";
 import type { DnsEditor } from "./dnsEditor";
 
 export function DnsCustomRulesCard({
@@ -31,60 +30,50 @@ export function DnsCustomRulesCard({
   };
   return (
     <SettingsSection
-      title="Custom filtering rules"
-      icon={<ListFilter />}
-      help="Add your own blocking rules and exceptions. Exceptions affect filter lists; household access rules still apply."
+      title="Custom rules"
+      help="Adblock rules for domains, one per line. Rules starting with @@ let a domain through your lists."
+      action={
+        saved ? (
+          <ResetMenu
+            name="Custom rules"
+            label="Remove all"
+            title="Remove all custom rules?"
+            confirmLabel="Remove rules"
+            disabled={locked}
+            onConfirm={async () => {
+              if (await editor.run([{ op: "reset_custom_rules" }], editor.expectedVersion))
+                setDraft(null);
+            }}
+          />
+        ) : null
+      }
     >
-      <div className="space-y-3 px-5 py-4">
-        <label htmlFor="dns-custom-rules" className="text-sm">
-          One rule per line
-        </label>
+      <div className="space-y-1.5 px-5 py-4">
         <Textarea
-          id="dns-custom-rules"
-          className="min-h-44 font-mono text-sm"
+          aria-label="Custom rules, one per line"
+          className="min-h-24 font-mono text-[0.8125rem]"
           value={value}
           disabled={locked}
+          spellCheck={false}
+          aria-invalid={tooLarge || undefined}
           onChange={(e) =>
             setDraft({ rules: e.target.value, basis: draft?.basis ?? editor.expectedVersion })
           }
-          placeholder={
-            "! Block a domain and its subdomains\n||ads.example^\n! Allow a domain through filter lists\n@@||allowed.example^"
-          }
+          placeholder={"||ads.example^\n@@||allowed.example^"}
         />
-        <p className="text-xs text-muted-foreground">
-          Supports domain rules, exceptions, hostname regular expressions and supported $dnsrewrite
-          rules. Up to 256 lines and 8 KB. Invalid rules leave your saved settings unchanged.
-        </p>
         {tooLarge ? (
-          <p role="alert" className="text-sm text-destructive">
-            Reduce this to 256 lines and 8 KB.
+          <p role="alert" className="text-xs text-destructive">
+            Keep this under 256 lines and 8 KB.
           </p>
         ) : null}
       </div>
       <SettingsActionBar
         dirty={dirty}
-        note={saved ? "Custom rules saved" : "No custom rules"}
-        warning={
-          stale ? "Settings changed elsewhere. Discard this draft and try again." : undefined
-        }
+        warning={stale ? DRAFT_STALE : undefined}
         busy={editor.busy}
         onDiscard={() => setDraft(null)}
         onSave={() => void save()}
         saveDisabled={!dirty || locked || stale || tooLarge}
-        secondary={
-          saved ? (
-            <ConfirmButton
-              label="Remove custom rules"
-              title="Remove all custom rules?"
-              confirmLabel="Remove rules"
-              disabled={locked}
-              onConfirm={async () => {
-                if (await editor.run([{ op: "reset_custom_rules" }], editor.expectedVersion))
-                  setDraft(null);
-              }}
-            />
-          ) : undefined
-        }
       />
     </SettingsSection>
   );

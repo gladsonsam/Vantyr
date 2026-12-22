@@ -196,8 +196,8 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
           delivered_at: ago(60 * 2),
           reported_version: 2,
           reported_sha256: reportedSha,
-          reported_at: ago(20),
-          status_received_at: ago(20),
+          reported_at: ago(0),
+          status_received_at: ago(0),
         },
       ],
       supported: {
@@ -258,8 +258,8 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
             config_version: 2,
             body_sha256: reportedSha,
             report_id: "5f0c2d7e-1b3a-4c55-9a0e-7d1f4e2b8c10",
-            reported_at: ago(20),
-            received_at: ago(20),
+            reported_at: ago(0),
+            received_at: ago(0),
             applied: {
               config_version: 2,
               body_sha256: reportedSha,

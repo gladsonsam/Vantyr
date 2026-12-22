@@ -7,14 +7,17 @@
 //! A dashboard cookie can never authenticate a worker, and a worker bearer can
 //! never reach an admin route.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::Json;
 use chrono::Utc;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_governor::governor::GovernorConfigBuilder;
@@ -254,6 +257,35 @@ pub async fn reports_list(
 
 // ─── Worker: heartbeat only ──────────────────────────────────────────────────
 
+/// Gateways call in every few seconds, so a call that only repeats the last one is written down
+/// once an hour. A different gateway, address or configuration version is news straight away.
+const REPEATED_AUDIT_EVERY: Duration = Duration::from_secs(60 * 60);
+
+static RECENT_AUDITS: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+
+fn is_news(
+    recent: &mut HashMap<String, Instant>,
+    now: Instant,
+    hid: Uuid,
+    ip: Option<&str>,
+    action: &str,
+    detail: &Value,
+) -> bool {
+    let key = format!(
+        "{hid}|{action}|{}|{}|{}|{}",
+        ip.unwrap_or_default(),
+        detail["gateway_id"],
+        detail["config_version"],
+        detail["revision"],
+    );
+    recent.retain(|_, at| now.duration_since(*at) < REPEATED_AUDIT_EVERY);
+    if recent.contains_key(&key) {
+        return false;
+    }
+    recent.insert(key, now);
+    true
+}
+
 pub(super) async fn audit_worker(
     state: &AppState,
     hid: Uuid,
@@ -261,6 +293,16 @@ pub(super) async fn audit_worker(
     action: &str,
     detail: Value,
 ) {
+    if !is_news(
+        &mut RECENT_AUDITS.lock(),
+        Instant::now(),
+        hid,
+        ip,
+        action,
+        &detail,
+    ) {
+        return;
+    }
     if let Err(e) = db::insert_network_audit(
         &state.db,
         hid,
@@ -403,4 +445,25 @@ pub fn worker_routes() -> axum::Router<Arc<AppState>> {
         .merge(proxy_events)
         .merge(dns_endpoints)
         .layer(GovernorLayer::new(config))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_polls_are_audited_once_an_hour_and_changes_at_once() {
+        let mut recent = HashMap::new();
+        let hid = Uuid::new_v4();
+        let start = Instant::now();
+        let mut news = |at: Instant, ip: &str, version: i64| {
+            let detail = json!({ "gateway_id": "g", "config_version": version });
+            is_news(&mut recent, at, hid, Some(ip), "read", &detail)
+        };
+        assert!(news(start, "10.0.0.1", 1));
+        assert!(!news(start + Duration::from_secs(5), "10.0.0.1", 1));
+        assert!(news(start + Duration::from_secs(5), "10.0.0.1", 2));
+        assert!(news(start + Duration::from_secs(5), "10.0.0.2", 1));
+        assert!(news(start + REPEATED_AUDIT_EVERY, "10.0.0.1", 1));
+    }
 }

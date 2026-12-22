@@ -185,13 +185,13 @@ function IdentityList({
     <div className="flex flex-col gap-3">
       {loadError && (
         <ErrorBanner
-          message={`Couldn't refresh linked identities: ${loadError}. Showing the list from the last successful load.`}
+          message={`Couldn't refresh linked identities: ${loadError}`}
           onRetry={onReload}
           retrying={loading}
         />
       )}
       {identities.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No linked identities.</p>
+        <p className="text-sm text-muted-foreground">No linked identities</p>
       ) : (
         <ul
           aria-label="Linked identities"

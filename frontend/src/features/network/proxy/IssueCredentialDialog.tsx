@@ -24,15 +24,11 @@ import {
 } from "@vantyr/ui/components/select";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { CopyTextButton } from "@/components/common/CopyTextButton";
-import { HelpTip } from "@/components/common/HelpTip";
-import { KeyValueCard, KeyValueGrid } from "@/components/common/resource-detail/KeyValueCard";
-import { TimeAgo } from "@/features/network/components/TimeAgo";
 import type { IssuedProxyCredential } from "@/features/network/runtime/types";
 import { useIssueProxyCredentialMutation } from "@/features/network/runtime/useRuntimeQueries";
-import { fmtDateTime } from "@/lib/utils";
-import { EXPIRY_OPTIONS, PROXY_SIGNIN_GUIDANCE, suggestLabel } from "./proxyAccessLib";
+import { EXPIRY_OPTIONS, suggestLabel } from "./proxyAccessLib";
 
-const UNAVAILABLE = "Proxy sign-in isn’t available on this server yet.";
+const UNAVAILABLE = "Proxy sign-in isn’t available on this server.";
 
 /** The proxy sign-in secret, shown exactly once. Only the explicit button closes it; the parent wipes it. */
 function SecretDialog({
@@ -48,9 +44,8 @@ function SecretDialog({
         {issued ? (
           <>
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2">
-                Proxy sign-in secret for {issued.credential.personLabel ?? "this person"}
-                <HelpTip label="About proxy sign-in credentials">{PROXY_SIGNIN_GUIDANCE}</HelpTip>
+              <DialogTitle>
+                Password for {issued.credential.personLabel ?? "this person"}
               </DialogTitle>
               <DialogDescription className="text-warning">
                 Copy it now. It won’t be shown again.
@@ -58,27 +53,13 @@ function SecretDialog({
             </DialogHeader>
             <div
               data-testid="issued-proxy-secret"
-              className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all"
+              className="rounded-md bg-muted p-3 text-sm break-all select-all"
             >
               {issued.secret}
             </div>
-            <KeyValueGrid className="sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-2">
-              <KeyValueCard label="Credential" format="text">
-                {issued.credential.label}
-              </KeyValueCard>
-              <KeyValueCard
-                label="Expires"
-                format="text"
-                title={fmtDateTime(issued.credential.expiresAt ?? undefined)}
-              >
-                <TimeAgo iso={issued.credential.expiresAt} />
-              </KeyValueCard>
-            </KeyValueGrid>
-            <div className="flex flex-wrap gap-2">
-              <CopyTextButton text={issued.secret} label="Copy secret" />
-            </div>
             <DialogFooter>
-              <Button onClick={onClose}>I have saved it</Button>
+              <CopyTextButton text={issued.secret} label="Copy" className="h-9" />
+              <Button onClick={onClose}>Done</Button>
             </DialogFooter>
           </>
         ) : null}
@@ -94,7 +75,7 @@ function SecretDialog({
 export function IssueCredentialDialog({
   household,
   fixedDeviceId,
-  triggerLabel = "Issue credential",
+  triggerLabel = "Add sign-in",
   variant = "default",
 }: {
   household: string;
@@ -184,10 +165,7 @@ export function IssueCredentialDialog({
         <DialogContent className="sm:max-w-lg">
           <form onSubmit={(event) => void submit(event)} className="grid gap-4">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2">
-                Issue a proxy sign-in credential
-                <HelpTip label="What is this?">{PROXY_SIGNIN_GUIDANCE}</HelpTip>
-              </DialogTitle>
+              <DialogTitle>Add a proxy sign-in</DialogTitle>
             </DialogHeader>
             <div className="space-y-2">
               <Label htmlFor="proxy-cred-person">Person</Label>
@@ -200,7 +178,7 @@ export function IssueCredentialDialog({
                 }}
               >
                 <SelectTrigger id="proxy-cred-person" className="w-full">
-                  <SelectValue placeholder="Choose person" />
+                  <SelectValue placeholder="Choose a person" />
                 </SelectTrigger>
                 <SelectContent>
                   {people.map((p) => (
@@ -221,7 +199,7 @@ export function IssueCredentialDialog({
             />
             <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_10rem]">
               <div className="space-y-2">
-                <Label htmlFor="proxy-cred-label">Label</Label>
+                <Label htmlFor="proxy-cred-label">Name</Label>
                 <Input
                   id="proxy-cred-label"
                   value={label}
@@ -258,7 +236,7 @@ export function IssueCredentialDialog({
             <DialogFooter>
               <Button type="submit" disabled={problem !== null || issue.isPending}>
                 {issue.isPending ? <Spinner /> : null}
-                Issue credential
+                Add sign-in
               </Button>
             </DialogFooter>
           </form>
@@ -297,7 +275,7 @@ function CredentialDeviceField({
         }}
       >
         <SelectTrigger id="proxy-cred-device" className="w-full">
-          <SelectValue placeholder="Choose a personal device" />
+          <SelectValue placeholder="Choose a device" />
         </SelectTrigger>
         <SelectContent>
           {deviceList.map((d) => (
@@ -317,10 +295,10 @@ function credentialFormProblem(
   trimmed: string,
 ) {
   return !personId
-    ? "Choose who this credential is for."
+    ? "Choose who it is for."
     : !realDevice
       ? "Choose the device it signs in on."
       : !trimmed
-        ? "Give the credential a label."
+        ? "Give it a name."
         : null;
 }

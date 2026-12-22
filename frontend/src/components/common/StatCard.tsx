@@ -23,7 +23,7 @@ export function StatCard({
   hue: string;
 }) {
   return (
-    <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/10">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/40">
       <div className="space-y-1 px-5 pt-4 pb-5">
         <div className="text-sm text-muted-foreground">{label}</div>
         <div className="flex flex-wrap items-baseline justify-between gap-x-3">

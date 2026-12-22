@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Router } from "lucide-react";
+import { SectionCard } from "@/components/common/SectionCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { Checkbox } from "@vantyr/ui/components/checkbox";
 import { Input } from "@vantyr/ui/components/input";
 import { Label } from "@vantyr/ui/components/label";
@@ -103,6 +104,12 @@ export function ConnectRouter({ home, connected }: { home: string; connected: ()
     if (review.usable && !review.requires_approval) connect.mutate(review);
   }
   const busy = connect.isPending || inspect.isFetching;
+  const chooseMode = (next: "session" | "api_key") => {
+    setInspection(undefined);
+    setMode(next);
+    if (next === "session") setKey("");
+    else setPassword("");
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!ready || busy) return;
@@ -110,128 +117,105 @@ export function ConnectRouter({ home, connected }: { home: string; connected: ()
     else void inspectAndConnect();
   };
   return (
-    <form onSubmit={submit} className="max-w-lg space-y-5">
-      <div className="flex items-center gap-3">
-        <Router className="size-6" aria-hidden="true" />
-        <h2 className="text-lg font-medium">Connect UniFi</h2>
-      </div>
-      <div className="space-y-2">
-        <Label htmlFor={`${id}-address`}>Console address</Label>
-        <Input
-          id={`${id}-address`}
-          value={address}
-          disabled={busy}
-          onChange={(event) => {
-            setAddress(event.target.value);
-            setInspection(undefined);
-            void client.resetQueries({ queryKey: certificateKey });
-            connect.reset();
-          }}
-          placeholder="192.168.1.1"
-          autoComplete="url"
-          required
-        />
-      </div>
-      <fieldset className="flex gap-4 text-sm">
-        <legend className="sr-only">Sign-in method</legend>
-        <label className="flex items-center gap-2">
-          <input
-            type="radio"
-            disabled={busy}
-            name={`${id}-mode`}
-            checked={mode === "session"}
-            onChange={() => {
-              setInspection(undefined);
-              setMode("session");
-              setKey("");
-            }}
-          />
-          UniFi login
-        </label>
-        <label className="flex items-center gap-2">
-          <input
-            type="radio"
-            disabled={busy}
-            name={`${id}-mode`}
-            checked={mode === "api_key"}
-            onChange={() => {
-              setInspection(undefined);
-              setMode("api_key");
-              setPassword("");
-            }}
-          />
-          API key
-        </label>
-      </fieldset>
-      {mode === "session" ? (
-        <>
-          <div className="space-y-2">
-            <Label htmlFor={`${id}-username`}>UniFi username</Label>
-            <Input
-              id={`${id}-username`}
-              disabled={busy}
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
-              autoComplete="username"
-              required
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor={`${id}-password`}>UniFi password</Label>
-            <Input
-              id={`${id}-password`}
-              disabled={busy}
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              type="password"
-              autoComplete="current-password"
-              required
-            />
-          </div>
-        </>
-      ) : (
+    <SectionCard title="Connect UniFi" className="max-w-xl">
+      <form onSubmit={submit} className="space-y-5">
         <div className="space-y-2">
-          <Label htmlFor={`${id}-key`}>UniFi API key</Label>
+          <Label htmlFor={`${id}-address`}>Console address</Label>
           <Input
-            id={`${id}-key`}
+            id={`${id}-address`}
+            value={address}
             disabled={busy}
-            value={key}
-            onChange={(event) => setKey(event.target.value)}
-            type="password"
-            autoComplete="off"
+            onChange={(event) => {
+              setAddress(event.target.value);
+              setInspection(undefined);
+              void client.resetQueries({ queryKey: certificateKey });
+              connect.reset();
+            }}
+            placeholder="192.168.1.1"
+            autoComplete="url"
             required
           />
         </div>
-      )}
-      <RouterConnectionOptions
-        busy={busy}
-        allowHostname={allowHostname}
-        setAllowHostname={setAllowHostname}
-        id={id}
-        connectIp={connectIp}
-        setConnectIp={setConnectIp}
-        setInspection={setInspection}
-        setCertificate={setCertificate}
-        setFileError={setFileError}
-      />
-      {inspection && (inspection.requires_approval || !inspection.usable) ? (
-        <ConsoleCertificate
-          review={inspection}
-          address={address}
-          busy={busy || !ready}
-          approve={() => connect.mutate(inspection)}
+        <SegmentToggle
+          label="Sign-in method"
+          className="w-fit"
+          value={mode}
+          onChange={chooseMode}
+          options={[
+            { value: "session", label: "UniFi login", disabled: busy },
+            { value: "api_key", label: "API key", disabled: busy },
+          ]}
         />
-      ) : null}
-      {fileError || connect.isError || inspect.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          {fileError ?? errorText([connect.error, inspect.error].find((error) => error != null))}
-        </p>
-      ) : null}
-      <Button type="submit" disabled={busy || !ready || !!fileError}>
-        {busy ? <Spinner /> : null}
-        {certificate ? "Connect" : "Continue"}
-      </Button>
-    </form>
+        {mode === "session" ? (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor={`${id}-username`}>Username</Label>
+              <Input
+                id={`${id}-username`}
+                disabled={busy}
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                autoComplete="username"
+                required
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor={`${id}-password`}>Password</Label>
+              <Input
+                id={`${id}-password`}
+                disabled={busy}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                type="password"
+                autoComplete="current-password"
+                required
+              />
+            </div>
+          </>
+        ) : (
+          <div className="space-y-2">
+            <Label htmlFor={`${id}-key`}>API key</Label>
+            <Input
+              id={`${id}-key`}
+              disabled={busy}
+              value={key}
+              onChange={(event) => setKey(event.target.value)}
+              type="password"
+              autoComplete="off"
+              required
+            />
+          </div>
+        )}
+        <RouterConnectionOptions
+          busy={busy}
+          allowHostname={allowHostname}
+          setAllowHostname={setAllowHostname}
+          id={id}
+          connectIp={connectIp}
+          setConnectIp={setConnectIp}
+          setInspection={setInspection}
+          setCertificate={setCertificate}
+          setFileError={setFileError}
+        />
+        {inspection && (inspection.requires_approval || !inspection.usable) ? (
+          <ConsoleCertificate
+            review={inspection}
+            address={address}
+            busy={busy || !ready}
+            approve={() => connect.mutate(inspection)}
+          />
+        ) : null}
+        {fileError || connect.isError || inspect.isError ? (
+          <p role="alert" className="text-sm text-destructive">
+            {fileError ?? errorText([connect.error, inspect.error].find((error) => error != null))}
+          </p>
+        ) : null}
+        <Button type="submit" disabled={busy || !ready || !!fileError}>
+          {busy ? <Spinner /> : null}
+          Connect
+        </Button>
+      </form>
+    </SectionCard>
   );
 }
 
@@ -260,7 +244,7 @@ function RouterConnectionOptions({
 }) {
   return (
     <details className="text-sm">
-      <summary className="cursor-pointer text-muted-foreground">Connection options</summary>
+      <summary className="cursor-pointer text-muted-foreground">More options</summary>
       <div className="mt-4 space-y-4">
         <label className="flex items-center gap-2">
           <Checkbox
@@ -268,10 +252,10 @@ function RouterConnectionOptions({
             checked={allowHostname}
             onCheckedChange={(value) => setAllowHostname(value === true)}
           />
-          Allow a console hostname
+          The address is a hostname
         </label>
         <div className="space-y-2">
-          <Label htmlFor={`${id}-connect-ip`}>Console IP for this hostname</Label>
+          <Label htmlFor={`${id}-connect-ip`}>IP address for that hostname</Label>
           <Input
             id={`${id}-connect-ip`}
             disabled={busy}
@@ -282,7 +266,7 @@ function RouterConnectionOptions({
           />
         </div>
         <div className="space-y-2">
-          <Label htmlFor={`${id}-certificate`}>Router certificate, if required</Label>
+          <Label htmlFor={`${id}-certificate`}>Certificate file (.pem or .crt)</Label>
           <Input
             id={`${id}-certificate`}
             disabled={busy}

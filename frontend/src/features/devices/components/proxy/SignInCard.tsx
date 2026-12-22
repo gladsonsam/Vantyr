@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { UserX } from "lucide-react";
-import { HelpTip } from "@/components/common/HelpTip";
-import { UnavailableSection } from "@/features/network/components/AvailabilityGate";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
@@ -10,7 +10,6 @@ import { IssueCredentialDialog } from "@/features/network/proxy/IssueCredentialD
 import {
   credentialsForDevice,
   credentialStatus,
-  PROXY_SIGNIN_GUIDANCE,
   STATUS_TEXT,
 } from "@/features/network/proxy/proxyAccessLib";
 import {
@@ -19,72 +18,55 @@ import {
 } from "@/features/network/runtime/useRuntimeQueries";
 import { cn } from "@/lib/utils";
 import { useDevice } from "../../deviceContext";
-import { OverviewCard } from "../OverviewCard";
 
-const TITLE = "Sign-in";
-
-function CredentialRows({
+function CredentialRow({
   isAdmin,
-  credentials,
+  credential,
 }: {
   isAdmin: boolean;
-  credentials: ReturnType<typeof credentialsForDevice>;
+  credential: ReturnType<typeof credentialsForDevice>[number];
 }) {
   const revoke = useRevokeCredentialMutation();
   const [now] = useState(() => Date.now());
+  const status = credentialStatus(credential, now);
   return (
-    <ul className="divide-y divide-border/60">
-      {credentials.map((credential) => {
-        const status = credentialStatus(credential, now);
-        const text = STATUS_TEXT[status];
-        return (
-          <li
-            key={credential.id}
-            className="flex flex-wrap items-center justify-between gap-4 py-3 first:pt-0 last:pb-0"
-          >
-            <div className="space-y-0.5">
-              <span className={cn("flex items-center gap-1.5 text-sm font-medium", text.className)}>
-                {text.label}
-              </span>
-              <div className="text-sm">
-                {credential.label}
-                {credential.personLabel ? (
-                  <span className="text-muted-foreground"> / {credential.personLabel}</span>
-                ) : null}
-              </div>
-              <div className="text-[0.8125rem] text-muted-foreground">
-                Expires <TimeAgo iso={credential.expiresAt} />
-                {" / "}
-                {credential.lastUsedAt ? (
-                  <>
-                    Last used <TimeAgo iso={credential.lastUsedAt} />
-                  </>
-                ) : (
-                  "Never used"
-                )}
-              </div>
-            </div>
-            {isAdmin && status === "active" ? (
-              <HoldAction
-                icon={<UserX className="size-4" />}
-                ariaLabel={`Hold to revoke ${credential.label}`}
-                doneLabel="Revoked"
-                disabled={revoke.isPending}
-                onHold={() => revoke.mutate(credential.id)}
-              >
-                Hold to revoke
-              </HoldAction>
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
+    <div className="flex items-center gap-4 px-5 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm font-medium">
+          {credential.personLabel ?? credential.label}
+        </div>
+        <div className="truncate text-sm text-muted-foreground">
+          {credential.lastUsedAt ? (
+            <>
+              Last used <TimeAgo iso={credential.lastUsedAt} />
+            </>
+          ) : (
+            "Never used"
+          )}
+        </div>
+      </div>
+      {status !== "active" ? (
+        <span className={cn("text-sm", STATUS_TEXT[status].className)}>
+          {STATUS_TEXT[status].label}
+        </span>
+      ) : isAdmin ? (
+        <HoldAction
+          icon={<UserX className="size-4" />}
+          ariaLabel={`Hold to revoke ${credential.label}`}
+          doneLabel="Revoked"
+          disabled={revoke.isPending}
+          onHold={() => revoke.mutate(credential.id)}
+        >
+          Hold to revoke
+        </HoldAction>
+      ) : null}
+    </div>
   );
 }
 
 /**
  * How the proxy can tell who signs in on this device: the credentials issued for it and who is
- * signed in now. A sign-in is evidence only, never proof of who is using the device.
+ * signed in now.
  */
 export function SignInCard({ label }: { label: string }) {
   const access = useNetworkAccess();
@@ -115,15 +97,10 @@ function SignInBody({
   const query = useProxyAccessQuery();
   if (query.isPending) return null;
   if (query.isError)
-    return <UnavailableSection title={TITLE} reason="Couldn’t load proxy sign-in." />;
-  if (query.data.state === "unavailable") {
     return (
-      <UnavailableSection
-        title={TITLE}
-        reason="Proxy sign-in isn’t available on this server yet."
-      />
+      <LoadFailedCard message="Couldn’t load proxy sign-in" onRetry={() => void query.refetch()} />
     );
-  }
+  if (query.data.state === "unavailable") return null;
   const view = query.data.data;
   const mine = credentialsForDevice(view.credentials, device.deviceId ?? null, label);
   const ids = new Set(mine.map((c) => c.id));
@@ -131,48 +108,35 @@ function SignInBody({
     (s) => !s.revoked && (s.deviceId === device.deviceId || ids.has(s.credentialId)),
   );
   return (
-    <OverviewCard
-      title={TITLE}
-      help={
-        <HelpTip label="What is this?">
-          {PROXY_SIGNIN_GUIDANCE} Revoking a credential also ends its sessions.
-        </HelpTip>
-      }
-    >
-      <div className="space-y-4">
-        {mine.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No credential is issued for this device.</p>
-        ) : (
-          <CredentialRows isAdmin={isAdmin} credentials={mine} />
-        )}
-        <div className="space-y-2">
-          <h4 className="text-sm font-medium">Signed in now</h4>
-          {sessions.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No one is signed in via the proxy.</p>
-          ) : (
-            <ul className="space-y-1.5">
-              {sessions.map((s) => (
-                <li key={s.id} className="text-sm">
-                  Signed in via the proxy as {s.personLabel}
-                  <span className="text-muted-foreground">
-                    {" "}
-                    / last active <TimeAgo iso={s.lastActiveAt} />. Evidence only, not proof of who
-                    is using the device.
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-        {isAdmin && household && device.deviceId && view.enrollment.available ? (
+    <SectionCard
+      rows
+      title="Proxy sign-in"
+      help="Shows whose sign-in was used, not who is at the device. Revoking one also signs it out."
+      action={
+        isAdmin && household && device.deviceId && view.enrollment.available ? (
           <IssueCredentialDialog
             household={household}
             fixedDeviceId={device.deviceId}
-            triggerLabel="Issue credential for this device"
+            triggerLabel="Add sign-in"
             variant="outline"
           />
-        ) : null}
-      </div>
-    </OverviewCard>
+        ) : null
+      }
+    >
+      {sessions.map((s) => (
+        <div key={s.id} className="flex items-center justify-between gap-4 px-5 py-3 text-sm">
+          <span className="min-w-0 truncate font-medium text-success">
+            {s.personLabel} is signed in
+          </span>
+          <span className="shrink-0 text-muted-foreground">
+            <TimeAgo iso={s.lastActiveAt} />
+          </span>
+        </div>
+      ))}
+      {mine.map((credential) => (
+        <CredentialRow key={credential.id} isAdmin={isAdmin} credential={credential} />
+      ))}
+      {mine.length === 0 && sessions.length === 0 ? <SectionEmpty>No sign-ins</SectionEmpty> : null}
+    </SectionCard>
   );
 }

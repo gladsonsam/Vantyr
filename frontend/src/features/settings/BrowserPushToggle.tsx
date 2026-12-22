@@ -1,3 +1,4 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
@@ -87,12 +88,10 @@ function usePushToggle(supported: boolean) {
     onSuccess: (permission) => {
       if (permission === "denied")
         setNotice(
-          "Notifications are blocked for this site. Allow them in your browser's site settings, then turn this on again.",
+          "Blocked for this site. Allow notifications in your browser’s site settings, then turn this on again.",
         );
       else if (permission === "default")
-        setNotice(
-          "Permission wasn't given, so nothing was turned on. Turn this on again and choose Allow.",
-        );
+        setNotice("Not turned on. Turn this on again and choose Allow.");
     },
     onSettled: reread,
   });
@@ -117,100 +116,96 @@ function usePushToggle(supported: boolean) {
 
 type PushToggle = ReturnType<typeof usePushToggle>;
 
-function StatusLoadFailed({ toggle }: { toggle: PushToggle }) {
-  const { status } = toggle;
-  return (
-    <Alert variant="destructive">
-      <AlertTitle>Couldn&apos;t check notification status</AlertTitle>
-      <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-        <span>{errorText(status.error)}</span>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={status.isFetching}
-          onClick={() => void status.refetch()}
-        >
-          Try again
-        </Button>
-      </AlertDescription>
-    </Alert>
-  );
+const LABEL = "Notify me in this browser";
+
+/** Why the switch cannot be used, or what the last press led to; null when there is nothing to say. */
+function pushProblem(toggle: PushToggle, data: PushStatus): string | null {
+  if (!data.serverEnabled) return "Not set up on this server.";
+  if (data.permission === "denied")
+    return "Blocked for this site. Allow notifications in your browser’s site settings.";
+  if (data.needsReconnect && !toggle.busy) return "Disconnected, so alerts don’t arrive here.";
+  return toggle.notice;
 }
 
-function PushSwitch({ toggle, data }: { toggle: PushToggle; data: PushStatus }) {
-  const { status, enable, disable, busy, notice } = toggle;
-  const state = enable.isPending
-    ? "Turning on…"
-    : disable.isPending
-      ? "Turning off…"
-      : data.needsReconnect
-        ? "Needs reconnection"
-        : data.subscribed
-          ? "On"
-          : "Off";
+function PushRow({ toggle, data }: { toggle: PushToggle; data: PushStatus }) {
+  const { busy } = toggle;
+  const blocked = data.permission === "denied";
+  const problem = pushProblem(toggle, data);
   return (
-    <>
-      {status.isError && (
-        <Alert variant="destructive">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>Couldn&apos;t re-check this browser, so the state below may be out of date.</span>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={status.isFetching}
-              onClick={() => void status.refetch()}
-            >
-              Try again
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
-      <BrowserNotificationSetting data={data} state={state} busy={busy} toggle={toggle} />
-      {data.permission === "denied" && (
-        <p className="text-sm text-muted-foreground">
-          Notifications are blocked for this site. Allow them in your browser&apos;s site settings
-          to turn this on.
-        </p>
-      )}
-      {notice && data.permission !== "denied" && (
-        <p role="status" className="text-sm text-muted-foreground">
-          {notice}
-        </p>
-      )}
-    </>
+    <SettingsRow
+      layout="switch"
+      label={LABEL}
+      description={
+        problem ? (
+          <span role="status" className="text-warning">
+            {problem}
+          </span>
+        ) : undefined
+      }
+    >
+      <div className="flex items-center gap-3">
+        {busy && <Spinner />}
+        {data.serverEnabled && data.needsReconnect ? (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || blocked}
+            onClick={() => toggle.toggle(true)}
+          >
+            Reconnect
+          </Button>
+        ) : (
+          <Switch
+            checked={data.subscribed}
+            disabled={busy || !data.serverEnabled || (blocked && !data.subscribed)}
+            onCheckedChange={toggle.toggle}
+            aria-label={LABEL}
+          />
+        )}
+      </div>
+    </SettingsRow>
   );
 }
 
 function PushBody({ supported, toggle }: { supported: boolean; toggle: PushToggle }) {
-  const data = toggle.status.data;
+  const { status } = toggle;
   if (!supported) {
     return (
-      <Alert>
-        <AlertTitle>Not supported on this browser</AlertTitle>
-        <AlertDescription>
-          This browser can&apos;t receive push notifications here (it needs HTTPS).
-        </AlertDescription>
-      </Alert>
+      <SettingsRow
+        label={LABEL}
+        layout="switch"
+        description="Needs HTTPS and a browser with push support."
+      >
+        <span className="text-sm text-muted-foreground">Not supported</span>
+      </SettingsRow>
     );
   }
-  if (!data) {
-    return toggle.status.isError ? (
-      <StatusLoadFailed toggle={toggle} />
-    ) : (
-      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Spinner /> Checking notification status…
-      </div>
-    );
-  }
-  if (!data.serverEnabled) {
-    return (
-      <Alert>
-        <AlertTitle>Browser push isn&apos;t set up on the server</AlertTitle>
-        <AlertDescription>Browser notifications aren’t available on this server.</AlertDescription>
-      </Alert>
-    );
-  }
-  return <PushSwitch toggle={toggle} data={data} />;
+  return (
+    <>
+      {status.isError && (
+        <SettingsCardBody>
+          <ActionNotice
+            title={
+              status.data
+                ? "Couldn’t re-check this browser, so this may be out of date"
+                : "Couldn’t check notification status"
+            }
+            action={
+              <RetryButton onClick={() => void status.refetch()} pending={status.isFetching} />
+            }
+          >
+            {errorText(status.error)}
+          </ActionNotice>
+        </SettingsCardBody>
+      )}
+      {status.data ? <PushRow toggle={toggle} data={status.data} /> : null}
+      {!status.data && !status.isError ? (
+        <SettingsRow label={LABEL} layout="switch">
+          <Spinner aria-label="Checking notification status" />
+        </SettingsRow>
+      ) : null}
+    </>
+  );
 }
 
 /**
@@ -220,95 +215,34 @@ function PushBody({ supported, toggle }: { supported: boolean; toggle: PushToggl
  */
 export function BrowserPushToggle() {
   const supported = isPushSupported();
-  const { canInstall, installed, promptInstall } = useInstallPrompt();
+  const { canInstall, promptInstall } = useInstallPrompt();
   const toggle = usePushToggle(supported);
   const actionError = toggle.enable.error ?? toggle.disable.error;
 
   return (
     <SettingsSection
-      title="Browser notifications"
-      help="Get OS notifications for alert-rule matches on this device, even when the dashboard tab is closed. This is per-browser: turn it on in each browser you want notified."
+      title="This browser"
       action={
         canInstall ? (
           <Button variant="outline" size="sm" onClick={() => void promptInstall()}>
             <Download /> Install app
           </Button>
-        ) : installed ? (
-          <span className="text-sm font-medium text-success">App installed</span>
         ) : undefined
       }
     >
-      <SettingsCardBody className="space-y-4">
-        <PushBody supported={supported} toggle={toggle} />
-        {actionError && (
+      <PushBody supported={supported} toggle={toggle} />
+      {actionError && (
+        <SettingsCardBody>
           <Alert variant="destructive">
             <AlertTitle>
               {toggle.enable.error
-                ? "Couldn't turn on notifications"
-                : "Couldn't turn off notifications"}
+                ? "Couldn’t turn on notifications"
+                : "Couldn’t turn off notifications"}
             </AlertTitle>
             <AlertDescription>{errorText(actionError)}</AlertDescription>
           </Alert>
-        )}
-      </SettingsCardBody>
+        </SettingsCardBody>
+      )}
     </SettingsSection>
-  );
-}
-
-function BrowserNotificationSetting({
-  data,
-  state,
-  busy,
-  toggle,
-}: {
-  data: PushStatus;
-  state: "Turning on…" | "Turning off…" | "Needs reconnection" | "On" | "Off";
-  busy: boolean;
-  toggle: {
-    status: import("@tanstack/react-query").UseQueryResult<PushStatus, Error>;
-    notice: string | null;
-    enable: import("@tanstack/react-query").UseMutationResult<
-      "denied" | "default" | "granted",
-      Error,
-      void,
-      unknown
-    >;
-    disable: import("@tanstack/react-query").UseMutationResult<void, Error, void, unknown>;
-    busy: boolean;
-    toggle: (checked: boolean) => void;
-  };
-}) {
-  return (
-    <SettingsRow
-      layout="switch"
-      label="Alert notifications on this browser"
-      description={
-        <span className={data.subscribed ? "font-medium text-success" : "font-medium"}>
-          {state}
-        </span>
-      }
-      className="px-0 py-0"
-    >
-      <div className="flex items-center gap-3">
-        {busy && <Spinner />}
-        {data.needsReconnect ? (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy || data.permission === "denied"}
-            onClick={() => toggle.toggle(true)}
-          >
-            Reconnect
-          </Button>
-        ) : (
-          <Switch
-            checked={data.subscribed}
-            disabled={busy || (data.permission === "denied" && !data.subscribed)}
-            onCheckedChange={toggle.toggle}
-            aria-label="Alert notifications on this browser"
-          />
-        )}
-      </div>
-    </SettingsRow>
   );
 }

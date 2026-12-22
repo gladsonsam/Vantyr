@@ -1,61 +1,63 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, UserX } from "lucide-react";
+import { UserX, X } from "lucide-react";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
 import { networkQueries } from "@/api/queries/network";
-import { HelpTip } from "@/components/common/HelpTip";
-import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
-import { StatStrip, StatStripDivider, StatStripItem } from "@/components/common/StatStrip";
-import { RowMenu } from "@/features/network/components/RowMenu";
-import { HoldAction } from "@/features/network/gateways/HoldAction";
-import { DropdownMenuItem } from "@vantyr/ui/components/dropdown-menu";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
+import { RowActions, type RowAction } from "@/features/network/components/RowActions";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { SettingsSection } from "@/features/network/components/SettingsSection";
-import type { ProxyAccessView } from "@/features/network/runtime/types";
+import type { ProxyAccessView, ProxyCredentialView } from "@/features/network/runtime/types";
 import {
   useRevokeAllForPersonMutation,
   useRevokeCredentialMutation,
 } from "@/features/network/runtime/useRuntimeQueries";
 import { cn } from "@/lib/utils";
 import { IssueCredentialDialog } from "./IssueCredentialDialog";
-import { credentialStatus, PROXY_SIGNIN_GUIDANCE, STATUS_TEXT } from "./proxyAccessLib";
+import { credentialStatus, STATUS_TEXT, type CredentialStatus } from "./proxyAccessLib";
 
-function CredentialMenu({
-  label,
-  pending,
-  onRevoke,
+type Filter = "all" | CredentialStatus;
+const FILTERS: { value: Filter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "active", label: "Active" },
+  { value: "expired", label: "Expired" },
+  { value: "revoked", label: "Revoked" },
+];
+
+/** "Active, ends in 3d": the state together with the one time that goes with it. */
+function CredentialState({
+  credential,
+  status,
 }: {
-  label: string;
-  pending: boolean;
-  onRevoke: () => void;
+  credential: ProxyCredentialView;
+  status: CredentialStatus;
 }) {
-  const [confirming, setConfirming] = useState(false);
+  const at = status === "revoked" ? credential.revokedAt : credential.expiresAt;
   return (
-    <>
-      <RowMenu name={label}>
-        <DropdownMenuItem variant="destructive" onClick={() => setConfirming(true)}>
-          <UserX /> Revoke
-        </DropdownMenuItem>
-      </RowMenu>
-      <ConfirmDeleteDialog
-        open={confirming}
-        pending={pending}
-        title={`Revoke ${label}?`}
-        confirmLabel="Revoke"
-        onClose={() => setConfirming(false)}
-        onConfirm={() => {
-          onRevoke();
-          setConfirming(false);
-        }}
-      >
-        Connections already open stay open. This can’t be undone.
-      </ConfirmDeleteDialog>
-    </>
+    <span className="flex items-baseline gap-3 whitespace-nowrap">
+      <span className={cn("font-medium", STATUS_TEXT[status].className)}>
+        {STATUS_TEXT[status].label}
+      </span>
+      {at ? (
+        <span className="hidden text-muted-foreground lg:inline">
+          {status === "active" ? "ends " : ""}
+          <TimeAgo iso={at} />
+        </span>
+      ) : null}
+    </span>
   );
 }
 
 /**
- * Proxy sign-in credentials: how the proxy tells which person signed in. Not a gateway worker token,
- * not a setup grant, not HTTPS-inspection trust. Revoking is hard to undo, so it takes a deliberate hold.
+ * Proxy sign-ins: how the proxy tells which person is using a device. Not a gateway token, not a setup
+ * link, not HTTPS-inspection trust. Revoking one also ends its live sessions.
  */
 export function SignInCredentialsCard({
   household,
@@ -71,159 +73,119 @@ export function SignInCredentialsCard({
   const devices = useQuery(networkQueries.devices(household));
   const deviceLabel = new Map((devices.data?.devices ?? []).map((d) => [d.id, d.label]));
   const [now] = useState(() => Date.now());
+  const [show, setShow] = useState<Filter>("all");
 
   const credentials = [...access.credentials].sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt),
   );
-  // Matched by person id only: a display name is not an identity. A credential without one gets no
-  // "revoke all" action (it can still be revoked on its own).
-  const activePeople = [
-    ...new Map(
-      credentials
-        .filter((c) => credentialStatus(c, now) === "active" && c.personId)
-        .map((c) => [c.personId as string, c.personLabel ?? "This person"] as const),
-    ),
-  ];
+  const activeOf = (personId: string | null) =>
+    credentials.filter((c) => c.personId === personId && credentialStatus(c, now) === "active");
+  const shown = credentials.filter((c) => show === "all" || credentialStatus(c, now) === show);
 
-  const [show, setShow] = useState<"all" | "active" | "expired" | "revoked">("all");
-  const counts = { active: 0, expired: 0, revoked: 0 };
-  for (const c of credentials) counts[credentialStatus(c, now)] += 1;
+  const actionsFor = (credential: ProxyCredentialView): RowAction[] => {
+    const { personId } = credential;
+    const person = credential.personLabel ?? "this person";
+    const actions: RowAction[] = [
+      {
+        label: "Revoke",
+        icon: <X />,
+        confirm: {
+          title: `Revoke ${credential.label}?`,
+          detail: "It is signed out, but pages already open can finish loading.",
+        },
+        onSelect: () => revoke.mutateAsync(credential.id).catch(() => undefined),
+      },
+    ];
+    // Matched by person id only: a display name is not an identity.
+    if (personId && activeOf(personId).length > 1) {
+      actions.push({
+        label: `Revoke all for ${person}`,
+        icon: <UserX />,
+        confirm: { title: `Revoke every sign-in for ${person}?` },
+        onSelect: () => revokeAll.mutateAsync(personId).catch(() => undefined),
+      });
+    }
+    return actions;
+  };
+
   return (
-    <div className="space-y-4">
-      <StatStrip>
-        <StatStripItem
-          icon={KeyRound}
-          value={credentials.length}
-          label="credentials"
-          active={show === "all"}
-          onClick={() => setShow("all")}
-        />
-        {(["active", "expired", "revoked"] as const).map((kind) => (
-          <span key={kind} className="contents">
-            <StatStripDivider />
-            <StatStripItem
-              value={counts[kind]}
-              label={kind}
-              tone={
-                kind === "active" ? "text-success" : kind === "expired" ? "text-warning" : undefined
-              }
-              active={show === kind}
-              onClick={() => setShow(show === kind ? "all" : kind)}
-            />
-          </span>
-        ))}
-      </StatStrip>
-      <SettingsSection
-        title="Sign-in credentials"
-        icon={<KeyRound />}
-        description="Let a person sign in through the proxy. Signing in is evidence of who is using a device, not proof."
-        help={PROXY_SIGNIN_GUIDANCE}
-        action={
-          isAdmin && access.enrollment.available ? (
-            <IssueCredentialDialog household={household} />
-          ) : null
-        }
-      >
-        {!access.enrollment.available ? (
-          <p className="px-5 py-4 text-sm text-muted-foreground">
-            {access.enrollment.reason ?? "Issuing credentials is not available right now."}
-          </p>
-        ) : null}
-        {credentials.length === 0 ? (
-          <p className="px-5 py-4 text-sm text-muted-foreground">
-            No credentials have been issued.
-          </p>
-        ) : (
-          <ul className="divide-y divide-border/50">
-            {credentials
-              .filter((c) => show === "all" || credentialStatus(c, now) === show)
-              .map((credential) => {
-                const status = credentialStatus(credential, now);
-                const text = STATUS_TEXT[status];
-                return (
-                  <li
-                    key={credential.id}
-                    className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
+    <SectionCard
+      rows
+      title="Sign-ins"
+      action={
+        <>
+          {credentials.length > 0 ? (
+            <SegmentToggle<Filter> label="Show" value={show} onChange={setShow} options={FILTERS} />
+          ) : null}
+          {isAdmin && access.enrollment.available ? (
+            <IssueCredentialDialog household={household} triggerLabel="Add sign-in" />
+          ) : null}
+        </>
+      }
+    >
+      {access.enrollment.available ? null : (
+        <p className="px-5 py-3 text-sm text-muted-foreground">
+          {access.enrollment.reason ?? "New sign-ins can’t be added right now."}
+        </p>
+      )}
+      {revoke.isError || revokeAll.isError ? (
+        <p role="alert" className="px-5 py-3 text-sm text-destructive">
+          Couldn’t revoke it. Try again.
+        </p>
+      ) : null}
+      {shown.length === 0 ? (
+        <SectionEmpty>No sign-ins</SectionEmpty>
+      ) : (
+        <Table className="[&_td]:px-5 [&_th]:px-5">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-1/2">Name</TableHead>
+              <TableHead className="hidden w-1/2 sm:table-cell">Device</TableHead>
+              <TableHead>State</TableHead>
+              <TableHead className="hidden text-right sm:table-cell">Last used</TableHead>
+              {isAdmin ? (
+                <TableHead>
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              ) : null}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {shown.map((credential) => {
+              const status = credentialStatus(credential, now);
+              const device = credential.deviceId
+                ? (deviceLabel.get(credential.deviceId) ?? "Unknown device")
+                : "Any device";
+              return (
+                <TableRow key={credential.id}>
+                  <TableCell
+                    className="max-w-0 truncate font-medium"
+                    title={credential.personLabel ?? undefined}
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <span className="text-sm font-medium">{credential.label}</span>
-                        <span
-                          className={cn(
-                            "flex items-center gap-1.5 text-sm font-medium",
-                            text.className,
-                          )}
-                        >
-                          {text.label}
-                        </span>
-                      </div>
-                      <div className="text-[0.8125rem] text-muted-foreground">
-                        {credential.personLabel ?? "No person"}
-                        {" / "}
-                        {credential.deviceId
-                          ? (deviceLabel.get(credential.deviceId) ?? "One device")
-                          : "Any device"}
-                      </div>
-                      <div className="text-[0.8125rem] text-muted-foreground">
-                        {credential.revokedAt ? (
-                          <>
-                            Revoked <TimeAgo iso={credential.revokedAt} />
-                          </>
-                        ) : (
-                          <>
-                            Expires <TimeAgo iso={credential.expiresAt} />
-                          </>
-                        )}
-                        {" / "}
-                        {credential.lastUsedAt ? (
-                          <>
-                            Last used <TimeAgo iso={credential.lastUsedAt} />
-                          </>
-                        ) : (
-                          "Never used"
-                        )}
-                      </div>
-                    </div>
-                    {isAdmin && status === "active" ? (
-                      <CredentialMenu
-                        label={credential.label}
-                        pending={revoke.isPending}
-                        onRevoke={() => revoke.mutate(credential.id)}
-                      />
-                    ) : null}
-                  </li>
-                );
-              })}
-          </ul>
-        )}
-        {isAdmin && activePeople.length > 0 ? (
-          <div className="space-y-3 border-t border-border/50 px-5 py-4">
-            <h4 className="flex items-center gap-1.5 text-sm font-medium">
-              Revoke everything for a person
-              <HelpTip label="About revoking a credential">
-                Revoking a credential also ends its live sessions. Revoking all for a person does
-                this for every credential they hold, and cannot be undone.
-              </HelpTip>
-            </h4>
-            <ul className="space-y-2">
-              {activePeople.map(([personId, name]) => (
-                <li key={personId} className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-sm">{name}</span>
-                  <HoldAction
-                    icon={<UserX className="size-4" />}
-                    ariaLabel={`Hold to revoke all credentials for ${name}`}
-                    doneLabel="Revoked"
-                    disabled={revokeAll.isPending}
-                    onHold={() => revokeAll.mutate(personId)}
-                  >
-                    Revoke all for {name}
-                  </HoldAction>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-      </SettingsSection>
-    </div>
+                    {credential.label}
+                  </TableCell>
+                  <TableCell className="hidden max-w-0 truncate text-muted-foreground sm:table-cell">
+                    {device}
+                  </TableCell>
+                  <TableCell>
+                    <CredentialState credential={credential} status={status} />
+                  </TableCell>
+                  <TableCell className="hidden text-right whitespace-nowrap text-muted-foreground sm:table-cell">
+                    {credential.lastUsedAt ? <TimeAgo iso={credential.lastUsedAt} /> : "Never"}
+                  </TableCell>
+                  {isAdmin ? (
+                    <TableCell className="w-px">
+                      {status === "active" ? (
+                        <RowActions name={credential.label} actions={actionsFor(credential)} />
+                      ) : null}
+                    </TableCell>
+                  ) : null}
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+    </SectionCard>
   );
 }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { useNotifications } from "@/app/providers/useNotifications";
+import { notify } from "@/app/providers/notifications";
 import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
 import { quickRuleFor, quickRuleOperations } from "@/features/network/dns/dnsQuickRules";
 import type { NetworkEvent } from "@/features/network/runtime/types";
@@ -19,7 +19,6 @@ export function QuickRuleButton({
   sayForAll?: boolean;
 }) {
   const management = useOptionalDnsManagement();
-  const { error } = useNotifications();
   const [saving, setSaving] = useState(false);
   if (!management) return null;
   const { desired, editor, supported } = management;
@@ -27,7 +26,7 @@ export function QuickRuleButton({
   if (!rule) return null;
   const done = rule.state === "done" ? rule.label : null;
   const offer = rule.state === "done" ? rule.undo : rule;
-  if (!offer) return <span className="text-xs text-muted-foreground">{done}</span>;
+  if (!offer) return <span className="text-sm text-muted-foreground">{done}</span>;
   const verb = done ? "Undo" : LABEL[offer.kind];
   const label = sayForAll && !done ? `${verb} for all` : verb;
   const apply = async () => {
@@ -38,7 +37,7 @@ export function QuickRuleButton({
         basisConfig: desired?.config ?? null,
       });
     } catch (e) {
-      error(
+      notify.error(
         `Couldn’t ${verb.toLowerCase()} ${offer.domain}`,
         e instanceof Error ? e.message : "Try again.",
       );
@@ -48,10 +47,11 @@ export function QuickRuleButton({
   };
   return (
     <>
-      {done ? <span className="text-xs text-muted-foreground">{done}</span> : null}
+      {done ? <span className="text-sm text-muted-foreground max-sm:hidden">{done}</span> : null}
       <Button
         variant="ghost"
         size="sm"
+        className="text-muted-foreground group-hover:text-foreground last:-mr-2.5"
         aria-label={
           done ? `Undo, ${offer.domain} is ${done.toLowerCase()}` : `${label} ${offer.domain}`
         }

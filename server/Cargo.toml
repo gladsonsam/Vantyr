@@ -27,7 +27,8 @@ futures-util = "0.3.34"
 
 # ── HTTP + WebSocket server ───────────────────────────────────────────────────
 axum       = { version = "0.8.9", features = ["ws"] }
-tower-http = { version = "0.7.1", features = ["fs", "cors", "trace", "request-id"] }
+tower-http = { version = "0.7.1", features = ["compression-br", "compression-gzip", "cors", "fs", "request-id", "trace"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tower_governor = { version = "0.8.0", default-features = false, features = ["axum"] }
 prometheus = "0.14.0"
 

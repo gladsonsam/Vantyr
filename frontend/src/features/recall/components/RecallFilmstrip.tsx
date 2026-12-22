@@ -84,7 +84,7 @@ export function RecallFilmstrip({
     const cell = strip?.querySelector<HTMLElement>("[aria-current='true']");
     if (!strip || !cell) return;
     const left = cell.offsetLeft - (strip.clientWidth - cell.clientWidth) / 2;
-    strip.scrollTo({ left: Math.max(0, left), behavior: "smooth" });
+    strip.scrollTo({ left: Math.max(0, left), behavior: "auto" });
   }, [activeIndexKey]);
 
   if (cells.length === 0) return null;
@@ -120,7 +120,7 @@ export function RecallFilmstrip({
             style={{
               flex: "0 0 auto",
               padding: 0,
-              border: `1px solid ${active ? "var(--success)" : "var(--border)"}`,
+              border: `1px solid ${active ? "var(--primary)" : "var(--border)"}`,
               opacity: active ? 1 : 0.7,
             }}
           >
@@ -130,7 +130,7 @@ export function RecallFilmstrip({
               style={{ display: "block", width: "100%", aspectRatio: "16 / 9", objectFit: "cover" }}
             />
             <span
-              className={`block py-[3px] font-sans text-[10px] tabular-nums ${active ? "text-foreground" : "text-muted-foreground"}`}
+              className={`block py-[3px] font-sans text-xs tabular-nums ${active ? "text-foreground" : "text-muted-foreground"}`}
             >
               {timeIn(timezone, c.frame.captured_at)}
             </span>

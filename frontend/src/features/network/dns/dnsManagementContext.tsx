@@ -1,7 +1,7 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useMemo, type ReactNode } from "react";
 import { Navigate } from "react-router-dom";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { Button } from "@vantyr/ui/components/button";
 import { useDnsManagement } from "@/api/queries/dnsManagement";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { CONFLICT_MESSAGE, useDnsEditor } from "./dnsEditor";
@@ -21,7 +21,7 @@ export function DnsManagementProvider({
   householdId: string;
   /** Render the page even while the saved config is loading or could not be loaded. */
   optional?: boolean;
-  /** Leave out the shared "Saved" line, for a page that shows each result where it was made. */
+  /** Don’t announce "Saved" to screen readers, for a page that shows each result where it was made. */
   quiet?: boolean;
   children: ReactNode;
 }) {
@@ -36,7 +36,7 @@ export function DnsManagementProvider({
 
   if (query.isPending && !optional) {
     return (
-      <div className="flex items-center justify-center gap-2 rounded-xl border border-border/70 bg-card/10 py-12 text-sm text-muted-foreground">
+      <div className="flex items-center justify-center gap-2 rounded-xl border border-border/70 bg-card/40 py-12 text-sm text-muted-foreground">
         <Spinner /> Loading…
       </div>
     );
@@ -53,25 +53,15 @@ export function DnsManagementProvider({
     <DnsManagementContext.Provider value={context}>
       <div className="space-y-6">
         {editor.conflict ? (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/70 bg-card/10 px-5 py-4 text-sm"
-          >
-            <span className="text-warning">
-              {CONFLICT_MESSAGE} Reload to see the latest before changing anything.
-            </span>
-            <Button variant="outline" size="sm" onClick={editor.reload}>
-              Reload
-            </Button>
-          </div>
+          <ActionNotice
+            tone="warning"
+            title={CONFLICT_MESSAGE}
+            action={<RetryButton label="Reload" onClick={editor.reload} />}
+          />
         ) : null}
-        {editor.error && !editor.conflict ? (
-          <p role="alert" className="text-sm text-destructive">
-            {editor.error}
-          </p>
-        ) : null}
+        {editor.error && !editor.conflict ? <ActionNotice title={editor.error} /> : null}
         {editor.message && !quiet ? (
-          <p role="status" className="text-sm text-muted-foreground">
+          <p role="status" className="sr-only">
             {editor.message}
           </p>
         ) : null}

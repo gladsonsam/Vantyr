@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorText } from "@/api";
+import { notify } from "@/app/providers/notifications";
 import { ruleKeys } from "@/api/queries/rules";
 import type { AlertRule, AlertRuleScope } from "@/api/types";
 import type { AlertRuleBody } from "../lib/alertRuleForm";
@@ -8,7 +9,7 @@ import { channelLabel, ruleTitle } from "../lib/alertRuleSummary";
 
 /**
  * The three changes the alert rule list makes. A refused switch change is kept as `actionError`; a refused save or
- * delete stays on its mutation so the dialog that asked for it can show it. `saved` is what last succeeded.
+ * delete stays on its mutation so the dialog that asked for it can show it.
  */
 export function useAlertRuleMutations({
   onSaved,
@@ -19,7 +20,6 @@ export function useAlertRuleMutations({
 }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
 
   const refreshRules = () => queryClient.invalidateQueries({ queryKey: ruleKeys.alertRules() });
 
@@ -58,8 +58,8 @@ export function useAlertRuleMutations({
     },
     onSuccess: async (_data, { id, body }) => {
       onSaved();
-      setSaved(
-        `${id === null ? "Created" : "Saved"} “${body.name || body.pattern || channelLabel(body.channel)}”.`,
+      notify.success(
+        `${id === null ? "Created" : "Saved"} “${body.name || body.pattern || channelLabel(body.channel)}”`,
       );
       await refreshRules();
     },
@@ -69,10 +69,10 @@ export function useAlertRuleMutations({
     mutationFn: (r: AlertRule) => api.alertRulesDelete(r.id),
     onSuccess: async (_data, r) => {
       onDeleted();
-      setSaved(`Deleted “${ruleTitle(r)}”.`);
+      notify.success(`Deleted “${ruleTitle(r)}”`);
       await refreshRules();
     },
   });
 
-  return { toggle, save, remove, actionError, setActionError, saved, setSaved };
+  return { toggle, save, remove, actionError, setActionError };
 }

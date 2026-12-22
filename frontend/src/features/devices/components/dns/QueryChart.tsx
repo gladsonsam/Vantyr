@@ -1,9 +1,19 @@
 import { useState } from "react";
-import { fmtDateTime, parseTimestamp } from "@/lib/utils";
+import { cn, fmtDateTime, parseTimestamp } from "@/lib/utils";
 import { seriesHasBlocked } from "./statsWindowText";
 import type { DnsStats, StatsWindow } from "@/features/network/runtime/types";
 
 export type ChartSeries = DnsStats["series"];
+
+const DAY_MS = 86_400_000;
+
+/** Within about a day only the time matters; over a longer range only the date does. */
+function axisLabel(at: number, span: number) {
+  const date = new Date(at);
+  return span <= DAY_MS * 1.5
+    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : date.toLocaleDateString([], { month: "short", day: "numeric" });
+}
 
 const W = 720;
 const H = 160;
@@ -15,14 +25,12 @@ const H = 160;
  */
 export function QueryChart({
   series,
-  title = "Lookups over time",
   noun = "lookups",
   window,
 }: {
   series: ChartSeries;
   /** The requested window labels the axis; actual timestamps never imply continuous coverage. */
   window?: StatsWindow;
-  title?: string;
   /** What the buckets count, for the chart's accessible name. */
   noun?: string;
 }) {
@@ -32,34 +40,24 @@ export function QueryChart({
   const barWidth = (W - gap * (series.length - 1)) / series.length;
   const first = series[0];
   const last = series[series.length - 1];
-  const middle = series[Math.floor(series.length / 2)];
   const split = seriesHasBlocked(series);
   const startAt = window?.requestedStart ?? window?.actualStart ?? first?.at;
   const endAt = window?.requestedEnd ?? window?.actualEnd ?? last?.at;
   const startMs = parseTimestamp(startAt ?? "")?.getTime();
   const endMs = parseTimestamp(endAt ?? "")?.getTime();
-  const midAt =
-    startMs !== undefined && endMs !== undefined
-      ? new Date((startMs + endMs) / 2).toISOString()
-      : middle?.at;
+  const labels =
+    startMs === undefined || endMs === undefined
+      ? []
+      : (["start", "middle", "end"] as const).map((place, step) => ({
+          place,
+          text: axisLabel(startMs + ((endMs - startMs) * step) / 2, endMs - startMs),
+        }));
   const active = hover === null ? null : series[hover];
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="font-medium">{title}</h3>
-        <div className="flex items-center gap-4 text-xs text-muted-foreground">
-          {split ? (
-            <>
-              <span className="font-medium text-primary">Allowed</span>
-              <span className="font-medium text-destructive">Blocked</span>
-            </>
-          ) : null}
-        </div>
-      </div>
+    <div className="space-y-2">
       <QueryChartPlot
         setHover={setHover}
         split={split}
-        title={title}
         noun={noun}
         series={series}
         barWidth={barWidth}
@@ -68,10 +66,12 @@ export function QueryChart({
         hover={hover}
         active={active}
       />
-      <div className="flex justify-between text-xs text-muted-foreground">
-        <span>{startAt ? fmtDateTime(startAt) : ""}</span>
-        <span className="hidden sm:inline">{midAt ? fmtDateTime(midAt) : ""}</span>
-        <span>{endAt ? fmtDateTime(endAt) : ""}</span>
+      <div className="flex justify-between text-xs text-muted-foreground tabular-nums">
+        {labels.map(({ place, text }) => (
+          <span key={place} className={cn(place === "middle" && "max-sm:hidden")}>
+            {text}
+          </span>
+        ))}
       </div>
     </div>
   );
@@ -130,7 +130,6 @@ function QueryChartBar({
 function QueryChartPlot({
   setHover,
   split,
-  title,
   noun,
   series,
   barWidth,
@@ -141,7 +140,6 @@ function QueryChartPlot({
 }: {
   setHover: import("react").Dispatch<import("react").SetStateAction<number | null>>;
   split: boolean;
-  title: string;
   noun: string;
   series: import("@/features/network/runtime/types").DnsSeriesPoint[];
   barWidth: number;
@@ -157,9 +155,7 @@ function QueryChartPlot({
         preserveAspectRatio="none"
         className="block h-40 w-full"
         role="img"
-        aria-label={
-          split ? `${title}, with blocked ${noun} marked` : `${title}, ${noun} per time bucket`
-        }
+        aria-label={split ? `Allowed and blocked ${noun} over time` : `${noun} over time`}
       >
         {[0.25, 0.5, 0.75].map((line) => (
           <line

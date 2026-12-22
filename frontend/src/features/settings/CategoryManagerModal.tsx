@@ -7,9 +7,10 @@
  *   - Create custom "groups" (url_custom_categories) and put any UT1 categories into them
  *     so many-to-one rollup collapses them in analytics
  *
- * All changes are staged locally (see lib/categoryDraft) and saved in one "Save changes" click.
+ * All changes are staged locally (see lib/categoryDraft) and saved in one "Save" click.
  */
 
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useState, type Dispatch, type SetStateAction } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
@@ -206,19 +207,16 @@ function EditorBody({
         </Alert>
       ) : null}
       {loadFailure ? (
-        <Alert variant="destructive">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              {hasLists
-                ? "Couldn't refresh the lists. What's shown may be out of date."
-                : "Couldn't load the categories."}{" "}
-              {errorText(loadFailure)}
-            </span>
-            <Button variant="outline" size="sm" onClick={onRetry}>
-              Try again
-            </Button>
-          </AlertDescription>
-        </Alert>
+        <ActionNotice
+          title={
+            hasLists
+              ? "Couldn’t refresh, so this may be out of date"
+              : "Couldn’t load the categories"
+          }
+          action={<RetryButton onClick={onRetry} />}
+        >
+          {errorText(loadFailure)}
+        </ActionNotice>
       ) : null}
       {/* No editor without the real lists: an empty one could be saved over them. */}
       {!hasLists ? (
@@ -272,7 +270,7 @@ function ManagerFooter({
     <DialogFooter className="items-center">
       {saved && !hasChanges ? (
         <span role="status" className="mr-auto text-sm text-success">
-          Saved. Analytics and URL history now use these names.
+          Saved
         </span>
       ) : hasChanges ? (
         <span role="status" className="mr-auto text-sm text-muted-foreground">
@@ -283,14 +281,14 @@ function ManagerFooter({
       ) : null}
       {hasChanges ? (
         <Button variant="outline" onClick={onDiscard} disabled={saving}>
-          Discard changes
+          Discard
         </Button>
       ) : null}
       <Button variant="outline" onClick={onClose} disabled={saving}>
         Close
       </Button>
       <Button disabled={!hasChanges || saving || blankGroup} onClick={onSave}>
-        {saving && <Spinner />} Save changes
+        {saving && <Spinner />} Save
       </Button>
     </DialogFooter>
   );

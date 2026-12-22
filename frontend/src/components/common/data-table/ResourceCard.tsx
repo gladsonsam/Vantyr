@@ -1,14 +1,14 @@
-import type { ComponentType, MouseEventHandler, ReactNode } from "react";
+import type { MouseEventHandler, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 /**
- * Arcane's resource card: an outlined card split by hairlines into a header (select, icon tile,
- * title, actions, context line), an optional meta list and a footer. Hover is a flat border change.
+ * An outlined card: an optional picture, then hairline-split parts: a header (icon tile, title,
+ * actions, context line), optional details and a footer. Hover is a flat border change.
  */
 export function ResourceCard({
   selected = false,
   onClick,
-  select,
+  media,
   icon,
   title,
   actions,
@@ -17,10 +17,12 @@ export function ResourceCard({
   footer,
   children,
   className,
+  "data-device": device,
 }: {
   selected?: boolean;
   onClick?: MouseEventHandler<HTMLDivElement>;
-  select?: ReactNode;
+  /** Edge-to-edge picture above the header. */
+  media?: ReactNode;
   icon?: ReactNode;
   title: ReactNode;
   actions?: ReactNode;
@@ -29,10 +31,13 @@ export function ResourceCard({
   footer?: ReactNode;
   children?: ReactNode;
   className?: string;
+  /** Names the device this card stands for, so its page can grow out of the card. */
+  "data-device"?: string;
 }) {
   return (
     <div
       data-slot="resource-card"
+      data-device={device}
       data-state={selected ? "selected" : undefined}
       role={onClick ? "button" : undefined}
       tabIndex={onClick ? 0 : undefined}
@@ -59,20 +64,16 @@ export function ResourceCard({
           : undefined
       }
       className={cn(
-        "flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/10 text-sm transition-colors hover:border-foreground/25",
+        "flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/40 text-sm transition-colors hover:border-foreground/25",
         onClick && "cursor-pointer",
         selected && "border-primary/60 hover:border-primary/60",
         className,
       )}
     >
+      {media ? <div className="relative">{media}</div> : null}
       <div className="flex min-w-0 flex-1 flex-col divide-y divide-border/40 px-4">
         <header className="flex min-w-0 flex-col gap-2 py-3">
           <div className="flex min-w-0 items-start gap-3">
-            {select ? (
-              <div className="flex h-10 shrink-0 items-center" data-card-actions>
-                {select}
-              </div>
-            ) : null}
             {icon ? <div className="shrink-0">{icon}</div> : null}
             <div className="min-w-0 flex-1">{title}</div>
             {actions ? (
@@ -98,46 +99,6 @@ export function ResourceCard({
           </footer>
         ) : null}
       </div>
-    </div>
-  );
-}
-
-/** Labelled values in a two-column meta list (label over value), as on Arcane's cards. */
-export function ResourceCardFields({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
-  return <dl className={cn("grid grid-cols-2 gap-x-4 gap-y-3 py-3", className)}>{children}</dl>;
-}
-
-export function ResourceCardField({
-  label,
-  icon: Icon,
-  wide,
-  title,
-  children,
-  className,
-}: {
-  label: string;
-  icon?: ComponentType<{ className?: string }>;
-  /** Spans both columns. */
-  wide?: boolean;
-  title?: string;
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={cn("flex min-w-0 flex-col gap-1", wide && "col-span-2", className)}>
-      <dt className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        {Icon ? <Icon className="size-3.5 shrink-0 opacity-70" /> : null}
-        <span className="truncate">{label}</span>
-      </dt>
-      <dd title={title} className="min-w-0 truncate text-sm text-foreground/90">
-        {children}
-      </dd>
     </div>
   );
 }

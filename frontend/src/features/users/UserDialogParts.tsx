@@ -1,5 +1,5 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import type { ReactNode } from "react";
-import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -10,7 +10,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@vantyr/ui/components/alert-dialog";
-import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
 
 /** Why an action failed, shown inside the dialog that asked for it (the page behind it is out of sight). */
@@ -43,14 +42,7 @@ export function ErrorBanner({
   retrying?: boolean;
 }) {
   return (
-    <Alert variant="destructive" role="alert">
-      <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-        <span className="min-w-0 break-words">{message}</span>
-        <Button variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
-          {retrying && <Spinner />} Try again
-        </Button>
-      </AlertDescription>
-    </Alert>
+    <ActionNotice title={message} action={<RetryButton onClick={onRetry} pending={retrying} />} />
   );
 }
 

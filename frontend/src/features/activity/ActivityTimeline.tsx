@@ -2,42 +2,26 @@ import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } f
 import { Button } from "@vantyr/ui/components/button";
 import { ScreenshotDialog } from "@/components/common/ScreenshotDialog";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import type { Session } from "./sessionAggregator";
+import { formatDuration, type Session } from "./sessionAggregator";
 import {
   filterTimelineSessions,
   findHighlightIndex,
+  fmtTime,
   groupSessionsByDay,
   prepareTimelineSessions,
 } from "./sessionTimeline";
 import { resolveDateRangeToDayBounds, type ActivityDateValue } from "./activityDateRange";
 import { ActivityFilterBar } from "./ActivityFilterBar";
 import { SessionRow } from "./SessionRow";
-import { TimelineOverview } from "./DayOverview";
+import { AppMark } from "./AppMark";
+import { DayStrip } from "./DayStrip";
+import { foldTimeline, type TimelineItem } from "./activityBlocks";
+import { QuickSwitches } from "./QuickSwitches";
 import { computeDayStats } from "./dayStats";
+import { SectionCard } from "@/components/common/SectionCard";
 import { useActivityFilters, type ActivityFilters } from "./useActivityFilters";
 
 const PAGE_SIZE = 120;
-
-/** Height of the pinned agent bar (0 when it is not sticky), so day headings stick just beneath it. */
-function usePinnedBarHeight(): number {
-  const [height, setHeight] = useState(0);
-  useEffect(() => {
-    const bar = document.querySelector<HTMLElement>(".agent-detail-section-tabs");
-    if (!bar) return;
-    const measure = () =>
-      setHeight(getComputedStyle(bar).position === "sticky" ? bar.offsetHeight : 0);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(bar);
-    // Rotating a phone can switch the bar between sticky and static without changing its height.
-    window.addEventListener("resize", measure);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, []);
-  return height;
-}
 
 interface ActivityTimelineProps {
   /** When set, Activity filters can be synced to `?activity=` in the URL. */
@@ -65,7 +49,6 @@ export function ActivityTimeline({
   const filters = useActivityFilters(agentId);
   const { searchQuery, alertsOnly, appFilterExe, jumpRangeValue, isFiltered } = filters;
   const [screenshotModalId, setScreenshotModalId] = useState<number | null>(null);
-  const stickyTop = usePinnedBarHeight();
   /** Session picked from the overview strip; its row opens and scrolls into view. */
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
@@ -95,7 +78,6 @@ export function ActivityTimeline({
     [filteredSorted],
   );
   const dayGroups = useMemo(() => groupSessionsByDay(filteredSorted), [filteredSorted]);
-  const stats = useMemo(() => computeDayStats(filteredSorted), [filteredSorted]);
 
   /** Rows are rendered in slices so a long history does not mount thousands at once. */
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -239,14 +221,6 @@ export function ActivityTimeline({
           </div>
         ) : (
           <>
-            <TimelineOverview
-              sessions={filteredSorted}
-              stats={stats}
-              focusedId={focusedId}
-              appFilterExe={appFilterExe}
-              onSelect={focusSession}
-              onFilterApp={filters.toggleAppFilter}
-            />
             <TimelineRows
               dayGroups={dayGroups}
               renderLimit={renderLimit}
@@ -255,7 +229,7 @@ export function ActivityTimeline({
               focusedId={focusedId}
               agentId={agentId}
               showUser={showUser}
-              stickyTop={stickyTop}
+              onSelect={focusSession}
               onOpenScreenshot={setScreenshotModalId}
               filters={filters}
             />
@@ -284,68 +258,136 @@ export function ActivityTimeline({
   );
 }
 
-function TimelineRows({
-  dayGroups,
-  renderLimit,
-  highlightIndex,
-  highlightTimestamp,
-  focusedId,
-  agentId,
-  showUser,
-  stickyTop,
-  onOpenScreenshot,
-  filters,
-}: {
-  dayGroups: ReturnType<typeof groupSessionsByDay>;
-  renderLimit: number;
+type RowContext = {
   highlightIndex: number;
   highlightTimestamp?: string | null;
   focusedId: string | null;
   agentId?: string;
   showUser: boolean;
-  stickyTop: number;
   onOpenScreenshot: (id: number) => void;
   filters: ActivityFilters;
+};
+
+function TimelineRows({
+  dayGroups,
+  renderLimit,
+  onSelect,
+  ...context
+}: RowContext & {
+  dayGroups: ReturnType<typeof groupSessionsByDay>;
+  renderLimit: number;
+  onSelect: (id: string) => void;
 }) {
   let remaining = renderLimit;
   const visibleGroups = [];
   for (const group of dayGroups) {
     if (remaining <= 0) break;
-    const items = group.items.slice(0, remaining);
-    remaining -= items.length;
-    if (items.length) visibleGroups.push({ ...group, items });
+    const visible = group.items.slice(0, remaining);
+    remaining -= visible.length;
+    if (visible.length) visibleGroups.push({ ...group, visible });
   }
   return (
-    <div className="flex flex-col overflow-clip rounded-lg border border-border/70">
-      {visibleGroups.map((group) => {
-        const items = group.items;
-        return (
-          <div key={group.dayKey} id={`vtl-day-${group.dayKey}`}>
-            <div
-              style={{ top: stickyTop }}
-              className="sticky z-10 border-y border-border/60 bg-muted px-3 py-1.5 text-xs font-medium text-muted-foreground first:border-t-0"
-            >
-              {group.label}
-            </div>
-            <div className="flex flex-col divide-y divide-border/40">
-              {items.map(({ session, idx }) => (
-                <SessionRow
-                  key={session.id}
-                  session={session}
-                  highlighted={idx === highlightIndex && highlightTimestamp != null}
-                  focused={focusedId === session.id}
-                  onOpenScreenshot={onOpenScreenshot}
-                  onFilterApp={filters.toggleAppFilter}
-                  agentId={agentId}
-                  onActivityDeepLink={filters.deepLinkToActivity}
-                  showUser={showUser}
-                />
-              ))}
-            </div>
-          </div>
-        );
-      })}
+    <div className="space-y-6">
+      {visibleGroups.map((group) => (
+        <DayCard key={group.dayKey} group={group} onSelect={onSelect} context={context} />
+      ))}
     </div>
+  );
+}
+
+type DayItems = ReturnType<typeof groupSessionsByDay>[number];
+
+/** One day: how long the device was used, the day drawn to scale, then what happened. */
+function DayCard({
+  group,
+  onSelect,
+  context,
+}: {
+  group: DayItems & { visible: DayItems["items"] };
+  onSelect: (id: string) => void;
+  context: RowContext;
+}) {
+  const sessions = useMemo(() => group.items.map((item) => item.session), [group.items]);
+  const stats = useMemo(() => computeDayStats(sessions), [sessions]);
+  const items = useMemo(() => foldTimeline(group.visible), [group.visible]);
+  return (
+    <SectionCard
+      rows
+      id={`vtl-day-${group.dayKey}`}
+      title={group.label}
+      action={
+        stats.activeSecs >= 60 ? (
+          <span className="text-sm text-muted-foreground tabular-nums">
+            {formatDuration(stats.activeSecs)} active
+          </span>
+        ) : null
+      }
+    >
+      <div className="px-5 py-4">
+        <DayStrip
+          agentId={context.agentId}
+          sessions={sessions}
+          stats={stats}
+          selectedId={context.focusedId}
+          appFilter={context.filters.appFilterExe}
+          onSelect={(session) => onSelect(session.id)}
+          onFilterApp={context.filters.toggleAppFilter}
+        />
+      </div>
+      {items.map((item) => (
+        <TimelineRow key={itemKey(item)} item={item} context={context} />
+      ))}
+    </SectionCard>
+  );
+}
+
+function itemKey(item: TimelineItem): string {
+  return item.kind === "quick" ? item.id : item.session.id;
+}
+
+function TimelineRow({ item, context }: { item: TimelineItem; context: RowContext }) {
+  const isHighlighted = (idx: number) =>
+    idx === context.highlightIndex && context.highlightTimestamp != null;
+  const row = ({ session, idx }: { session: Session; idx: number }) => (
+    <SessionRow
+      key={session.id}
+      session={session}
+      highlighted={isHighlighted(idx)}
+      focused={context.focusedId === session.id}
+      onOpenScreenshot={context.onOpenScreenshot}
+      agentId={context.agentId}
+      onActivityDeepLink={context.filters.deepLinkToActivity}
+      showUser={context.showUser}
+    />
+  );
+  if (item.kind === "session") return row(item);
+  if (item.kind === "away")
+    return (
+      <div
+        id={`vtl-s-${item.session.id}`}
+        className="flex items-center gap-3 px-4 py-2 text-sm text-muted-foreground tabular-nums sm:gap-4 sm:px-5"
+      >
+        <span className="w-13 shrink-0 text-xs whitespace-nowrap sm:w-16">
+          {fmtTime(item.session.startTime)}
+        </span>
+        <AppMark agentId={undefined} exeName={item.session.appName} name="Away" />
+        <span className="flex-1">Away</span>
+        <span className="shrink-0">{formatDuration(item.session.duration)}</span>
+        {/* Keeps the durations of rows that open and rows that don't in one column. */}
+        <span aria-hidden="true" className="w-4 shrink-0" />
+      </div>
+    );
+  const holdsTarget = item.items.some(
+    ({ session, idx }) => session.id === context.focusedId || isHighlighted(idx),
+  );
+  return (
+    <QuickSwitches
+      agentId={context.agentId}
+      sessions={item.items.map((entry) => entry.session)}
+      forceOpen={holdsTarget}
+    >
+      {item.items.map(row)}
+    </QuickSwitches>
   );
 }
 

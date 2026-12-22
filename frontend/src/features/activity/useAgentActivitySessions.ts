@@ -117,8 +117,9 @@ export function useAgentActivitySessions(agentId: string, activeTab: TabKey) {
       .filter((row) => parseTimestamp(row.timestamp));
 
     const keyRows = keys
-      .map((row: KeySession) => ({
-        id: 0,
+      .map((row: KeySession, index) => ({
+        // The endpoint sends no id, so its place in this answer tells batches apart.
+        id: index + 1,
         window_title: row.window_title ?? "",
         exe_name: row.app ?? "",
         app_display: row.app_display ?? row.app ?? "",
@@ -283,17 +284,17 @@ export function useAgentActivitySessions(agentId: string, activeTab: TabKey) {
   }, [agentId]);
 
   useEffect(() => {
-    if (activeTab === "activity" || activeTab === "live") {
+    if (activeTab === "activity") {
       return startActivityLoad(loadFirstPage, setLoading);
     }
   }, [activeTab, loadFirstPage]);
 
   useEffect(() => {
-    if (activeTab !== "activity" && activeTab !== "live") return;
+    if (activeTab !== "activity") return;
     const onWsEvent = (detail: WsEvent) => {
       if (!("agent_id" in detail) || detail.agent_id !== agentId) return;
       if (!REFRESH_EVENTS.has(detail.event)) return;
-      if (activeTabRef.current !== "activity" && activeTabRef.current !== "live") return;
+      if (activeTabRef.current !== "activity") return;
 
       if (refreshDebounceRef.current) {
         clearTimeout(refreshDebounceRef.current);

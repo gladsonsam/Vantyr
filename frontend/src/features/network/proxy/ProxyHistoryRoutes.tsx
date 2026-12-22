@@ -1,8 +1,6 @@
 import { useContext, useMemo } from "react";
-import { useHref, useParams } from "react-router-dom";
+import { Navigate, useParams } from "react-router-dom";
 import { usePageHeader } from "@/app/shell/usePageHeader";
-import { useNetworkHousehold } from "@/features/network/access/networkScope";
-import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { createHttpRuntime } from "@/features/network/runtime/httpRuntime";
 import {
   NetworkRuntimeContext,
@@ -10,17 +8,9 @@ import {
 } from "@/features/network/runtime/NetworkRuntimeSource";
 import { ProxyHistoryPage } from "./ProxyHistoryPage";
 
-/** Proxy → Web requests for an administrator, inside the Network shell. */
+/** `/network/proxy/requests` showed the same page as Web requests in the side nav; its links still work. */
 export function ProxyHistoryRoute() {
-  const household = useNetworkHousehold();
-  const isAdmin = useNetworkAdmin(household.id);
-  const href = useHref(`/network/proxy-requests/${household.id}`);
-  return (
-    <ProxyHistoryPage
-      householdId={household.id}
-      eventsLink={isAdmin ? new URL(href, window.location.origin).href : null}
-    />
-  );
+  return <Navigate to="/network/web-requests" replace />;
 }
 
 /**
@@ -30,10 +20,7 @@ export function ProxyHistoryRoute() {
  */
 export function ScopedProxyHistoryRoute() {
   const { householdId = "" } = useParams();
-  usePageHeader({
-    title: "Web requests",
-    description: "Requests the proxy workers reported for this household.",
-  });
+  usePageHeader({ title: "Web requests" });
   const inherited = useContext(NetworkRuntimeContext);
   const http = useMemo(() => createHttpRuntime(householdId), [householdId]);
   const runtime = inherited !== unavailableRuntime ? inherited : http;

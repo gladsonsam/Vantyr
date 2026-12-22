@@ -60,7 +60,7 @@ export function toScriptEvents(data: { rows: ScheduledScriptEvent[] }): UnifiedE
     agent_id: r.agent_id,
     agent_name: r.agent_name,
     rule_name: `${r.rule_name || "Unknown script"}${r.is_manual ? " (run manually)" : ""}`,
-    detail: r.output || "No output",
+    detail: r.output ?? "",
     status: r.status,
     time: r.expected_fire_time,
   }));

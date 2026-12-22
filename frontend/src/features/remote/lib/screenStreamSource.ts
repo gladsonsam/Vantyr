@@ -38,7 +38,6 @@ export interface FrameSourceOptions {
 }
 
 export interface FrameRenderProps {
-  layout: "embedded" | "card";
   /** The live view is on (tab visible, capture available). */
   streamEnabled: boolean;
   /** A frame is loaded and should be visible. */

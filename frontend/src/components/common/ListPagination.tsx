@@ -1,50 +1,40 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 
-/** Consistent paging for rule, script and event tables, with optional row count. */
+/** Paging for a list card; nothing for a single page. */
 export function ListPagination({
   page,
   pages,
   onPageChange,
-  count,
-  item = "item",
 }: {
   page: number;
   pages: number;
   onPageChange: (page: number) => void;
-  count?: number;
-  item?: string;
 }) {
-  if (pages <= 1 && count === undefined) return null;
+  if (pages <= 1) return null;
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 px-4 py-3">
-      <p className="text-xs text-muted-foreground tabular-nums">
-        {pages > 1 && `Page ${page} of ${pages}`}
-        {pages > 1 && count !== undefined && " / "}
-        {count !== undefined && `${count} ${item}${count === 1 ? "" : "s"}`}
-      </p>
-      {pages > 1 && (
-        <div className="flex gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={page <= 1}
-            onClick={() => onPageChange(page - 1)}
-            aria-label="Previous page"
-          >
-            <ChevronLeft /> Previous
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={page >= pages}
-            onClick={() => onPageChange(page + 1)}
-            aria-label="Next page"
-          >
-            Next <ChevronRight />
-          </Button>
-        </div>
-      )}
+    <div className="flex items-center justify-end gap-1 border-t border-border/50 px-5 py-2">
+      <span className="px-2 text-sm text-muted-foreground tabular-nums">
+        {page} of {pages}
+      </span>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        disabled={page <= 1}
+        onClick={() => onPageChange(page - 1)}
+        aria-label="Previous page"
+      >
+        <ChevronLeft />
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        disabled={page >= pages}
+        onClick={() => onPageChange(page + 1)}
+        aria-label="Next page"
+      >
+        <ChevronRight />
+      </Button>
     </div>
   );
 }

@@ -25,12 +25,21 @@ export function isApiError(e: unknown): e is ApiError {
   return e instanceof ApiError;
 }
 
+/** The server gave no reason of its own; a status and a path mean nothing to the person reading. */
+function plainHttpError(e: ApiError): string | null {
+  if (!/^HTTP \d+/.test(e.message)) return null;
+  if (e.status === 403) return "Your account doesn’t have access to this.";
+  if (e.status === 404) return "This server doesn’t have this.";
+  if (e.status >= 500) return `The server isn’t responding properly (error ${e.status}).`;
+  return `The server refused this (error ${e.status}).`;
+}
+
 /**
  * Human-readable message for any caught value. Prefers the `ApiError`/`Error` message over
  * `String(e)` (which yields noisy `"Error: …"` / `"[object Object]"` text in the UI).
  */
 export function errorText(e: unknown): string {
-  if (isApiError(e)) return e.message;
+  if (isApiError(e)) return plainHttpError(e) ?? e.message;
   if (e instanceof Error) return e.message;
   if (typeof e === "string") return e;
   return String(e);

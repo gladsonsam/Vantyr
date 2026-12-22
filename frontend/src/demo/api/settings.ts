@@ -1,3 +1,4 @@
+import { demoUpdate } from "@/demo/demoEvents";
 import type { ApiClient } from "@/api";
 import type { RetentionPolicy } from "@/api/types";
 import { publishServerVersion } from "@/api/serverVersionStore";
@@ -55,7 +56,10 @@ export function demoSettingsApi(): Partial<ApiClient> {
       autoUpdate.delete(id);
       return { global: { enabled: globalAutoUpdate }, override: null };
     },
-    agentUpdateNow: async () => ({ ok: true }),
+    agentUpdateNow: async (id) => {
+      demoUpdate(String(id), "0.2.9");
+      return { ok: true };
+    },
     settingsVersionGet: async () => {
       const result = {
         server_version: "0.2.9-demo",

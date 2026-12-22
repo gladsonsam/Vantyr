@@ -44,6 +44,8 @@ export type WsEvent =
       data?: {
         path?: string;
         items?: { name: string; is_dir: boolean; size: number }[];
+        /** Why the folder couldn't be read (agents from 0.2.3). */
+        error?: string;
       };
     }
   | {

@@ -166,15 +166,15 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
     detectsStalls: true,
     selfLive: false,
     stop,
-    render: ({ layout, streamEnabled, visible, transform }) => (
+    render: ({ streamEnabled, visible, transform }) => (
       <canvas
         ref={attachCanvas}
         role="img"
         aria-label="Agent screen"
-        className={layout === "card" ? "vantyr-screen-image" : undefined}
         style={{
           transform,
-          ...(layout === "embedded" ? ({ position: "absolute", inset: 0 } as const) : {}),
+          position: "absolute",
+          inset: 0,
           width: "100%",
           height: "100%",
           objectFit: "contain",

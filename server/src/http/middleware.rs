@@ -7,9 +7,11 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderValue};
-use axum::http::{HeaderName, Method, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderName, Method, StatusCode, Version};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 
 use crate::state::AppState;
@@ -44,6 +46,31 @@ pub async fn set_static_cache_headers(req: Request<Body>, next: Next) -> Respons
     }
 
     res
+}
+
+/// Text worth compressing. An allow list, so the live screen, audio and downloads are passed on byte
+/// for byte as they are produced and images are not compressed twice.
+fn is_compressible(_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions) -> bool {
+    const TYPES: [&str; 8] = [
+        "application/json",
+        "application/javascript",
+        "application/manifest+json",
+        "image/svg+xml",
+        "text/css",
+        "text/html",
+        "text/javascript",
+        "text/plain",
+    ];
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|content_type| TYPES.iter().any(|t| content_type.starts_with(t)))
+}
+
+/// Compresses text responses. The dashboard's own files arrive here already compressed (see
+/// `ServeDir::precompressed_br` in `app.rs`) and are left alone.
+pub fn compression_layer() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(SizeAbove::new(1024).and(is_compressible))
 }
 
 pub async fn record_http_metrics(
@@ -121,4 +148,52 @@ pub fn cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
             header::CONTENT_TYPE,
             HeaderName::from_static("x-csrf-token"),
         ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    async fn encoding_of(content_type: &'static str, bytes: usize) -> Option<String> {
+        let app =
+            Router::new()
+                .route(
+                    "/",
+                    get(move || async move {
+                        ([(header::CONTENT_TYPE, content_type)], "a".repeat(bytes))
+                    }),
+                )
+                .layer(compression_layer());
+        let request = Request::get("/")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .map(|v| v.to_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn text_is_compressed_and_streams_are_not() {
+        assert_eq!(
+            encoding_of("application/json", 4096).await.as_deref(),
+            Some("br")
+        );
+        for untouched in [
+            "multipart/x-mixed-replace; boundary=mjpegframe",
+            "application/vnd.vantyr.h264",
+            "audio/pcm",
+            "application/octet-stream",
+            "text/event-stream",
+            "image/jpeg",
+        ] {
+            assert_eq!(encoding_of(untouched, 4096).await, None, "{untouched}");
+        }
+        assert_eq!(encoding_of("application/json", 100).await, None);
+    }
 }

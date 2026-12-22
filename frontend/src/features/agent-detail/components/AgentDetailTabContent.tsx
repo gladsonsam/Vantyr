@@ -1,4 +1,6 @@
+import { lazyPage } from "@/app/lazyPage";
 import type { DashboardRole, Agent, AgentInfo } from "@/api/types";
+import { osFromInfo } from "@/features/agent-detail/lib/agentStatus";
 import type { TabKey } from "@/features/agent-detail/lib/agentTabNav";
 import type { Session } from "@/features/activity/sessionAggregator";
 import { SpecsTab } from "@/features/agent-detail/tabs/SpecsTab";
@@ -13,10 +15,14 @@ import { SoftwareTab } from "@/features/agent-detail/tabs/SoftwareTab";
 import { ScriptsTab } from "@/features/agent-detail/tabs/ScriptsTab";
 import { AgentSettingsTab } from "@/features/agent-settings/AgentSettingsTab";
 import { ControlTab } from "@/features/remote/components/ControlTab";
-import { TerminalTab } from "@/features/remote/components/TerminalTab";
 import { ActivityTimeline } from "@/features/activity/ActivityTimeline";
 import { RecallDayPanel } from "@/features/recall/components/RecallDayPanel";
 import { RecallView } from "@/features/recall/components/RecallView";
+
+// Brings a whole terminal emulator with it.
+const TerminalTab = lazyPage(() =>
+  import("@/features/remote/components/TerminalTab").then((m) => m.TerminalTab),
+);
 
 interface AgentDetailTabContentProps {
   tab: TabKey;
@@ -108,7 +114,12 @@ export function AgentDetailTabContent(props: AgentDetailTabContentProps) {
       return <EventsTab agentId={agent.id} onViewTimeline={onViewTimelineFromAlerts} />;
     case "files":
       return (
-        <FilesTab agentId={agent.id} sendWsMessage={sendWsMessage} dashboardRole={dashboardRole} />
+        <FilesTab
+          agentId={agent.id}
+          online={agent.online}
+          sendWsMessage={sendWsMessage}
+          dashboardRole={dashboardRole}
+        />
       );
     case "logs":
       return <AgentLogsTab agentId={agent.id} />;
@@ -121,7 +132,6 @@ function AgentManagementTabs({
   tab,
   agent,
   dashboardRole,
-  sendWsMessage,
   isAdmin,
   onOpenAgentGroups,
   onDeleteAgent,
@@ -133,10 +143,8 @@ function AgentManagementTabs({
         <ControlTab
           agentId={agent.id}
           agentName={agent.name}
-          agentOnline={agent.online}
           isAdmin={isAdmin}
           agentInfo={resolvedInfo}
-          sendWsMessage={sendWsMessage}
         />
       );
     case "terminal":
@@ -155,6 +163,7 @@ function AgentManagementTabs({
           agentName={agent.name}
           agentOnline={agent.online}
           agentVersion={resolvedInfo?.agent_version ?? null}
+          os={osFromInfo(resolvedInfo)}
           isAdmin={isAdmin}
           dashboardRole={dashboardRole}
           onOpenAgentGroups={onOpenAgentGroups}

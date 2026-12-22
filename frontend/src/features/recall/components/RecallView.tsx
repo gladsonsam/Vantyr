@@ -1,11 +1,9 @@
-import "./recall.css";
 import type { Dispatch, ReactNode, RefObject, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, AlertDescription, AlertTitle } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
-import { RefreshCw } from "lucide-react";
-import { ToggleGroup, ToggleGroupItem } from "@vantyr/ui/components/toggle-group";
+import { RefreshButton } from "@/components/common/RefreshButton";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { loadFramePages } from "@/features/recall/lib/recallPaging";
 import { api, errorText } from "@/api";
 import type {
@@ -16,22 +14,15 @@ import type {
   ScreenFrame,
 } from "@/api/types";
 import { RecallPlayer } from "./RecallPlayer";
-import { RecallNavigation } from "./RecallNavigation";
-import { RecallDayCoverageNote, RecallDayStepper } from "./RecallDayPicker";
-import { HelpTip } from "@/components/common/HelpTip";
+import { RecallMomentTools } from "./RecallMomentTools";
+import { RecallDayStepper } from "./RecallDayPicker";
 import { frameIndexAt } from "@/features/recall/lib/recallPlayback";
 import type { SavedSearch } from "@/features/recall/lib/recallRetrieval";
 import { useRecallPreferenceKey } from "@/features/recall/hooks/useRecallPreferenceKey";
 import { RecallSearch } from "./RecallSearch";
 import { recallQueries } from "@/api/queries/recall";
 import { describeEmptyRange, latestRecordedDay } from "@/features/recall/lib/recallDefaults";
-import {
-  todayIso,
-  dayIn,
-  dayRange,
-  shortDateIn,
-  timeWithSecondsIn,
-} from "@/features/recall/lib/recallFormat";
+import { todayIso, dayIn, dayRange } from "@/features/recall/lib/recallFormat";
 
 export type RangePreset = "6h" | "24h" | "7d";
 
@@ -40,6 +31,12 @@ const RANGE_MS: Record<RangePreset, number> = {
   "24h": 24 * 3600 * 1000,
   "7d": 7 * 24 * 3600 * 1000,
 };
+
+const RANGES = [
+  { value: "6h", label: "6h", title: "Last 6 hours", ariaLabel: "Last 6 hours" },
+  { value: "24h", label: "24h", title: "Last 24 hours", ariaLabel: "Last 24 hours" },
+  { value: "7d", label: "7d", title: "Last 7 days", ariaLabel: "Last 7 days" },
+];
 
 /** Frames pulled per range. The server clamps well above this. */
 const FRAME_LIMIT = 3000;
@@ -122,8 +119,7 @@ export function RecallView(props: RecallViewProps) {
     visibleActivity,
     loadingPlayback,
     playbackEmptyMessage,
-    rangeStatus,
-    rangeNeedsAttention,
+    incomplete,
     navigationTimezone,
     displayedFrame,
   } = useRecallModel(props);
@@ -146,93 +142,18 @@ export function RecallView(props: RecallViewProps) {
       <div className="flex flex-col gap-4">
         {agentPicker}
         <p className="text-sm text-muted-foreground">
-          {emptyMessage ?? "Select an agent to replay its screen history."}
+          {emptyMessage ?? "Choose a device to replay its screen."}
         </p>
       </div>
     );
   }
 
-  const tzLabel = navigationTimezone ?? dayTimezone ?? "your browser's timezone";
   return (
     <div className="flex flex-col gap-4">
-      <section aria-label="Recall controls" className="flex flex-col gap-2">
-        <div className="recall-controls flex flex-wrap items-center gap-2">
-          {agentPicker}
-          {dayContext && (
-            <RecallDayStepper
-              agentId={agentId}
-              day={summaryDay}
-              onChange={changeDay}
-              timezone={dayContext.timezone}
-              coverageScope={dayContext.coverageScope}
-              onSeek={dayContextWithReveal?.onSeek}
-            />
-          )}
-          <ToggleGroup
-            size="sm"
-            spacing={0}
-            className="rounded-lg bg-muted/70 p-0.5"
-            aria-label="Show the most recent"
-            value={rangeKind === "preset" ? [preset] : []}
-            onValueChange={(value) => {
-              changePreset(value);
-            }}
-          >
-            <ToggleGroupItem
-              value="6h"
-              aria-label="Last 6 hours"
-              className="rounded-md! px-2.5 aria-pressed:bg-background"
-            >
-              Last 6h
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="24h"
-              aria-label="Last 24 hours"
-              className="rounded-md! px-2.5 aria-pressed:bg-background"
-            >
-              Last 24h
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="7d"
-              aria-label="Last 7 days"
-              className="rounded-md! px-2.5 aria-pressed:bg-background"
-            >
-              Last 7d
-            </ToggleGroupItem>
-          </ToggleGroup>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="ml-auto size-9"
-            onClick={reloadRange}
-            disabled={loadingFrames}
-            aria-label="Reload"
-            title="Reload this window"
-          >
-            <RefreshCw className={loadingFrames ? "animate-spin" : undefined} />
-          </Button>
-        </div>
-        <p
-          role="status"
-          className={`flex flex-wrap items-center gap-x-1.5 text-xs [overflow-wrap:anywhere] ${rangeNeedsAttention ? "text-warning" : "text-muted-foreground"}`}
-        >
-          <span>
-            {shortDateIn(dayTimezone, range.fromMs)} {timeWithSecondsIn(dayTimezone, range.fromMs)}{" "}
-            – {shortDateIn(dayTimezone, range.toMs)} {timeWithSecondsIn(dayTimezone, range.toMs)}
-          </span>
-
-          <span>{rangeStatus}</span>
-
-          <span className="flex items-center gap-1">
-            Times in {tzLabel}
-            <HelpTip>
-              Timestamps use the device's own timezone when it is known. Older captures may have
-              expired under the retention settings.
-            </HelpTip>
-          </span>
-        </p>
+      <section aria-label="Recall controls" className="flex flex-wrap items-center gap-2">
+        {agentPicker}
         {dayContext && (
-          <RecallDayCoverageNote
+          <RecallDayStepper
             agentId={agentId}
             day={summaryDay}
             onChange={changeDay}
@@ -240,29 +161,40 @@ export function RecallView(props: RecallViewProps) {
             coverageScope={dayContext.coverageScope}
           />
         )}
+        <SegmentToggle
+          label="Show the most recent"
+          value={rangeKind === "preset" ? preset : ""}
+          onChange={changePreset}
+          options={RANGES}
+        />
+        <RefreshButton onClick={reloadRange} loading={loadingFrames} />
+        <RecallSearch
+          key={`search:${agentId}`}
+          agentId={agentId}
+          monitor={monitor}
+          onSeek={(iso, display, id) => {
+            seekSearchResult(iso, display, id);
+            revealPlayer();
+          }}
+          timezone={dayTimezone}
+          range={range}
+          preferencesKey={preferencesKey}
+          initialSearch={searchState}
+          initialSearchError={initialSearchError}
+          onSearchStateChange={changeSearchState}
+        />
       </section>
-
-      <RecallSearch
-        key={`search:${agentId}`}
-        agentId={agentId}
-        monitor={monitor}
-        onSeek={(iso, display, id) => {
-          seekSearchResult(iso, display, id);
-          revealPlayer();
-        }}
-        timezone={dayTimezone}
-        range={range}
-        preferencesKey={preferencesKey}
-        initialSearch={searchState}
-        initialSearchError={initialSearchError}
-        onSearchStateChange={changeSearchState}
-      />
 
       {error && (
         <Alert variant="destructive">
-          <AlertTitle>Couldn't load captures</AlertTitle>
+          <AlertTitle>Couldn’t load the recording</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
+      )}
+      {incomplete && (
+        <p role="status" className="text-sm text-warning">
+          Some captures are missing here. A shorter time may load them all.
+        </p>
       )}
 
       <div ref={playerRef} className="scroll-mt-24">
@@ -282,32 +214,31 @@ export function RecallView(props: RecallViewProps) {
           monitor={monitor}
           onMonitorChange={changeMonitor}
           emptyMessage={playbackEmptyMessage}
+          tools={
+            <RecallMomentTools
+              key={agentId}
+              agentId={agentId}
+              timezone={navigationTimezone}
+              atMs={playheadMs}
+              monitor={monitor}
+              displayedFrame={displayedFrame}
+              preferencesKey={preferencesKey}
+              search={searchState}
+              onSeek={seekNavigation}
+              onMonitor={selectNavigationMonitor}
+              onRange={changeRange}
+            />
+          }
         />
       </div>
 
-      <RecallNavigation
-        key={agentId}
-        agentId={agentId}
-        timezone={navigationTimezone}
-        atMs={playheadMs}
-        monitor={monitor}
-        displayedFrame={displayedFrame}
-        preferencesKey={preferencesKey}
-        search={searchState}
-        onSeek={(iso) => {
-          seekNavigation(iso);
-          revealPlayer();
-        }}
-        onMonitor={selectNavigationMonitor}
-        onRange={changeRange}
-      />
       {children && dayContextWithReveal ? children(dayContextWithReveal) : null}
     </div>
   );
 }
 
 /**
- * Search results, bookmarks and day sessions sit away from the player; landing on a moment
+ * Search results and day sessions sit away from the player; landing on a moment
  * brings the player into view so the click visibly "does something".
  */
 function useRevealPlayer() {
@@ -517,9 +448,8 @@ function useRecallModel(props: RecallViewProps) {
   );
 
   const changePreset = useCallback(
-    (value: string[]) => {
-      const next = value[0] as RangePreset | undefined;
-      if (!next) return;
+    (value: string) => {
+      const next = value as RangePreset;
       pendingPlayheadRef.current = null;
       const toMs = Date.now();
       setPreset(next);
@@ -873,8 +803,11 @@ function useRecallFrames({
         // Consume a seeded seek only after all pages arrive, including its target.
         const want = pendingPlayheadRef.current;
         pendingPlayheadRef.current = null;
+        const first = loadedFrames[0];
         const last = loadedFrames[loadedFrames.length - 1];
-        setPlayheadMs(want ?? (last ? Date.parse(last.captured_at) : range.toMs));
+        // A day opens on its first capture, not on the empty hours before it.
+        if (want != null && first) setPlayheadMs(Math.max(want, Date.parse(first.captured_at)));
+        else setPlayheadMs(want ?? (last ? Date.parse(last.captured_at) : range.toMs));
       })
       .catch((e) => alive && setError(errorText(e)))
       .finally(() => {
@@ -1093,15 +1026,6 @@ function recallDisplay(state: {
   const current = state.loadedScope === state.frameScope;
   const loadingPlayback =
     state.loadingFrames || state.monitorsScope !== state.windowScope || (!current && !state.error);
-  let rangeStatus: string;
-  const count = (n: number) => `${n.toLocaleString()} ${n === 1 ? "capture" : "captures"}`;
-  if (loadingPlayback) rangeStatus = `Loading… ${count(current ? state.frames.length : 0)} so far`;
-  else if (state.error) rangeStatus = "Loading failed; the captures shown may be partial";
-  else if (state.frameComplete === true) rangeStatus = `${count(state.frames.length)} loaded`;
-  else if (state.frameComplete === false)
-    rangeStatus = `${count(state.frames.length)} loaded; this range is incomplete`;
-  else
-    rangeStatus = `${count(state.frames.length)} loaded; the server doesn't say whether the range is complete`;
   const displayedFrame =
     current && !state.loadingFrames && state.identityReady
       ? (state.frames.find(
@@ -1116,8 +1040,7 @@ function recallDisplay(state: {
     visibleFrames: current ? state.frames : [],
     visibleActivity: current ? state.activity : null,
     loadingPlayback,
-    rangeStatus,
-    rangeNeedsAttention: !loadingPlayback && (Boolean(state.error) || state.frameComplete !== true),
+    incomplete: !loadingPlayback && !state.error && state.frameComplete === false,
     displayedFrame,
     navigationTimezone: state.loadedDayScope === state.dayScope ? state.dayTimezone : null,
     playbackEmptyMessage:

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
+import { HelpTip } from "@/components/common/HelpTip";
 import { errorText } from "@/api/client";
 import {
   useRecalcUrlSessionsMutation,
@@ -28,15 +29,12 @@ export function UrlRecalcActions({ onError }: { onError: (message: string) => vo
 
   return (
     <section aria-labelledby="override-apply-heading" className="flex flex-col gap-3">
-      <div>
-        <h3 id="override-apply-heading" className="font-heading text-base font-medium">
-          Apply to history
-        </h3>
-        <p className="text-sm text-muted-foreground">
-          Changes to overrides and lists apply to new visits. Use these to update what is already
-          stored (up to 100,000 recent items).
-        </p>
-      </div>
+      <h3 id="override-apply-heading" className="flex items-center gap-1.5 font-medium">
+        Apply to history
+        <HelpTip>
+          Changes only affect new visits until you apply them. Covers up to 100,000 recent items.
+        </HelpTip>
+      </h3>
       <div className="flex flex-wrap gap-2">
         <Button
           variant="outline"
@@ -45,11 +43,11 @@ export function UrlRecalcActions({ onError }: { onError: (message: string) => vo
           onClick={() =>
             void run(async () => {
               const { enqueued } = await recalcVisits.mutateAsync();
-              return `Queued ${plural(enqueued, "visit", "visits")} that had no category for categorizing.`;
+              return `Queued ${plural(enqueued, "visit", "visits")}.`;
             })
           }
         >
-          {recalcVisits.isPending && <Spinner />} Categorize uncategorized visits
+          {recalcVisits.isPending && <Spinner />} Fill in missing categories
         </Button>
         <Button
           variant="outline"
@@ -58,11 +56,11 @@ export function UrlRecalcActions({ onError }: { onError: (message: string) => vo
           onClick={() =>
             void run(async () => {
               const { updated } = await recalcSessions.mutateAsync();
-              return `Re-checked recent sessions against the overrides and lists. Updated ${plural(updated, "session", "sessions")}.`;
+              return `Updated ${plural(updated, "session", "sessions")}.`;
             })
           }
         >
-          {recalcSessions.isPending && <Spinner />} Re-categorize recent sessions
+          {recalcSessions.isPending && <Spinner />} Recheck recent sessions
         </Button>
       </div>
       {result ? (

@@ -14,7 +14,7 @@ import type {
   DnsOperation,
 } from "@/api/types";
 
-export const CONFLICT_MESSAGE = "The configuration changed since you loaded it.";
+export const CONFLICT_MESSAGE = "The configuration changed since you loaded it";
 /**
  * The server's exact message for a stale `expected_config_version`. There is no machine-readable code,
  * and not every 409 is a stale version (a conflicting list id, an exhausted counter), so this text is
@@ -109,7 +109,7 @@ export function useDnsEditor(householdId: string, desired: DnsDesiredView | null
   const submit = useCallback(
     async (operations: DnsOperation[], basis: DnsBasis) => {
       if (conflictRef.current)
-        throw new Error(`${CONFLICT_MESSAGE} Reload to see the latest before changing anything.`);
+        throw new Error(`${CONFLICT_MESSAGE}. Reload to see the latest before changing anything.`);
       if (basis.basisVersion !== latest.current.version) throw new Error(STALE_MESSAGE);
       const problems = validateDnsOperations(operations, basis.basisConfig, basis.basisVersion);
       if (problems.length > 0) throw new Error(problems[0]!.message);
@@ -159,7 +159,9 @@ export function useDnsEditor(householdId: string, desired: DnsDesiredView | null
       setMessage(null);
       try {
         if (conflictRef.current)
-          throw new Error(`${CONFLICT_MESSAGE} Reload to see the latest before changing anything.`);
+          throw new Error(
+            `${CONFLICT_MESSAGE}. Reload to see the latest before changing anything.`,
+          );
         if (renderedVersion !== latest.current.version) throw new Error(STALE_MESSAGE);
         return await request(latest.current.version);
       } catch (e) {

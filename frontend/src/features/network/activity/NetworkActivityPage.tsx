@@ -1,9 +1,11 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { lazy, Suspense, useContext, useId, useMemo, useState, type ReactNode } from "react";
 import { Link, Navigate, useHref, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { Activity, Pause, Play, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
-import { Tabs, TabsList, TabsTrigger } from "@vantyr/ui/components/tabs";
+import type { InfiniteData, UseInfiniteQueryResult } from "@tanstack/react-query";
+import { Pause, Play, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@vantyr/ui/components/input-group";
 import { Popover, PopoverContent, PopoverTrigger } from "@vantyr/ui/components/popover";
 import {
   Select,
@@ -15,12 +17,12 @@ import {
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { isApiError } from "@/api";
 import { usePageHeader } from "@/app/shell/usePageHeader";
-import { EmptyState } from "@/components/common/EmptyState";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { PageLoading } from "@/features/network/components/PageLoading";
-import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { useDebouncedCommit } from "@/features/network/lib/useDebouncedCommit";
 import { createHttpRuntime } from "@/features/network/runtime/httpRuntime";
 import {
@@ -32,15 +34,20 @@ import type {
   Availability,
   DnsStats,
   Effect,
+  EventsPage,
   NetworkEvent,
 } from "@/features/network/runtime/types";
 import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
 import { ActivityTable } from "./ActivityTable";
 import { eventDecision } from "./evidenceLib";
-import { RetentionLine } from "./RetentionLine";
 import { useActivityEvents, useResetActivityEvents } from "./useActivityEvents";
 
 const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RESULTS: { value: "all" | Effect; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "deny", label: "Blocked" },
+  { value: "allow", label: "Allowed" },
+];
 type DeviceOption = { id: string; label: string; key: string };
 function instant(value: string, end = false) {
   if (!value) return undefined;
@@ -137,7 +144,7 @@ function NetworkDnsActivity() {
 }
 
 export function ScopedActivityPage({ householdId }: { householdId: string }) {
-  usePageHeader({ title: "Query log", description: "DNS requests from your network." });
+  usePageHeader({ title: "Query log" });
   const inherited = useContext(NetworkRuntimeContext);
   const http = useMemo(() => createHttpRuntime(householdId), [householdId]);
   return (
@@ -197,7 +204,7 @@ function RefreshControls({
       <Button
         variant={live ? "default" : "outline"}
         aria-pressed={live}
-        title="Show new queries as they arrive"
+        title="Show new lookups as they arrive"
         onClick={() => setLive(!live)}
       >
         {live ? <Pause /> : <Play />}
@@ -209,12 +216,11 @@ function RefreshControls({
 
 function StaleQueriesNotice({ onRetry }: { onRetry: () => void }) {
   return (
-    <p role="alert" className="text-sm text-destructive">
-      Couldn’t refresh. Showing the last received queries.{" "}
-      <button type="button" onClick={onRetry} className="underline underline-offset-4">
-        Retry
-      </button>
-    </p>
+    <ActionNotice
+      tone="warning"
+      title="Couldn’t refresh. Showing the last lookups we have."
+      action={<RetryButton onClick={onRetry} />}
+    />
   );
 }
 
@@ -272,85 +278,84 @@ function ActivityContent({
     setToValue("");
   };
   const pages = list.data?.pages ?? [];
-  const first = pages[0];
   const events = loadedDnsEvents(pages, decision);
   const counts = readyData(stats.data);
-  const firstData = readyData(first);
-  const lastActivity = firstData?.lastIngestAt ?? counts?.lastIngestAt;
-  const permissionDenied = scoped && !list.data && isAccessError(list.error);
+  const firstData = readyData(pages[0]);
+  const canLoadOlder = !live && list.hasNextPage;
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-52 flex-1">
-          <Search
-            aria-hidden
-            className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
-          />
-          <Input
-            aria-label="Search websites"
-            placeholder="Search websites…"
-            className="pl-9"
-            value={draft}
-            maxLength={128}
-            autoComplete="off"
-            onChange={(event) => {
-              setDraft(event.target.value);
-              commitSearch(event.target.value);
-            }}
-          />
-        </div>
-        <DeviceFilter options={deviceOptions} device={device} setDevice={setDevice} />
-        <MoreFilters
-          id={id}
-          fromValue={fromValue}
-          live={live}
-          setFromValue={setFromValue}
-          toValue={toValue}
-          setToValue={setToValue}
-          rangeProblem={rangeProblem}
-          pageSize={pageSize}
-          setPageSize={setPageSize}
-          scopedLink={scopedLink}
-        />
-        <RefreshControls
-          refreshing={list.isFetching}
-          onRefresh={refresh}
-          live={live}
-          setLive={setLive}
-        />
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Tabs value={decision} onValueChange={(value) => setDecision(value as "all" | Effect)}>
-            <TabsList aria-label="Result">
-              <TabsTrigger value="all">All</TabsTrigger>
-              <TabsTrigger value="deny">Blocked</TabsTrigger>
-              <TabsTrigger value="allow">Allowed</TabsTrigger>
-            </TabsList>
-          </Tabs>
+      {list.isError && list.data ? <StaleQueriesNotice onRetry={refresh} /> : null}
+      <SectionCard rows label="Query log">
+        <div className="flex flex-wrap items-center gap-2 px-5 py-3">
+          <InputGroup className="min-w-52 flex-1">
+            <InputGroupAddon>
+              <Search />
+            </InputGroupAddon>
+            <InputGroupInput
+              type="search"
+              aria-label="Search websites"
+              placeholder="Search websites"
+              value={draft}
+              maxLength={128}
+              autoComplete="off"
+              onChange={(event) => {
+                setDraft(event.target.value);
+                commitSearch(event.target.value);
+              }}
+            />
+          </InputGroup>
           {filtered ? (
-            <Button variant="ghost" size="sm" onClick={clear}>
+            <Button variant="ghost" onClick={clear}>
               Clear
             </Button>
           ) : null}
+          <SegmentToggle<"all" | Effect>
+            label="Result"
+            value={decision}
+            onChange={setDecision}
+            options={RESULTS}
+          />
+          <DeviceFilter options={deviceOptions} device={device} setDevice={setDevice} />
+          <MoreFilters
+            id={id}
+            fromValue={fromValue}
+            live={live}
+            setFromValue={setFromValue}
+            toValue={toValue}
+            setToValue={setToValue}
+            rangeProblem={Boolean(rangeProblem)}
+            pageSize={pageSize}
+            setPageSize={setPageSize}
+            scopedLink={scopedLink}
+            keepDays={firstData?.retention.keepDays}
+          />
+          <RefreshControls
+            refreshing={list.isFetching}
+            onRefresh={refresh}
+            live={live}
+            setLive={setLive}
+          />
         </div>
-        <LogSummary counts={counts} lastActivity={lastActivity} failed={live && list.isError} />
-      </div>
-      {
         <ActivityLogResults
-          permissionDenied={permissionDenied}
+          permissionDenied={scoped && !list.data && isAccessError(list.error)}
           list={list}
           refresh={refresh}
-          first={first}
           events={events}
           filtered={filtered}
-          clear={clear}
           scoped={scoped}
         />
-      }
-      {list.isError && list.data ? <StaleQueriesNotice onRetry={refresh} /> : null}
-      {<LoadOlderQueries live={live} list={list} />}
-      {firstData ? <RetentionLine page={firstData} /> : null}
+        {counts || canLoadOlder ? (
+          <div className="flex min-h-13 flex-wrap items-center justify-between gap-3 px-5 py-2.5">
+            <LogSummary counts={counts} />
+            {canLoadOlder ? <LoadOlderButton list={list} /> : null}
+          </div>
+        ) : null}
+      </SectionCard>
+      {firstData?.truncated || firstData?.paginationLimited ? (
+        <p className="text-sm text-muted-foreground">
+          Some older lookups may be missing. Narrow the time range to see more.
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -373,32 +378,13 @@ function loadedDnsEvents(
   return events;
 }
 
-/** One line on the last day, so the table starts near the top of the page. */
-function LogSummary({
-  counts,
-  lastActivity,
-  failed,
-}: {
-  counts: DnsStats | undefined;
-  lastActivity: string | undefined;
-  failed: boolean;
-}) {
+/** One line on the last day. Always rendered, so the button beside it keeps its place. */
+function LogSummary({ counts }: { counts: DnsStats | undefined }) {
+  if (!counts) return <span />;
   return (
-    <p className="text-sm text-muted-foreground tabular-nums" role="status">
-      {failed ? <span className="text-warning">Live update failed. Retrying. </span> : null}
-      {counts ? (
-        <>
-          <span className="text-foreground">{counts.observations.toLocaleString()}</span> lookups in
-          24 hours,{" "}
-          <span className="text-destructive">{counts.blockedObservations.toLocaleString()}</span>{" "}
-          blocked
-        </>
-      ) : null}
-      {lastActivity ? (
-        <span className="max-sm:hidden">
-          {counts ? ". " : ""}Last one <TimeAgo iso={lastActivity} />
-        </span>
-      ) : null}
+    <p className="text-sm text-muted-foreground tabular-nums">
+      {counts.observations.toLocaleString()} lookups in the last 24 hours,{" "}
+      {counts.blockedObservations.toLocaleString()} blocked
     </p>
   );
 }
@@ -458,6 +444,7 @@ function MoreFilters({
   pageSize,
   setPageSize,
   scopedLink,
+  keepDays,
 }: {
   id: string;
   fromValue: string;
@@ -465,10 +452,11 @@ function MoreFilters({
   setFromValue: (value: string) => void;
   toValue: string;
   setToValue: (value: string) => void;
-  rangeProblem: boolean | "" | undefined;
+  rangeProblem: boolean;
   pageSize: string;
   setPageSize: (value: string) => void;
   scopedLink: string | null;
+  keepDays: number | undefined;
 }) {
   return (
     <Popover>
@@ -523,116 +511,77 @@ function MoreFilters({
         </label>
         {scopedLink ? (
           <Link to={scopedLink} className="text-xs underline-offset-4 hover:underline">
-            Page to share with people who only see the log
+            Open the page to share
           </Link>
+        ) : null}
+        {keepDays ? (
+          <p className="text-xs text-muted-foreground">
+            Lookups are kept for {keepDays} {keepDays === 1 ? "day" : "days"}.
+          </p>
         ) : null}
       </PopoverContent>
     </Popover>
   );
 }
 
+type EventsList = UseInfiniteQueryResult<InfiniteData<Availability<EventsPage>>, Error>;
+
 function ActivityLogResults({
   permissionDenied,
   list,
   refresh,
-  first,
   events,
   filtered,
-  clear,
   scoped,
 }: {
   permissionDenied: boolean;
-  list: import("@tanstack/react-query").UseInfiniteQueryResult<
-    import("@tanstack/query-core").InfiniteData<
-      Availability<import("@/features/network/runtime/types").EventsPage>,
-      unknown
-    >,
-    Error
-  >;
+  list: EventsList;
   refresh: () => void;
-  first: Availability<import("@/features/network/runtime/types").EventsPage> | undefined;
   events: NetworkEvent[];
   filtered: boolean;
-  clear: () => void;
   scoped: boolean;
 }) {
   const canAct = useOptionalDnsManagement() !== null;
+  const first = list.data?.pages[0];
   if (permissionDenied)
-    return (
-      <EmptyState
-        title="Query log access required"
-        description="Ask an administrator for Network events access."
-      />
-    );
+    return <SectionEmpty>Ask an administrator for Network events access.</SectionEmpty>;
   if (list.isPending) return <PageLoading />;
   if (list.isError && !list.data)
     return (
-      <EmptyState
-        title="Couldn’t load queries"
-        action={
-          <Button variant="outline" onClick={refresh}>
-            Try again
-          </Button>
-        }
-      />
+      <div role="alert" className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <p className="text-sm text-destructive">Couldn’t load the query log</p>
+        <RetryButton onClick={refresh} />
+      </div>
     );
-  if (first?.state === "unavailable")
-    return <EmptyState title="Query history unavailable" description={first.reason} />;
-  if (events.length === 0)
-    return (
-      <EmptyState
-        title={filtered ? "No matching queries" : "No queries received yet"}
-        description={
-          filtered
-            ? "Try a different domain or clear the filters."
-            : "New DNS requests will appear here when reporting is connected."
-        }
-        icon={<Activity className="size-5" />}
-        iconVariant="icon"
-        action={
-          filtered ? (
-            <Button variant="outline" onClick={clear}>
-              Clear filters
-            </Button>
-          ) : !scoped ? (
-            <Button
-              variant="outline"
-              nativeButton={false}
-              render={<Link to="/network/dns/status" />}
-            >
-              Check DNS status
-            </Button>
-          ) : undefined
-        }
-      />
-    );
+  if (first?.state === "unavailable") return <SectionEmpty>{first.reason}</SectionEmpty>;
+  if (events.length === 0) return <NoLookups filtered={filtered} scoped={scoped} />;
   return <ActivityTable events={events} busy={list.isFetching} canAct={canAct} />;
 }
 
-function LoadOlderQueries({
-  live,
-  list,
-}: {
-  live: boolean;
-  list: import("@tanstack/react-query").UseInfiniteQueryResult<
-    import("@tanstack/query-core").InfiniteData<
-      Availability<import("@/features/network/runtime/types").EventsPage>,
-      unknown
-    >,
-    Error
-  >;
-}) {
-  if (!live && list.hasNextPage)
-    return (
-      <div className="flex justify-center">
-        <Button
-          variant="outline"
-          disabled={list.isFetchingNextPage}
-          onClick={() => void list.fetchNextPage()}
-        >
-          {list.isFetchingNextPage ? <Spinner /> : null}Load older queries
+function NoLookups({ filtered, scoped }: { filtered: boolean; scoped: boolean }) {
+  if (filtered) return <SectionEmpty>No matching lookups</SectionEmpty>;
+  return (
+    <div className="flex flex-col items-center gap-4 px-5 py-12 text-sm">
+      <p className="text-muted-foreground">No lookups yet</p>
+      {scoped ? null : (
+        <Button variant="outline" nativeButton={false} render={<Link to="/network/dns/status" />}>
+          Check gateway status
         </Button>
-      </div>
-    );
-  return null;
+      )}
+    </div>
+  );
+}
+
+function LoadOlderButton({ list }: { list: EventsList }) {
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={list.isFetchingNextPage}
+      onClick={() => void list.fetchNextPage()}
+    >
+      {list.isFetchingNextPage ? <Spinner /> : null}
+      Load older
+    </Button>
+  );
 }

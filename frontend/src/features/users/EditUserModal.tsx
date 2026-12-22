@@ -10,9 +10,8 @@ import {
   DialogTitle,
 } from "@vantyr/ui/components/dialog";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import type { DashboardUser } from "@/api/types";
+import { dashboardRoleLabel, type DashboardUser } from "@/api/types";
 import { DashboardUserAvatar } from "./DashboardUserAvatar";
-import { ROLE_ICON, ROLE_TEXT } from "./roles";
 import { UserAvatarFields } from "./UserAvatarFields";
 import { DialogError } from "./UserDialogParts";
 import { messageOr } from "./messageOr";
@@ -78,7 +77,6 @@ function EditUserForm({
   const { isValid, isSubmitting } = form.formState;
   const values = useWatch({ control: form.control });
   const [error, setError] = useState<string | null>(null);
-  const RoleIcon = ROLE_ICON[user.role];
 
   const submit = form.handleSubmit(async (data) => {
     onBusyChange(true);
@@ -103,18 +101,10 @@ function EditUserForm({
             displayIcon={values.display_icon || null}
             size={48}
           />
-          <span
-            className={`inline-flex items-center gap-1.5 text-sm font-medium ${ROLE_TEXT[user.role]}`}
-          >
-            <RoleIcon className="size-3.5" aria-hidden /> {user.role}
-            {isSelf && <span className="font-normal text-muted-foreground">/ You</span>}
-          </span>
+          <span className="text-sm text-muted-foreground">{dashboardRoleLabel(user.role)}</span>
+          {isSelf && <span className="text-sm text-muted-foreground">You</span>}
         </div>
-        <UserAvatarFields
-          control={form.control}
-          usernameHint="Must be unique on this server."
-          disabled={isSubmitting}
-        />
+        <UserAvatarFields control={form.control} disabled={isSubmitting} />
         <DialogError prefix="Couldn't save" message={error} />
       </div>
       <DialogFooter>

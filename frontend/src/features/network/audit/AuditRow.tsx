@@ -1,64 +1,91 @@
 import { useId, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { AuditStatusBadge } from "@/features/logs/AuditStatusBadge";
 import type { NetworkAuditRow } from "@/api/types";
-import { KeyValueCard, KeyValueGrid } from "@/components/common/resource-detail/KeyValueCard";
-import { formatAuditAction, formatAuditDetail } from "@/features/logs/auditDetail";
+import { auditTone, type AuditTone } from "@/features/logs/auditActions";
+import { formatAuditDetail } from "@/features/logs/auditDetail";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { cn, fmtDateTimePrecise } from "@/lib/utils";
+import type { HouseholdNames } from "@/features/network/components/useHouseholdNames";
+import { cn, fmtDateTime } from "@/lib/utils";
+import { actionText, rowFacts } from "./networkAuditText";
 
-/** One household audit record: title and outcome, muted meta, relative time, and its detail on demand. */
-export function AuditRow({ row }: { row: NetworkAuditRow }) {
+const TONE_CLASS: Record<AuditTone, string> = {
+  ok: "text-muted-foreground",
+  failed: "text-destructive",
+  rejected: "text-warning",
+};
+const TONE_LABEL: Record<AuditTone, string> = {
+  ok: "Succeeded",
+  failed: "Failed",
+  rejected: "Rejected",
+};
+
+/** Phones show what and when; the rest drops to the line below. */
+const FACT = "order-last col-span-3 min-w-0 truncate md:order-none md:col-span-1";
+
+/** One recorded change on one line: what, about what, who, when. Pressing it opens the full record. */
+export function AuditRow({ row, names }: { row: NetworkAuditRow; names: HouseholdNames }) {
   const detailId = useId();
   const [open, setOpen] = useState(false);
-  const title = formatAuditAction(row.action);
-  const { pairs } = formatAuditDetail(row.action, row.detail);
-  const meta = [row.actor, row.client_ip].filter((part): part is string => Boolean(part));
+  const tone = auditTone(row.status);
+  const facts = rowFacts(row, names);
   return (
-    <li className="flex flex-col gap-1 border-b border-border/60 px-4 py-3 last:border-b-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={detailId}
-        onClick={() => setOpen((value) => !value)}
-        className="flex w-full items-baseline justify-between gap-3 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      >
-        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5">
-          <span className="min-w-0 break-words font-medium">{title}</span>
-          <AuditStatusBadge status={row.status} />
+    <li>
+      <div className="relative grid grid-cols-[minmax(0,1fr)_auto_1rem] items-center gap-x-4 gap-y-0.5 px-5 py-2.5 text-sm hover:bg-muted/40 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,0.8fr)_6rem_1rem]">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? detailId : undefined}
+          onClick={() => setOpen((value) => !value)}
+          // The whole row is the target.
+          className="min-w-0 truncate text-left font-medium outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring/50 focus-visible:after:ring-inset"
+        >
+          {actionText(row.action)}
+          <span className="sr-only">, {TONE_LABEL[tone]}</span>
+        </button>
+        <span
+          className={cn(FACT, TONE_CLASS[tone], facts.length === 0 && "max-md:hidden")}
+          title={facts.join(", ") || undefined}
+        >
+          {facts.map((fact) => (
+            <span key={fact} className="mr-3">
+              {fact}
+            </span>
+          ))}
         </span>
-        <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground tabular-nums">
+        <span className={cn(FACT, "text-muted-foreground")} title={row.actor}>
+          {row.actor}
+        </span>
+        <span className="text-right whitespace-nowrap text-muted-foreground">
           <TimeAgo iso={row.ts} />
-          <ChevronDown
-            aria-hidden
-            className={cn(
-              "size-3.5 transition-transform motion-reduce:transition-none",
-              open && "rotate-180",
-            )}
-          />
         </span>
-      </button>
-      <p className="text-xs text-muted-foreground">{meta.join(" / ")}</p>
-      {open ? (
-        <div id={detailId} className="mt-2">
-          <KeyValueGrid className="sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3">
-            <KeyValueCard label="When" format="text">
-              {fmtDateTimePrecise(row.ts)}
-            </KeyValueCard>
-            <KeyValueCard label="Status" format="text">
-              {row.status}
-            </KeyValueCard>
-            <KeyValueCard label="Record" format="code">
-              #{row.id}
-            </KeyValueCard>
-            {pairs.map((pair) => (
-              <KeyValueCard key={pair.label} label={pair.label} format="text">
-                {pair.value}
-              </KeyValueCard>
-            ))}
-          </KeyValueGrid>
-        </div>
-      ) : null}
+        <ChevronDown
+          aria-hidden
+          className={cn("size-4 text-muted-foreground", open && "rotate-180")}
+        />
+      </div>
+      {open ? <AuditRowDetails id={detailId} row={row} /> : null}
     </li>
+  );
+}
+
+function AuditRowDetails({ id, row }: { id: string; row: NetworkAuditRow }) {
+  const facts = [
+    { label: "When", value: fmtDateTime(row.ts) },
+    ...(row.client_ip ? [{ label: "From", value: row.client_ip }] : []),
+    ...formatAuditDetail(row.action, row.detail).pairs,
+    { label: "Entry", value: String(row.id) },
+  ];
+  return (
+    <dl
+      id={id}
+      className="grid gap-x-6 gap-y-1.5 px-5 pt-1 pb-4 text-[0.8125rem] sm:grid-cols-[max-content_minmax(0,1fr)]"
+    >
+      {facts.map((fact) => (
+        <div key={fact.label} className="contents">
+          <dt className="text-muted-foreground">{fact.label}</dt>
+          <dd className="min-w-0 [overflow-wrap:anywhere]">{fact.value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }

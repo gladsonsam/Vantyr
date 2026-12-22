@@ -21,14 +21,6 @@ export function filterLog(text: string, query: string): FilteredLog {
   return { text: kept.join("\n"), shown: kept.length, total: lines.length };
 }
 
-/** "1,204 lines" or "12 of 1,204 lines". */
-export function logCountLabel({ shown, total }: FilteredLog): string {
-  const noun = total === 1 ? "line" : "lines";
-  return shown === total
-    ? `${total.toLocaleString()} ${noun}`
-    : `${shown.toLocaleString()} of ${total.toLocaleString()} ${noun}`;
-}
-
 /** What the empty log box says: loading, failed, nothing matched, or nothing logged. */
 export function logPlaceholder({
   failed,

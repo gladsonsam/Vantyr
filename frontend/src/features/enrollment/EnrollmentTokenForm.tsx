@@ -28,18 +28,18 @@ const LAYOUTS = {
   },
 } as const;
 
+/** What Generate will send, in words: uses and expiry (blank expiry is the server's 10 minutes). */
+function optionsSummary(values: Partial<EnrollmentTokenValues>): string {
+  const body = tokenValuesToBody({ ...DEFAULT_TOKEN_VALUES, ...values });
+  const uses = body.uses === 1 ? "1 use" : `${body.uses} uses`;
+  return `${uses}, ${body.expires_in_hours ? `${body.expires_in_hours}h` : "10 min"}`;
+}
+
 /**
  * Options for a new pairing code plus the "Generate code" button. Renders as the fields and the
  * button row directly in its parent. `onGenerate` reports its own failures; the button spins until
  * it settles. `extra` sits next to the button (e.g. "Copy code").
  */
-/** What Generate will send, in words: uses and expiry (blank expiry is the server's 10 minutes). */
-function optionsSummary(values: Partial<EnrollmentTokenValues>): string {
-  const body = tokenValuesToBody({ ...DEFAULT_TOKEN_VALUES, ...values });
-  const uses = body.uses === 1 ? "1 use" : `${body.uses} uses`;
-  return `${uses} / expires in ${body.expires_in_hours ? `${body.expires_in_hours}h` : "10 min"}`;
-}
-
 export function EnrollmentTokenForm({
   layout,
   onGenerate,
@@ -75,11 +75,10 @@ export function EnrollmentTokenForm({
             control={control}
             name="uses"
             id="enroll-uses"
-            label="Uses"
+            label="Devices"
             inputMode="numeric"
             parse={parseTokenUses}
             className={l.input}
-            description="Devices that can join with it."
           />
           {/* Empty sends no expiry and the server applies its 10-minute default. */}
           <InputField
@@ -94,7 +93,8 @@ export function EnrollmentTokenForm({
             control={control}
             name="note"
             id="enroll-note"
-            label="Note (optional)"
+            label="Name"
+            placeholder="Optional"
             className={l.input}
           />
         </div>

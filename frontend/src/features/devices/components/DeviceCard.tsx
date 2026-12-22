@@ -1,13 +1,13 @@
-import { RemoveDevice } from "./RemoveDevice";
 import { Link, useNavigate } from "react-router-dom";
-import { ArrowDown, ArrowUp, ChevronRight } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
+import { ArrowDown, ArrowUp } from "lucide-react";
 import { ResourceCard } from "@/components/common/data-table/ResourceCard";
 import { ServiceIcon } from "./ServiceIcon";
 import { cn } from "@/lib/utils";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { devicePresentation } from "@/features/devices/lib/deviceIcons";
 import { connectedCount, type DeviceRow } from "@/features/devices/lib/deviceModel";
+import { onPlainClick } from "@/app/shell/sharedNavigation";
+import { openDevice } from "../lib/deviceTransition";
 import { deviceLastSeen } from "../lib/devicePriority";
 
 function formatBytes(bytes: number): string {
@@ -42,45 +42,27 @@ export function DeviceCard({ row }: { row: DeviceRow }) {
 
   return (
     <ResourceCard
-      onClick={() => navigate(href)}
+      data-device={row.key}
+      onClick={() => openDevice(row.key, () => navigate(href))}
       icon={<DeviceIdentityIcon online={online} presentation={presentation} Icon={Icon} />}
       title={
         <>
-          <div
-            className={cn("truncate text-[15px] font-semibold", !online && "text-muted-foreground")}
+          <Link
+            to={href}
+            data-shared="name"
+            data-card-actions=""
+            className={cn(
+              "block truncate text-[15px] font-semibold outline-none focus-visible:underline",
+              !online && "text-muted-foreground",
+            )}
+            onClick={onPlainClick(() => openDevice(row.key, () => navigate(href)))}
           >
             {row.label}
+          </Link>
+          <div className="mt-0.5 truncate text-xs text-muted-foreground">
+            {online ? people || presentation.label : <LastSeen iso={lastSeen} />}
           </div>
-          {people && <div className="mt-0.5 truncate text-xs text-muted-foreground">{people}</div>}
         </>
-      }
-      actions={
-        <>
-          <RemoveDevice device={row} compact />
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="text-muted-foreground hover:text-foreground"
-            nativeButton={false}
-            render={<Link to={href} />}
-            aria-label={`View ${row.label}`}
-          >
-            <ChevronRight />
-          </Button>
-        </>
-      }
-      context={
-        !online ? (
-          <span>
-            {lastSeen ? (
-              <>
-                Seen <TimeAgo iso={lastSeen} />
-              </>
-            ) : (
-              "Not seen yet"
-            )}
-          </span>
-        ) : undefined
       }
       fields={
         hasTraffic || apps.length > 0 ? (
@@ -88,6 +70,15 @@ export function DeviceCard({ row }: { row: DeviceRow }) {
         ) : undefined
       }
     />
+  );
+}
+
+function LastSeen({ iso }: { iso: string | null | undefined }) {
+  if (!iso) return "Not seen yet";
+  return (
+    <>
+      Offline, seen <TimeAgo iso={iso} />
+    </>
   );
 }
 
@@ -146,6 +137,7 @@ function DeviceIdentityIcon({
 }) {
   return (
     <div
+      data-shared="icon"
       className={cn(
         "flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground",
         !online && "opacity-60",

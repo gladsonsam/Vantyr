@@ -15,6 +15,7 @@ import { Spinner } from "@vantyr/ui/components/spinner";
 import { api, errorText } from "@/api";
 import { settingsQueries } from "@/api/queries/settings";
 import type { AgentInfo, DashboardRole } from "@/api/types";
+import { SectionCard } from "@/components/common/SectionCard";
 import { CopyTextButton } from "@/components/common/CopyTextButton";
 import {
   capabilityAvailable,
@@ -81,11 +82,9 @@ export function ScriptsTab({ agentId, agentInfo, dashboardRole = null }: Scripts
     <div className="flex flex-col gap-4">
       <ScriptAvailabilityNotice viewer={blockedByRole} remoteOk={remoteOk} />
 
-      <section className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/10 p-3 sm:p-4">
-        <div className="flex items-center gap-3">
-          <label htmlFor="scripts-shell" className="text-sm text-muted-foreground">
-            Shell
-          </label>
+      <SectionCard
+        title="Run a script"
+        action={
           <Select
             value={shell.value}
             disabled={scriptControlsDisabled}
@@ -93,8 +92,8 @@ export function ScriptsTab({ agentId, agentInfo, dashboardRole = null }: Scripts
               if (next) setChosenShell(next);
             }}
           >
-            <SelectTrigger id="scripts-shell" className="min-w-0 flex-1 sm:w-64 sm:flex-none">
-              <SelectValue placeholder="Select a shell" />
+            <SelectTrigger aria-label="Shell" size="sm" className="w-44">
+              <SelectValue placeholder="Shell" />
             </SelectTrigger>
             <SelectContent>
               {shellOptions.map((o) => (
@@ -104,48 +103,36 @@ export function ScriptsTab({ agentId, agentInfo, dashboardRole = null }: Scripts
               ))}
             </SelectContent>
           </Select>
-        </div>
-
+        }
+        bodyClassName="space-y-4"
+      >
         <Textarea
           aria-label="Script"
           rows={10}
-          className="min-h-40 font-mono text-[13px]"
+          className="min-h-56 font-mono text-[13px]"
           value={script}
           placeholder={exampleScriptForShell(shell.value)}
           onChange={(e) => setScript(e.target.value)}
           disabled={scriptControlsDisabled}
           spellCheck={false}
         />
-
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div className="flex items-center justify-end gap-2">
+          {script ? (
+            <Button variant="ghost" disabled={running} onClick={() => setScript("")}>
+              Clear
+            </Button>
+          ) : null}
           <Button
             disabled={scriptControlsDisabled || !script.trim()}
+            title={`Runs right away and stops after ${TIMEOUT_SECS / 60} minutes`}
             onClick={() =>
               runScript.mutate({ shell: shell.value, script, timeout_secs: TIMEOUT_SECS })
             }
           >
-            {running ? <Spinner /> : <Play />} {running ? "Running…" : "Run script"}
+            {running ? <Spinner /> : <Play />} {running ? "Running…" : "Run"}
           </Button>
-          <Button
-            variant="ghost"
-            disabled={scriptControlsDisabled || !script}
-            onClick={() => setScript("")}
-          >
-            Clear
-          </Button>
-          <p className="min-w-0 flex-1 basis-56 text-xs text-muted-foreground">
-            Runs right away on this device and is recorded in the audit log. Stops after{" "}
-            {TIMEOUT_SECS / 60} minutes.
-          </p>
         </div>
-      </section>
-
-      {running && (
-        <p role="status" className="flex items-center gap-2 px-1 text-sm text-muted-foreground">
-          <Spinner /> Waiting for the device to reply. This can take up to {TIMEOUT_SECS / 60}{" "}
-          minutes.
-        </p>
-      )}
+      </SectionCard>
 
       {runScript.error && (
         <div
@@ -181,15 +168,14 @@ function ScriptResultPanel({
   const output = [outcome.stdout, outcome.stderr].filter(Boolean).join("\n");
   const empty = !outcome.stdout && !outcome.stderr && !outcome.error;
   return (
-    <section
-      aria-label="Script result"
-      className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/10 p-3 sm:p-4"
-    >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <p
+    <SectionCard
+      label="Script result"
+      title={
+        <span
           role="status"
+          title={new Date(ranAt).toLocaleString()}
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-2 text-sm font-medium",
+            "flex min-w-0 items-center gap-2",
             outcome.tone === "ok"
               ? "text-success"
               : outcome.tone === "failed"
@@ -198,51 +184,40 @@ function ScriptResultPanel({
           )}
         >
           <Icon className="size-4 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">{outcome.headline}</span>
-          <span className="text-xs font-normal text-muted-foreground tabular-nums">
-            {new Date(ranAt).toLocaleTimeString()}
-          </span>
-        </p>
-        <CopyTextButton text={output || outcome.error || ""} label="Copy output" disabled={empty} />
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label="Clear result"
-          title="Clear result"
-          className="pointer-coarse:size-9"
-          onClick={onDismiss}
-        >
-          <X />
-        </Button>
-      </div>
-      {outcome.error && (
-        <p className="rounded-lg bg-warning/10 px-3 py-2 text-sm break-words text-warning">
-          {outcome.error}
-        </p>
-      )}
-      {empty && <p className="text-sm text-muted-foreground">The script produced no output.</p>}
+          <span className="min-w-0 truncate">{outcome.headline}</span>
+        </span>
+      }
+      action={
+        <>
+          <CopyTextButton text={output || outcome.error || ""} label="Copy" disabled={empty} />
+          <Button variant="ghost" size="icon-sm" aria-label="Clear result" onClick={onDismiss}>
+            <X />
+          </Button>
+        </>
+      }
+      bodyClassName="space-y-4"
+    >
+      {outcome.error ? <p className="text-sm break-words text-warning">{outcome.error}</p> : null}
+      {empty ? <p className="text-sm text-muted-foreground">No output</p> : null}
       <OutputBlock label="Output" text={outcome.stdout} />
-      <OutputBlock label="Errors" text={outcome.stderr} tone="error" />
-    </section>
+      <OutputBlock label="Errors" text={outcome.stderr} error />
+    </SectionCard>
   );
 }
 
-function OutputBlock({ label, text, tone }: { label: string; text: string; tone?: "error" }) {
+function OutputBlock({ label, text, error }: { label: string; text: string; error?: boolean }) {
   if (!text) return null;
   return (
-    <div className="flex flex-col gap-1">
-      <h3 className="text-xs text-muted-foreground">{label}</h3>
-      <pre
-        tabIndex={0}
-        aria-label={label}
-        className={cn(
-          "max-h-80 overflow-auto rounded-lg bg-muted/50 p-3 font-mono text-xs whitespace-pre-wrap break-words focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none",
-          tone === "error" && "text-destructive",
-        )}
-      >
-        {text}
-      </pre>
-    </div>
+    <pre
+      tabIndex={0}
+      aria-label={label}
+      className={cn(
+        "max-h-96 overflow-auto font-mono text-[13px] whitespace-pre-wrap break-words focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none",
+        error && "text-destructive",
+      )}
+    >
+      {text}
+    </pre>
   );
 }
 
@@ -258,7 +233,7 @@ function ScriptAvailabilityNotice({
       {viewer && (
         <Alert>
           <Info />
-          <AlertTitle>Operators only.</AlertTitle>
+          <AlertTitle>Only operators can run scripts</AlertTitle>
         </Alert>
       )}
 

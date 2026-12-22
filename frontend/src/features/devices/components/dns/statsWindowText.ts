@@ -1,22 +1,14 @@
 import type { DnsStats, StatsWindow } from "@/features/network/runtime/types";
 
 /**
- * The honest wording for a statistics window that may not cover everything that was asked.
- * `unknown` is a conservative may-be-incomplete warning: it is not proof of eviction or its cause.
+ * What to say when statistics cover less than was asked. `unknown` only means some may be missing:
+ * it is not proof that anything was removed.
  */
 export function shortenedWindowText(window: StatsWindow): string {
-  if (window.limitedBy === "unknown") return "This window may be incomplete";
-  const days = window.retainedDays;
-  const unit = days === 1 ? "day" : "days";
-  const reason =
-    window.limitedBy === "count_cap"
-      ? "event count limit"
-      : window.limitedBy === "days"
-        ? "retention limit"
-        : null;
-  return reason
-    ? `Showing the last ${days} ${unit} — older history was removed (${reason})`
-    : `Showing the last ${days} ${unit} — older history is not available`;
+  if (window.limitedBy === "unknown") return "Some history may be missing";
+  return window.retainedDays === 1
+    ? "Only the last day is kept"
+    : `Only the last ${window.retainedDays} days are kept`;
 }
 
 /** True only when every bucket carries its own blocked count (the demo). The real server sends totals only. */

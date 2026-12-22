@@ -1,5 +1,4 @@
 import { useRef } from "react";
-import { CircleAlert, Info } from "lucide-react";
 import { Alert, AlertTitle } from "@vantyr/ui/components/alert";
 import { Button } from "@vantyr/ui/components/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@vantyr/ui/components/popover";
@@ -41,13 +40,12 @@ export function RemoteStatus({
   return (
     <div ref={statusRef} className="remote-status-slot">
       <Alert
-        variant={error ? "destructive" : "default"}
+        variant="destructive"
         role="status"
         aria-live="polite"
         aria-atomic="true"
         className="h-full min-w-0 content-center py-2.5"
       >
-        {error ? <CircleAlert aria-hidden="true" /> : <Info aria-hidden="true" />}
         <AlertTitle className="min-w-0 truncate">{title}</AlertTitle>
         <div className="remote-status-summary col-start-2 flex min-w-0 items-center gap-2">
           <span className="remote-status-copy min-w-0 flex-1 truncate text-xs text-muted-foreground">

@@ -11,7 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@vantyr/ui/components/dialog";
-import { Field, FieldDescription, FieldLabel } from "@vantyr/ui/components/field";
+import { Field, FieldLabel } from "@vantyr/ui/components/field";
 import { Input } from "@vantyr/ui/components/input";
 import {
   Select,
@@ -63,7 +63,7 @@ export function AppBlockModal({ visible, agentId, onDismiss, onCreated }: AppBlo
     >
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Add app block rule</DialogTitle>
+          <DialogTitle>Block an app</DialogTitle>
         </DialogHeader>
         {visible && (
           <AppBlockForm
@@ -141,13 +141,7 @@ function AppBlockForm({
           </p>
         )}
 
-        <FormField
-          control={control}
-          name="exe_pattern"
-          id="appblock-exe"
-          label="EXE name"
-          hideError
-        >
+        <FormField control={control} name="exe_pattern" id="appblock-exe" label="App" hideError>
           {({ field, id }) => (
             <>
               <Input id={id} {...field} placeholder="e.g. tiktok.exe" autoFocus />
@@ -184,7 +178,7 @@ function AppBlockForm({
         <FormField control={control} name="match_mode" hideError>
           {({ field }) => (
             <>
-              <FieldLabel id="appblock-match-label">Match mode</FieldLabel>
+              <FieldLabel id="appblock-match-label">Match the name</FieldLabel>
               <Tabs value={field.value} onValueChange={(v) => field.onChange(v as MatchMode)}>
                 <TabsList aria-labelledby="appblock-match-label">
                   <TabsTrigger value="contains">Contains</TabsTrigger>
@@ -199,16 +193,18 @@ function AppBlockForm({
           control={control}
           name="label"
           id="appblock-label"
-          label="Label (optional)"
+          label="Name (optional)"
           placeholder="e.g. Block TikTok"
         />
 
-        <CheckboxField control={control} name="apply_to_all" label="Apply to all devices" />
+        <CheckboxField control={control} name="apply_to_all" label="On all devices" />
 
         <Field>
-          <FieldLabel>Schedule</FieldLabel>
-          <FieldDescription>Agent's local time.</FieldDescription>
-          <CheckboxField control={control} name="scheduled" label="Only during set hours" />
+          <CheckboxField
+            control={control}
+            name="scheduled"
+            label="Only at set hours (device’s own time)"
+          />
           {scheduled ? (
             <FormField control={control} name="schedule_rows" hideError>
               {({ field }) => {
@@ -276,12 +272,9 @@ function AppBlockForm({
                         size="sm"
                         onClick={() => schedules.append(emptyScheduleRow())}
                       >
-                        <Plus /> Add window
+                        <Plus /> Add hours
                       </Button>
                     </div>
-                    <p className="text-[13px] text-muted-foreground">
-                      Overnight windows split across days.
-                    </p>
                   </div>
                 );
               }}
@@ -294,7 +287,7 @@ function AppBlockForm({
           Cancel
         </Button>
         <Button type="submit" disabled={saving || !!liveProtectedHit}>
-          {saving && <Spinner />} Add rule
+          {saving && <Spinner />} Block app
         </Button>
       </DialogFooter>
     </form>

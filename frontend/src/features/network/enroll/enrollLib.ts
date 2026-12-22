@@ -11,7 +11,7 @@ import type { NetworkSelfDeviceType, NetworkSetupPurpose } from "@/api/types";
 export function enrollErrorText(error: unknown): string {
   const text = errorText(error);
   if (isApiError(error) && error.status === 403) {
-    return `${text}. Sign out, then sign in again with your identity provider (not a local password) and retry.`;
+    return `${text}. Sign out of Vantyr, sign in again with your family login (not a password), then try again.`;
   }
   return text;
 }
@@ -32,8 +32,8 @@ export function deviceTypeLabel(type: string): string {
 }
 
 export const PURPOSE_LABEL: Record<NetworkSetupPurpose, string> = {
-  proxy_setup: "Proxy setup",
-  dns_setup: "DNS setup",
+  proxy_setup: "Web protection",
+  dns_setup: "DNS",
 };
 
 export function purposeLabel(purpose: string): string {

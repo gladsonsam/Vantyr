@@ -1,6 +1,8 @@
 import { useState } from "react";
-import { Spinner } from "@vantyr/ui/components/spinner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@vantyr/ui/components/tabs";
+import { Skeleton } from "@vantyr/ui/components/skeleton";
+import { SectionTabs } from "@/components/common/SectionTabs";
+import { Tabs, TabsContent } from "@vantyr/ui/components/tabs";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { CreateUserModal } from "./CreateUserModal";
 import { EditUserModal } from "./EditUserModal";
 import { OidcIdentitiesModal } from "./OidcIdentitiesModal";
@@ -8,10 +10,15 @@ import { ResetPasswordModal } from "./ResetPasswordModal";
 import { ConfirmUserDialog, ErrorBanner } from "./UserDialogParts";
 import { userLabel } from "./userDirectory";
 import { UserProfileCard } from "./UserProfileCard";
-import { PeopleDirectory as UsersDirectory } from "./PeopleDirectory";
+import { PeopleDirectory } from "./PeopleDirectory";
 import { useUserManagement, type UserManagement } from "./useUserManagement";
 
 type AccountTab = "users" | "profile";
+
+const ACCOUNT_TABS = [
+  { id: "users", label: "People" },
+  { id: "profile", label: "My profile" },
+];
 
 export function UsersPage() {
   const m = useUserManagement();
@@ -20,14 +27,12 @@ export function UsersPage() {
 
   if (!me) {
     return m.meLoading ? (
-      <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Spinner /> Loading your account…
-      </p>
+      <Skeleton aria-label="Loading your account" className="h-48 w-full rounded-xl" />
     ) : (
-      <ErrorBanner
-        message={`Couldn't load your account: ${m.meError ?? "Failed to load"}`}
+      <LoadFailedCard
+        message="Couldn’t load your account"
+        detail={m.meError ?? undefined}
         onRetry={() => void m.reloadAccounts()}
-        retrying={m.usersFetching}
       />
     );
   }
@@ -40,25 +45,16 @@ export function UsersPage() {
     <div className="flex flex-col gap-6">
       {m.meError && (
         <ErrorBanner
-          message={`Couldn't refresh your account: ${m.meError}. Showing what loaded last.`}
+          message={`Couldn't refresh your account: ${m.meError}`}
           onRetry={() => void m.reloadAccounts()}
           retrying={m.usersFetching}
         />
       )}
       {m.canManage ? (
-        <Tabs value={tab} onValueChange={(value) => setTab(value as AccountTab)}>
-          <div className="mb-4 border-b border-border/70">
-            <TabsList variant="line" aria-label="Account sections" className="h-11! gap-2 p-0">
-              <TabsTrigger value="users" className="h-full! flex-none px-3 after:bottom-0!">
-                People
-              </TabsTrigger>
-              <TabsTrigger value="profile" className="h-full! flex-none px-3 after:bottom-0!">
-                My profile
-              </TabsTrigger>
-            </TabsList>
-          </div>
+        <Tabs value={tab} onValueChange={(value) => setTab(value as AccountTab)} className="gap-4">
+          <SectionTabs label="Account sections" items={ACCOUNT_TABS} active={tab} />
           <TabsContent value="users" className="pt-0">
-            <UsersDirectory
+            <PeopleDirectory
               users={m.users}
               fetching={m.usersFetching}
               loadError={m.usersError}
@@ -97,10 +93,7 @@ export function UsersPage() {
           </TabsContent>
         </Tabs>
       ) : (
-        <>
-          {profile}
-          <p className="text-sm text-muted-foreground">Only admins can manage other users.</p>
-        </>
+        profile
       )}
       {m.canManage && <UserDialogs m={m} meId={me.id} />}
     </div>

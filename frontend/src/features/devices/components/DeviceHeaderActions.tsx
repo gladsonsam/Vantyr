@@ -21,17 +21,17 @@ import {
 } from "@vantyr/ui/components/dropdown-menu";
 import { Kbd, KbdGroup } from "@vantyr/ui/components/kbd";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { api } from "@/api";
+import { api, errorText } from "@/api";
 import { ruleKeys, ruleQueries } from "@/api/queries/rules";
 import { useAgents } from "@/app/providers/useAgents";
-import { useNotifications } from "@/app/providers/useNotifications";
+import { notify } from "@/app/providers/notifications";
 import { useSession } from "@/app/providers/useSession";
 import { openCommandMenu } from "@/app/shell/openCommandMenu";
-import { WakeDialog } from "@/components/common/WakeDialog";
 import {
   AgentDetailActions,
   AgentInternetAction,
 } from "@/features/agent-detail/components/AgentDetailActions";
+import { useWake } from "@/features/devices/wake/useWake";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import type { AgentAction } from "@/features/agent-detail/lib/agentStatus";
 import { useResolvedAgentInfo } from "@/features/agent-detail/useResolvedAgentInfo";
@@ -116,7 +116,7 @@ export function DeviceHeaderActions({ device, rows }: { device: DeviceRow; rows:
 function AgentActions({ agentId, base }: { agentId: string; base: string }) {
   const { user } = useSession();
   const { agents, agentInfo, send } = useAgents();
-  const { info, warning, error } = useNotifications();
+  const { wake, waking } = useWake();
   const agent = agents[agentId];
   const { resolvedInfo } = useResolvedAgentInfo(agentId, agentInfo[agentId] ?? null);
   const queryClient = useQueryClient();
@@ -124,7 +124,6 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
   const [pendingAction, setPendingAction] = useState<AgentAction | null>(null);
   const [confirmAction, setConfirmAction] = useState<AgentAction | null>(null);
   const [confirmBlock, setConfirmBlock] = useState(false);
-  const [wakeOpen, setWakeOpen] = useState(false);
 
   const internet = useQuery({
     ...ruleQueries.internetBlocked(agentId),
@@ -133,8 +132,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
   const policy = useMutation({
     mutationFn: (blocked: boolean) => api.agentInternetBlockedPut(agentId, { blocked }),
     onSuccess: (result) => queryClient.setQueryData(ruleKeys.internetBlocked(agentId), result),
-    onError: (e) =>
-      error("Internet change failed", String((e as { message?: string })?.message ?? e)),
+    onError: (e) => notify.error("Couldn’t change internet access", errorText(e)),
     onSettled: () => setConfirmBlock(false),
   });
 
@@ -144,16 +142,15 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
     (action: AgentAction) => {
       // Backend: wake + all WS control commands are operator+ only.
       if (role === "viewer") {
-        error("Not permitted", "Operators only.");
+        notify.error("You can only view devices", "Ask an operator or admin to do this.");
         return;
       }
       if (action === "wake-lan") {
-        if (agentOnline) info("Already online", "No need to wake it.");
-        else setWakeOpen(true);
+        void wake({ id: agentId, name: agentName });
         return;
       }
       if (!agentOnline) {
-        warning("Agent offline", `Can't run "${action}".`);
+        notify.warning(`Can’t reach ${agentName}`, "It has to be online for this.");
         return;
       }
       const settle = () =>
@@ -169,13 +166,13 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       } else if (action === "lock-host") {
         setPendingAction(action);
         send({ type: "control", agent_id: agentId, cmd: { type: "LockHost" } });
-        warning("Lock sent", agentName);
+        notify.info(`Locking ${agentName}`);
         settle();
       } else if (action === "restart-host" || action === "shutdown-host") {
         setConfirmAction(action);
       }
     },
-    [agentId, agentName, agentOnline, error, info, role, send, warning],
+    [agentId, agentName, agentOnline, role, send, wake],
   );
 
   const confirmAndRun = () => {
@@ -183,11 +180,11 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
     setConfirmAction(null);
     if (!action) return;
     if (role === "viewer") {
-      error("Not permitted", "Operators only.");
+      notify.error("You can only view devices", "Ask an operator or admin to do this.");
       return;
     }
     if (!agentOnline) {
-      warning("Agent offline", `Can't run "${action}".`);
+      notify.warning(`Can’t reach ${agentName}`, "It has to be online for this.");
       return;
     }
     const restart = action === "restart-host";
@@ -197,7 +194,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       agent_id: agentId,
       cmd: { type: restart ? "RestartHost" : "ShutdownHost" },
     });
-    warning(restart ? "Restart sent" : "Shutdown sent", agentName);
+    notify.info(`${restart ? "Restarting" : "Shutting down"} ${agentName}`);
     setTimeout(() => setPendingAction((prev) => (prev === action ? null : prev)), 800);
   };
 
@@ -217,28 +214,10 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
         agent={agent}
         isViewer={isViewer}
         systemControlAvailable={capabilityAvailable(resolvedInfo, "system_control")}
-        pendingAction={pendingAction}
+        pendingAction={waking.some(({ id }) => id === agentId) ? "wake-lan" : pendingAction}
         onAction={runAction}
       />
 
-      <WakeDialog
-        open={wakeOpen}
-        onOpenChange={setWakeOpen}
-        onSend={async (opts) => {
-          setPendingAction("wake-lan");
-          try {
-            const result = await api.wakeAgent(agentId, opts);
-            info(
-              "Wake packet sent",
-              `Sent to ${result.mac} (${result.broadcast}:${result.port}). Awakening is unconfirmed; wait for the agent to come online.`,
-            );
-          } catch (e) {
-            error("Wake on LAN failed", String(e));
-          } finally {
-            setPendingAction(null);
-          }
-        }}
-      />
       <AlertDialog
         open={confirmAction === "restart-host" || confirmAction === "shutdown-host"}
         onOpenChange={(open) => {

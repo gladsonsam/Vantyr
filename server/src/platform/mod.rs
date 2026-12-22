@@ -16,7 +16,7 @@ pub mod metrics;
 pub mod push;
 pub mod retention;
 pub mod storage;
-mod version;
+pub mod version;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()

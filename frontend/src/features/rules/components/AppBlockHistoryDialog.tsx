@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { errorText } from "@/api";
 import { ruleQueries } from "@/api/queries/rules";
-import { fmtDateTime } from "@/lib/utils";
+import { fmtClock, fmtDateTime } from "@/lib/utils";
 import type { AppBlockEvent, AppBlockRule } from "@/api/types";
 import { appBlockTitle } from "../hooks/useAppBlockMutations";
+import { DayList } from "./DayList";
 import { HistoryDialog } from "./HistoryDialog";
 
 const NO_EVENTS: AppBlockEvent[] = [];
@@ -31,38 +32,41 @@ export function AppBlockHistoryDialog({
   return (
     <HistoryDialog
       open={rule !== null}
-      title={`History / ${rule ? appBlockTitle(rule) : ""}`}
+      title={`${rule ? appBlockTitle(rule) : ""} history`}
       note={count >= HISTORY_LIMIT ? `Showing the latest ${HISTORY_LIMIT}` : undefined}
       loading={historyQuery.isPending && rule !== null}
       error={error}
       errorPrefix="Couldn’t load this rule’s history"
       empty={count === 0}
-      emptyText="Nothing closed yet. When this rule closes an app, the time, agent and app are recorded here."
+      emptyText="Nothing closed yet"
       onRetry={() => void historyQuery.refetch()}
       onClose={onClose}
     >
-      <ul
-        aria-label="Apps closed by this rule"
-        className="max-h-[min(55dvh,30rem)] overflow-y-auto overscroll-contain rounded-xl border border-border/60 bg-muted/20"
-      >
-        {events.map((row) => (
+      <DayList
+        label="Apps closed by this rule"
+        items={events}
+        timeOf={(row) => row.killed_at}
+        renderRow={(row) => (
           <li
             key={row.id}
-            className="flex flex-col gap-1 border-b border-border/60 p-3 last:border-b-0 sm:flex-row sm:items-baseline sm:gap-4"
+            className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-x-4 px-5 py-2.5 text-sm"
           >
+            <span className="truncate font-medium" title={row.exe_name}>
+              {row.exe_name}
+            </span>
+            <span className="truncate text-muted-foreground">
+              {row.agent_name || "Unknown device"}
+            </span>
             <time
               dateTime={row.killed_at}
-              className="font-sans text-xs tabular-nums sm:w-44 sm:shrink-0"
+              title={fmtDateTime(row.killed_at)}
+              className="text-muted-foreground tabular-nums"
             >
-              {fmtDateTime(row.killed_at)}
+              {fmtClock(row.killed_at)}
             </time>
-            <span className="min-w-0 flex-1 truncate text-sm font-medium">
-              {row.agent_name || "Unknown agent"}
-            </span>
-            <span className="min-w-0 font-sans text-xs break-all">{row.exe_name}</span>
           </li>
-        ))}
-      </ul>
+        )}
+      />
     </HistoryDialog>
   );
 }

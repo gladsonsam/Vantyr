@@ -44,32 +44,24 @@ export function useGlobalEvents(filter: EventFilter, autoRefresh: boolean) {
   const sessionEvents = feedRows(sessionQuery);
 
   const failed = [
-    { filter: "alerts" as const, name: "alerts", failed: alertQuery.isError },
-    { filter: "appblock" as const, name: "app blocks", failed: blockQuery.isError },
-    { filter: "scripts" as const, name: "scripts", failed: scriptQuery.isError },
-    { filter: "connections" as const, name: "connections", failed: sessionQuery.isError },
+    { name: "alerts", failed: alertQuery.isError },
+    { name: "app blocks", failed: blockQuery.isError },
+    { name: "scripts", failed: scriptQuery.isError },
+    { name: "connections", failed: sessionQuery.isError },
   ].filter((f) => f.failed);
 
-  // The events to list, newest first, with how many each kind holds (for the tab counts).
-  const { events, counts, capped } = useMemo(() => {
-    let src = [...alertEvents, ...blockEvents, ...scriptEvents, ...sessionEvents];
-    const kinds: Record<EventFilter, number> = {
-      all: src.length,
-      alerts: alertEvents.length,
-      appblock: blockEvents.length,
-      scripts: scriptEvents.length,
-      connections: sessionEvents.length,
+  // The events to list, newest first. Each feed returns only its newest rows; `capped` says when one is full.
+  const { events, capped } = useMemo(() => {
+    const kinds = {
+      alerts: alertEvents,
+      appblock: blockEvents,
+      scripts: scriptEvents,
+      connections: sessionEvents,
     };
-    if (filter === "alerts") src = alertEvents;
-    if (filter === "appblock") src = blockEvents;
-    if (filter === "scripts") src = scriptEvents;
-    if (filter === "connections") src = sessionEvents;
+    const feeds = filter === "all" ? Object.values(kinds) : [kinds[filter]];
     return {
-      events: [...src].sort((a, b) => b.time.localeCompare(a.time)),
-      counts: kinds,
-      // Each feed returns only its newest rows; say so when one is full.
-      capped:
-        Math.max(kinds.alerts, kinds.appblock, kinds.scripts, kinds.connections) >= FEED_LIMIT,
+      events: feeds.flat().sort((a, b) => b.time.localeCompare(a.time)),
+      capped: feeds.some((feed) => feed.length >= FEED_LIMIT),
     };
   }, [filter, alertEvents, blockEvents, scriptEvents, sessionEvents]);
 
@@ -82,10 +74,8 @@ export function useGlobalEvents(filter: EventFilter, autoRefresh: boolean) {
 
   return {
     events,
-    counts,
     capped,
     failedFeeds: failed.map((f) => f.name),
-    failedFilters: new Set<EventFilter>(failed.map((f) => f.filter)),
     allFailed: failed.length === 4,
     loading:
       alertQuery.isFetching ||

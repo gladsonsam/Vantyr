@@ -31,6 +31,8 @@ export function TablePager({
   onPageSize: (size: number) => void;
   className?: string;
 }) {
+  // Everything already fits on the smallest page, so there is nothing to choose or turn.
+  if (total <= PAGE_SIZE_OPTIONS[0]) return null;
   const start = total === 0 ? 0 : pageSize === PAGE_SIZE_ALL ? 1 : (page - 1) * pageSize + 1;
   const end = pageSize === PAGE_SIZE_ALL ? total : Math.min(total, page * pageSize);
   return (

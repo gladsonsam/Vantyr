@@ -170,20 +170,20 @@ function reasonError(reason: string): string | null {
 }
 
 function profileIdError(id: string): string | null {
-  if (id.length === 0) return "Enter a profile id.";
+  if (id.length === 0) return "Enter a profile name.";
   if (id.length > LIMITS.maxIdLen) return `At most ${LIMITS.maxIdLen} characters.`;
   if (!/^[A-Za-z0-9._-]+$/.test(id)) return "Letters, digits, '-', '_' and '.' only.";
   return null;
 }
 
 function timezoneError(tz: string): string | null {
-  if (tz.length === 0) return "Enter an IANA timezone.";
+  if (tz.length === 0) return "Enter a timezone, like Europe/Dublin.";
   if (tz.length > 64) return "At most 64 characters.";
   try {
     new Intl.DateTimeFormat("en", { timeZone: tz });
     return null;
   } catch {
-    return "Not a known IANA timezone (for example Europe/London).";
+    return "Unknown timezone. Use one like Europe/London.";
   }
 }
 
@@ -215,7 +215,7 @@ export function validateEditor(state: EditorState): EditorIssues {
     const message =
       (seen.has(rule.id) ? "Duplicate rule id." : null) ??
       (rule.id.length > LIMITS.maxIdLen || hasSpace(rule.id) ? "Invalid rule id." : null) ??
-      (denyOnly && rule.effect === "allow" ? "The baseline may only contain deny rules." : null) ??
+      (denyOnly && rule.effect === "allow" ? "Rules for everyone can only block." : null) ??
       (isPathKind(rule.kind) ? domainError(rule.host) : domainError(rule.value)) ??
       (isPathKind(rule.kind) ? pathError(rule.value) : null) ??
       reasonError(rule.reason);
@@ -279,7 +279,8 @@ export function validateEditor(state: EditorState): EditorIssues {
     issues.policy.length === 0
   ) {
     const size = utf8Len(JSON.stringify(toDraft(state)));
-    if (size > LIMITS.maxPolicyBytes) issues.policy.push("The policy would exceed 64 KiB.");
+    if (size > LIMITS.maxPolicyBytes)
+      issues.policy.push("This policy is too large. Remove some rules.");
   }
   return issues;
 }
@@ -312,10 +313,11 @@ function assignmentIssues(state: EditorState): string[] {
   const problems: string[] = [];
   const byName = new Map(state.profiles.map((p) => [p.profileId, p]));
   const fallback = byName.get(a.fallback);
-  if (a.fallback === "") problems.push("Choose the profile for devices that are not assigned.");
-  else if (!fallback) problems.push(`The fallback profile “${a.fallback}” does not exist.`);
+  if (a.fallback === "") problems.push("Choose the profile for all other devices.");
+  else if (!fallback)
+    problems.push(`The profile “${a.fallback}” for other devices does not exist.`);
   else if (fallback.rules.some((r) => r.effect === "allow")) {
-    problems.push(`The fallback profile “${a.fallback}” must not contain allow rules.`);
+    problems.push(`The profile “${a.fallback}” for other devices can’t have allow rules.`);
   }
   const entries = Object.entries(a.byDevice);
   if (entries.length > LIMITS.maxAssignedDevices) {
@@ -323,7 +325,7 @@ function assignmentIssues(state: EditorState): string[] {
   }
   for (const [device, name] of entries) {
     if (device === "" || device === NIL_ID || device.length > MAX_ID_TEXT) {
-      problems.push(`“${device.slice(0, 12)}…” is not a valid device id.`);
+      problems.push(`“${device.slice(0, 12)}…” is not a valid device.`);
     } else if (!byName.has(name)) {
       problems.push(`A device is assigned to “${name}”, which is not a profile.`);
     }
@@ -406,10 +408,6 @@ export function toDraft(state: EditorState, expectedRevision?: number): NetworkP
   };
 }
 
-export function draftSizeBytes(state: EditorState): number {
-  return utf8Len(JSON.stringify(toDraft(state)));
-}
-
 // ── Starting point from a stored revision ───────────────────────────────────
 
 function fromApiRule(rule: NetworkPolicyRule): EditorRule | null {
@@ -472,9 +470,3 @@ export function editorFromDraft(draft: NetworkPolicyDraft): EditorState {
 // ── Revision helpers ────────────────────────────────────────────────────────
 
 export const CONFLICT_MESSAGE = "Someone published a newer revision; review it and try again.";
-
-export const shortHash = (sha: string) => sha.slice(0, 8);
-
-export function formatBytes(n: number): string {
-  return n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KiB`;
-}

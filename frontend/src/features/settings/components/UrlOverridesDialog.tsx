@@ -91,7 +91,7 @@ export function UrlOverridesDialog({
         category_key: values.category_key,
         note: values.note,
       });
-      setNotice(`Saved the override for ${values.value}.`);
+      setNotice(`Saved ${values.value}`);
       form.setValue("value", "", { shouldValidate: true });
       form.setValue("note", "");
       await fetchOverrides();
@@ -112,7 +112,7 @@ export function UrlOverridesDialog({
     setNotice(null);
     try {
       await deleteOverride.mutateAsync({ kind: row.kind, id: row.id });
-      setNotice(`Removed the override for ${row.value}.`);
+      setNotice(`Removed ${row.value}`);
       setFocusNotice((n) => n + 1);
       await fetchOverrides();
     } catch (e) {
@@ -136,13 +136,7 @@ export function UrlOverridesDialog({
 
           <form onSubmit={addOverride} noValidate className="flex flex-col gap-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <FormField
-                control={control}
-                name="kind"
-                id="override-kind"
-                label="Match"
-                description="A domain override covers the whole host. A URL prefix covers only addresses that start with it."
-              >
+              <FormField control={control} name="kind" id="override-kind" label="Match">
                 {({ field, id }) => (
                   <Select
                     value={field.value}
@@ -212,14 +206,9 @@ export function UrlOverridesDialog({
               label="Note (optional)"
               className="h-9"
             />
-            <div className="flex flex-wrap items-center gap-3">
-              <Button type="submit" disabled={isSubmitting || !isValid}>
-                {isSubmitting && <Spinner />} Save override
-              </Button>
-              <span className="text-sm text-muted-foreground">
-                Saving a value that already has an override changes its category.
-              </span>
-            </div>
+            <Button type="submit" className="w-fit" disabled={isSubmitting || !isValid}>
+              {isSubmitting && <Spinner />} Save override
+            </Button>
             {notice ? (
               <p
                 ref={noticeRef}
@@ -273,7 +262,7 @@ function CategoryChoiceNotice({
   if (failed) {
     return (
       <p className="flex flex-wrap items-center gap-2 text-sm text-destructive">
-        Couldn't load the categories, so none can be chosen.
+        Couldn’t load the categories
         <Button type="button" variant="outline" size="sm" onClick={onRetry}>
           Try again
         </Button>
@@ -282,10 +271,7 @@ function CategoryChoiceNotice({
   }
   if (empty) {
     return (
-      <p className="text-sm text-muted-foreground">
-        There are no categories to choose from yet. Download the lists first, or turn categories on
-        in Manage categories.
-      </p>
+      <p className="text-sm text-muted-foreground">No categories yet. Download the lists first.</p>
     );
   }
   return null;

@@ -184,23 +184,20 @@ pub(super) fn list_dir(
     };
     let out = out_tx;
     crate::permissions::spawn_for_command(generation, async move {
-        let mut items: Vec<DirEntry> = Vec::new();
-        if is_drives {
-            super::imp::list_drives(&mut items).await;
-        } else if let Ok(mut entries) = tokio::fs::read_dir(&path).await {
-            let mut n = 0usize;
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                n += 1;
-                if n > MAX_DIR_ENTRIES {
-                    break;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let meta = entry.metadata().await.ok();
-                let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-                let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
-                items.push(DirEntry { name, is_dir, size });
+        let (mut items, error) = if is_drives {
+            let mut drives: Vec<DirEntry> = Vec::new();
+            super::imp::list_drives(&mut drives).await;
+            (drives, None)
+        } else {
+            let folder = path.clone();
+            // One blocking task for the whole folder: a task per file takes seconds in a big one.
+            match tokio::task::spawn_blocking(move || read_entries(&folder, MAX_DIR_ENTRIES)).await
+            {
+                Ok(Ok(entries)) => (entries, None),
+                Ok(Err(e)) => (Vec::new(), Some(e.to_string())),
+                Err(e) => (Vec::new(), Some(e.to_string())),
             }
-        }
+        };
         items.sort_by(|a, b| {
             if a.is_dir == b.is_dir {
                 crate::inventory::software::cmp_str_ascii_case_insensitive(&a.name, &b.name)
@@ -211,7 +208,44 @@ pub(super) fn list_dir(
         let reply = DirList {
             path: &path,
             items: &items,
+            error: error.as_deref(),
         };
         send_reply(&out, generation, &reply).await;
     });
+}
+
+/// The first `max` entries of a folder. An entry whose details can't be read is still listed.
+fn read_entries(folder: &str, max: usize) -> std::io::Result<Vec<DirEntry>> {
+    Ok(std::fs::read_dir(folder)?
+        .flatten()
+        .take(max)
+        .map(|entry| {
+            let meta = entry.metadata().ok();
+            DirEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                is_dir: meta.as_ref().is_some_and(std::fs::Metadata::is_dir),
+                size: meta.as_ref().map_or(0, std::fs::Metadata::len),
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_entries;
+
+    #[test]
+    fn a_folder_is_listed_with_sizes_and_a_missing_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"hello").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let mut entries = read_entries(&path, 10).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].size, entries[0].is_dir), (5, false));
+        assert!(entries[1].is_dir);
+        assert_eq!(read_entries(&path, 1).unwrap().len(), 1);
+        assert!(read_entries(&format!("{path}/missing"), 10).is_err());
+    }
 }

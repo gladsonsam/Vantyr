@@ -46,10 +46,7 @@ export function ScriptScheduleEditor({
 
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-xs text-muted-foreground">
-        Times follow {timezone ? `the server’s timezone (${timezone})` : "the server’s timezone"},
-        not each device’s clock.
-      </p>
+      {timezone && <p className="text-xs text-muted-foreground">{timezone} time</p>}
       {rows.map((s, i) => (
         <div
           key={rowKeys[i]}

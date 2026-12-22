@@ -1,3 +1,4 @@
+import { demoWake } from "@/demo/demoEvents";
 import type { ApiClient } from "@/api";
 import { notifyAgentRemoved } from "@/api/agentEvents";
 import type { FleetSummaryResponse } from "@/api/types";
@@ -186,12 +187,15 @@ export function demoAgentsApi(state: DemoState): Partial<ApiClient> {
       })),
     }),
     clearAgentHistory: async () => ({ cleared_rows: 240 }),
-    wakeAgent: async (id) => ({
-      ok: true,
-      mac: demoAgentInfo[String(id)]?.adapters?.[0]?.mac ?? "02-00-5E-10-00-00",
-      broadcast: "255.255.255.255",
-      port: 9,
-    }),
+    wakeAgent: async (id) => {
+      demoWake(String(id));
+      return {
+        ok: true,
+        mac: demoAgentInfo[String(id)]?.adapters?.[0]?.mac ?? "02-00-5E-10-00-00",
+        broadcast: "255.255.255.255",
+        port: 9,
+      };
+    },
     deleteAgents: async (ids) => {
       const selected = asStringArray(ids);
       selected.forEach((id) => {

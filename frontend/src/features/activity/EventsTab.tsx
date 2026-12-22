@@ -1,17 +1,9 @@
-import { ChevronDown, History, Image as ImageIcon } from "lucide-react";
+import { Globe, History, Image as ImageIcon } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@vantyr/ui/components/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@vantyr/ui/components/tabs";
-import { DataTable } from "@/components/common/data-table/DataTable";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { DataTableColumnHeader } from "@/components/common/data-table/DataTableColumnHeader";
-import { DataTablePagination } from "@/components/common/data-table/DataTablePagination";
 import { createDataTableColumns } from "@/components/common/data-table/features";
 import { useDataTable } from "@/components/common/data-table/useDataTable";
 import { useMemo, useState, type ReactNode } from "react";
@@ -20,39 +12,17 @@ import { ruleQueries } from "@/api/queries/rules";
 import type { AlertRuleEvent, AppBlockEvent, AlertRuleRow, AppBlockRule } from "@/api/types";
 import { AppIcon } from "@/components/common/AppIcon";
 import { alertChannelLabel } from "./alertChannels";
-import { cn } from "@/lib/utils";
 import { prettyAppLabel } from "@/lib/appNames";
 import { ScreenshotDialog } from "@/components/common/ScreenshotDialog";
 import { DayTimeCell } from "@/components/common/data-table/DayTimeCell";
 import {
-  LoadFailed,
-  MonitoringToolbar,
+  MonitoringCard,
   ROW_ACTION_BUTTON_CLASS,
-} from "@/features/agent-detail/components/MonitoringToolbar";
-import { listCountLabel } from "@/features/agent-detail/lib/monitoring";
+} from "@/features/agent-detail/components/MonitoringCard";
 
 // ── Shared bits ───────────────────────────────────────────────────────────────
 
-/** Channel word in its hue — no chip, just coloured text. */
-function ChannelWord({ channel }: { channel: string }) {
-  const tone =
-    channel === "url"
-      ? "text-info"
-      : channel === "agent_offline"
-        ? "text-destructive"
-        : channel === "resource"
-          ? "text-warning"
-          : channel === "url_category"
-            ? "text-primary"
-            : "text-muted-foreground";
-  return <span className={tone}>{alertChannelLabel(channel)}</span>;
-}
-
-function ScopeWord({ kind }: { kind?: string }) {
-  if (kind === "all") return <span className="text-destructive">All devices</span>;
-  if (kind === "group") return <span className="text-warning">Group</span>;
-  return <span className="text-muted-foreground">This device</span>;
-}
+const SCOPE: Record<string, string> = { all: "All devices", group: "Group" };
 
 // ── Alert events table ────────────────────────────────────────────────────────
 
@@ -63,14 +33,11 @@ interface AlertEventRow {
   channel: string;
   snippet: string;
   has_screenshot: boolean;
-  screenshot_requested: boolean;
   created_at: string;
 }
 
-const EVENTS_LIMIT = 500;
-const ALERT_EVENTS_PAGE = { limit: EVENTS_LIMIT, offset: 0 };
+const ALERT_EVENTS_PAGE = { limit: 500, offset: 0 };
 const NO_ALERT_EVENTS: AlertEventRow[] = [];
-const ALERTS = { one: "alert", many: "alerts" };
 
 function toAlertEventRows(data: { rows: AlertRuleEvent[] }): AlertEventRow[] {
   return (data.rows ?? []).map((r) => ({
@@ -80,7 +47,6 @@ function toAlertEventRows(data: { rows: AlertRuleEvent[] }): AlertEventRow[] {
     channel: String(r.channel ?? ""),
     snippet: String(r.snippet ?? ""),
     has_screenshot: Boolean(r.has_screenshot),
-    screenshot_requested: Boolean(r.screenshot_requested),
     created_at: String(r.created_at ?? ""),
   }));
 }
@@ -108,32 +74,18 @@ function alertEventColumns(onPreview: (id: number) => void, onViewTimeline?: (ts
     }),
     alertColumnHelper.accessor("rule_name", {
       header: ({ column }) => <DataTableColumnHeader column={column} title="Rule" />,
-      // What fired, and under which kind of rule, in one block instead of two columns.
-      cell: ({ row }) => (
-        <div className="min-w-0">
-          <div className="font-medium">{row.original.rule_name || "—"}</div>
-          <div className="text-xs">
-            <ChannelWord channel={row.original.channel} />
-          </div>
-        </div>
-      ),
+      cell: ({ row }) => <span className="font-medium">{row.original.rule_name || "—"}</span>,
       meta: { className: "whitespace-nowrap max-sm:basis-full max-sm:order-first" },
     }),
     alertColumnHelper.display({
       id: "snippet",
-      header: "Matched text",
-      cell: ({ row }) =>
-        row.original.snippet ? (
-          <span className="line-clamp-3 break-words" title={row.original.snippet}>
-            {row.original.snippet}
-          </span>
-        ) : (
-          <span className="text-muted-foreground">—</span>
-        ),
-      meta: {
-        className:
-          "w-full max-w-0 font-sans text-xs whitespace-normal wrap-break-word max-sm:max-w-full max-sm:basis-full",
-      },
+      header: "What happened",
+      cell: ({ row }) => (
+        <span className="block truncate text-muted-foreground" title={row.original.snippet}>
+          {row.original.snippet || alertChannelLabel(row.original.channel)}
+        </span>
+      ),
+      meta: { className: "w-full max-w-0 max-sm:basis-full" },
     }),
     alertColumnHelper.display({
       id: "actions",
@@ -152,13 +104,6 @@ function alertEventColumns(onPreview: (id: number) => void, onViewTimeline?: (ts
               >
                 <ImageIcon /> Screenshot
               </Button>
-            ) : r.screenshot_requested ? (
-              <span
-                className="px-2 text-xs text-muted-foreground"
-                title="This rule takes a screenshot, but none was captured for this alert"
-              >
-                No screenshot
-              </span>
             ) : null}
             {onViewTimeline ? (
               <Button
@@ -183,11 +128,13 @@ function alertEventColumns(onPreview: (id: number) => void, onViewTimeline?: (ts
 function AlertEventsTable({
   query,
   onViewTimeline,
+  toggle,
 }: {
   query: ReturnType<typeof useAlertEvents>;
   onViewTimeline?: (ts: string) => void;
+  toggle: ReactNode;
 }) {
-  const items = query.isError ? NO_ALERT_EVENTS : (query.data ?? NO_ALERT_EVENTS);
+  const items = query.data ?? NO_ALERT_EVENTS;
   const [previewId, setPreviewId] = useState<number | null>(null);
 
   const columns = useMemo(() => alertEventColumns(setPreviewId, onViewTimeline), [onViewTimeline]);
@@ -198,48 +145,18 @@ function AlertEventsTable({
     initialSorting: [{ id: "created_at", desc: true }],
     filterFn: matchesAlertEvent,
   });
-  const filteringText = String(table.state.globalFilter ?? "");
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
-      <MonitoringToolbar
-        title="Alert events"
-        searchLabel="Filter alert events"
-        placeholder="Search alerts"
-        query={filteringText}
-        onQueryChange={table.setGlobalFilter}
-        count={listCountLabel({
-          shown: table.getFilteredRowModel().rows.length,
-          loaded: items.length,
-          limit: EVENTS_LIMIT,
-          noun: ALERTS,
-        })}
-        onRefresh={() => void query.refetch()}
-        refreshing={query.isFetching && items.length > 0}
-      />
-      {query.isError ? (
-        <LoadFailed what="alert events" onRetry={() => void query.refetch()} />
-      ) : null}
-      <div className="px-2 py-2">
-        <DataTable
-          dayGroupColumn="created_at"
-          table={table}
-          loading={query.isFetching}
-          emptyText={
-            query.isError
-              ? "Nothing to show."
-              : filteringText
-                ? "No alerts match this search."
-                : "No alerts have fired on this device."
-          }
-          bodyClassName="[&_td]:align-top"
-        />
-      </div>
-      <div className="border-t border-foreground/[0.06] px-5 py-1 empty:hidden">
-        <DataTablePagination table={table} />
-      </div>
+    <MonitoringCard
+      title="Alerts"
+      table={table}
+      query={query}
+      dayGroupColumn="created_at"
+      empty="No alerts"
+      actions={toggle}
+    >
       <ScreenshotDialog eventId={previewId} onClose={() => setPreviewId(null)} />
-    </div>
+    </MonitoringCard>
   );
 }
 
@@ -254,9 +171,8 @@ function useAlertEvents(agentId: string) {
 
 const killColumnHelper = createDataTableColumns<AppBlockEvent>();
 
-const KILLS_PAGE = { limit: EVENTS_LIMIT };
+const KILLS_PAGE = { limit: 500 };
 const NO_KILLS: AppBlockEvent[] = [];
-const BLOCKS = { one: "blocked launch", many: "blocked launches" };
 
 const toKills = (data: { rows: AppBlockEvent[] }) => data.rows;
 
@@ -303,11 +219,13 @@ function appBlockColumns(agentId: string) {
 function AppBlockEventsTable({
   agentId,
   query,
+  toggle,
 }: {
   agentId: string;
   query: ReturnType<typeof useAppBlockEvents>;
+  toggle: ReactNode;
 }) {
-  const items = query.isError ? NO_KILLS : (query.data ?? NO_KILLS);
+  const items = query.data ?? NO_KILLS;
 
   const columns = useMemo(() => appBlockColumns(agentId), [agentId]);
   const table = useDataTable({
@@ -317,50 +235,20 @@ function AppBlockEventsTable({
     initialSorting: [{ id: "killed_at", desc: true }],
     filterFn: matchesKill,
   });
-  const filteringText = String(table.state.globalFilter ?? "");
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
-      <MonitoringToolbar
-        title="Blocked apps"
-        searchLabel="Filter blocked apps"
-        placeholder="Search blocked apps"
-        query={filteringText}
-        onQueryChange={table.setGlobalFilter}
-        count={listCountLabel({
-          shown: table.getFilteredRowModel().rows.length,
-          loaded: items.length,
-          limit: EVENTS_LIMIT,
-          noun: BLOCKS,
-        })}
-        onRefresh={() => void query.refetch()}
-        refreshing={query.isFetching && items.length > 0}
-      />
-      {query.isError ? (
-        <LoadFailed what="blocked apps" onRetry={() => void query.refetch()} />
-      ) : null}
-      <div className="px-2 py-2">
-        <DataTable
-          dayGroupColumn="killed_at"
-          table={table}
-          loading={query.isFetching}
-          emptyText={
-            query.isError
-              ? "Nothing to show."
-              : filteringText
-                ? "Nothing matches this search."
-                : "No apps have been blocked on this device."
-          }
-        />
-      </div>
-      <div className="border-t border-foreground/[0.06] px-5 py-1 empty:hidden">
-        <DataTablePagination table={table} />
-      </div>
-    </div>
+    <MonitoringCard
+      title="Blocked apps"
+      table={table}
+      query={query}
+      dayGroupColumn="killed_at"
+      empty="No blocked apps"
+      actions={toggle}
+    />
   );
 }
 
-// ── Active rules summary ──────────────────────────────────────────────────────
+// ── Rules ──────────────────────────────────────────────────────
 
 interface EffectiveRules {
   alertRules: AlertRuleRow[];
@@ -390,199 +278,100 @@ function toEffectiveRules(r: {
   };
 }
 
-function plural(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
-}
-
-function RuleGroup({ title, children }: { title: string; children: ReactNode }) {
+function RuleRow({
+  icon,
+  name,
+  detail,
+  scope,
+}: {
+  icon?: ReactNode;
+  name: string;
+  detail?: string;
+  scope?: string | null;
+}) {
   return (
-    <section className="flex flex-col gap-2">
-      <h3 className="text-sm font-medium">{title}</h3>
-      {children}
-    </section>
-  );
-}
-
-const RULE_TABLE_HEAD =
-  "[&_tr]:border-foreground/[0.06] [&_th]:h-10 max-sm:[&_th]:px-2 max-sm:[&_th]:whitespace-normal [&_th]:px-3 [&_th]:text-xs [&_th]:font-medium [&_th]:text-muted-foreground";
-
-function AlertRulesTable({ rules }: { rules: AlertRuleRow[] }) {
-  if (rules.length === 0)
-    return (
-      <p className="text-[13px] text-muted-foreground">No alert rules apply to this device.</p>
-    );
-  return (
-    <div className="overflow-x-auto rounded-xl border border-border/70 bg-card/10">
-      <Table>
-        <TableHeader className={RULE_TABLE_HEAD}>
-          <TableRow className="hover:bg-transparent">
-            <TableHead>Name</TableHead>
-            <TableHead>Pattern</TableHead>
-            <TableHead>Applies to</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody className="[&_td]:px-3 [&_td]:py-3 max-sm:[&_td]:px-2">
-          {rules.map((r) => (
-            <TableRow key={r.id}>
-              <TableCell className="whitespace-normal">{r.name}</TableCell>
-              <TableCell className="font-sans text-xs whitespace-normal break-all">
-                {r.pattern}
-              </TableCell>
-              <TableCell>
-                <ScopeWord kind={r.scope_kind} />
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </div>
-  );
-}
-
-function AppRulesTable({ agentId, rules }: { agentId: string; rules: AppBlockRule[] }) {
-  if (rules.length === 0)
-    return <p className="text-[13px] text-muted-foreground">No apps are blocked on this device.</p>;
-  return (
-    <div className="overflow-x-auto rounded-xl border border-border/70 bg-card/10">
-      <Table>
-        <TableHeader className={RULE_TABLE_HEAD}>
-          <TableRow className="hover:bg-transparent">
-            <TableHead>App</TableHead>
-            <TableHead>Match</TableHead>
-            <TableHead>Applies to</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody className="[&_td]:px-3 [&_td]:py-3 max-sm:[&_td]:px-2">
-          {rules.map((r) => (
-            <TableRow key={r.id}>
-              <TableCell>
-                <div className="flex items-center gap-2">
-                  <AppIcon agentId={agentId} exeName={r.exe_pattern} size={16} />
-                  <span className="font-sans text-xs">{r.exe_pattern}</span>
-                </div>
-              </TableCell>
-              <TableCell className="text-muted-foreground">{r.match_mode}</TableCell>
-              <TableCell>
-                <ScopeWord kind={r.scope_kind} />
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </div>
-  );
-}
-
-function InternetAccess({ blocked, source }: { blocked: boolean; source: string | null }) {
-  return (
-    <p className="flex flex-wrap items-center gap-x-2 text-[13px]">
-      <span className={blocked ? "text-warning" : "text-success"}>
-        {blocked ? "Blocked" : "Allowed"}
+    <div className="flex items-center gap-4 px-5 py-3 text-sm">
+      <span className="flex min-w-0 flex-1 items-center gap-2.5">
+        {icon}
+        <span className="shrink-0 font-medium">{name}</span>
+        <span className="truncate text-muted-foreground" title={detail}>
+          {detail}
+        </span>
       </span>
-      {blocked ? <ScopeWord kind={!source || source === "agent" ? undefined : source} /> : null}
-    </p>
+      <span className="shrink-0 text-muted-foreground">{(scope && SCOPE[scope]) ?? ""}</span>
+    </div>
   );
 }
 
-function rulesSummary(rules: EffectiveRules, state: "pending" | "failed" | "ready"): string {
-  if (state === "pending") return "Loading…";
-  if (state === "failed") return "Couldn’t load";
-  return `${plural(rules.alertRules.length, "alert rule", "alert rules")} / ${plural(rules.appRules.length, "app block", "app blocks")} / Internet ${rules.netBlocked ? "blocked" : "allowed"}`;
-}
-
-/** What applies to this device right now. Folded away by default: the summary line already counts it. */
+/** Everything that applies to this device right now, wherever it was set. */
 function ActiveRules({ agentId }: { agentId: string }) {
   const rulesQuery = useQuery({ ...ruleQueries.effectiveRules(agentId), select: toEffectiveRules });
+  if (rulesQuery.isError)
+    return (
+      <ActionNotice
+        title="Couldn’t load the rules"
+        action={<RetryButton onClick={() => void rulesQuery.refetch()} />}
+      />
+    );
   const rules = rulesQuery.data ?? NO_EFFECTIVE_RULES;
-  const state = rulesQuery.isPending ? "pending" : rulesQuery.isError ? "failed" : "ready";
-
+  const none = !rules.netBlocked && rules.alertRules.length + rules.appRules.length === 0;
   return (
-    <details className="group rounded-xl border border-border/70 bg-card/10">
-      <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 rounded-xl px-4 py-3 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 sm:px-5 [&::-webkit-details-marker]:hidden">
-        <span className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
-          <span className="font-heading text-base font-medium">Active rules</span>
-          <span
-            className={cn(
-              "text-[13px] text-muted-foreground",
-              (rules.netBlocked || state === "failed") && "text-warning",
-            )}
-          >
-            {rulesSummary(rules, state)}
-          </span>
-        </span>
-        <ChevronDown
-          size={16}
-          className="shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
-          aria-hidden="true"
+    <SectionCard rows title="Rules">
+      {rules.netBlocked ? (
+        <RuleRow
+          icon={<Globe className="size-4 text-destructive" aria-hidden="true" />}
+          name="Internet blocked"
+          scope={rules.netSource}
         />
-      </summary>
-      <div className="flex flex-col gap-5 px-4 pb-5 pt-1 sm:px-5">
-        {state === "failed" ? (
-          <LoadFailed what="the active rules" onRetry={() => void rulesQuery.refetch()} />
-        ) : (
-          <>
-            <RuleGroup title="Internet access">
-              <InternetAccess blocked={rules.netBlocked} source={rules.netSource} />
-            </RuleGroup>
-            <RuleGroup title="Alert rules">
-              <AlertRulesTable rules={rules.alertRules} />
-            </RuleGroup>
-            <RuleGroup title="App blocking">
-              <AppRulesTable agentId={agentId} rules={rules.appRules} />
-            </RuleGroup>
-          </>
-        )}
-      </div>
-    </details>
+      ) : null}
+      {rules.appRules.map((r) => (
+        <RuleRow
+          key={`app-${r.id}`}
+          icon={<AppIcon agentId={agentId} exeName={r.exe_pattern} size={16} />}
+          name={`${prettyAppLabel({ exeName: r.exe_pattern })} blocked`}
+          scope={r.scope_kind}
+        />
+      ))}
+      {rules.alertRules.map((r) => (
+        <RuleRow key={`alert-${r.id}`} name={r.name} detail={r.pattern} scope={r.scope_kind} />
+      ))}
+      {none ? <SectionEmpty>{rulesQuery.isPending ? "Loading…" : "No rules"}</SectionEmpty> : null}
+    </SectionCard>
   );
 }
 
 // ── Main EventsTab ────────────────────────────────────────────────────────────
 
-interface EventsTabProps {
+type EventKind = "alerts" | "blocked";
+
+export function EventsTab({
+  agentId,
+  onViewTimeline,
+}: {
   agentId: string;
   onViewTimeline?: (timestamp: string) => void;
-}
-
-function tabCount(n: number | undefined): string {
-  if (n == null) return "";
-  return n >= EVENTS_LIMIT ? `${EVENTS_LIMIT}+` : String(n);
-}
-
-export function EventsTab({ agentId, onViewTimeline }: EventsTabProps) {
+}) {
+  const [kind, setKind] = useState<EventKind>("alerts");
   const alertsQuery = useAlertEvents(agentId);
   const killsQuery = useAppBlockEvents(agentId);
-  const alertCount = alertsQuery.data?.length;
-  const killCount = killsQuery.data?.length;
-
+  const toggle = (
+    <SegmentToggle<EventKind>
+      label="Show"
+      value={kind}
+      onChange={setKind}
+      options={[
+        { value: "alerts", label: "Alerts" },
+        { value: "blocked", label: "Blocked apps" },
+      ]}
+    />
+  );
   return (
-    <div className="flex flex-col gap-4">
-      <Tabs defaultValue="alerts">
-        <TabsList aria-label="Event type">
-          <TabsTrigger value="alerts">
-            Alerts
-            {alertCount != null && (
-              <span className="ml-1.5 text-muted-foreground tabular-nums">
-                {tabCount(alertCount)}
-              </span>
-            )}
-          </TabsTrigger>
-          <TabsTrigger value="appblock">
-            Blocked apps
-            {killCount != null && (
-              <span className="ml-1.5 text-muted-foreground tabular-nums">
-                {tabCount(killCount)}
-              </span>
-            )}
-          </TabsTrigger>
-        </TabsList>
-        <TabsContent value="alerts" className="mt-3">
-          <AlertEventsTable query={alertsQuery} onViewTimeline={onViewTimeline} />
-        </TabsContent>
-        <TabsContent value="appblock" className="mt-3">
-          <AppBlockEventsTable agentId={agentId} query={killsQuery} />
-        </TabsContent>
-      </Tabs>
+    <div className="flex flex-col gap-6">
+      {kind === "alerts" ? (
+        <AlertEventsTable query={alertsQuery} onViewTimeline={onViewTimeline} toggle={toggle} />
+      ) : (
+        <AppBlockEventsTable agentId={agentId} query={killsQuery} toggle={toggle} />
+      )}
       <ActiveRules agentId={agentId} />
     </div>
   );

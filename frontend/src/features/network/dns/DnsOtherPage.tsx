@@ -1,90 +1,80 @@
-import { Spinner } from "@vantyr/ui/components/spinner";
+import { SlidersHorizontal } from "lucide-react";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import { EmptyState } from "@/components/common/EmptyState";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
-import {
-  AvailabilityGate,
-  UnavailableSection,
-} from "@/features/network/components/AvailabilityGate";
-import type { DnsView } from "@/features/network/runtime/types";
+import { PageLoading } from "@/features/network/components/PageLoading";
+import type { Availability, DnsView } from "@/features/network/runtime/types";
 import { useDnsQuery } from "@/features/network/runtime/useRuntimeQueries";
-import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
-import { AccessCard, CacheCard, FilteringCard, LoggingCard } from "./DnsSettingsCards";
-import { EncryptedCard, UpstreamsCard } from "./DnsReadOnlyCards";
+import { EncryptedCard, FilteringCard, UpstreamsCard } from "./DnsReadOnlyCards";
+import { AccessCard, CacheCard, LoggingCard } from "./DnsSettingsCards";
 import { RequireDnsManagement } from "./dnsManagementContext";
-import { PendingDnsSection } from "./PendingDnsSection";
-import { DnsSettingsNotices, DnsSettingsStatusLine } from "./DnsRuntimeStatus";
-import { DnsSettingsEditContext, useDnsSettingsEditState } from "./dnsSettingsEdit";
+import {
+  DNS_SETTINGS_CONFLICT,
+  DnsSettingsEditContext,
+  useDnsSettingsEditState,
+} from "./dnsSettingsEdit";
+import { BackLink } from "./SettingRow";
+
+const ready = <T,>(value: Availability<T>) => (value.state === "ready" ? value.data : null);
 
 /** Versioned (compare-and-set) runtime settings: one conflict state for every control on the page. */
-function ReadyDnsSections({ dns }: { dns: DnsView }) {
+function OtherSettings({ dns }: { dns: DnsView }) {
   const edit = useDnsSettingsEditState(dns.settingsVersion);
-  const demo = dns.source === "demo";
   const supported = dns.supportedSettings;
+  const upstreams = ready(dns.upstreams);
+  const access = ready(dns.access);
+  const filtering = ready(dns.filtering);
+  const encrypted = ready(dns.encrypted);
+  const cache = ready(dns.cache);
+  const logging = ready(dns.logging);
   return (
     <DnsSettingsEditContext.Provider value={edit}>
-      <div className="space-y-3">
-        {demo ? (
-          <h3 className="text-sm font-medium text-muted-foreground">
-            Demo preview — the server doesn’t manage these settings yet
-          </h3>
-        ) : null}
-        <DnsSettingsStatusLine dns={dns} />
-        <DnsSettingsNotices />
-      </div>
-      <AvailabilityGate title="Allow and block rules" value={dns.filtering}>
-        {(value) => <FilteringCard filtering={value} />}
-      </AvailabilityGate>
-      <AvailabilityGate title="Upstream servers" value={dns.upstreams}>
-        {(upstreams) => <UpstreamsCard upstreams={upstreams} />}
-      </AvailabilityGate>
-      <AvailabilityGate title="Encrypted DNS" value={dns.encrypted}>
-        {(encrypted) => <EncryptedCard encrypted={encrypted} />}
-      </AvailabilityGate>
-      <AvailabilityGate title="Other cache details" value={dns.cache}>
-        {(value) => <CacheCard cache={value} supported={supported} />}
-      </AvailabilityGate>
-      <AvailabilityGate title="Access" value={dns.access}>
-        {(value) => <AccessCard access={value} supported={supported} />}
-      </AvailabilityGate>
-      <AvailabilityGate title="Query log" value={dns.logging}>
-        {(value) => <LoggingCard logging={value} supported={supported} />}
-      </AvailabilityGate>
+      {edit.conflict ? (
+        <ActionNotice
+          tone="warning"
+          title={DNS_SETTINGS_CONFLICT}
+          action={
+            <RetryButton label="Reload" pending={edit.reloading} onClick={() => edit.reload()} />
+          }
+        />
+      ) : null}
+      {edit.error ? <ActionNotice title={edit.error} /> : null}
+      {upstreams ? <UpstreamsCard upstreams={upstreams} /> : null}
+      {access ? <AccessCard access={access} supported={supported} /> : null}
+      {filtering ? <FilteringCard filtering={filtering} /> : null}
+      {encrypted ? <EncryptedCard encrypted={encrypted} /> : null}
+      {cache ? <CacheCard cache={cache} supported={supported} /> : null}
+      {logging ? <LoggingCard logging={logging} supported={supported} /> : null}
     </DnsSettingsEditContext.Provider>
   );
 }
 
-/** The other DNS controls, from the runtime snapshot. Unavailable stays unavailable; nothing is faked. */
-function RuntimeDnsSections() {
+function RuntimeSettings() {
   const query = useDnsQuery();
-  if (query.isPending) {
+  if (query.isPending) return <PageLoading />;
+  if (query.isError)
     return (
-      <div className="flex items-center justify-center gap-2 rounded-xl border border-border/70 bg-card/10 py-12 text-sm text-muted-foreground">
-        <Spinner /> Loading…
-      </div>
+      <LoadFailedCard message="Couldn’t load DNS settings" onRetry={() => void query.refetch()} />
     );
-  }
-  if (query.isError) {
+  if (query.data.state === "unavailable")
     return (
-      <LoadFailedCard message="Couldn’t load DNS settings." onRetry={() => void query.refetch()} />
+      <EmptyState
+        title="This server has no other DNS settings"
+        icon={<SlidersHorizontal className="size-5" />}
+        iconVariant="icon"
+      />
     );
-  }
-  if (query.data.state === "unavailable") {
-    return <UnavailableSection title="Other DNS settings" reason={query.data.reason} />;
-  }
-  return <ReadyDnsSections dns={query.data.data} />;
+  return <OtherSettings dns={query.data.data} />;
 }
 
-/** Managed local records alongside read-only previews of other gateway settings. */
+/** What the gateway's own configuration says, for the parts Vantyr does not manage. */
 export function DnsOtherPage() {
   return (
     <RequireDnsManagement>
       {() => (
-        <div className="space-y-8">
-          <SettingsPageHeader
-            title="Other settings"
-            description="Inspect advanced gateway settings."
-          />
-          <RuntimeDnsSections />
-          <PendingDnsSection />
+        <div className="space-y-6">
+          <BackLink to="/network/dns/settings">Settings</BackLink>
+          <RuntimeSettings />
         </div>
       )}
     </RequireDnsManagement>

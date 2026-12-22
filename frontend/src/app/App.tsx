@@ -7,6 +7,7 @@ import { QueryProvider } from "@/app/providers/QueryProvider";
 import { SessionProvider } from "@/app/providers/SessionProvider";
 import { ThemeProvider } from "@/app/providers/ThemeProvider";
 import { useSession } from "@/app/providers/useSession";
+import { WakeProvider } from "@/features/devices/wake/WakeProvider";
 import { AppRoutes } from "./router";
 import { LoadShell } from "@/app/shell/LoadShell";
 
@@ -69,7 +70,9 @@ export function App() {
             <SessionProvider>
               <NotificationsProvider>
                 <AgentsProvider>
-                  <Dashboard />
+                  <WakeProvider>
+                    <Dashboard />
+                  </WakeProvider>
                 </AgentsProvider>
               </NotificationsProvider>
             </SessionProvider>

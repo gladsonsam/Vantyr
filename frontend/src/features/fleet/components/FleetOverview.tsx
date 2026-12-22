@@ -44,10 +44,12 @@ import {
 import { TablePager } from "@/components/common/data-table/TablePager";
 import { paginate } from "@/components/common/data-table/pagination";
 import { FleetToolbar, type StatusCounts } from "./FleetToolbar";
-import { FleetStatStrip } from "./FleetStatStrip";
+import { requestAgentUpdate } from "@/features/agent-update/agentUpdates";
+import { FleetUpdateNotice } from "./FleetUpdateNotice";
 import { BulkScriptModal } from "./BulkScriptModal";
 import { BulkAddToGroupModal } from "./BulkAddToGroupModal";
-import { RemovedDevices } from "@/features/devices/components/RemoveDevice";
+import { useRemovalHome } from "@/features/devices/hooks/useDeviceCapabilities";
+import { RemovedDevicesDialog } from "@/features/devices/components/RemoveDevice";
 import { DeviceCard } from "@/features/devices/components/DeviceCard";
 import type { DeviceRow } from "@/features/devices/lib/deviceModel";
 import { connectedCount } from "@/features/devices/lib/deviceModel";
@@ -73,26 +75,19 @@ const POWER_COPY: Record<Exclude<PowerAction, "lock" | "wake">, { title: string;
   },
 };
 
-/** Arcane's grid-view skeleton: outlined cards with a header row and a couple of meta lines. */
+/** Placeholder cards in the shape of the real ones: a picture and one line. */
 function FleetSkeleton() {
   return (
     <div className={FLEET_GRID_CLASS}>
       {Array.from({ length: 6 }, (_, index) => (
-        <div
-          key={index}
-          className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/55 p-4"
-        >
-          <div className="flex items-center gap-3 border-b border-border/40 pb-3">
+        <div key={index} className="overflow-hidden rounded-xl border border-border/80 bg-card/55">
+          <Skeleton className="aspect-video w-full rounded-none" />
+          <div className="flex items-center gap-3 px-4 py-3">
             <Skeleton className="size-10 rounded-xl" />
             <div className="flex flex-1 flex-col gap-2">
               <Skeleton className="h-4 w-32" />
               <Skeleton className="h-3 w-20" />
             </div>
-          </div>
-          <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-            <Skeleton className="col-span-2 h-8 w-full" />
-            <Skeleton className="h-4 w-20" />
-            <Skeleton className="h-4 w-24" />
           </div>
         </div>
       ))}
@@ -147,6 +142,18 @@ export function FleetOverview({ loadingAgents, onAddAgent, ...props }: Props) {
   return <FleetContent {...props} />;
 }
 
+function countDevices(rows: FleetRow[], otherDevices: DeviceRow[] = []) {
+  const counts = { ...countFleetStatuses(rows) };
+  for (const other of otherDevices) {
+    counts.all += 1;
+    if (connectedCount(other) > 0) {
+      counts.online += 1;
+      counts.active += 1;
+    } else counts.offline += 1;
+  }
+  return counts;
+}
+
 function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
   const { onBatchRestart, onBatchShutdown, canOperate = true, onBulkAddToGroup } = props;
   const fleet = useFleetTable(props);
@@ -178,12 +185,11 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
     deleting,
     requestDelete,
   } = fleet;
-  const [powerConfirm, setPowerConfirm] = useState<{
-    row: FleetRow;
-    action: "restart" | "shutdown";
-  } | null>(null);
+  const [powerConfirm, setPowerConfirm] = useState<PowerRequest | null>(null);
   const [bulkScriptIds, setBulkScriptIds] = useState<string[] | null>(null);
   const [bulkGroupIds, setBulkGroupIds] = useState<string[] | null>(null);
+  const [showRemoved, setShowRemoved] = useState(false);
+  const removalHome = useRemovalHome();
   const [columns, setColumns] = useState<ReadonlySet<FleetColumnId>>(DEFAULT_FLEET_COLUMNS);
   const [pageSize, setPageSize] = useState(20);
   // The page resets to the first whenever the filters or sort change.
@@ -207,19 +213,7 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
     });
 
   // Devices without an agent count too, so the numbers match the cards on screen.
-  const counts = useMemo(() => {
-    const base = { ...countFleetStatuses(rows) };
-    for (const other of props.otherDevices ?? []) {
-      const live = connectedCount(other) > 0;
-      base.all += 1;
-      if (live) {
-        base.online += 1;
-        base.active += 1;
-      } else base.offline += 1;
-    }
-    return base;
-  }, [rows, props.otherDevices]);
-  const updates = useMemo(() => rows.filter((row) => row.updateNeeded).length, [rows]);
+  const counts = useMemo(() => countDevices(rows, props.otherDevices), [rows, props.otherDevices]);
 
   const setStatus = (status: FleetStatusFilter) => changeFilters({ status });
   const clearFilters = () => {
@@ -240,7 +234,6 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
     rows: filteredRows,
     favoriteIds,
     onToggleFavorite: preferenceScope ? toggleFavorite : undefined,
-    latestAgentVersion: versionPayload?.latest_agent_version,
     handlers,
     sort: fleetSort,
     onSort: setFleetSort,
@@ -266,9 +259,17 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
 
   return (
     <div className="flex flex-col gap-4">
-      <FleetStatStrip updates={updates} />
+      {canOperate && (
+        <FleetUpdateNotice
+          rows={rows}
+          latest={versionPayload?.latest_agent_version}
+          onUpdate={(targets) => {
+            for (const row of targets) void requestAgentUpdate(row.id, row.version);
+          }}
+        />
+      )}
       <FleetToolbar
-        extraActions={<RemovedDevices />}
+        onShowRemoved={removalHome ? () => setShowRemoved(true) : undefined}
         key={preferenceScope ?? "unverified"}
         current={{
           search: query,
@@ -347,38 +348,59 @@ function FleetContent(props: Omit<Props, "loadingAgents" | "onAddAgent">) {
       ) : null}
 
       <FleetRemovalDialog fleet={fleet} />
+      {showRemoved ? <RemovedDevicesDialog onClose={() => setShowRemoved(false)} /> : null}
 
-      <AlertDialog
-        open={powerConfirm !== null}
-        onOpenChange={(open) => !open && setPowerConfirm(null)}
-      >
-        <AlertDialogContent>
-          {powerConfirm && (
-            <>
-              <AlertDialogHeader>
-                <AlertDialogTitle>
-                  {POWER_COPY[powerConfirm.action].title} {powerConfirm.row.displayName}?
-                </AlertDialogTitle>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  variant="destructive"
-                  onClick={() => {
-                    const { row, action } = powerConfirm;
-                    setPowerConfirm(null);
-                    if (action === "restart") onBatchRestart([row.id]);
-                    else onBatchShutdown([row.id]);
-                  }}
-                >
-                  {POWER_COPY[powerConfirm.action].cta}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </>
-          )}
-        </AlertDialogContent>
-      </AlertDialog>
+      <PowerDialog
+        request={powerConfirm}
+        onClose={() => setPowerConfirm(null)}
+        onConfirm={({ row, action }) =>
+          action === "restart" ? onBatchRestart([row.id]) : onBatchShutdown([row.id])
+        }
+      />
     </div>
+  );
+}
+
+interface PowerRequest {
+  row: FleetRow;
+  action: "restart" | "shutdown";
+}
+
+function PowerDialog({
+  request,
+  onClose,
+  onConfirm,
+}: {
+  request: PowerRequest | null;
+  onClose: () => void;
+  onConfirm: (request: PowerRequest) => void;
+}) {
+  return (
+    <AlertDialog open={request !== null} onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        {request && (
+          <>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {POWER_COPY[request.action].title} {request.row.displayName}?
+              </AlertDialogTitle>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                variant="destructive"
+                onClick={() => {
+                  onClose();
+                  onConfirm(request);
+                }}
+              >
+                {POWER_COPY[request.action].cta}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </>
+        )}
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -516,12 +538,11 @@ function createFleetActionHandlers({
   canDelete: boolean;
   deleting: boolean;
   requestDelete: (ids: string[]) => void;
-  setPowerConfirm: (confirmation: { row: FleetRow; action: "restart" | "shutdown" }) => void;
+  setPowerConfirm: (request: PowerRequest) => void;
 }): AgentActionHandlers {
-  const { onSelectAgent, onOpenScreen, onBatchWake, onBatchLock } = props;
+  const { onSelectAgent, onBatchWake, onBatchLock } = props;
   return {
     onOpen: (row) => onSelectAgent(row.id),
-    onLive: (row) => row.online && onOpenScreen(row.id),
     onActivity: (row) => row.online && onSelectAgent(row.id, "activity", true),
     onOpenTool: (row, tab) => onSelectAgent(row.id, tab),
     onPower: (row, action) => {
@@ -529,6 +550,7 @@ function createFleetActionHandlers({
       else if (action === "lock") onBatchLock([row.id]);
       else setPowerConfirm({ row, action });
     },
+    onUpdate: (row) => void requestAgentUpdate(row.id, row.version),
     onRemove: canDelete ? (row) => requestDelete([row.id]) : undefined,
     canOperate,
     removalBusy: deleting,
@@ -694,7 +716,7 @@ function FleetRows({
           {body}
         </FleetSection>
       ))}
-      <div className="rounded-xl border border-border/80 bg-card/55 px-4 py-2.5">{pager}</div>
+      {pager}
     </div>
   );
 }

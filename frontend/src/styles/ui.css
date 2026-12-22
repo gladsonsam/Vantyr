@@ -11,6 +11,9 @@
 
 /* shadcn/ui (Base UI, "nova" style) theme for the dashboard, with the standard shadcn token names. */
 @theme inline {
+  /* Quick to leave, gentle to settle; the same curve as EASE_SETTLE in lib/motion.ts. */
+  --ease-settle: cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-draw-in: draw-in 250ms var(--ease-settle) backwards;
   --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --font-heading: var(--font-sans);
   --font-mono:
@@ -143,4 +146,69 @@ html {
   * {
     @apply border-border outline-ring/50;
   }
+}
+
+/* A trend line drawing itself from left to right. */
+@keyframes draw-in {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+}
+
+/* Shared page changes (app/shell/sharedNavigation.ts). The names exist only while one runs. */
+:root[data-nav] {
+  & [data-shared-scope] [data-shared="screen"] {
+    view-transition-name: device-screen;
+  }
+  & [data-shared-scope] [data-shared="icon"] {
+    view-transition-name: device-icon;
+  }
+  & [data-shared-scope] [data-shared="name"] {
+    view-transition-name: device-name;
+  }
+}
+
+/* Clicks go to the new page straight away, even while it is still moving into place. */
+::view-transition {
+  pointer-events: none;
+}
+
+::view-transition-group(*) {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 120ms;
+}
+
+/* The card shows its picture 16:9, the page may be wider: fill the box and keep the top edge. */
+::view-transition-image-pair(device-screen) {
+  overflow: clip;
+  border-radius: calc(var(--radius) * 1.4);
+}
+
+::view-transition-old(device-screen),
+::view-transition-new(device-screen) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+
+/* The old picture stays solid under the new one, so the screen never dims on its way. */
+::view-transition-old(device-screen) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-new(device-screen) {
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(device-name),
+::view-transition-new(device-name) {
+  width: auto;
+  height: 100%;
 }

@@ -1,247 +1,151 @@
-import { Fragment, useId, useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
+import { CUSTOM_DOMAINS_ID } from "@/features/network/dns/dnsQuickRules";
 import type { NetworkEvent } from "@/features/network/runtime/types";
-import { cn, fmtDateTimePrecise } from "@/lib/utils";
+import { cn, fmtClock, fmtDateTimePrecise } from "@/lib/utils";
 import {
   decisionLabel,
   dnsReasonText,
   eventDecision,
   rcodeLabel,
+  RESPONSE_ERROR_LABEL,
   RESPONSE_OUTCOME_LABEL,
 } from "./evidenceLib";
+import { FactsRow } from "./FactsRow";
 
-/** Compact query row; response facts remain separate from the policy decision. */
+export const CELL = "px-3 py-2.5 first:pl-5 last:pr-5";
+/** The reason needs room; on narrower screens it is in the row's details. */
+export const WIDE_ONLY = "max-lg:hidden";
+
+/** One lookup on one line. Expanding it shows the technical facts. */
 export function ActivityRow({
   event,
+  names,
+  columns,
   action,
-  showDevice = true,
+  showDevice,
 }: {
   event: NetworkEvent;
-  showDevice?: boolean;
-  /** What can be done about this query. Pass null (not undefined) to keep the column. */
+  /** List and app names by id. */
+  names: Map<string, string>;
+  columns: number;
+  showDevice: boolean;
+  /** What can be done about this lookup; undefined leaves the column out. */
   action?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const detailId = useId();
-  const {
-    decision,
-    dns,
-    address,
-    client,
-    time,
-    reason,
-    category,
-    currentCategory,
-    currentCategoryLabel,
-    response,
-  } = activityPresentation(event);
+  const decision = eventDecision(event);
+  const blocked = decision === "deny";
+  const client = clientName(event);
+  const reason = blocked ? blockedBy(event, names) : "";
+  const result = (
+    <span className={blocked ? "font-medium text-destructive" : "text-muted-foreground"}>
+      {decisionLabel(decision)}
+    </span>
+  );
 
   return (
-    <Fragment>
-      <tr className="border-b border-border/60 transition-colors hover:bg-muted/35">
+    <>
+      <tr className="group transition-colors duration-100 hover:bg-muted/35">
         <td
-          className="px-3 py-2.5 align-middle text-xs whitespace-nowrap text-muted-foreground tabular-nums"
+          className={cn(CELL, "whitespace-nowrap text-muted-foreground tabular-nums")}
           title={fmtDateTimePrecise(event.at)}
         >
-          {time}
+          {fmtClock(event.at)}
         </td>
-        <td className="max-w-64 px-3 py-2.5 align-middle max-sm:w-full max-sm:max-w-0 sm:min-w-36">
+        <td className={CELL}>
           <button
             type="button"
-            className="flex w-full items-center gap-2 rounded-sm text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex w-full items-center gap-2 rounded-sm text-left font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-expanded={open}
-            aria-controls={detailId}
+            aria-controls={open ? detailId : undefined}
             onClick={() => setOpen(!open)}
           >
             <span className="min-w-0 truncate" title={event.subject}>
-              {event.subject || "Not recorded"}
+              {event.subject || "Name not recorded"}
             </span>
             <ChevronDown
               aria-hidden
-              className={cn(
-                "size-3.5 shrink-0 text-muted-foreground transition-transform",
-                open && "rotate-180",
-              )}
+              className={cn("size-3.5 shrink-0 text-muted-foreground", open && "rotate-180")}
             />
           </button>
-          <span className="block truncate text-xs text-muted-foreground sm:hidden">
-            <span className={decision === "deny" ? "text-destructive" : undefined}>
-              {decisionLabel(decision)}
-            </span>
-            {showDevice ? <span className="ml-2">{client}</span> : null}
+          <span className="mt-0.5 flex gap-2 text-xs text-muted-foreground sm:hidden">
+            {result}
+            {showDevice ? <span className="min-w-0 truncate">{client}</span> : null}
           </span>
-          {currentCategoryLabel ? (
-            <span
-              className="text-xs capitalize text-muted-foreground"
-              title="Current website category"
-            >
-              {currentCategoryLabel}
-            </span>
-          ) : null}
         </td>
         {showDevice ? (
-          <td className="min-w-28 max-w-48 max-sm:hidden px-3 py-2.5 align-middle">
-            <div className="truncate text-sm" title={address ?? client}>
-              {client}
-            </div>
+          <td className={cn(CELL, "truncate max-sm:hidden")} title={client}>
+            {client}
           </td>
         ) : null}
-        <DecisionCell decision={decision} reason={reason} />
+        <td className={cn(CELL, "max-sm:hidden")}>{result}</td>
+        <td className={cn(CELL, "truncate text-muted-foreground", WIDE_ONLY)} title={reason}>
+          {reason}
+        </td>
         {action !== undefined ? (
-          <td className="px-3 py-1.5 text-right align-middle whitespace-nowrap">{action}</td>
+          <td className={cn(CELL, "py-1.5 text-right whitespace-nowrap")}>{action}</td>
         ) : null}
       </tr>
-      {open ? (
-        <ActivityDetailsRow
-          detailId={detailId}
-          columns={3 + (showDevice ? 1 : 0) + (action !== undefined ? 1 : 0)}
-          dns={dns}
-          address={address}
-          client={client}
-          event={event}
-          response={response}
-          category={category}
-          currentCategory={currentCategory}
-        />
-      ) : null}
-    </Fragment>
+      {open ? <FactsRow id={detailId} span={columns} facts={lookupFacts(event, names)} /> : null}
+    </>
   );
 }
 
-function DecisionCell({
-  decision,
-  reason,
-}: {
-  decision: ReturnType<typeof eventDecision>;
-  reason: string;
-}) {
-  const blocked = decision === "deny";
+function clientName(event: NetworkEvent): string {
   return (
-    <td className="max-w-48 px-3 py-2.5 align-middle max-sm:hidden sm:min-w-28">
-      <span
-        className={cn(
-          "text-sm",
-          blocked ? "font-medium text-destructive" : "text-muted-foreground",
-        )}
-      >
-        {decisionLabel(decision)}
-      </span>
-      {blocked && reason ? (
-        <div className="truncate text-xs text-muted-foreground" title={reason}>
-          {reason}
-        </div>
-      ) : null}
-    </td>
+    event.dns?.clientHostname ||
+    (event.deviceId ? event.deviceLabel : null) ||
+    (event.dns?.clientAddress ?? event.clientAddress) ||
+    "Unknown device"
   );
 }
 
-function ActivityDetailsRow({
-  detailId,
-  columns,
-  dns,
-  address,
-  client,
-  event,
-  response,
-  category,
-  currentCategory,
-}: {
-  detailId: string;
-  columns: number;
-  dns: import("@/features/network/runtime/types").DnsEventDetail | undefined;
-  address: string | undefined;
-  client: string;
-  event: NetworkEvent;
-  response: string;
-  category: string | undefined;
-  currentCategory: { key: string; classifierId: string; revision: number } | undefined;
-}) {
+/** "rate_limited" reads as "Rate limited". */
+function plainWords(code: string): string {
+  const words = code.replace(/[_-]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function sourceName(event: NetworkEvent, names: Map<string, string>): string | null {
+  const id = event.dns?.filterSourceId;
+  if (event.dns?.blockListTitle) return event.dns.blockListTitle;
+  return id ? (names.get(id) ?? plainWords(id)) : null;
+}
+
+/** What stopped the lookup: your own rule, a list or an app, or else the gateway's reason. */
+function blockedBy(event: NetworkEvent, names: Map<string, string>): string {
+  const { dns } = event;
+  if (dns?.filterBlocked && dns.filterSourceId === CUSTOM_DOMAINS_ID) return "Blocked by you";
   return (
-    <tr id={detailId} className="border-b border-border bg-muted/20">
-      <td colSpan={columns} className="px-5 py-4">
-        <dl className="grid gap-x-8 gap-y-4 text-xs sm:grid-cols-2 xl:grid-cols-4">
-          {[
-            ["Query type", dns?.queryType || "Not recorded"],
-            ["Protocol", dns?.protocol.toUpperCase() ?? "Not recorded"],
-            ...(address && client !== address ? [["Client address", address]] : []),
-            ["Policy reason", dnsReasonText(event.reason).replace(/_/g, " ")],
-            ["DNS response code", response],
-            ...(dns?.responseOutcome
-              ? [["Reply", RESPONSE_OUTCOME_LABEL[dns.responseOutcome]]]
-              : []),
-            ...(dns?.responseError ? [["Response error", dns.responseError]] : []),
-            ...(dns?.appliedRule ? [["Matched rule", dns.appliedRule]] : []),
-            ...(dns?.filterSourceId
-              ? [["Filter list", dns.blockListTitle ?? dns.filterSourceId]]
-              : []),
-            ...(category ? [["List purpose", category]] : []),
-            ...(currentCategory
-              ? [
-                  ["Category source", currentCategory.classifierId],
-                  ["Catalog revision", String(currentCategory.revision)],
-                ]
-              : []),
-            ...(event.revision !== null ? [["Policy revision", String(event.revision)]] : []),
-            ["Recorded at", fmtDateTimePrecise(event.at)],
-            ...(dns?.receivedAt ? [["Received", fmtDateTimePrecise(dns.receivedAt)]] : []),
-          ].map(([label, value]) => (
-            <div key={label}>
-              <dt className="mb-1 text-muted-foreground">{label}</dt>
-              <dd className="break-words">{value}</dd>
-            </div>
-          ))}
-        </dl>
-      </td>
-    </tr>
+    (dns?.filterBlocked && sourceName(event, names)) || plainWords(dnsReasonText(event.reason))
   );
 }
 
-function activityPresentation(event: NetworkEvent) {
-  const decision = eventDecision(event);
-  const dns = event.dns;
-  const address = dns?.clientAddress ?? event.clientAddress;
-  const hostname = dns?.clientHostname;
-  const client =
-    hostname || (event.deviceId ? event.deviceLabel : null) || address || "Unknown client";
-  const date = new Date(event.at);
-  const time = Number.isNaN(date.getTime())
-    ? "Not recorded"
-    : date.toLocaleTimeString([], { hour12: false });
-  const customDomain =
-    dns?.filterBlocked &&
-    dns.filterSourceKind === "service" &&
-    dns.filterSourceId === "custom-domains";
-  const reason = customDomain
-    ? "Custom blocked domain"
-    : (dns?.blockListTitle ??
-      (dns?.filterBlocked
-        ? `Block list: ${dns.filterSourceId ?? "unknown"}`
-        : dnsReasonText(event.reason).replace(/_/g, " ")));
-  const category = customDomain
-    ? "Custom rule"
-    : dns?.blockCategory
-      ? (
-          {
-            mixed: "Mixed list",
-            adult: "Adult content",
-            gambling: "Gambling",
-            security: "Security",
-          } as Record<string, string>
-        )[dns.blockCategory]
-      : undefined;
-  const currentCategory = dns?.currentCategory;
-  const currentCategoryLabel = currentCategory?.key.replace(/[_-]+/g, " ");
-  const response = dns?.responseRcode !== undefined ? rcodeLabel(dns.responseRcode) : "—";
-  return {
-    decision,
-    dns,
-    address,
-    client,
-    time,
-    reason,
-    category,
-    currentCategory,
-    currentCategoryLabel,
-    response,
-  };
+const LIST_PURPOSE: Record<string, string> = {
+  mixed: "Several",
+  adult: "Adult content",
+  gambling: "Gambling",
+  security: "Security",
+};
+
+/** Only what was recorded; a missing fact is left out rather than listed as missing. */
+function lookupFacts(event: NetworkEvent, names: Map<string, string>): [string, string][] {
+  const { dns } = event;
+  const facts: [string, string | null | undefined][] = [
+    ["Website category", dns?.currentCategory && plainWords(dns.currentCategory.key)],
+    ["Reason", plainWords(dnsReasonText(event.reason))],
+    ["Block list or app", sourceName(event, names)],
+    ["List blocks", dns?.blockCategory && LIST_PURPOSE[dns.blockCategory]],
+    ["Matched rule", dns?.appliedRule],
+    ["Record type", dns?.queryType],
+    ["Protocol", dns?.protocol.toUpperCase()],
+    ["Device address", dns?.clientAddress ?? event.clientAddress],
+    ["Reply", dns?.responseOutcome && RESPONSE_OUTCOME_LABEL[dns.responseOutcome]],
+    ["Reply code", dns?.responseRcode ? rcodeLabel(dns.responseRcode) : null],
+    ["Reply error", dns?.responseError && RESPONSE_ERROR_LABEL[dns.responseError]],
+    ["Time", fmtDateTimePrecise(event.at)],
+  ];
+  return facts.filter((fact): fact is [string, string] => Boolean(fact[1]));
 }

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorText } from "@/api";
 import { settingsKeys, settingsQueries } from "@/api/queries/settings";
 import type { RetentionPolicy } from "@/api/types";
+import { notify } from "@/app/providers/notifications";
 import {
   parseRetentionFields,
   retentionBody,
@@ -31,6 +32,7 @@ export function useRetentionSettings(isAdmin: boolean) {
     onSuccess: (stored) => {
       queryClient.setQueryData(settingsKeys.retention(), stored);
       setEdits(null);
+      notify.success("Data retention saved");
     },
   });
 
@@ -62,7 +64,6 @@ export function useRetentionSettings(isAdmin: boolean) {
     shortened,
     saving: save.isPending,
     saveError: save.error ? errorText(save.error) : null,
-    justSaved: save.isSuccess && !dirty ? save.data : null,
     edit: (key: RetentionKey, value: string) => {
       if (!fields) return;
       settle();

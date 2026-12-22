@@ -1,12 +1,13 @@
 import { createContext, useContext } from "react";
+import { openTerminalSocket, type OpenTerminal } from "../lib/terminalLink";
 
 /**
  * What the remote tools can say about where they run. The defaults describe a real deployment;
  * the app root swaps in other values (the demo build's simulated terminal and clipboard).
  */
 export interface RemoteEnvironment {
-  /** Message shown instead of the terminal when it can't run here; null when it can. */
-  terminalUnavailable: string | null;
+  /** Starts a shell on a device. */
+  openTerminal: OpenTerminal;
   /** Extra line under the clipboard panel's intro; null for none. */
   clipboardNote: string | null;
   /** Confirmation once a clipboard write has been sent. */
@@ -14,7 +15,7 @@ export interface RemoteEnvironment {
 }
 
 export const realRemoteEnvironment: RemoteEnvironment = {
-  terminalUnavailable: null,
+  openTerminal: openTerminalSocket,
   clipboardNote: null,
   clipboardSentMessage: "Sent to device clipboard.",
 };

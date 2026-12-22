@@ -2,21 +2,9 @@ import { RecallImage } from "./RecallImage";
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { ActivityPoint, ScreenFrame } from "@/api/types";
 import { api } from "@/api";
-import {
-  addCalendarDays,
-  dayIn,
-  dayRange,
-  shortDateIn,
-  timeWithSecondsIn,
-} from "@/features/recall/lib/recallFormat";
-
-/**
- * A gap longer than this is drawn as an explicit hole in the coverage bar rather
- * than as recorded time. Capture forces a keyframe every few minutes even on an
- * unchanged screen, so a gap past this means the machine was off, asleep, or not
- * capturing — which is information, not something to paper over.
- */
-const GAP_MS = 4 * 60 * 1000;
+import { cn } from "@/lib/utils";
+import { GAP_MS } from "@/features/recall/lib/recallPlayback";
+import { momentIn, timeIn, timeTicks } from "@/features/recall/lib/recallFormat";
 
 /** Thumbnail width requested for the hover preview (snaps server-side). */
 const PREVIEW_W = 320;
@@ -109,21 +97,7 @@ export function RecallScrubber({
     }));
   }, [activity, span]);
 
-  /** Day boundaries in the agent's zone, as tick marks on multi-day ranges. */
-  const dayTicks = useMemo(() => {
-    const DAY = 24 * 3600 * 1000;
-    if (span > 60 * DAY) return [];
-    const ticks: number[] = [];
-    // Step from local midnight after `fromMs`. Walking in fixed 24h hops would
-    // drift across a DST boundary, so each step is re-derived from the date string.
-    let day = addCalendarDays(dayIn(timezone, fromMs), 1);
-    for (let t = dayRange(day, timezone).fromMs; t < toMs && ticks.length < 64;) {
-      ticks.push(t);
-      day = addCalendarDays(day, 1);
-      t = dayRange(day, timezone).fromMs;
-    }
-    return ticks;
-  }, [fromMs, toMs, span, timezone]);
+  const ticks = useMemo(() => timeTicks(fromMs, toMs, timezone), [fromMs, toMs, timezone]);
 
   /** The frame nearest `ms` (at-or-before, else the first after) for the preview. */
   const frameNear = useCallback(
@@ -181,6 +155,10 @@ export function RecallScrubber({
     }
   };
 
+  const preview =
+    hover?.frame && Math.abs(Date.parse(hover.frame.captured_at) - hover.ms) <= GAP_MS
+      ? hover.frame
+      : null;
   const playPct = Math.min(100, Math.max(0, pct(playheadMs)));
 
   return (
@@ -212,7 +190,7 @@ export function RecallScrubber({
         aria-valuemin={fromMs}
         aria-valuemax={toMs}
         aria-valuenow={playheadMs}
-        aria-valuetext={timeWithSecondsIn(timezone, playheadMs)}
+        aria-valuetext={momentIn(timezone, playheadMs)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
@@ -272,13 +250,12 @@ export function RecallScrubber({
           />
         ))}
 
-        {/* Local midnights, so a multi-day range reads as days rather than one smear. */}
-        {dayTicks.map((t) => (
+        {ticks.map(({ ms }) => (
           <span
-            key={t}
+            key={ms}
             style={{
               position: "absolute",
-              left: `${pct(t)}%`,
+              left: `${pct(ms)}%`,
               top: 0,
               bottom: 0,
               width: 1,
@@ -344,39 +321,37 @@ export function RecallScrubber({
               zIndex: 5,
             }}
           >
-            {hover.frame ? (
+            {preview ? (
               <RecallImage
-                src={api.historyBlobUrl(agentId, hover.frame.id, PREVIEW_W)}
+                src={api.historyBlobUrl(agentId, preview.id, PREVIEW_W)}
                 style={{ display: "block", width: "100%", borderRadius: 5 }}
               />
             ) : null}
-            <div className="pt-[3px] text-center font-sans text-[10.5px] text-muted-foreground">
-              Playhead {timeWithSecondsIn(timezone, hover.ms)}
-              {hover.frame && (
-                <div>
-                  Captured {timeWithSecondsIn(timezone, Date.parse(hover.frame.captured_at))}
-                </div>
-              )}
+            <div className="py-1 text-center text-xs tabular-nums">
+              {preview ? null : "Nothing at "}
+              {timeIn(timezone, new Date(hover.ms).toISOString())}
             </div>
           </div>
         </div>
       )}
 
-      {/* Range bounds, with what the bar means: green is captured, blank is not. */}
-      <div className="flex justify-between gap-2 pt-1 font-sans text-[10.5px] text-muted-foreground">
-        <span>
-          {shortDateIn(timezone, fromMs)} {timeWithSecondsIn(timezone, fromMs)}
-        </span>
-        <span className="text-right">
-          {shortDateIn(timezone, toMs)} {timeWithSecondsIn(timezone, toMs)}
-        </span>
+      <div
+        aria-hidden="true"
+        className="relative mt-1.5 h-4 text-xs text-muted-foreground tabular-nums"
+      >
+        {ticks.map(({ ms, label }) => (
+          <span
+            key={ms}
+            style={{ left: `${pct(ms)}%` }}
+            className={cn(
+              "absolute whitespace-nowrap max-sm:nth-[2n]:hidden",
+              pct(ms) < 4 ? "" : pct(ms) > 96 ? "-translate-x-full" : "-translate-x-1/2",
+            )}
+          >
+            {label}
+          </span>
+        ))}
       </div>
-      <p className="pt-0.5 text-[11px] text-muted-foreground">
-        Green marks captures; blank stretches have none (4+ minutes apart).
-        {runs.length > 1
-          ? ` ${runs.length - 1} ${runs.length === 2 ? "gap" : "gaps"} in this range.`
-          : ""}
-      </p>
     </div>
   );
 }

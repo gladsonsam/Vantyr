@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorText } from "@/api";
+import { notify } from "@/app/providers/notifications";
 import { ruleKeys, ruleQueries } from "@/api/queries/rules";
 import type { InternetBlockRule } from "@/api/types";
 import type { InternetBlockRuleBody } from "../lib/internetBlockForm";
@@ -25,7 +26,6 @@ export function useInternetRuleMutations({
 }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
   const listKey = ruleQueries.internetBlockRules().queryKey;
   const refreshRules = () =>
     queryClient.invalidateQueries({ queryKey: ruleKeys.internetBlockRules() });
@@ -34,7 +34,7 @@ export function useInternetRuleMutations({
     mutationFn: (body: InternetBlockRuleBody) => api.internetBlockRulesCreate(body),
     onSuccess: async (_data, body) => {
       onCreated();
-      setSaved(`Added “${internetRuleTitle({ name: body.name ?? "" })}”.`);
+      notify.success(`Added “${internetRuleTitle({ name: body.name ?? "" })}”`);
       await refreshRules();
     },
   });
@@ -66,7 +66,7 @@ export function useInternetRuleMutations({
       api.internetBlockRulesUpdate(rule.id, { enabled: rule.enabled, schedules }),
     onSuccess: async (_data, { rule }) => {
       onScheduleSaved();
-      setSaved(`Saved the schedule of “${internetRuleTitle(rule)}”.`);
+      notify.success(`Saved the schedule of “${internetRuleTitle(rule)}”`);
       await refreshRules();
     },
   });
@@ -79,9 +79,9 @@ export function useInternetRuleMutations({
         (prev) => prev && { ...prev, rules: prev.rules.filter((x) => x.id !== r.id) },
       );
       onDeleted();
-      setSaved(`Deleted “${internetRuleTitle(r)}”.`);
+      notify.success(`Deleted “${internetRuleTitle(r)}”`);
     },
   });
 
-  return { create, toggle, scheduleSave, remove, actionError, setActionError, saved, setSaved };
+  return { create, toggle, scheduleSave, remove, actionError, setActionError };
 }

@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
-import { ArrowUpCircle, MonitorPlay } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
+import { ArrowUpCircle } from "lucide-react";
 import { Checkbox } from "@vantyr/ui/components/checkbox";
 import {
   Table,
@@ -10,7 +9,6 @@ import {
   TableHeader,
   TableRow,
 } from "@vantyr/ui/components/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@vantyr/ui/components/tooltip";
 import { SortHeaderButton } from "@/components/common/data-table/SortHeaderButton";
 import { cn } from "@/lib/utils";
 import {
@@ -23,6 +21,7 @@ import {
 import type { FleetSort } from "@/features/fleet/lib/fleetSort";
 import type { FleetRow } from "@/features/fleet/types";
 import { DEFAULT_FLEET_COLUMNS, type FleetColumnId } from "@/features/fleet/lib/fleetColumns";
+import { AgentUpdateAction } from "@/features/agent-update/AgentUpdateAction";
 import { AgentActionsMenu, type AgentActionHandlers } from "./AgentActionsMenu";
 import { ActivityCell } from "./ActivityCell";
 import { FavoriteToggle } from "./FavoriteToggle";
@@ -39,7 +38,6 @@ export interface FleetViewProps {
     setAll: (ids: string[]) => void;
     disabled?: boolean;
   };
-  latestAgentVersion?: string | null;
   handlers: AgentActionHandlers;
   /** Active sort and its setter; the list headers sort when both are given. */
   sort?: FleetSort;
@@ -84,7 +82,6 @@ export function FleetTableView({
   favoriteIds,
   onToggleFavorite,
   selection,
-  latestAgentVersion,
   handlers,
   sort,
   onSort,
@@ -146,6 +143,7 @@ export function FleetTableView({
             return (
               <TableRow
                 key={row.id}
+                data-device={row.id}
                 data-state={checked ? "selected" : undefined}
                 onClick={() => handlers.onOpen(row)}
                 className="group cursor-pointer border-border/40 hover:bg-muted/40 data-[state=selected]:bg-muted/40"
@@ -166,6 +164,7 @@ export function FleetTableView({
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span
+                          data-shared="name"
                           className={cn(
                             "truncate font-medium",
                             !row.online && "text-muted-foreground",
@@ -185,7 +184,7 @@ export function FleetTableView({
                         ) : (
                           <span className="truncate">No IP reported</span>
                         )}
-                        {row.updateNeeded && show("version") && (
+                        {row.update !== "none" && show("version") && (
                           <ArrowUpCircle
                             className="size-3.5 shrink-0 text-warning @4xl:hidden"
                             aria-label="Update available"
@@ -237,16 +236,12 @@ export function FleetTableView({
                       ) : (
                         <span className="font-sans text-xs text-muted-foreground">Unknown</span>
                       )}
-                      {row.updateNeeded && (
-                        <Tooltip>
-                          <TooltipTrigger render={<span className="inline-flex text-warning" />}>
-                            <ArrowUpCircle className="size-3.5" aria-label="Update available" />
-                          </TooltipTrigger>
-                          <TooltipContent>
-                            Update to v{normalizeVersion(latestAgentVersion)} available
-                          </TooltipContent>
-                        </Tooltip>
-                      )}
+                      <AgentUpdateAction
+                        state={row.update}
+                        name={row.displayName}
+                        canOperate={handlers.canOperate && row.update === "manual"}
+                        onUpdate={() => handlers.onUpdate(row)}
+                      />
                     </div>
                   </TableCell>
                 )}
@@ -258,22 +253,6 @@ export function FleetTableView({
                       disabled={!onToggleFavorite}
                       onToggle={() => onToggleFavorite?.(row.id)}
                     />
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={`Live screen for ${row.displayName}`}
-                            disabled={!row.online}
-                            onClick={() => handlers.onLive(row)}
-                          />
-                        }
-                      >
-                        <MonitorPlay />
-                      </TooltipTrigger>
-                      <TooltipContent>Live screen</TooltipContent>
-                    </Tooltip>
                     <AgentActionsMenu row={row} handlers={handlers} />
                   </div>
                 </TableCell>

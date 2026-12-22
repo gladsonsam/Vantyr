@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react";
-import { Ban, KeyRound, Plus, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { Ban, Plus, RefreshCw } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { errorText } from "@/api";
 import { networkQueries, useGatewayCredentialMutations } from "@/api/queries/network";
@@ -11,12 +11,21 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@vantyr/ui/components/dialog";
 import { Spinner } from "@vantyr/ui/components/spinner";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { QueryError } from "@/features/network/components/QueryError";
-import { SettingsSection } from "@/features/network/components/SettingsSection";
+import { RowActions } from "@/features/network/components/RowActions";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
+import { cn } from "@/lib/utils";
 import { CredentialRequestFields } from "./CredentialRequestFields";
 import {
   DEFAULT_CREDENTIAL_REQUEST,
@@ -24,7 +33,7 @@ import {
   valuesFromCommands,
   type CredentialRequestValues,
 } from "./credentialRequest";
-import { HoldAction } from "./HoldAction";
+import { commandNames } from "./gatewayStatusLib";
 import type { IssuedToken } from "./IssuedTokenDialog";
 
 function credentialState(credential: NetworkGatewayCredential): {
@@ -37,40 +46,34 @@ function credentialState(credential: NetworkGatewayCredential): {
   return { label: "Active", text: "text-success" };
 }
 
+/** Asks for expiry and permissions, then issues. `onClose` unmounts it, so it always starts fresh. */
 function RequestDialog({
   kind,
   title,
-  triggerContent,
-  triggerDisabled,
   submitLabel,
   initial,
   busy,
   error,
   onSubmit,
+  onClose,
 }: {
   kind: NetworkGateway["kind"];
   title: string;
-  triggerContent: ReactNode;
-  triggerDisabled?: boolean;
   submitLabel: string;
   initial: CredentialRequestValues;
   busy: boolean;
   error: string | null;
   onSubmit: (values: ReturnType<typeof toCredentialBody>) => Promise<boolean>;
+  onClose: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [values, setValues] = useState(initial);
   return (
     <Dialog
-      open={open}
+      open
       onOpenChange={(next) => {
-        setOpen(next);
-        if (next) setValues(initial);
+        if (!next && !busy) onClose();
       }}
     >
-      <DialogTrigger render={<Button variant="outline" size="sm" disabled={triggerDisabled} />}>
-        {triggerContent}
-      </DialogTrigger>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -91,7 +94,7 @@ function RequestDialog({
             disabled={busy}
             onClick={() =>
               void onSubmit(toCredentialBody(values, kind)).then((ok) => {
-                if (ok) setOpen(false);
+                if (ok) onClose();
               })
             }
           >
@@ -119,6 +122,7 @@ export function GatewayCredentialsSection({
   const query = useQuery(networkQueries.gatewayCredentials(household, gateway.id));
   const { issue, rotate, revoke } = useGatewayCredentialMutations(household, gateway.id);
   const [error, setError] = useState<string | null>(null);
+  const [asking, setAsking] = useState<"new" | NetworkGatewayCredential | null>(null);
   const canChange = isAdmin && !gateway.revoked_at;
 
   const hand = (token: { token: string; expires_at: string }, commands: string[]) =>
@@ -164,110 +168,140 @@ export function GatewayCredentialsSection({
     }
   };
 
+  const ask = (next: "new" | NetworkGatewayCredential) => {
+    setError(null);
+    setAsking(next);
+  };
+
+  if (query.isError) {
+    return (
+      <QueryError
+        title="Tokens"
+        error={query.error}
+        scope="network_admin"
+        onRetry={() => void query.refetch()}
+      />
+    );
+  }
+  const credentials = query.data?.credentials ?? [];
   return (
-    <SettingsSection
-      title="Worker tokens"
-      icon={<KeyRound />}
-      help="Credentials the gateway worker uses to call Vantyr. They are not a person’s proxy sign-in credential and not a dashboard session. Rotating issues a replacement; pick its commands and expiry again (the old commands are pre-checked). Tokens are never upgraded automatically."
+    <SectionCard
+      rows
+      title="Tokens"
+      help="What the gateway uses to connect to Vantyr. People sign in to the web proxy with something else."
       action={
         canChange ? (
-          <RequestDialog
-            kind={gateway.kind}
-            title="Issue worker token"
-            triggerContent={
-              <>
-                <Plus /> Issue token
-              </>
-            }
-            submitLabel="Issue token"
-            initial={DEFAULT_CREDENTIAL_REQUEST}
-            busy={issue.isPending}
-            error={error}
-            onSubmit={issueNew}
-          />
+          <Button variant="outline" size="sm" onClick={() => ask("new")}>
+            <Plus /> New token
+          </Button>
         ) : null
       }
     >
-      {query.isPending ? (
-        <p className="px-5 py-4 text-sm text-muted-foreground">Loading…</p>
-      ) : query.isError ? (
-        <div className="p-4">
-          <QueryError
-            title="Worker tokens"
-            error={query.error}
-            scope="network_admin"
-            onRetry={() => void query.refetch()}
-          />
-        </div>
-      ) : query.data.credentials.length === 0 ? (
-        <p className="px-5 py-4 text-sm text-muted-foreground">No tokens have been issued.</p>
+      {credentials.length === 0 ? (
+        <SectionEmpty>{query.isPending ? "Loading…" : "No tokens yet"}</SectionEmpty>
       ) : (
-        <ul className="divide-y divide-border/50">
-          {query.data.credentials.map((credential) => {
-            const state = credentialState(credential);
-            const live = state.label === "Active";
-            return (
-              <li
+        <Table className="[&_td]:px-5 [&_th]:px-5">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>State</TableHead>
+              <TableHead className="w-full">Allowed to</TableHead>
+              <TableHead>Last used</TableHead>
+              <TableHead>Expires</TableHead>
+              <TableHead>
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {credentials.map((credential) => (
+              <TokenRow
                 key={credential.id}
-                className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2 text-sm font-medium">
-                    <span className={`flex items-center gap-1.5 ${state.text}`}>{state.label}</span>
-                    <span className="text-muted-foreground">
-                      / {credential.allowed_commands.join(", ")}
-                    </span>
-                  </div>
-                  <div className="text-[0.8125rem] text-muted-foreground">
-                    Created <TimeAgo iso={credential.issued_at} /> / expires{" "}
-                    <TimeAgo iso={credential.expires_at} /> / last used{" "}
-                    {credential.last_used_at ? <TimeAgo iso={credential.last_used_at} /> : "never"}
-                    {credential.revoked_at ? (
-                      <>
-                        {" "}
-                        / revoked <TimeAgo iso={credential.revoked_at} />
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-                {canChange && live ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <RequestDialog
-                      kind={gateway.kind}
-                      title="Rotate worker token"
-                      triggerContent={
-                        <>
-                          <RefreshCw /> Rotate
-                        </>
-                      }
-                      triggerDisabled={rotate.isPending}
-                      submitLabel="Rotate token"
-                      initial={valuesFromCommands(credential.allowed_commands)}
-                      busy={rotate.isPending}
-                      error={error}
-                      onSubmit={(body) => rotateOne(credential, body)}
-                    />
-                    <HoldAction
-                      icon={<Ban className="size-4" />}
-                      ariaLabel={`Hold to revoke token issued ${credential.issued_at}`}
-                      doneLabel="Revoked"
-                      disabled={revoke.isPending}
-                      onHold={() => void revokeOne(credential.id)}
-                    >
-                      Hold to revoke
-                    </HoldAction>
-                  </div>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
+                credential={credential}
+                canChange={canChange}
+                onRotate={() => ask(credential)}
+                onRevoke={() => revokeOne(credential.id)}
+              />
+            ))}
+          </TableBody>
+        </Table>
       )}
-      {error ? (
+      {error && !asking ? (
         <p role="alert" className="px-5 py-3 text-sm text-destructive">
           {error}
         </p>
       ) : null}
-    </SettingsSection>
+      {asking === "new" ? (
+        <RequestDialog
+          kind={gateway.kind}
+          title="New token"
+          submitLabel="Create token"
+          initial={DEFAULT_CREDENTIAL_REQUEST}
+          busy={issue.isPending}
+          error={error}
+          onSubmit={issueNew}
+          onClose={() => setAsking(null)}
+        />
+      ) : null}
+      {asking !== null && asking !== "new" ? (
+        <RequestDialog
+          kind={gateway.kind}
+          title="Replace token"
+          submitLabel="Replace token"
+          initial={valuesFromCommands(asking.allowed_commands)}
+          busy={rotate.isPending}
+          error={error}
+          onSubmit={(body) => rotateOne(asking, body)}
+          onClose={() => setAsking(null)}
+        />
+      ) : null}
+    </SectionCard>
+  );
+}
+
+function TokenRow({
+  credential,
+  canChange,
+  onRotate,
+  onRevoke,
+}: {
+  credential: NetworkGatewayCredential;
+  canChange: boolean;
+  onRotate: () => void;
+  onRevoke: () => Promise<void>;
+}) {
+  const state = credentialState(credential);
+  const names = commandNames(credential.allowed_commands);
+  return (
+    <TableRow>
+      <TableCell className={cn("font-medium", state.text)}>{state.label}</TableCell>
+      <TableCell className="max-w-0 min-w-40 truncate" title={names}>
+        {names}
+      </TableCell>
+      <TableCell className="text-muted-foreground">
+        {credential.last_used_at ? <TimeAgo iso={credential.last_used_at} /> : "Never"}
+      </TableCell>
+      <TableCell className="text-muted-foreground">
+        <TimeAgo iso={credential.expires_at} />
+      </TableCell>
+      <TableCell className="py-1.5 text-right">
+        {canChange && state.label === "Active" ? (
+          <RowActions
+            name="this token"
+            actions={[
+              { label: "Replace", icon: <RefreshCw />, onSelect: onRotate },
+              {
+                label: "Revoke",
+                icon: <Ban />,
+                confirm: {
+                  title: "Revoke this token?",
+                  detail: "A gateway using it is disconnected until it gets a new one.",
+                },
+                onSelect: onRevoke,
+              },
+            ]}
+          />
+        ) : null}
+      </TableCell>
+    </TableRow>
   );
 }

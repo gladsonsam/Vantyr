@@ -1,7 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Check, CircleAlert, Pencil, Plus, Signpost, Trash2 } from "lucide-react";
+import { ArrowRight, Pencil, Plus, Signpost, Trash2 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   Dialog,
@@ -13,20 +11,13 @@ import {
 import { Field, FieldError, FieldLabel } from "@vantyr/ui/components/field";
 import { Input } from "@vantyr/ui/components/input";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@vantyr/ui/components/table";
-import { api } from "@/api";
-import { dnsKeys } from "@/api/queries/dnsManagement";
 import type { DnsDesiredView, DnsLocalRecord } from "@/api/types";
 import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
 import { EmptyState } from "@/components/common/EmptyState";
-import { ConfirmButton } from "./SettingsActionBar";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { ApplyingText, GatewayNotice } from "@/features/network/dns-status/GatewayNotice";
+import { useGatewayProgress } from "@/features/network/dns-status/gatewayState";
+import { ResetMenu } from "./SettingsActionBar";
 import { RequireDnsManagement } from "./dnsManagementContext";
 import type { DnsEditor } from "./dnsEditor";
 import {
@@ -41,7 +32,6 @@ import {
 } from "./dnsRedirects";
 
 const MAX_REDIRECTS = 128;
-const REPORT_MAX_AGE_MS = 120_000;
 
 export function DnsRedirectsPage() {
   return (
@@ -51,8 +41,9 @@ export function DnsRedirectsPage() {
           <Redirects householdId={householdId} desired={desired} editor={editor} />
         ) : (
           <EmptyState
-            title="Redirects need an update"
-            description="Update the server and gateway to manage redirects here."
+            title="Update Vantyr to use redirects"
+            icon={<Signpost className="size-5" />}
+            iconVariant="icon"
           />
         )
       }
@@ -71,6 +62,7 @@ function Redirects({
 }) {
   const saved = desired?.config.runtime.local_records;
   const records = saved ?? [];
+  const progress = useGatewayProgress(householdId, desired?.config_version ?? 0);
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const [removing, setRemoving] = useState<number | null>(null);
   const locked = editor.busy || editor.conflict;
@@ -83,99 +75,38 @@ function Redirects({
   const removed = removing === null ? undefined : records[removing];
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          Send a name to an address you choose, like nas.home to 192.168.1.20.
-        </p>
-        {records.length ? (
-          <Button
-            disabled={locked || records.length >= MAX_REDIRECTS}
-            onClick={() => setEditing("new")}
-          >
-            <Plus /> Add redirect
-          </Button>
-        ) : null}
-      </div>
-      {records.length === 0 ? (
-        <EmptyState
-          title="No redirects yet"
-          description="Your first one here replaces any redirects set in the gateway’s own configuration file."
-          icon={<Signpost className="size-5" />}
-          iconVariant="icon"
-          action={
-            <Button disabled={locked} onClick={() => setEditing("new")}>
-              <Plus /> Add redirect
-            </Button>
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Goes to</TableHead>
-                <TableHead>
-                  <span className="sr-only">Actions</span>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {records.map((record, index) => {
-                const name = redirectName(record);
-                return (
-                  <TableRow key={`${record.name}:${record.type}:${redirectTarget(record)}`}>
-                    <TableCell className="max-w-64 truncate font-medium" title={name}>
-                      {name}
-                    </TableCell>
-                    <TableCell className="max-w-64 truncate" title={redirectTarget(record)}>
-                      <ArrowRight
-                        className="mr-2 inline size-3.5 text-muted-foreground"
-                        aria-hidden="true"
-                      />
-                      <span className="tabular-nums">{redirectTarget(record)}</span>
-                    </TableCell>
-                    <TableCell className="py-1.5 text-right">
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`Edit ${name}`}
-                        disabled={locked}
-                        onClick={() => setEditing(index)}
-                      >
-                        <Pencil />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`Remove ${name}`}
-                        disabled={locked}
-                        onClick={() => setRemoving(index)}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      )}
-      {saved !== undefined ? (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <DeliveryStatus householdId={householdId} version={desired?.config_version ?? 0} />
-          <ConfirmButton
-            label="Use the gateway’s own list"
-            title="Go back to the gateway’s own list?"
-            body="Every redirect here is removed."
-            confirmLabel="Remove and go back"
-            disabled={locked}
-            onConfirm={() => editor.run([{ op: "reset_local_records" }], editor.expectedVersion)}
+    <div className="space-y-6">
+      {saved ? <GatewayNotice progress={progress} /> : null}
+      <SectionCard
+        rows
+        title="Redirects"
+        count={records.length || undefined}
+        help={
+          saved
+            ? undefined
+            : "Your first redirect replaces any set in the gateway’s own configuration file."
+        }
+        action={
+          <RedirectActions
+            managed={saved != null}
+            count={records.length}
+            progress={progress}
+            editor={editor}
+            onAdd={() => setEditing("new")}
           />
-        </div>
-      ) : null}
+        }
+      >
+        {records.length === 0 ? <SectionEmpty>No redirects yet</SectionEmpty> : null}
+        {records.map((record, index) => (
+          <RedirectRow
+            key={`${record.name}:${record.type}:${redirectTarget(record)}`}
+            record={record}
+            locked={locked}
+            onEdit={() => setEditing(index)}
+            onRemove={() => setRemoving(index)}
+          />
+        ))}
+      </SectionCard>
 
       {editing !== null ? (
         <RedirectDialog
@@ -198,41 +129,93 @@ function Redirects({
   );
 }
 
-/** Saving is not the same as working: this says whether a gateway has picked the list up. */
-function DeliveryStatus({ householdId, version }: { householdId: string; version: number }) {
-  const status = useQuery({
-    queryKey: dnsKeys.status(householdId),
-    queryFn: () => api.dnsStatus(householdId),
-    refetchInterval: 5000,
-  });
-  if (!status.data) return <span />;
-  const { gateways } = status.data;
-  const failed = gateways.some((gateway) => gateway.status?.applied?.last_error);
-  const active = gateways.some(
-    (gateway) =>
-      gateway.status?.applied?.config_version === version &&
-      !gateway.status.applied.last_error &&
-      status.dataUpdatedAt - Date.parse(gateway.status.received_at) < REPORT_MAX_AGE_MS,
-  );
+function RedirectActions({
+  managed,
+  count,
+  progress,
+  editor,
+  onAdd,
+}: {
+  /** The list is kept here, not in the gateway's own file. */
+  managed: boolean;
+  count: number;
+  progress: ReturnType<typeof useGatewayProgress>;
+  editor: DnsEditor;
+  onAdd: () => void;
+}) {
+  const locked = editor.busy || editor.conflict;
+  const full = count >= MAX_REDIRECTS;
   return (
-    <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-      {active ? (
-        <>
-          <Check className="size-4 text-success" aria-hidden="true" /> In use on your gateway
-        </>
-      ) : failed ? (
-        <>
-          <CircleAlert className="size-4 text-destructive" aria-hidden="true" />
-          <Link to="/network/dns/status" className="underline underline-offset-4">
-            The gateway couldn’t apply the latest changes
-          </Link>
-        </>
-      ) : (
-        <Link to="/network/dns/status" className="underline-offset-4 hover:underline">
-          Saved. Waiting for the gateway to pick it up
-        </Link>
-      )}
-    </p>
+    <>
+      {managed ? <ApplyingText progress={progress} /> : null}
+      {managed ? (
+        <ResetMenu
+          name="redirects"
+          label="Use the gateway’s own list"
+          title="Go back to the gateway’s own list?"
+          body="Every redirect here is removed."
+          confirmLabel="Remove and go back"
+          disabled={locked}
+          onConfirm={() => editor.run([{ op: "reset_local_records" }], editor.expectedVersion)}
+        />
+      ) : null}
+      <Button
+        size="sm"
+        disabled={locked || full}
+        title={full ? `At most ${MAX_REDIRECTS} redirects` : undefined}
+        onClick={onAdd}
+      >
+        <Plus /> Add redirect
+      </Button>
+    </>
+  );
+}
+
+function RedirectRow({
+  record,
+  locked,
+  onEdit,
+  onRemove,
+}: {
+  record: DnsLocalRecord;
+  locked: boolean;
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  const name = redirectName(record);
+  const target = redirectTarget(record);
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-x-4 py-2 pr-3 pl-5 text-sm hover:bg-muted/30">
+      <span className="truncate font-medium" title={name}>
+        {name}
+      </span>
+      <ArrowRight className="size-4 text-muted-foreground" aria-label="goes to" />
+      <span className="truncate tabular-nums" title={target}>
+        {target}
+      </span>
+      <span className="flex">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Edit ${name}`}
+          title="Edit"
+          disabled={locked}
+          onClick={onEdit}
+        >
+          <Pencil />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Remove ${name}`}
+          title="Remove"
+          disabled={locked}
+          onClick={onRemove}
+        >
+          <Trash2 />
+        </Button>
+      </span>
+    </div>
   );
 }
 

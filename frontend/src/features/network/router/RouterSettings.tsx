@@ -1,17 +1,40 @@
 import { useId, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, RefreshCw, Router, Undo2 } from "lucide-react";
-import type { RouterConnection, RouterOperation, RouterPreview } from "@/api/endpoints/routers";
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseMutationResult,
+  type UseQueryResult,
+} from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { ArrowRight, ChevronRight, RefreshCw, Undo2 } from "lucide-react";
+import type {
+  RouterClient,
+  RouterConnection,
+  RouterNetwork,
+  RouterOperation,
+  RouterPreview,
+  RouterSite,
+} from "@/api/endpoints/routers";
 import { Checkbox } from "@vantyr/ui/components/checkbox";
-import { Label } from "@vantyr/ui/components/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@vantyr/ui/components/select";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import { SectionCard } from "@/components/common/SectionCard";
+import { ConfirmActionDialog } from "@/features/rules/components/ConfirmActionDialog";
+import { SettingsRow } from "@/features/settings/components/SettingsLayout";
+import { cn } from "@/lib/utils";
+import { TimeAgo } from "../components/TimeAgo";
 import { useNow } from "../lib/useNow";
-import { RouterDevices } from "./RouterDevices";
 import { api, errorText } from "@/api";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
 
-const selectClass =
-  "h-10 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring";
 function dnsValue(value: unknown): string {
   if (value === "absent" || value === null || value === undefined) return "Automatic";
   if (Array.isArray(value)) return value.length ? value.join(", ") : "Automatic";
@@ -29,13 +52,21 @@ function dnsValue(value: unknown): string {
 
 const operationLabel: Record<RouterOperation["state"], string> = {
   running: "Checking router…",
-  applied_verified: "Router settings saved",
-  already_applied: "Router settings match",
+  applied_verified: "DNS changed",
+  already_applied: "DNS already set",
   restored_verified: "Previous DNS restored",
-  already_restored: "Previous DNS matches",
-  uncertain: "Router change needs a check",
+  already_restored: "Previous DNS already set",
+  uncertain: "Check the router’s settings",
   rejected: "Change not applied",
 };
+
+const RECENT_CHANGES = 5;
+
+function operationTone(state: RouterOperation["state"]): string {
+  if (state === "uncertain") return "text-warning";
+  if (state === "rejected") return "text-destructive";
+  return state === "running" ? "text-muted-foreground" : "text-success";
+}
 
 export function RouterSettings({
   home,
@@ -65,18 +96,18 @@ export function RouterSettings({
     retry: false,
     refetchOnWindowFocus: false,
   });
-  const selected = site && router.site_allowlist.includes(site);
+  const selected = router.site_allowlist.includes(site);
   const networks = useQuery({
     queryKey: [...key, site, "networks"],
     queryFn: () => api.networkRouterNetworks(home, router.id, site),
-    enabled: !!selected && discovery.isSuccess,
+    enabled: selected && discovery.isSuccess,
     retry: false,
     refetchOnWindowFocus: false,
   });
   const observed = useQuery({
     queryKey: [...key, site, "clients"],
     queryFn: () => api.networkRouterClients(home, router.id, site),
-    enabled: !!selected && discovery.isSuccess && networks.isSuccess,
+    enabled: selected && discovery.isSuccess && networks.isSuccess,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -149,6 +180,7 @@ export function RouterSettings({
       setApproved(false);
       setRestore(false);
     },
+    onError: () => setRestore(false),
     onSettled: async () => {
       await client.invalidateQueries({ queryKey: key });
       await client.invalidateQueries({
@@ -179,67 +211,88 @@ export function RouterSettings({
       tabIndex={-1}
       role="region"
       aria-label="DNS setup"
-      className="space-y-8"
+      className="space-y-6"
     >
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <Router className="size-5 shrink-0" aria-hidden="true" />
-          <span className="truncate font-medium">{router.label}</span>
-        </div>
-        <Button variant="ghost" size="sm" onClick={refresh} aria-label="Refresh router">
-          <RefreshCw className="size-4" />
-        </Button>
-      </div>
       {discovery.isError ? (
-        <p role="alert" className="text-sm text-destructive">
+        <ActionNotice
+          title="Couldn’t reach the router"
+          action={<RetryButton pending={discovery.isFetching} onClick={() => void refresh()} />}
+        >
           {errorText(discovery.error)}
-        </p>
+        </ActionNotice>
       ) : null}
-      <RouterNetworkSelector
-        discovery={discovery}
-        selected={selected}
-        id={id}
-        site={site}
-        setSite={setSite}
-        setNetwork={setNetwork}
-        setPreview={setPreview}
-        chooseSite={chooseSite}
-        network={network}
-        networks={networks}
-        review={review}
-      />
-      {
-        <RouterPlanReview
-          preview={preview}
-          latest={latest}
-          waiting={waiting}
-          now={now}
-          approved={approved}
-          setApproved={setApproved}
-          change={change}
-          setRestore={setRestore}
+      {error ? <ActionNotice title="That didn’t work">{errorText(error)}</ActionNotice> : null}
+      <SectionCard
+        rows
+        title={router.label}
+        action={
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={discovery.isFetching}
+            onClick={() => void refresh()}
+            aria-label="Refresh router"
+          >
+            <RefreshCw className={cn(discovery.isFetching && "animate-spin")} />
+          </Button>
+        }
+      >
+        <RouterNetworkSelector
+          discovery={discovery}
+          selected={selected}
+          id={id}
+          site={site}
+          setSite={setSite}
+          setNetwork={setNetwork}
+          setPreview={setPreview}
+          chooseSite={chooseSite}
+          network={network}
+          networks={networks}
           review={review}
-          restore={restore}
         />
-      }
-      {error ? (
-        <p role="alert" className="text-sm text-destructive">
-          {errorText(error)}
-        </p>
-      ) : null}
-      {<RouterChangeHistory history={history} selectPlan={selectPlan} />}
-      {selected && observed.isSuccess ? (
-        <RouterDevices home={home} clients={observed.data.clients ?? []} />
-      ) : null}
-      {observed.isError ? (
-        <p className="text-sm text-muted-foreground">
-          Device discovery unavailable.{" "}
-          <button type="button" className="underline" onClick={() => void observed.refetch()}>
-            Retry
-          </button>
-        </p>
-      ) : null}
+        {selected ? <RouterDevicesRow observed={observed} /> : null}
+      </SectionCard>
+      <RouterPlanReview
+        preview={preview}
+        latest={latest}
+        waiting={waiting}
+        now={now}
+        approved={approved}
+        setApproved={setApproved}
+        change={change}
+        setRestore={setRestore}
+        review={review}
+        restore={restore}
+      />
+      <RouterChangeHistory history={history} selectPlan={selectPlan} />
     </div>
+  );
+}
+
+function RouterDevicesRow({
+  observed,
+}: {
+  observed: import("@tanstack/react-query").UseQueryResult<{ clients: RouterClient[] }, Error>;
+}) {
+  if (observed.isError)
+    return (
+      <SettingsRow label="Devices" layout="switch" error="Couldn’t read the router’s devices">
+        <RetryButton pending={observed.isFetching} onClick={() => void observed.refetch()} />
+      </SettingsRow>
+    );
+  if (!observed.isSuccess) return null;
+  return (
+    <SettingsRow label="Devices" layout="switch">
+      <Button
+        variant="ghost"
+        size="sm"
+        nativeButton={false}
+        render={<Link to="/network/clients" />}
+      >
+        {observed.data.clients?.length ?? 0} connected
+        <ChevronRight aria-hidden="true" />
+      </Button>
+    </SettingsRow>
   );
 }
 
@@ -276,193 +329,178 @@ function RouterPlanReview({
   >;
   restore: boolean;
 }) {
-  if (preview)
-    return (
-      <section className="space-y-4 border-t border-border pt-6">
-        <h2 className="text-base font-medium">DNS change</h2>
-        <div className="divide-y divide-border">
-          {preview.plan.changes.map((item) => (
-            <div
-              key={item.field_path}
-              className="grid gap-2 py-3 text-sm sm:grid-cols-[5rem_1fr_auto_1fr]"
-            >
-              <span className="text-muted-foreground">
-                {item.field_path.startsWith("ipv6") ? "IPv6 DNS" : "DNS"}
-              </span>
-              <span className="break-all tabular-nums">{dnsValue(item.before)}</span>
-              <ArrowRight
-                className="size-4 self-center text-muted-foreground"
-                aria-label="changes to"
-              />
-              <span className="break-all font-medium tabular-nums">{dnsValue(item.proposed)}</span>
-            </div>
-          ))}
-        </div>
-        {latest ? (
-          <p role="status" className="text-sm">
-            {operationLabel[latest.state]}
-          </p>
-        ) : null}
-        {
-          <RouterPlanApproval
-            preview={preview}
-            waiting={waiting}
-            now={now}
-            approved={approved}
-            setApproved={setApproved}
-            change={change}
-          />
-        }
-        {preview.plan.manual_steps.length ? (
-          <details className="text-sm">
-            <summary className="cursor-pointer text-muted-foreground">Setup details</summary>
-            <ul className="mt-3 list-disc space-y-2 pl-5 text-muted-foreground">
-              {preview.plan.manual_steps.map((step) => (
-                <li key={step}>{step}</li>
-              ))}
-            </ul>
-          </details>
-        ) : null}
-        {
-          <RouterPlanRecovery
-            latest={latest}
-            change={change}
-            waiting={waiting}
-            setRestore={setRestore}
-            review={review}
-            preview={preview}
-          />
-        }
-        {restore ? (
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            <span>Restore the DNS settings shown on the left?</span>
-            <Button
-              variant="outline"
-              disabled={change.isPending}
-              onClick={() => change.mutate("rollback")}
-            >
-              Confirm restore
-            </Button>
-            <Button variant="ghost" disabled={change.isPending} onClick={() => setRestore(false)}>
-              Cancel
-            </Button>
+  if (!preview) return null;
+  return (
+    <SectionCard
+      title="DNS change"
+      help="Devices may need to reconnect before they use the new DNS."
+      bodyClassName="space-y-4"
+    >
+      <div className="divide-y divide-border/50">
+        {preview.plan.changes.map((item) => (
+          <div
+            key={item.field_path}
+            className="grid gap-x-4 gap-y-1 py-3 text-sm first:pt-0 sm:grid-cols-[5rem_1fr_auto_1fr]"
+          >
+            <span className="text-muted-foreground">
+              {item.field_path.startsWith("ipv6") ? "IPv6 DNS" : "DNS"}
+            </span>
+            <span className="break-all tabular-nums">{dnsValue(item.before)}</span>
+            <ArrowRight
+              className="size-4 self-center text-muted-foreground"
+              aria-label="changes to"
+            />
+            <span className="break-all font-medium tabular-nums">{dnsValue(item.proposed)}</span>
           </div>
-        ) : null}
-        <p className="text-xs text-muted-foreground">
-          This checks router settings. Devices may need to reconnect before they use the new DNS.
+        ))}
+      </div>
+      {latest ? (
+        <p role="status" className={cn("text-sm font-medium", operationTone(latest.state))}>
+          {operationLabel[latest.state]}
         </p>
-      </section>
-    );
-  return null;
+      ) : null}
+      <RouterPlanApproval
+        preview={preview}
+        waiting={waiting}
+        now={now}
+        approved={approved}
+        setApproved={setApproved}
+        change={change}
+      />
+      {preview.plan.manual_steps.length ? (
+        <ul className="list-disc space-y-1.5 pl-5 text-sm">
+          {preview.plan.manual_steps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ul>
+      ) : null}
+      <RouterPlanRecovery
+        latest={latest}
+        change={change}
+        waiting={waiting}
+        setRestore={setRestore}
+        review={review}
+        preview={preview}
+      />
+      <ConfirmActionDialog
+        open={restore}
+        pending={change.isPending}
+        title="Restore the previous DNS?"
+        confirmLabel="Restore"
+        onClose={() => setRestore(false)}
+        onConfirm={() => change.mutate("rollback")}
+      />
+    </SectionCard>
+  );
 }
 
-function RouterNetworkSelector({
-  discovery,
-  selected,
+type RouterQuery<T> = UseQueryResult<T, Error>;
+
+interface RouterChoiceProps {
+  id: string;
+  discovery: RouterQuery<{ sites: RouterSite[] }>;
+  /** The chosen location is the one this router is set to use. */
+  selected: boolean;
+  site: string;
+  setSite: (site: string) => void;
+  chooseSite: UseMutationResult<{ connection: RouterConnection }, Error, void>;
+  networks: RouterQuery<{ networks: RouterNetwork[] }>;
+  network: string;
+  setNetwork: (network: string) => void;
+  setPreview: (value: RouterPreview | null) => void;
+  review: UseMutationResult<
+    RouterPreview,
+    Error,
+    { site_id: string; network_id: string } | undefined
+  >;
+}
+
+function RouterNetworkSelector(props: RouterChoiceProps) {
+  const sites = props.discovery.data?.sites ?? [];
+  return (
+    <>
+      {sites.length !== 1 || !props.selected ? <SiteRow {...props} sites={sites} /> : null}
+      {props.selected ? <NetworkRow {...props} /> : null}
+    </>
+  );
+}
+
+function SiteRow({
   id,
+  sites,
   site,
+  selected,
   setSite,
   setNetwork,
   setPreview,
   chooseSite,
-  network,
-  networks,
-  review,
-}: {
-  discovery: import("@tanstack/react-query").UseQueryResult<
-    { sites: import("@/api/endpoints/routers").RouterSite[] },
-    Error
-  >;
-  selected: boolean | "";
-  id: string;
-  site: string;
-  setSite: import("react").Dispatch<import("react").SetStateAction<string>>;
-  setNetwork: import("react").Dispatch<import("react").SetStateAction<string>>;
-  setPreview: (value: RouterPreview | null) => void;
-  chooseSite: import("@tanstack/react-query").UseMutationResult<
-    { connection: RouterConnection },
-    Error,
-    void,
-    unknown
-  >;
-  network: string;
-  networks: import("@tanstack/react-query").UseQueryResult<
-    { networks: import("@/api/endpoints/routers").RouterNetwork[] },
-    Error
-  >;
-  review: import("@tanstack/react-query").UseMutationResult<
-    RouterPreview,
-    Error,
-    { site_id: string; network_id: string } | undefined,
-    unknown
-  >;
-}) {
+}: RouterChoiceProps & { sites: RouterSite[] }) {
   return (
-    <div className="max-w-lg space-y-4">
-      {discovery.data?.sites?.length !== 1 || !selected ? (
-        <div className="space-y-2">
-          <Label htmlFor={`${id}-site`}>Location</Label>
-          <select
-            id={`${id}-site`}
-            className={selectClass}
-            value={site}
-            onChange={(event) => {
-              setSite(event.target.value);
-              setNetwork("");
-              setPreview(null);
-            }}
-          >
-            <option value="">Choose a location</option>
-            {discovery.data?.sites?.map((item) => (
-              <option key={item.id} value={item.id}>
+    <SettingsRow label="Location" htmlFor={`${id}-site`}>
+      <div className="flex w-full flex-wrap items-center gap-2">
+        <Select
+          value={site || null}
+          onValueChange={(value) => {
+            setSite(value ?? "");
+            setNetwork("");
+            setPreview(null);
+          }}
+        >
+          <SelectTrigger id={`${id}-site`} className="min-w-0 flex-1">
+            <SelectValue placeholder="Choose a location" />
+          </SelectTrigger>
+          <SelectContent>
+            {sites.map((item) => (
+              <SelectItem key={item.id} value={item.id}>
                 {item.name}
-              </option>
+              </SelectItem>
             ))}
-          </select>
-        </div>
-      ) : null}
-      {!selected && site ? (
-        <Button onClick={() => chooseSite.mutate()} disabled={chooseSite.isPending}>
-          {chooseSite.isPending ? <Spinner /> : null}Use this location
-        </Button>
-      ) : null}
-      {selected ? (
-        <>
-          <div className="space-y-2">
-            <Label htmlFor={`${id}-network`}>Network</Label>
-            <select
-              id={`${id}-network`}
-              className={selectClass}
-              value={network}
-              disabled={networks.isPending}
-              onChange={(event) => {
-                setNetwork(event.target.value);
-                setPreview(null);
-              }}
-            >
-              <option value="">Choose a network</option>
-              {networks.data?.networks?.map((item) => (
-                <option key={item.id} value={item.id} disabled={!item.enabled}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <Button
-            variant="outline"
-            disabled={!network || review.isPending}
-            onClick={() => review.mutate()}
-          >
-            {review.isPending ? <Spinner /> : null}Review DNS change
+          </SelectContent>
+        </Select>
+        {!selected && site ? (
+          <Button onClick={() => chooseSite.mutate()} disabled={chooseSite.isPending}>
+            {chooseSite.isPending ? <Spinner /> : null}Use
           </Button>
-        </>
-      ) : null}
-      {networks.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          {errorText(networks.error)}
-        </p>
-      ) : null}
-    </div>
+        ) : null}
+      </div>
+    </SettingsRow>
+  );
+}
+
+function NetworkRow({ id, networks, network, setNetwork, setPreview, review }: RouterChoiceProps) {
+  return (
+    <SettingsRow
+      label="Send a network’s DNS to Vantyr"
+      htmlFor={`${id}-network`}
+      error={networks.isError ? errorText(networks.error) : undefined}
+    >
+      <div className="flex w-full flex-wrap items-center gap-2">
+        <Select
+          value={network || null}
+          disabled={networks.isPending}
+          onValueChange={(value) => {
+            setNetwork(value ?? "");
+            setPreview(null);
+          }}
+        >
+          <SelectTrigger id={`${id}-network`} className="min-w-0 flex-1">
+            <SelectValue placeholder="Choose a network" />
+          </SelectTrigger>
+          <SelectContent>
+            {networks.data?.networks?.map((item) => (
+              <SelectItem key={item.id} value={item.id} disabled={!item.enabled}>
+                {item.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {network ? (
+          <Button variant="outline" disabled={review.isPending} onClick={() => review.mutate()}>
+            {review.isPending ? <Spinner /> : null}Review
+          </Button>
+        ) : null}
+      </div>
+    </SettingsRow>
   );
 }
 
@@ -501,17 +539,17 @@ function RouterPlanApproval({
           Use Vantyr DNS for this network
         </label>
         <Button disabled={!approved || change.isPending} onClick={() => change.mutate("apply")}>
-          {change.isPending ? <Spinner /> : null}Apply DNS change
+          {change.isPending ? <Spinner /> : null}Apply
         </Button>
       </>
     );
   if (preview.plan.disposition !== "ready")
-    return (
-      <p className="text-sm text-muted-foreground">This network needs an additional setup step.</p>
-    );
+    return <p className="text-sm text-warning">Change this on the router yourself.</p>;
   if (!waiting)
     return (
-      <p className="text-sm text-muted-foreground">Preview expired. Review the network again.</p>
+      <p className="text-sm text-muted-foreground">
+        This preview expired. Review the network again.
+      </p>
     );
   return null;
 }
@@ -526,26 +564,40 @@ function RouterChangeHistory({
   >;
   selectPlan: (id: string) => void;
 }) {
-  if (history.data?.plans?.length)
-    return (
-      <details className="text-sm">
-        <summary className="cursor-pointer text-muted-foreground">Previous changes</summary>
-        <div className="mt-3 divide-y divide-border">
-          {history.data.plans.map((plan) => (
-            <button
-              type="button"
-              key={plan.id}
-              onClick={() => selectPlan(plan.id)}
-              className="flex w-full items-center justify-between gap-3 py-3 text-left hover:text-primary focus-visible:outline-2 focus-visible:outline-ring"
-            >
-              <span>{new Date(plan.created_at).toLocaleString()}</span>
-              <span>{plan.operation ? operationLabel[plan.operation.state] : "Preview"}</span>
-            </button>
-          ))}
-        </div>
-      </details>
-    );
-  return null;
+  const [all, setAll] = useState(false);
+  const plans = history.data?.plans ?? [];
+  if (!plans.length) return null;
+  return (
+    <SectionCard
+      rows
+      title="Previous changes"
+      action={
+        plans.length > RECENT_CHANGES ? (
+          <Button variant="ghost" size="sm" onClick={() => setAll(!all)}>
+            {all ? "Show fewer" : `Show all ${plans.length}`}
+          </Button>
+        ) : null
+      }
+    >
+      {plans.slice(0, all ? undefined : RECENT_CHANGES).map((plan) => (
+        <button
+          type="button"
+          key={plan.id}
+          onClick={() => selectPlan(plan.id)}
+          className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left text-sm outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
+        >
+          <span
+            className={cn("font-medium", plan.operation && operationTone(plan.operation.state))}
+          >
+            {plan.operation ? operationLabel[plan.operation.state] : "Not applied"}
+          </span>
+          <span className="text-muted-foreground">
+            <TimeAgo iso={plan.created_at} />
+          </span>
+        </button>
+      ))}
+    </SectionCard>
+  );
 }
 
 function RouterPlanRecovery({

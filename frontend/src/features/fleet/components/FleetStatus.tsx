@@ -35,6 +35,7 @@ export function DeviceIcon({
   const tone = statusTone(row);
   return (
     <div
+      data-shared="icon"
       title={showStatus ? tone.label : undefined}
       aria-label={showStatus ? tone.label : undefined}
       className={cn(

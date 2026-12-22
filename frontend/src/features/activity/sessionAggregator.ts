@@ -70,7 +70,7 @@ interface AggregateSessionsOptions {
   gapThresholdSeconds?: number;
   /**
    * If the time between consecutive foreground window events exceeds this,
-   * insert an explicit "Idle / Away" segment to keep the timeline continuous.
+   * insert an explicit "Away" segment to keep the timeline continuous.
    */
   idleThresholdSeconds?: number;
 }
@@ -346,8 +346,8 @@ export function aggregateSessions({
         id: `idle-${s.endTime.getTime()}-${next.startTime.getTime()}`,
         appName: "__idle__",
         user: s.user ?? null,
-        appDisplayName: "Idle / Away",
-        windowTitle: "No foreground window events",
+        appDisplayName: "Away",
+        windowTitle: "",
         startTime: new Date(s.endTime),
         endTime: new Date(next.startTime),
         duration: 0,
@@ -388,8 +388,8 @@ export function aggregateSessions({
         id: `idle-${Math.max(last.endTime.getTime(), maxEventMs)}-${nowMs}`,
         appName: "__idle__",
         user: last.user ?? null,
-        appDisplayName: "Idle / Away",
-        windowTitle: "No foreground window events",
+        appDisplayName: "Away",
+        windowTitle: "",
         startTime: new Date(Math.max(last.endTime.getTime(), maxEventMs)),
         endTime: new Date(nowMs),
         duration: 0,

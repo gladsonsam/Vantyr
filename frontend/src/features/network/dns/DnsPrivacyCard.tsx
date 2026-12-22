@@ -1,164 +1,110 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { History } from "lucide-react";
-import { Input } from "@vantyr/ui/components/input";
-import { Button } from "@vantyr/ui/components/button";
 import { api, errorText } from "@/api";
+import type { DnsPrivacyView } from "@/api/types";
+import { RetryButton } from "@/components/common/ActionNotice";
+import { SectionEmpty } from "@/components/common/SectionCard";
 import { SettingsSection } from "@/features/network/components/SettingsSection";
-import { SettingsActionBar } from "./SettingsActionBar";
+import { NumberInput, SettingRow } from "./SettingRow";
+import { DRAFT_STALE, SettingsActionBar } from "./SettingsActionBar";
+
+interface Draft {
+  days: string;
+  count: string;
+  basis: number;
+}
+
+const inRange = (raw: string, max: number) =>
+  /^\d+$/.test(raw) && Number(raw) >= 1 && Number(raw) <= max;
 
 export function DnsPrivacyCard({ householdId }: { householdId: string }) {
   const queryKey = ["network", householdId, "dns-privacy"];
-  const cache = useQueryClient();
   const settings = useQuery({ queryKey, queryFn: () => api.dnsPrivacy(householdId) });
-  const [draft, setDraft] = useState<{ days: string; count: string; basis: number } | null>(null);
-  const saved = settings.data;
-  const days = draft?.days ?? String(saved?.keep_days ?? "");
-  const count = draft?.count ?? String(saved?.max_queries ?? "");
-  const dirty =
-    draft !== null && (days !== String(saved?.keep_days) || count !== String(saved?.max_queries));
-  const valid = validRetention(saved, days, count);
-  const stale = draft !== null && draft.basis !== saved?.version;
-  const mutation = useMutation({
-    mutationFn: () =>
-      api.dnsPrivacySave(householdId, {
-        expected_version: draft?.basis ?? saved!.version,
-        keep_days: Number(days),
-        max_queries: Number(count),
-      }),
-    onSuccess: async (value) => {
-      cache.setQueryData(queryKey, value);
-      setDraft(null);
-      await cache.invalidateQueries({ queryKey: ["network", householdId] });
-    },
-  });
+  if (settings.data)
+    return <Retention householdId={householdId} saved={settings.data} settings={settings} />;
   return (
     <SettingsSection
-      title="Query log privacy"
-      icon={<History />}
-      help="Older queries are deleted automatically. Saving a shorter age or count limit deletes older queries immediately. Per-device activity switches control which requests the gateway reports."
+      title="Query log"
+      action={settings.isError ? <RetryButton onClick={() => void settings.refetch()} /> : null}
     >
-      {saved ? (
-        <>
-          <RetentionFields
-            saved={saved}
-            days={days}
-            mutation={mutation}
-            setDraft={setDraft}
-            count={count}
-            draft={draft}
-          />
-          {mutation.isError ? (
-            <p role="alert" className="px-5 pb-4 text-sm text-destructive">
-              {errorText(mutation.error)}
-            </p>
-          ) : null}
-          <SettingsActionBar
-            dirty={dirty}
-            note="Applies to this household’s saved DNS activity"
-            warning={
-              stale ? "Retention changed elsewhere. Discard this draft and reload." : undefined
-            }
-            busy={mutation.isPending}
-            onDiscard={() => {
-              setDraft(null);
-              void settings.refetch();
-            }}
-            onSave={() => mutation.mutate()}
-            saveDisabled={!dirty || !valid || stale}
-            saveLabel="Save retention"
-          />
-        </>
-      ) : (
-        <div className="px-5 py-4 text-sm text-muted-foreground">
-          {settings.isError ? (
-            <>
-              <p>Could not load query retention.</p>
-              <Button size="sm" variant="outline" onClick={() => void settings.refetch()}>
-                Retry
-              </Button>
-            </>
-          ) : (
-            "Loading query retention…"
-          )}
-        </div>
-      )}
+      <SectionEmpty>{settings.isError ? "Couldn’t load this setting" : "Loading…"}</SectionEmpty>
     </SettingsSection>
   );
 }
 
-function RetentionFields({
+function Retention({
+  householdId,
   saved,
-  days,
-  mutation,
-  setDraft,
-  count,
-  draft,
+  settings,
 }: {
-  saved: import("../../../api/types").DnsPrivacyView;
-  days: string;
-  mutation: import("@tanstack/react-query").UseMutationResult<
-    import("../../../api/types").DnsPrivacyView,
-    Error,
-    void,
-    unknown
-  >;
-  setDraft: import("react").Dispatch<
-    import("react").SetStateAction<{ days: string; count: string; basis: number } | null>
-  >;
-  count: string;
-  draft: { days: string; count: string; basis: number } | null;
+  householdId: string;
+  saved: DnsPrivacyView;
+  settings: { refetch: () => Promise<unknown> };
 }) {
+  const cache = useQueryClient();
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const form = draft ?? {
+    days: String(saved.keep_days),
+    count: String(saved.max_queries),
+    basis: saved.version,
+  };
+  const dirty = form.days !== String(saved.keep_days) || form.count !== String(saved.max_queries);
+  const daysOk = inRange(form.days, saved.max_keep_days);
+  const countOk = inRange(form.count, saved.max_query_limit);
+  const stale = form.basis !== saved.version;
+  const shorter = Number(form.days) < saved.keep_days || Number(form.count) < saved.max_queries;
+  const mutation = useMutation({
+    mutationFn: () =>
+      api.dnsPrivacySave(householdId, {
+        expected_version: form.basis,
+        keep_days: Number(form.days),
+        max_queries: Number(form.count),
+      }),
+    onSuccess: async (value) => {
+      cache.setQueryData(["network", householdId, "dns-privacy"], value);
+      setDraft(null);
+      await cache.invalidateQueries({ queryKey: ["network", householdId] });
+    },
+  });
+  const deletes = dirty && shorter ? "Saving deletes older queries right away." : undefined;
   return (
-    <div className="grid gap-4 px-5 py-4 sm:grid-cols-2">
-      <label className="space-y-2 text-sm">
-        Keep queries for (days)
-        <Input
-          type="number"
-          min={1}
-          max={saved.max_keep_days}
-          value={days}
+    <SettingsSection title="Query log">
+      <SettingRow label="Keep queries for">
+        <NumberInput
+          label="Days to keep queries"
+          unit="days"
+          value={form.days}
           disabled={mutation.isPending}
-          onChange={(e) =>
-            setDraft({ days: e.target.value, count, basis: draft?.basis ?? saved.version })
-          }
+          error={daysOk ? null : `Enter 1 to ${saved.max_keep_days} days.`}
+          onChange={(days) => setDraft({ ...form, days })}
         />
-        <span className="block text-xs text-muted-foreground">
-          From 1 to {saved.max_keep_days} days, within this server’s limit.
-        </span>
-      </label>
-      <label className="space-y-2 text-sm">
-        Maximum saved queries
-        <Input
-          type="number"
-          min={1}
-          max={saved.max_query_limit}
-          value={count}
+      </SettingRow>
+      <SettingRow label="Keep at most">
+        <NumberInput
+          label="Most queries to keep"
+          unit="queries"
+          value={form.count}
           disabled={mutation.isPending}
-          onChange={(e) =>
-            setDraft({ days, count: e.target.value, basis: draft?.basis ?? saved.version })
-          }
+          error={countOk ? null : `Enter 1 to ${saved.max_query_limit.toLocaleString()} queries.`}
+          onChange={(count) => setDraft({ ...form, count })}
         />
-        <span className="block text-xs text-muted-foreground">
-          Up to {saved.max_query_limit.toLocaleString()} across the household.
-        </span>
-      </label>
-    </div>
-  );
-}
-
-function validRetention(
-  saved: import("@/api/types").DnsPrivacyView | undefined,
-  days: string,
-  count: string,
-) {
-  return (
-    saved &&
-    /^\d+$/.test(days) &&
-    Number(days) >= 1 &&
-    Number(days) <= saved.max_keep_days &&
-    /^\d+$/.test(count) &&
-    Number(count) >= 1 &&
-    Number(count) <= saved.max_query_limit
+      </SettingRow>
+      {mutation.isError ? (
+        <p role="alert" className="px-5 py-3 text-sm text-destructive">
+          {errorText(mutation.error)}
+        </p>
+      ) : null}
+      <SettingsActionBar
+        dirty={dirty}
+        warning={stale ? DRAFT_STALE : deletes}
+        busy={mutation.isPending}
+        onDiscard={() => {
+          setDraft(null);
+          void settings.refetch();
+        }}
+        onSave={() => mutation.mutate()}
+        saveDisabled={!dirty || !daysOk || !countOk || stale}
+      />
+    </SettingsSection>
   );
 }

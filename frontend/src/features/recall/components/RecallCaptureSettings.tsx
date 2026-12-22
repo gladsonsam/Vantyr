@@ -1,14 +1,15 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@vantyr/ui/components/card";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { RecallSettingsFields } from "./RecallSettingsFields";
 import { api, errorText } from "@/api";
 import { recallKeys, recallQueries } from "@/api/queries/recall";
 import { sameRecallSettings } from "../lib/captureStatus";
-import { HelpTip } from "@/components/common/HelpTip";
+import { notify } from "@/app/providers/notifications";
+import { SaveBar } from "@/features/settings/components/SaveBar";
+import { SettingsCardBody, SettingsSection } from "@/features/settings/components/SettingsLayout";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import type { RecallSettings } from "@/api/types";
 
@@ -39,20 +40,19 @@ function useCaptureSettings(isAdmin: boolean) {
       // rather than what was typed at it.
       queryClient.setQueryData(recallKeys.settings(), stored);
       setEdits(null);
+      notify.success("Recall settings saved");
     },
   });
 
   return {
     query,
-    saved,
     settings,
     dirty,
     saving: mutation.isPending,
     saveError: mutation.error ? errorText(mutation.error) : null,
-    justSaved: mutation.isSuccess && !dirty,
     edit: (patch: Partial<RecallSettings>) => {
       if (!settings) return;
-      if (mutation.isSuccess || mutation.isError) mutation.reset();
+      if (mutation.isError) mutation.reset();
       setEdits({ ...settings, ...patch });
     },
     discard: () => {
@@ -66,115 +66,65 @@ function useCaptureSettings(isAdmin: boolean) {
   };
 }
 
-type CaptureForm = ReturnType<typeof useCaptureSettings>;
-
-function CaptureNotices({ form }: { form: CaptureForm }) {
-  const { query } = form;
-  return (
-    <>
-      {query.isError && (
-        <Alert variant="destructive">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>Couldn&apos;t refresh these settings, so they may be out of date.</span>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={query.isFetching}
-              onClick={() => void query.refetch()}
-            >
-              Try again
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
-      {form.saveError && (
-        <Alert variant="destructive">
-          <AlertDescription>Not saved. {form.saveError}</AlertDescription>
-        </Alert>
-      )}
-      {form.justSaved && (
-        <p role="status" className="text-sm text-success">
-          Saved. Connected devices were sent the new defaults.
-        </p>
-      )}
-    </>
-  );
-}
-
-function CaptureActions({ form, isAdmin }: { form: CaptureForm; isAdmin: boolean }) {
-  if (!isAdmin)
-    return (
-      <p className="text-sm text-muted-foreground">Only admins can change capture settings.</p>
-    );
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button disabled={form.saving || !form.dirty} onClick={form.save}>
-        {form.saving && <Spinner />} Save capture settings
-      </Button>
-      {form.dirty && (
-        <Button variant="outline" disabled={form.saving} onClick={form.discard}>
-          Discard changes
-        </Button>
-      )}
-      {form.dirty && !form.saving && (
-        <span className="text-sm text-muted-foreground">Unsaved changes</span>
-      )}
-    </div>
-  );
-}
-
+/** The server-wide defaults for every device's screen history. */
 export function RecallCaptureSettings({ isAdmin }: { isAdmin: boolean }) {
   const form = useCaptureSettings(isAdmin);
-  const { query, saved, settings } = form;
+  const { query, settings } = form;
 
   if (query.isPending) {
     return (
-      <Card className="gap-0 py-0">
-        <CardContent className="flex items-center justify-center gap-2 p-5 py-8 text-sm text-muted-foreground">
-          <Spinner /> Loading capture settings…
-        </CardContent>
-      </Card>
+      <SettingsSection title="Recall">
+        <p
+          role="status"
+          className="flex items-center gap-2 px-5 py-4 text-sm text-muted-foreground"
+        >
+          <Spinner /> Loading…
+        </p>
+      </SettingsSection>
     );
   }
   // No form without the saved values: defaults shown as if they were saved would be saved over the real ones.
-  if (!settings || !saved) {
+  if (!settings) {
     return (
       <LoadFailedCard
-        message={
-          query.error
-            ? `Couldn't load capture settings. ${errorText(query.error)}`
-            : "Capture settings are unavailable."
-        }
+        message="Couldn’t load Recall settings"
+        detail={query.error ? errorText(query.error) : undefined}
         onRetry={() => void query.refetch()}
       />
     );
   }
 
   return (
-    <Card className="gap-0 py-0">
-      <CardHeader className="border-b border-border/70 px-5 py-4">
-        <CardTitle className="flex items-center gap-1.5">
-          Screen history capture
-          <HelpTip>
-            Defaults for every device&apos;s screen history. A device can override any of these from
-            its own Settings tab.
-          </HelpTip>
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-4 px-5 pb-5">
-        <p className="text-sm text-muted-foreground">
-          {saved.enabled
-            ? "Screens are recorded by default."
-            : "Screens are not recorded by default."}
-        </p>
-        <CaptureNotices form={form} />
-        <RecallSettingsFields
-          value={settings}
-          onChange={form.edit}
-          disabled={!isAdmin || form.saving}
-        />
-        <CaptureActions form={form} isAdmin={isAdmin} />
-      </CardContent>
-    </Card>
+    <SettingsSection
+      title="Recall"
+      help="Defaults for every device. Recording also needs the Recall module turned on at the device."
+    >
+      {query.isError && (
+        <SettingsCardBody>
+          <ActionNotice
+            title="Couldn’t refresh these settings, so they may be out of date"
+            action={<RetryButton onClick={() => void query.refetch()} pending={query.isFetching} />}
+          />
+        </SettingsCardBody>
+      )}
+      {form.saveError && (
+        <SettingsCardBody>
+          <Alert variant="destructive">
+            <AlertDescription>Not saved. {form.saveError}</AlertDescription>
+          </Alert>
+        </SettingsCardBody>
+      )}
+      <RecallSettingsFields
+        value={settings}
+        onChange={form.edit}
+        disabled={!isAdmin || form.saving}
+      />
+      <SaveBar
+        dirty={form.dirty}
+        saving={form.saving}
+        onSave={form.save}
+        onDiscard={form.discard}
+      />
+    </SettingsSection>
   );
 }

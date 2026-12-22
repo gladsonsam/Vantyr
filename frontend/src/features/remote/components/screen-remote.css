@@ -1,4 +1,5 @@
 .screen-remote-panel {
+  position: relative;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -15,24 +16,10 @@
   gap: 6px;
 }
 .remote-session-status {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 4px 16px;
-  padding: 2px 2px 8px;
+  min-width: 0;
+  color: var(--muted-foreground);
   font-size: 12px;
-}
-.remote-session-mode {
-  font-weight: 600;
-  color: var(--muted-foreground);
-}
-.remote-session-mode.is-controlling {
-  color: var(--success);
-}
-.remote-input-hint {
-  color: var(--muted-foreground);
-  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 .remote-primary-actions [data-slot="button"] {
   min-height: 40px;
@@ -48,6 +35,10 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.remote-control-group:empty {
+  display: none !important;
 }
 /* Primary pair reads as one split button of equal weight. */
 .remote-control-group {
@@ -70,7 +61,7 @@
   color: var(--foreground);
 }
 /* Small screens keep the labelled grid: the groups dissolve into its cells. */
-@media (max-width: 1279px), (max-height: 480px) and (orientation: landscape) {
+@media (max-width: 767px), (max-height: 480px) and (orientation: landscape) {
   .remote-control-group,
   .remote-quiet-tools {
     display: contents;
@@ -84,16 +75,8 @@
     border-radius: var(--radius-lg);
   }
 }
-/* Wide screens: tools are quiet icon-only buttons (the label stays for screen readers). */
-@media (min-width: 1280px) and (min-height: 481px) {
-  .remote-quiet-tools .remote-tool-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
+/* Wide screens: tools are quiet icon-only buttons (named by aria-label and title). */
+@media (min-width: 768px) and (min-height: 481px) {
   .remote-quiet-tools [data-slot="button"] {
     min-width: 40px;
     padding: 0;
@@ -107,16 +90,6 @@
 .remote-tools-sheet :is(select, input):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
-}
-.remote-connection-note {
-  display: block;
-  margin-top: 6px;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--muted-foreground);
-}
-.remote-connection-note[role="alert"] {
-  color: var(--destructive);
 }
 .remote-keyboard-tray {
   padding-top: 10px;
@@ -157,12 +130,6 @@
   z-index: 1;
   touch-action: none;
 }
-.screen-remote-panel .vantyr-screen-frame {
-  position: relative;
-}
-.screen-remote-panel.vantyr-screen-viewer-fullscreen {
-  flex-direction: column;
-}
 .screen-remote-maximized {
   height: 100dvh !important;
   height: min(100dvh, var(--remote-viewport-height, 100dvh)) !important;
@@ -174,9 +141,6 @@
   flex: 1;
   min-height: 0;
   border-radius: 0;
-}
-.screen-remote-maximized .vantyr-screen-image {
-  min-height: 0;
 }
 .remote-trackpad-cursor {
   position: absolute;
@@ -218,17 +182,10 @@
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
-.remote-tools-eyebrow {
-  font-size: 9px;
-  letter-spacing: 0.14em;
-  font-weight: 700;
-  color: var(--primary);
-}
 .remote-tools-sheet h2 {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  margin: 3px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0;
 }
 .remote-tools-scroll {
   overflow-y: auto;
@@ -243,30 +200,19 @@
 .remote-tool-group:last-child {
   border-bottom: 0;
 }
-.remote-tool-group .remote-tool-group-toggle {
-  width: 100%;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 8px;
-  min-height: 48px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--foreground);
+.remote-tool-group h3 {
+  margin: 0;
+  padding: 12px 2px 8px;
   font-size: 13px;
   font-weight: 600;
-  text-align: left;
 }
-.remote-tool-group .remote-tool-group-toggle:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--muted) 50%, transparent);
-}
-.remote-tool-group-toggle[aria-expanded="true"] {
-  color: var(--foreground);
-}
-.remote-tool-group-toggle[aria-expanded="true"] svg {
-  transform: rotate(180deg);
+.remote-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  font-size: 13px;
 }
 .remote-tool-group-content {
   display: flex;
@@ -298,7 +244,7 @@
 }
 .remote-shortcuts {
   display: grid;
-  grid-template-columns: repeat(4, minmax(44px, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
 }
 .remote-shortcuts [data-slot="button"] {
@@ -359,13 +305,8 @@
     max-height: min(55dvh, calc(var(--remote-viewport-height, 100dvh) * 0.55));
   }
 }
-@media (max-width: 599px) {
-  .remote-input-hint {
-    flex-basis: 100%;
-  }
-}
 /* Icon over a one-word label: icon-only buttons left "take control" undiscoverable on phones. */
-@media (max-width: 1279px), (max-height: 480px) and (orientation: landscape) {
+@media (max-width: 767px), (max-height: 480px) and (orientation: landscape) {
   .remote-primary-actions [data-slot="button"] {
     height: 52px;
     padding: 0;
@@ -421,33 +362,29 @@
   }
 }
 /* Tablets: all actions in one evenly spaced row. */
-@media (min-width: 600px) and (max-width: 1279px) {
+@media (min-width: 600px) and (max-width: 767px) {
   .remote-primary-actions {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
   }
 }
-/* Wide screens: mode text and actions share one row so the desktop keeps the height. */
-@media (min-width: 1280px) and (min-height: 481px) {
-  .screen-remote-tools {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 16px;
+/* Wide screens: control on the left, a note beside it, tools on the right. */
+@media (min-width: 768px) and (min-height: 481px) {
+  .remote-primary-actions {
+    flex-wrap: nowrap;
+    gap: 12px;
   }
   .remote-session-status {
-    flex: 1 1 14rem;
-    min-width: 0;
-    padding: 0;
+    flex: 1 1 0;
   }
-  .remote-primary-actions {
-    flex: 0 1 auto;
-    justify-content: flex-end;
+}
+@media (max-width: 767px) {
+  .remote-session-status:empty {
+    display: none;
   }
-  .remote-connection-note,
-  .remote-keyboard-tray {
-    flex-basis: 100%;
-    margin-top: 2px;
+  .remote-session-status {
+    grid-column: 1 / -1;
+    text-align: center;
   }
 }
 /* Short landscape (phones on their side): the desktop fills the height and the actions become a side rail. */
@@ -479,10 +416,6 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
-  }
-  .screen-remote-tools .remote-connection-note {
-    margin-top: 6px;
-    font-size: 10.5px;
   }
   .screen-remote-tools .remote-keyboard-tray {
     position: fixed;
@@ -628,9 +561,6 @@
   transform: none;
   transition-delay: 0s;
 }
-.screen-remote-tools.is-immersive .remote-session-status {
-  padding-top: 0;
-}
 @media (prefers-reduced-motion: reduce) {
   .remote-fs-handle,
   .remote-fs-handle svg,
@@ -646,6 +576,11 @@
   right: max(12px, env(safe-area-inset-right));
   width: min(480px, calc(100% - 24px));
   pointer-events: auto;
+}
+.remote-fs-alert.is-windowed {
+  top: 12px;
+  bottom: auto;
+  right: 12px;
 }
 .remote-status-slot {
   box-sizing: border-box;

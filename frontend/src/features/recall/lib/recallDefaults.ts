@@ -1,4 +1,5 @@
 import type { HistoryDay } from "@/api/types";
+import { parseDayLocal } from "./recallFormat";
 
 interface AgentCandidate {
   id: string;
@@ -48,25 +49,22 @@ interface EmptyRangeInput {
   today: string;
 }
 
-/** Explains an empty playback range from what the page knows; "unknown" is the last resort. */
+/** "21 Dec" from a `YYYY-MM-DD` day. */
+function dayName(day: string): string {
+  return parseDayLocal(day).toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+/** Explains an empty playback range from what the page knows, in one short line. */
 export function describeEmptyRange({ online, days, day, today }: EmptyRangeInput): string {
   const covered = days ? recordedDays(days, today) : null;
-  const offline = online === false ? " The device is offline." : "";
-  if (covered && covered.length === 0)
-    return `No recordings are retained for this device.${offline}`;
-  if (covered) {
-    const earliest = covered[0].day;
-    const latest = covered[covered.length - 1].day;
-    if (covered.some((d) => d.day === day))
-      return "No frames in this range or display. Try another display or the full day.";
-    if (day < earliest)
-      return `${day} is before the earliest retained recording (${earliest}); it has likely expired.`;
-    if (day > latest) {
-      return online === false
-        ? `The device is offline; nothing has been recorded since ${latest}.`
-        : `Nothing has been recorded since ${latest}.`;
-    }
-    return `Nothing was recorded on ${day}.${offline} Choose a recorded day.`;
-  }
-  return `No retained recording in this range.${offline} Choose another recorded day or display.`;
+  if (!covered) return "Nothing recorded in this time.";
+  if (covered.length === 0) return "Nothing recorded on this device yet.";
+  if (covered.some((d) => d.day === day)) return "Nothing recorded in this time on this display.";
+  const latest = covered[covered.length - 1].day;
+  if (day < covered[0].day) return `Recordings start on ${dayName(covered[0].day)}.`;
+  if (day > latest)
+    return online === false
+      ? `Offline. Last recorded on ${dayName(latest)}.`
+      : `Nothing recorded since ${dayName(latest)}.`;
+  return "Nothing recorded on this day.";
 }

@@ -62,9 +62,6 @@ function Field({
   );
 }
 
-const UNLINK_HELP =
-  "Unlinking only edits this inventory record. It does not unenroll a monitoring agent, revoke agent or worker credentials, end a BYOD session, or establish or remove verified network coverage.";
-
 /** The note as sent in a PATCH: omitted when untouched, null only when the user emptied a stored note. */
 function notePatch(draft: string, stored: string | null): { note?: string | null } {
   const next = draft.trim();
@@ -82,7 +79,7 @@ function NoteField({
   onChange: (v: string) => void;
 }) {
   return (
-    <Field label="Note" id={id} help="Clearing the text and saving removes the stored note.">
+    <Field label="Note" id={id}>
       <Input
         id={id}
         value={value}
@@ -97,26 +94,20 @@ function NoteField({
 function UnlinkOption({
   id,
   label,
-  confirm,
   checked,
   onChange,
 }: {
   id: string;
   label: string;
-  confirm: string;
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
-    <div className="space-y-1.5 text-sm">
-      <div className="flex items-center gap-2">
-        <Checkbox id={id} checked={checked} onCheckedChange={(c) => onChange(c === true)} />
-        <Label htmlFor={id} className="font-normal">
-          {label}
-        </Label>
-        <HelpTip label={`About ${label.toLowerCase()}`}>{UNLINK_HELP}</HelpTip>
-      </div>
-      {checked ? <p className="pl-6 text-destructive">{confirm}</p> : null}
+    <div className="flex items-center gap-2 text-sm">
+      <Checkbox id={id} checked={checked} onCheckedChange={(c) => onChange(c === true)} />
+      <Label htmlFor={id} className="font-normal">
+        {label}
+      </Label>
     </div>
   );
 }
@@ -151,8 +142,8 @@ export function EditHouseholdForm({ household }: { household: NetworkHousehold }
   return (
     <FormDialog
       edit
-      trigger="Edit household"
-      title="Edit household"
+      trigger="Edit home"
+      title="Edit home"
       submitLabel="Save"
       canSubmit={
         name.trim().length > 0 && timezone.trim().length > 0 && (nameChanged || zoneChanged)
@@ -162,10 +153,7 @@ export function EditHouseholdForm({ household }: { household: NetworkHousehold }
           ...(nameChanged ? { name: name.trim() } : {}),
           ...(zoneChanged ? { timezone: timezone.trim() } : {}),
         });
-        const fields = result.changed_fields;
-        return {
-          notice: fields.length === 0 ? "No changes" : `Saved: ${fields.join(", ")}`,
-        };
+        return result.changed_fields.length === 0 ? { notice: "No changes" } : undefined;
       }}
       onReset={() => {
         setName(household.name);
@@ -181,17 +169,13 @@ export function EditHouseholdForm({ household }: { household: NetworkHousehold }
           autoFocus
         />
       </Field>
-      <Field
-        label="Timezone"
-        id="household-timezone"
-        help="Recorded configuration only. Changing it does not republish policy, change the policy’s own timezone, digest or desired assignment, or mean anything is being enforced in that zone."
-      >
+      <Field label="Timezone" id="household-timezone">
         <Input
           id="household-timezone"
           list="household-timezones"
           value={timezone}
           onChange={(event) => setTimezone(event.target.value)}
-          placeholder="Region/City, for example Europe/London"
+          placeholder="Europe/London"
           autoComplete="off"
           spellCheck={false}
         />
@@ -295,11 +279,8 @@ export function AddDeviceForm({ household }: { household: string }) {
           onCheckedChange={(c) => setShared(c === true)}
         />
         <Label htmlFor="device-shared" className="font-normal">
-          Shared by the household
+          Shared by the family
         </Label>
-        <HelpTip label="About shared devices">
-          A shared device is used by several people, so no single person’s settings apply to it.
-        </HelpTip>
       </div>
     </FormDialog>
   );
@@ -308,31 +289,27 @@ export function AddDeviceForm({ household }: { household: string }) {
 export function AssignForm({
   household,
   persons,
-  devices,
+  device,
 }: {
   household: string;
   persons: NetworkPerson[];
-  devices: NetworkDevice[];
+  device: NetworkDevice;
 }) {
   const create = useCreateAssignmentMutation(household);
   const [person, setPerson] = useState<string | null>(null);
-  const [device, setDevice] = useState<string | null>(null);
   const [role, setRole] = useState<NetworkAssignmentRole>("member");
-  const missing =
-    persons.length === 0 || devices.length === 0 ? "Add a person and a device first." : undefined;
   return (
     <FormDialog
-      trigger="Assign"
-      title="Assign person to device"
+      trigger="Assign person"
+      title={`Assign a person to ${device.label}`}
       submitLabel="Assign"
-      disabledReason={missing}
-      canSubmit={Boolean(person && device)}
+      disabledReason={persons.length === 0 ? "Add a person first." : undefined}
+      canSubmit={Boolean(person)}
       onSubmit={() =>
-        create.mutateAsync({ person_id: person as string, device_id: device as string, role })
+        create.mutateAsync({ person_id: person as string, device_id: device.id, role })
       }
       onReset={() => {
         setPerson(null);
-        setDevice(null);
         setRole("member");
       }}
     >
@@ -345,20 +322,6 @@ export function AssignForm({
             {persons.map((p) => (
               <SelectItem key={p.id} value={p.id}>
                 {p.display_name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
-      <Field label="Device" id="assign-device">
-        <Select value={device} onValueChange={(v) => setDevice(v as string | null)}>
-          <SelectTrigger id="assign-device" className="w-full">
-            <SelectValue placeholder="Choose device" />
-          </SelectTrigger>
-          <SelectContent>
-            {devices.map((d) => (
-              <SelectItem key={d.id} value={d.id}>
-                {d.label}
               </SelectItem>
             ))}
           </SelectContent>
@@ -384,44 +347,23 @@ export function AssignForm({
 
 export function AddConnectionForm({
   household,
-  devices,
+  device,
 }: {
   household: string;
-  devices: NetworkDevice[];
+  device: NetworkDevice;
 }) {
   const create = useCreateConnectionMutation(household);
-  const [device, setDevice] = useState<string | null>(null);
   const [kind, setKind] = useState<NetworkConnectionKind>("dns");
   return (
     <FormDialog
       trigger="Add connection"
-      title="Add connection"
+      title={`Add a connection to ${device.label}`}
       submitLabel="Add connection"
-      disabledReason={devices.length === 0 ? "Add a device first." : undefined}
-      canSubmit={Boolean(device)}
-      onSubmit={() =>
-        create.mutateAsync({ device_id: device as string, kind, provenance: "manual" })
-      }
-      onReset={() => {
-        setDevice(null);
-        setKind("dns");
-      }}
+      canSubmit
+      onSubmit={() => create.mutateAsync({ device_id: device.id, kind, provenance: "manual" })}
+      onReset={() => setKind("dns")}
     >
-      <Field label="Device" id="conn-device">
-        <Select value={device} onValueChange={(v) => setDevice(v as string | null)}>
-          <SelectTrigger id="conn-device" className="w-full">
-            <SelectValue placeholder="Choose device" />
-          </SelectTrigger>
-          <SelectContent>
-            {devices.map((d) => (
-              <SelectItem key={d.id} value={d.id}>
-                {d.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
-      <Field label="Kind" id="conn-kind">
+      <Field label="Type" id="conn-kind">
         <Select value={kind} onValueChange={(v) => setKind(v as NetworkConnectionKind)}>
           <SelectTrigger id="conn-kind" className="w-full">
             <SelectValue />
@@ -499,9 +441,7 @@ export function EditPersonForm({
           Default profile
         </Label>
         <HelpTip label="About the default profile">
-          Marks one person as the household’s default profile. Only one person can hold it at a
-          time: saving this clears it from whoever had it before. It is a profile marker, not proof
-          of who is using a device.
+          Only one person can be the default. Saving takes it from whoever has it now.
         </HelpTip>
       </div>
     </FormDialog>
@@ -575,7 +515,7 @@ export function EditDeviceForm({
           onCheckedChange={(c) => setShared(c === true)}
         />
         <Label htmlFor={`device-shared-${device.id}`} className="font-normal">
-          Shared by the household
+          Shared by the family
         </Label>
       </div>
     </FormDialog>
@@ -662,7 +602,6 @@ export function EditAssignmentForm({
         <UnlinkOption
           id={`assign-unlink-agent-${assignment.id}`}
           label="Unlink agent"
-          confirm="Saving removes the linked agent from this assignment. The agent itself is not changed."
           checked={unlinkAgent}
           onChange={setUnlinkAgent}
         />
@@ -744,7 +683,7 @@ export function EditConnectionForm({
           kind="connection"
           id={connection.id}
           noun="connection"
-          blockedHelp={
+          blockedReason={
             connection.status === "active" ? "Set it inactive or revoked first." : undefined
           }
         />
@@ -753,7 +692,7 @@ export function EditConnectionForm({
       <Field
         label="Status"
         id={`conn-status-${connection.id}`}
-        help="This is a reported inventory status. Revoking or restoring it does not revoke or reinstate any gateway credential, and it is not a check of the device."
+        help="This only changes the record. To cut off a sign-in or a gateway, revoke it there."
       >
         <Select value={status} onValueChange={(v) => setStatus(v as NetworkConnectionStatus)}>
           <SelectTrigger id={`conn-status-${connection.id}`} className="w-full">
@@ -768,11 +707,7 @@ export function EditConnectionForm({
           </SelectContent>
         </Select>
       </Field>
-      <Field
-        label="Linked agent"
-        id={`conn-agent-${connection.id}`}
-        help="Only agents already enrolled in this household can be linked."
-      >
+      <Field label="Linked agent" id={`conn-agent-${connection.id}`}>
         <Select value={agent} onValueChange={(v) => setAgent(v as string)}>
           <SelectTrigger id={`conn-agent-${connection.id}`} className="w-full">
             <SelectValue />
@@ -791,8 +726,7 @@ export function EditConnectionForm({
       {connection.assignment_id ? (
         <UnlinkOption
           id={`conn-unlink-assignment-${connection.id}`}
-          label="Unlink assignment"
-          confirm="Saving detaches this connection from its person assignment. The assignment itself stays."
+          label="Unlink from its person"
           checked={unlinkAssignment}
           onChange={setUnlinkAssignment}
         />
@@ -801,7 +735,6 @@ export function EditConnectionForm({
         <UnlinkOption
           id={`conn-clear-observed-${connection.id}`}
           label="Clear observed time"
-          confirm="Saving erases the recorded observation time."
           checked={clearObserved}
           onChange={setClearObserved}
         />
@@ -810,7 +743,6 @@ export function EditConnectionForm({
         <UnlinkOption
           id={`conn-clear-seen-${connection.id}`}
           label="Clear last seen"
-          confirm="Saving erases the recorded last-seen time."
           checked={clearLastSeen}
           onChange={setClearLastSeen}
         />

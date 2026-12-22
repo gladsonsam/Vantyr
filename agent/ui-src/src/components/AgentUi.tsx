@@ -110,8 +110,8 @@ export function Notice({
     <Alert
       variant={tone === "error" ? "destructive" : "default"}
       className={cn(tone === "success" && "text-success")}
+      icon={NOTICE_ICON[tone]}
     >
-      {NOTICE_ICON[tone]}
       {title ? <AlertTitle>{title}</AlertTitle> : null}
       <AlertDescription className={cn(tone === "success" && "text-success/90")}>
         {children}

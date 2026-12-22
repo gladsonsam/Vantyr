@@ -1,25 +1,9 @@
 import { AppWindow } from "lucide-react";
 import { AppIcon } from "@/components/common/AppIcon";
-import { prettyAppLabel } from "@/lib/appNames";
 import { cn } from "@/lib/utils";
 import { hasValue, lastReportedTooltip } from "@/features/fleet/lib/fleetUtils";
+import { windowParts } from "@/features/fleet/lib/windowParts";
 import type { FleetRow } from "@/features/fleet/types";
-
-/** Splits "Title - App" window captions into an app line and a title line. */
-function windowParts(row: FleetRow) {
-  let app = prettyAppLabel({ exeName: row.liveStatus?.app });
-  let title = row.lastWindow || "-";
-  if (row.lastWindow && row.lastWindow.includes(" - ")) {
-    const parts = row.lastWindow.split(" - ");
-    const appPart = parts[parts.length - 1].trim();
-    const titlePart = parts.slice(0, -1).join(" - ").trim();
-    if (appPart && titlePart) {
-      app = appPart;
-      title = titlePart;
-    }
-  }
-  return { app, title };
-}
 
 export function ActivityCell({ row, className }: { row: FleetRow; className?: string }) {
   const { app, title } = windowParts(row);

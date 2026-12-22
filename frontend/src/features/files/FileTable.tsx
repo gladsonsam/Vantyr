@@ -18,7 +18,7 @@ import {
 import { createDataTableColumns } from "@/components/common/data-table/features";
 import { useDataTable } from "@/components/common/data-table/useDataTable";
 import { formatFileSize, isHiddenFileName } from "./filePaths";
-import type { FileItem } from "./useAgentFs";
+import type { FileItem } from "./useFolderListing";
 
 const columnHelper = createDataTableColumns<FileItem>();
 
@@ -56,6 +56,7 @@ export function FileTable({
   selectionBar,
   onSelectedChange,
   onOpenFolder,
+  onPeekFolder,
   onDownload,
   downloadDisabled,
 }: {
@@ -72,6 +73,8 @@ export function FileTable({
   selectionBar: ReactNode;
   onSelectedChange: (update: (prev: FileItem[]) => FileItem[]) => void;
   onOpenFolder: (item: FileItem) => void;
+  /** The pointer rests on a folder: it is probably next. */
+  onPeekFolder: (item: FileItem) => void;
   onDownload: (item: FileItem) => void;
   downloadDisabled: boolean;
 }) {
@@ -150,6 +153,8 @@ export function FileTable({
                 type="button"
                 className="-my-1 min-h-7 min-w-0 cursor-pointer py-1 text-left wrap-break-word hover:underline max-sm:min-h-9 pointer-coarse:min-h-9 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
                 title={`Open ${item.name}`}
+                onPointerEnter={() => onPeekFolder(item)}
+                onFocus={() => onPeekFolder(item)}
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenFolder(item);

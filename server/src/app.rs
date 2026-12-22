@@ -149,10 +149,19 @@ pub fn router(state: Arc<AppState>, cfg: &ServerConfig) -> anyhow::Result<Router
         // `/groups`, `/users`, …) deep-link with HTTP200. API misses retain
         // their separate JSON404 handler above.
         .fallback_service(
+            // The build leaves a `.br` and `.gz` next to every text file; without them the plain
+            // file is served and compressed on the way out.
             ServeDir::new(&static_dir)
                 .append_index_html_on_directories(true)
-                .fallback(ServeFile::new(index_path)),
+                .precompressed_br()
+                .precompressed_gzip()
+                .fallback(
+                    ServeFile::new(index_path)
+                        .precompressed_br()
+                        .precompressed_gzip(),
+                ),
         )
+        .layer(middleware::compression_layer())
         .layer(from_fn(middleware::set_static_cache_headers))
         .layer(from_fn_with_state(
             state.clone(),

@@ -2,15 +2,16 @@
 
 type RetentionFieldMode = "global" | "agent";
 
-export function daysToField(
-  v: number | null | undefined,
-  mode: RetentionFieldMode = "global",
-): string {
-  if (v == null) {
-    return mode === "global" ? "0" : "";
-  }
-  if (v === 0) return "0";
-  return String(v);
+const MAX_DAYS = 36500;
+
+const INVALID: Record<RetentionFieldMode, string> = {
+  global: `Enter 1 to ${MAX_DAYS} days, or leave it empty to keep data forever.`,
+  agent: `Enter 1 to ${MAX_DAYS} days, 0 for forever, or leave it empty for the default.`,
+};
+
+/** A device's own limit as text; no limit of its own is an empty box, 0 keeps data forever. */
+export function daysToField(days: number | null | undefined): string {
+  return days == null ? "" : String(days);
 }
 
 export function parseRetentionField(
@@ -33,41 +34,14 @@ export function parseRetentionField(
 export function fieldToDays(s: string, mode: RetentionFieldMode = "global"): number | null {
   const t = s.trim();
   if (!t) return null;
-  if (!/^\d+$/.test(t)) {
-    throw new Error("Enter a whole number of days, or leave the field blank.");
-  }
-  const n = parseInt(t, 10);
-  if (mode === "global") {
-    if (n === 0) return null;
-    if (n >= 1 && n <= 36500) return n;
-    throw new Error("Use 0 for unlimited, or a number from 1 to 36500.");
-  }
-  if (n === 0) return 0;
-  if (n >= 1 && n <= 36500) return n;
-  throw new Error("Use 0 for unlimited, 1–36500 for a fixed window, or leave blank to inherit.");
-}
-
-function fmtDays(d: number): string {
-  return d === 1 ? "1 day" : `${d} days`;
+  const n = /^\d+$/.test(t) ? parseInt(t, 10) : NaN;
+  if (n === 0) return mode === "global" ? null : 0;
+  if (n >= 1 && n <= MAX_DAYS) return n;
+  throw new Error(INVALID[mode]);
 }
 
 /** Placeholder for an inheriting (blank) agent field. */
 export function retentionDefaultPlaceholder(globalDays: number | null | undefined): string {
-  return globalDays ? `Default: ${fmtDays(globalDays)}` : "Default: forever";
-}
-
-/**
- * One line saying what the typed value means for this device, next to the inherited default.
- * Empty while the text is not a valid value (the field's own error explains that).
- */
-export function describeRetentionField(
-  text: string,
-  globalDays: number | null | undefined,
-): string {
-  const parsed = parseRetentionField(text, "agent");
-  if (parsed.error) return "";
-  const inherited = globalDays ? fmtDays(globalDays) : "forever";
-  if (parsed.value === null) return `Uses the default: keeps ${inherited}.`;
-  if (parsed.value === 0) return `Keeps forever, instead of the default (${inherited}).`;
-  return `Keeps ${fmtDays(parsed.value)}; the default is ${inherited}.`;
+  if (!globalDays) return "Default: forever";
+  return globalDays === 1 ? "Default: 1 day" : `Default: ${globalDays} days`;
 }

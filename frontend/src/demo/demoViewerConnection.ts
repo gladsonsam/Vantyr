@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { WsEvent, WsStatus } from "@/api/types";
 import type { ViewerConnection, ViewerConnectionOptions } from "@/api/viewerConnection";
 import { demoAgents, demoAgentInfo, demoLiveStatus } from "./data";
+import { onDemoEvent } from "./demoEvents";
 import { createDemoFileSystem, type DemoFsCommand } from "./demoFileSystem";
 
 const LEASE_MESSAGES = ["control_acquire", "control_heartbeat", "control_release"];
@@ -84,6 +85,7 @@ export const useDemoViewerConnection: ViewerConnection = ({
     }
     const emit = (event: WsEvent) => msgCbRef.current(event);
 
+    const offDemoEvent = onDemoEvent(emit);
     reportStatus("connecting");
     const initTimer = setTimeout(() => {
       reportStatus("connected");
@@ -134,6 +136,7 @@ export const useDemoViewerConnection: ViewerConnection = ({
     return () => {
       clearTimeout(initTimer);
       clearInterval(updateTimer);
+      offDemoEvent();
       reportStatus("disconnected");
     };
   }, [enabled, reportStatus]);

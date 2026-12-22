@@ -1,8 +1,10 @@
 import { createFileActionHandlers, type FileClipboard } from "./fileActionHandlers";
 import { useRef, useState, type ChangeEvent, type DragEvent, type ComponentProps } from "react";
-import { Info } from "lucide-react";
+import { Info, WifiOff } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import type { DashboardRole } from "@/api/types";
+import { EmptyState } from "@/components/common/EmptyState";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { cn } from "@/lib/utils";
 import { DeleteFilesDialog, FilePreviewDialog } from "./FileDialogs";
 import { DRIVES_PATH, baseName, breadcrumbs, joinPath } from "./filePaths";
@@ -10,10 +12,12 @@ import { FileTable } from "./FileTable";
 import { FileBreadcrumbs, FileTransferStatus } from "./FileTransferStatus";
 import { FileSelectionBar, FilesToolbar, type FileAction } from "./FilesToolbar";
 import { NamePromptDialog } from "./NamePromptDialog";
-import { useAgentFs, type FileItem } from "./useAgentFs";
+import { useAgentFs } from "./useAgentFs";
+import type { FileItem } from "./useFolderListing";
 
 interface FilesTabProps {
   agentId: string;
+  online: boolean;
   sendWsMessage: (msg: unknown) => void;
   dashboardRole?: DashboardRole | null;
 }
@@ -26,12 +30,12 @@ export function FilesTab(props: FilesTabProps) {
   return <FilesBrowser key={props.agentId} {...props} />;
 }
 
-function FilesBrowser({ agentId, sendWsMessage, dashboardRole = null }: FilesTabProps) {
+function FilesBrowser({ agentId, online, sendWsMessage, dashboardRole = null }: FilesTabProps) {
   const blockedByRole = dashboardRole === "viewer";
   const fs = useAgentFs({
     agentId,
     sendWsMessage,
-    enabled: !blockedByRole,
+    enabled: online && !blockedByRole,
   });
   const {
     selected,
@@ -63,16 +67,11 @@ function FilesBrowser({ agentId, sendWsMessage, dashboardRole = null }: FilesTab
     );
   }
 
-  const navigateTo = (path: string) => {
-    // Clear selection when changing directories — selections are scoped to the
-    // current folder and shouldn't carry over (or match same-named items elsewhere).
-    setSelected([]);
-    fs.navigateTo(path);
-  };
+  if (!online) return <EmptyState title="Offline" icon={<WifiOff />} iconVariant="icon" />;
 
-  const openFolder = (item: FileItem) => {
-    navigateTo(currentPath === DRIVES_PATH ? item.name : joinPath(currentPath, item.name));
-  };
+  const { navigateTo } = fs;
+  const folderPath = (item: FileItem) =>
+    currentPath === DRIVES_PATH ? item.name : joinPath(currentPath, item.name);
 
   const { selectedPaths, selectedItem, selectedPath, oneSelected, oneFileSelected } =
     selectedFileState(currentPath, selected);
@@ -197,39 +196,46 @@ function FilesBrowser({ agentId, sendWsMessage, dashboardRole = null }: FilesTab
             onChange={onFileInputChange}
           />
 
-          <FileTable
-            items={fs.items}
-            loading={loading}
-            selected={selected}
-            canUpload={canUpload}
-            atDrives={atDrives}
-            toolbar={
-              <FilesToolbar
-                refreshing={browserBusy}
-                createDisabled={!canUpload || browserBusy}
-                clipboard={clipboardSummary(clipboard)}
-                pasteDisabled={isActionDisabled("paste") || browserBusy}
-                onRefresh={fs.reload}
-                onNewFolder={() => setPrompt("mkdir")}
-                onNewFile={() => setPrompt("newFile")}
-                onUpload={() => fileInputRef.current?.click()}
-                onPaste={() => onAction("paste")}
-              />
-            }
-            selectionBar={
-              <SelectionBarSlot
-                selected={selected}
-                disabled={browserBusy}
-                isActionDisabled={isActionDisabled}
-                onAction={onAction}
-                onClear={() => setSelected([])}
-              />
-            }
-            onSelectedChange={setSelected}
-            onOpenFolder={openFolder}
-            onDownload={fs.download}
-            downloadDisabled={transferring}
-          />
+          {fs.listError ? (
+            <div className="p-3 sm:p-4">
+              <LoadFailedCard message={fs.listError} onRetry={fs.reload} />
+            </div>
+          ) : (
+            <FileTable
+              items={fs.items}
+              loading={loading}
+              selected={selected}
+              canUpload={canUpload}
+              atDrives={atDrives}
+              toolbar={
+                <FilesToolbar
+                  refreshing={browserBusy}
+                  createDisabled={!canUpload || browserBusy}
+                  clipboard={clipboardSummary(clipboard)}
+                  pasteDisabled={isActionDisabled("paste") || browserBusy}
+                  onRefresh={fs.reload}
+                  onNewFolder={() => setPrompt("mkdir")}
+                  onNewFile={() => setPrompt("newFile")}
+                  onUpload={() => fileInputRef.current?.click()}
+                  onPaste={() => onAction("paste")}
+                />
+              }
+              selectionBar={
+                <SelectionBarSlot
+                  selected={selected}
+                  disabled={browserBusy}
+                  isActionDisabled={isActionDisabled}
+                  onAction={onAction}
+                  onClear={() => setSelected([])}
+                />
+              }
+              onSelectedChange={setSelected}
+              onOpenFolder={(item) => navigateTo(folderPath(item))}
+              onPeekFolder={(item) => fs.prefetch(folderPath(item))}
+              onDownload={fs.download}
+              downloadDisabled={transferring}
+            />
+          )}
         </div>
       </div>
 

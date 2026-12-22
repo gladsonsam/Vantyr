@@ -21,7 +21,7 @@ export function KeyValueCard({
   return (
     <div
       className={cn(
-        "flex min-w-0 flex-col gap-1 rounded-xl border border-border/70 bg-card/10 p-4",
+        "flex min-w-0 flex-col gap-1 rounded-xl border border-border/70 bg-card/40 p-4",
         className,
       )}
     >

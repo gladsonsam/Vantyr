@@ -1,7 +1,5 @@
 import type { RetentionPolicy } from "@/api/types";
-import { daysToField, parseRetentionField } from "@/features/agent-settings/retentionForm";
-
-export const MAX_RETENTION_DAYS = 36500;
+import { parseRetentionField } from "@/features/agent-settings/retentionForm";
 
 export type RetentionKey = keyof RetentionPolicy;
 export type RetentionFields = Record<RetentionKey, string>;
@@ -13,16 +11,18 @@ export const RETENTION_KINDS: readonly { key: RetentionKey; label: string }[] = 
   { key: "url_days", label: "Websites" },
 ];
 
-/** Typed text that means the server's value (null / missing = keep forever, shown as 0). */
+const limitText = (days: number | null | undefined) => (days ? String(days) : "");
+
+/** Typed text that means the server's value (null, missing or 0 = keep forever, shown as an empty box). */
 export function toRetentionFields(policy: {
   keylog_days?: number | null;
   window_days?: number | null;
   url_days?: number | null;
 }): RetentionFields {
   return {
-    keylog_days: daysToField(policy.keylog_days, "global"),
-    window_days: daysToField(policy.window_days, "global"),
-    url_days: daysToField(policy.url_days, "global"),
+    keylog_days: limitText(policy.keylog_days),
+    window_days: limitText(policy.window_days),
+    url_days: limitText(policy.url_days),
   };
 }
 
@@ -60,20 +60,6 @@ export function retentionBody(parsed: Record<RetentionKey, ParsedRetention>): Re
 export function fmtDays(days: number | null | undefined): string {
   if (days == null) return "forever";
   return days === 1 ? "1 day" : `${days} days`;
-}
-
-/** One line saying what the typed value will do, next to what is saved while they differ. */
-export function describeRetention(
-  parsed: ParsedRetention,
-  savedDays: number | null | undefined,
-): string {
-  if (parsed.error) return "";
-  const what =
-    parsed.days === null
-      ? "Keeps this data forever."
-      : `Deletes data older than ${fmtDays(parsed.days)}.`;
-  const saved = savedDays ?? null;
-  return saved === parsed.days ? what : `${what} Saved: ${fmtDays(saved)}.`;
 }
 
 /** True when `next` keeps data for a shorter time than `saved` (forever is the longest). */

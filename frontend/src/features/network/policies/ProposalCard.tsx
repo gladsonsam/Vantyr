@@ -1,7 +1,7 @@
-import { FileClock, Trash2 } from "lucide-react";
-import { SettingsCardBody, SettingsSection } from "@/features/network/components/SettingsSection";
-import { HelpTip } from "@/components/common/HelpTip";
-import HoldButton from "@/components/react-bits/HoldButton";
+import { useState } from "react";
+import { Button } from "@vantyr/ui/components/button";
+import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
+import { SectionCard } from "@/components/common/SectionCard";
 import { RuleGroup } from "@/features/devices/components/RuleList";
 import { useEditPolicyMutation } from "@/features/network/runtime/useRuntimeQueries";
 import type { PolicyRule, PolicySnapshot } from "@/features/network/runtime/types";
@@ -13,9 +13,8 @@ const allRules = (s: PolicySnapshot): PolicyRule[] => [
 ];
 
 /**
- * The rules a saved proposal adds or removes. "Saved" means a stored, immutable policy revision; the real
- * product has no draft or discard endpoint, and discarding only applies to an unsaved local composer
- * draft. The hold-to-discard below exists for the demo only and is labelled so.
+ * The rules a saved but not yet used policy adds or removes. Only the demo can discard one: on a real
+ * server a saved revision is permanent history.
  */
 export function ProposalCard({
   applied,
@@ -25,42 +24,37 @@ export function ProposalCard({
   proposal: PolicySnapshot;
 }) {
   const discard = useEditPolicyMutation();
+  const [confirming, setConfirming] = useState(false);
   const before = new Set(applied ? allRules(applied).map((r) => r.id) : []);
   const after = new Set(allRules(proposal).map((r) => r.id));
   const added = allRules(proposal).filter((r) => !before.has(r.id));
   const removed = applied ? allRules(applied).filter((r) => !after.has(r.id)) : [];
 
   return (
-    <SettingsSection
-      title={`Saved proposal r${proposal.revision}`}
-      description="Saved revisions are stored and can’t be deleted. Not enforced: gateways still use the applied revision."
-      icon={<FileClock />}
+    <SectionCard
+      title="Waiting to be used"
+      bodyClassName="space-y-6"
       action={
-        <div className="flex items-center gap-2">
-          <HelpTip label="About discarding">
-            Demo only. In the real product a saved revision is permanent history and can’t be
-            discarded; only an unsaved draft in the composer can be thrown away.
-          </HelpTip>
-          <HoldButton
-            icon={<Trash2 className="size-4" />}
-            holdTime={900}
-            doneLabel="Discarded"
-            backgroundColor="var(--muted)"
-            textColor="var(--foreground)"
-            fillColor="var(--destructive)"
-            fillTextColor="var(--foreground)"
-            disabled={discard.isPending}
-            onHold={() => discard.mutate({ kind: "discard_proposal" })}
-          >
-            Demo only: hold to discard
-          </HoldButton>
-        </div>
+        <Button variant="outline" size="sm" onClick={() => setConfirming(true)}>
+          Discard
+        </Button>
       }
     >
-      <SettingsCardBody>
-        <RuleGroup title="Would add" rules={added} empty="Adds no rules." />
-        <RuleGroup title="Would remove" rules={removed} empty="Removes no rules." />
-      </SettingsCardBody>
-    </SettingsSection>
+      {added.length > 0 ? <RuleGroup title="Adds" rules={added} empty="" /> : null}
+      {removed.length > 0 ? <RuleGroup title="Removes" rules={removed} empty="" /> : null}
+      {added.length === 0 && removed.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No rule changes</p>
+      ) : null}
+      <ConfirmDeleteDialog
+        open={confirming}
+        pending={discard.isPending}
+        title="Discard these changes?"
+        confirmLabel="Discard"
+        onClose={() => setConfirming(false)}
+        onConfirm={() =>
+          discard.mutate({ kind: "discard_proposal" }, { onSettled: () => setConfirming(false) })
+        }
+      />
+    </SectionCard>
   );
 }

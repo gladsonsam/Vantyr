@@ -7,7 +7,7 @@ import {
   Server,
   Watch,
   Gamepad2,
-  HelpCircle,
+  MonitorSmartphone,
   Monitor,
   Router,
   Smartphone,
@@ -17,6 +17,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { NetworkDeviceType } from "@/api/types";
+import { AGENT_ICON_MAP, isAgentIconKey } from "@/features/fleet/lib/agentIcons";
 
 export const DEVICE_TYPE_ICON: Record<NetworkDeviceType, LucideIcon> = {
   computer: Monitor,
@@ -27,8 +28,8 @@ export const DEVICE_TYPE_ICON: Record<NetworkDeviceType, LucideIcon> = {
   switch: Router,
   ap: Wifi,
   iot: Cpu,
-  other: HelpCircle,
-  unknown: HelpCircle,
+  other: MonitorSmartphone,
+  unknown: MonitorSmartphone,
 };
 
 export const DEVICE_TYPE_LABEL: Record<NetworkDeviceType, string> = {
@@ -43,6 +44,11 @@ export const DEVICE_TYPE_LABEL: Record<NetworkDeviceType, string> = {
   other: "Device",
   unknown: "Device",
 };
+
+/** A device that runs the agent is a computer, drawn with the icon chosen for it on the Devices page. */
+export function agentIcon(icon: string | null | undefined) {
+  return AGENT_ICON_MAP[isAgentIconKey(icon) ? icon : "monitor"].Icon;
+}
 
 /** A name-based suggestion only; never rewrites the parent's saved device type. */
 export function devicePresentation(type: NetworkDeviceType, label: string) {

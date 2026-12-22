@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Plus, Search, SearchX, Users, X } from "lucide-react";
+import { Plus, Search, Users, X } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   InputGroup,
@@ -7,10 +7,11 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@vantyr/ui/components/input-group";
-import { Spinner } from "@vantyr/ui/components/spinner";
+import { Skeleton } from "@vantyr/ui/components/skeleton";
 import type { AgentGroup } from "@/api/types";
 import { EmptyState } from "@/components/common/EmptyState";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { GroupList, type GroupAction } from "./GroupList";
 
 /** The search box appears once there are enough groups for it to help. */
@@ -52,19 +53,12 @@ export function GroupsContent({
   );
 
   if (loadError)
-    return <LoadFailedCard message={`Couldn’t load groups: ${loadError}`} onRetry={onRetry} />;
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center gap-2 rounded-xl border border-border/70 bg-card/10 py-12 text-sm text-muted-foreground">
-        <Spinner /> Loading groups…
-      </div>
-    );
-  }
+    return <LoadFailedCard message="Couldn’t load groups" detail={loadError} onRetry={onRetry} />;
+  if (loading) return <Skeleton aria-label="Loading groups" className="h-48 w-full rounded-xl" />;
   if (groups.length === 0) {
     return (
       <EmptyState
         title="No groups yet"
-        description="Create a group to apply the same rules to several devices."
         icon={<Users />}
         iconVariant="icon"
         action={
@@ -76,45 +70,38 @@ export function GroupsContent({
     );
   }
   return (
-    <>
+    <SectionCard rows label="Groups">
       {(groups.length >= SEARCH_FROM || needle) && (
-        <InputGroup className="h-9 sm:max-w-md">
-          <InputGroupAddon>
-            <Search />
-          </InputGroupAddon>
-          <InputGroupInput
-            aria-label="Search groups"
-            placeholder="Search groups…"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          {search && (
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                size="icon-xs"
-                aria-label="Clear search"
-                onClick={() => setSearch("")}
-              >
-                <X />
-              </InputGroupButton>
+        <div className="px-5 py-3">
+          <InputGroup className="h-9 sm:max-w-64">
+            <InputGroupAddon>
+              <Search />
             </InputGroupAddon>
-          )}
-        </InputGroup>
+            <InputGroupInput
+              aria-label="Search groups"
+              placeholder="Search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            {search && (
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton
+                  size="icon-xs"
+                  aria-label="Clear search"
+                  onClick={() => setSearch("")}
+                >
+                  <X />
+                </InputGroupButton>
+              </InputGroupAddon>
+            )}
+          </InputGroup>
+        </div>
       )}
       {shown.length === 0 ? (
-        <EmptyState
-          title={`No groups match “${search.trim()}”`}
-          icon={<SearchX />}
-          iconVariant="icon"
-          action={
-            <Button variant="outline" onClick={() => setSearch("")}>
-              Clear search
-            </Button>
-          }
-        />
+        <SectionEmpty>Nothing matches “{search.trim()}”</SectionEmpty>
       ) : (
         <GroupList groups={shown} ruleCounts={ruleCounts} onAction={onAction} />
       )}
-    </>
+    </SectionCard>
   );
 }

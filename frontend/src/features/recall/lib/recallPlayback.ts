@@ -7,6 +7,12 @@
  */
 
 /**
+ * A gap longer than this counts as nothing recorded. Capture forces a keyframe every few minutes
+ * even on an unchanged screen, so past this the machine was off, asleep or not capturing.
+ */
+export const GAP_MS = 4 * 60 * 1000;
+
+/**
  * Index of the frame at-or-before `ms` in an ascending `times` array, or the first
  * frame when `ms` precedes them all. `-1` for an empty array.
  *

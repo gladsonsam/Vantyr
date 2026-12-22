@@ -1,21 +1,14 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
-import { ArrowRight, Eye } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@vantyr/ui/components/dialog";
-import { Skeleton } from "@vantyr/ui/components/skeleton";
 import { ScreenshotDialog } from "@/components/common/ScreenshotDialog";
-import { fmtDateTime } from "@/lib/utils";
+import { fmtClock, fmtDateTime } from "@/lib/utils";
 import type { AlertRule } from "@/api/types";
 import type { AlertRuleHistoryRow } from "../hooks/useAlertRuleHistory";
 import { useAgentHref } from "@/features/devices/hooks/useAgentHref";
 import { ruleTitle } from "../lib/alertRuleSummary";
+import { DayList } from "./DayList";
+import { EventActions } from "./EventActions";
+import { ExpandableText } from "./ExpandableText";
+import { HistoryDialog } from "./HistoryDialog";
 
 /** Trigger history of one alert rule, with a screenshot preview for events that captured one. */
 export function AlertRuleHistoryDialog({
@@ -42,68 +35,38 @@ export function AlertRuleHistoryDialog({
 
   return (
     <>
-      <Dialog
+      <HistoryDialog
         open={rule !== null}
-        onOpenChange={(open) => {
-          if (!open) onClose();
-        }}
+        title={`${rule ? ruleTitle(rule) : ""} history`}
+        note={truncated ? `Showing the latest ${events.length}` : undefined}
+        loading={loading}
+        error={error}
+        errorPrefix="Couldn’t load this rule’s history"
+        empty={events.length === 0}
+        emptyText="No alerts yet"
+        onRetry={onRetry}
+        onClose={onClose}
       >
-        <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-[min(48rem,calc(100%-2rem))]">
-          <DialogHeader>
-            <DialogTitle className="break-words">
-              History / {rule ? ruleTitle(rule) : ""}
-            </DialogTitle>
-          </DialogHeader>
-          {error && (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center gap-3 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
-            >
-              <span className="min-w-0 break-words">
-                Couldn’t load this rule’s history: {error}
-              </span>
-              <Button variant="outline" size="sm" onClick={onRetry}>
-                Try again
-              </Button>
-            </div>
+        <DayList
+          label="Alerts raised by this rule"
+          items={events}
+          timeOf={(row) => row.created_at}
+          renderRow={(row) => (
+            <HistoryRow
+              key={row.id}
+              row={row}
+              activityHref={
+                row.agent_id
+                  ? agentHref(row.agent_id, {
+                      search: `?tab=activity&at=${encodeURIComponent(row.created_at)}`,
+                    })
+                  : null
+              }
+              onScreenshot={setPreviewEventId}
+            />
           )}
-          {loading ? (
-            <Skeleton className="h-48 w-full rounded-xl" />
-          ) : events.length > 0 ? (
-            <ul
-              aria-label="Alerts raised by this rule"
-              className="max-h-[min(55dvh,30rem)] overflow-y-auto overscroll-contain rounded-xl border border-border/60 bg-muted/20"
-            >
-              {events.map((row) => (
-                <HistoryRow
-                  key={row.id}
-                  row={row}
-                  activityHref={
-                    row.agent_id
-                      ? agentHref(row.agent_id, {
-                          search: `?tab=activity&at=${encodeURIComponent(row.created_at)}`,
-                        })
-                      : null
-                  }
-                  onScreenshot={setPreviewEventId}
-                />
-              ))}
-            </ul>
-          ) : error ? null : (
-            <p className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-              No alerts yet
-            </p>
-          )}
-          {truncated ? (
-            <p className="text-sm text-muted-foreground">Older alerts may not be shown</p>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose}>
-              Close
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        />
+      </HistoryDialog>
       <ScreenshotDialog eventId={previewEventId} onClose={() => setPreviewEventId(null)} />
     </>
   );
@@ -120,49 +83,24 @@ function HistoryRow({
   onScreenshot: (eventId: number) => void;
 }) {
   const when = fmtDateTime(row.created_at);
+  const agentName = row.agent_name || "Unknown device";
   return (
-    <li className="flex flex-col gap-2 border-b border-border/60 p-3 last:border-b-0 sm:flex-row sm:items-start sm:gap-4">
-      <div className="min-w-0 sm:w-44 sm:shrink-0">
-        <p className="font-sans text-xs tabular-nums">{when}</p>
-        <p className="truncate text-sm font-medium">{row.agent_name || "Unknown agent"}</p>
+    <li className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_4rem] items-center gap-x-4 px-5 py-2 text-sm">
+      <span className="truncate font-medium">{agentName}</span>
+      <div className="min-w-0 text-muted-foreground">
+        {row.snippet && <ExpandableText text={row.snippet} />}
       </div>
-      <p className="min-w-0 flex-1 font-sans text-xs break-words [overflow-wrap:anywhere]">
-        {row.snippet || <span className="text-muted-foreground">No matched text recorded</span>}
-      </p>
-      <div className="flex shrink-0 items-center gap-1">
-        {row.has_screenshot ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-label={`View screenshot from ${when}`}
-            onClick={() => onScreenshot(row.id)}
-          >
-            <Eye /> Screenshot
-          </Button>
-        ) : row.screenshot_requested ? (
-          <span
-            className="px-2 text-xs text-muted-foreground"
-            title="This rule takes a screenshot, but none was captured for this alert"
-          >
-            No screenshot
-          </span>
-        ) : null}
-        {activityHref && (
-          <Button
-            variant="ghost"
-            size="sm"
-            nativeButton={false}
-            render={
-              <Link
-                aria-label={`Open ${row.agent_name || "agent"} activity at ${when}`}
-                to={activityHref}
-              />
-            }
-          >
-            Activity <ArrowRight />
-          </Button>
-        )}
-      </div>
+      <time dateTime={row.created_at} title={when} className="text-muted-foreground tabular-nums">
+        {fmtClock(row.created_at)}
+      </time>
+      <EventActions
+        when={when}
+        agentName={agentName}
+        screenshotId={row.has_screenshot ? row.id : undefined}
+        screenshotMissing={row.screenshot_requested}
+        activityHref={activityHref}
+        onScreenshot={onScreenshot}
+      />
     </li>
   );
 }

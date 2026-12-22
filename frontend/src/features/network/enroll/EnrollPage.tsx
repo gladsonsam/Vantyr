@@ -2,21 +2,15 @@ import { useState } from "react";
 import { ShieldOff } from "lucide-react";
 import { useParams } from "react-router-dom";
 import { isApiError } from "@/api";
-import {
-  useConsumeSetupGrant,
-  useEnrollmentContexts,
-  useOwnEnrollDevices,
-} from "@/api/queries/network";
+import { useConsumeSetupGrant, useOwnEnrollDevices } from "@/api/queries/network";
 import type { NetworkSetupGrantIssued } from "@/api/types";
 import { usePageHeader } from "@/app/shell/usePageHeader";
 import { EmptyState } from "@/components/common/EmptyState";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { PageLoading } from "@/features/network/components/PageLoading";
-import { ConsumeSection } from "./ConsumeSection";
 import { MyDevicesSection } from "./MyDevicesSection";
 import { SecretDialog } from "./SecretDialog";
 import { SessionsSection } from "./SessionsSection";
-import { SetupSection } from "./SetupSection";
 
 /**
  * Self-service BYOD enrollment for one household, addressed by the id in the URL. It stands
@@ -26,18 +20,7 @@ import { SetupSection } from "./SetupSection";
  */
 export function EnrollPage() {
   const { householdId = "" } = useParams();
-  const contexts = useEnrollmentContexts();
-  const context = contexts.data?.contexts.find((c) => c.household_id === householdId);
-  // Labels are display data only; fall back to the id when the context isn't listed.
-  const who = context
-    ? `${context.household_name || householdId} / ${context.person_display_name || context.person_id}`
-    : null;
-  usePageHeader({
-    title: "Enroll a device",
-    description: who
-      ? `${who}. Enroll your own devices and verify them with your dashboard sign-in.`
-      : "Enroll your own devices and verify them with your dashboard sign-in.",
-  });
+  usePageHeader({ title: "Set up your devices" });
   const devices = useOwnEnrollDevices(householdId);
   const consume = useConsumeSetupGrant(householdId);
   // The one-time secret lives here only, and is dropped as soon as the dialog closes.
@@ -49,22 +32,19 @@ export function EnrollPage() {
     if (status === 403 || status === 404)
       return (
         <EmptyState
-          title="You don’t have BYOD enrollment for this household. Ask an administrator."
-          description="Enrolling your own devices needs the enrollment grant and a mapping to a person, both set by a network administrator."
-          icon={<ShieldOff className="size-5" />}
+          title="You can’t set up devices here yet"
+          description="Ask whoever runs your home network to give you access."
+          icon={<ShieldOff />}
           iconVariant="icon"
         />
       );
     return (
-      <LoadFailedCard
-        message="Couldn’t load your devices."
-        onRetry={() => void devices.refetch()}
-      />
+      <LoadFailedCard message="Couldn’t load your devices" onRetry={() => void devices.refetch()} />
     );
   }
 
   const list = devices.data.devices;
-  const issuedLabel = list.find((d) => d.id === issued?.device_id)?.label ?? "device";
+  const issuedLabel = list.find((d) => d.id === issued?.device_id)?.label ?? "this device";
   const verify = () => {
     if (!issued) return;
     consume.mutate(
@@ -79,24 +59,19 @@ export function EnrollPage() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-8">
+    <div className="mx-auto w-full max-w-3xl space-y-6">
       <MyDevicesSection household={householdId} devices={list} />
-      <SetupSection household={householdId} devices={list} onIssued={setIssued} />
-      <ConsumeSection
-        devices={list}
-        verifying={consume.isPending}
-        error={issued ? null : consume.error}
-        session={consume.data ?? null}
-        onConsume={(body) => consume.mutate(body)}
-      />
-      <SessionsSection household={householdId} devices={list} />
+      <SessionsSection household={householdId} devices={list} onIssued={setIssued} />
       <SecretDialog
         issued={issued}
         deviceLabel={issuedLabel}
         verifying={consume.isPending}
         verifyError={consume.error}
         onVerify={verify}
-        onClose={() => setIssued(null)}
+        onClose={() => {
+          setIssued(null);
+          consume.reset();
+        }}
       />
     </div>
   );

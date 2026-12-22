@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { ShieldPlus } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { errorText } from "@/api";
 import { networkQueries, useAuthorizeDevice, useDeviceAuthorizations } from "@/api/queries/network";
@@ -12,11 +11,10 @@ import {
   SelectValue,
 } from "@vantyr/ui/components/select";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { HelpTip } from "@/components/common/HelpTip";
+import { humanizeName } from "@/features/logs/auditActions";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { StatusLabel } from "@/features/network/enroll/StatusLabel";
 
-/** Pre-authorized household devices for one binding, with a paged list. */
+/** The home's devices one person may set up without adding them first. */
 export function DeviceAuthorizations({
   household,
   binding,
@@ -28,69 +26,39 @@ export function DeviceAuthorizations({
 }) {
   const list = useDeviceAuthorizations(household, binding);
   const devices = useQuery(networkQueries.devices(household));
-  const authorize = useAuthorizeDevice(household, binding);
-  const [device, setDevice] = useState<string | null>(null);
 
   const deviceRows = devices.data?.devices ?? [];
-  const label = (id: string) => deviceRows.find((d) => d.id === id)?.label ?? id;
+  const label = (id: string) => deviceRows.find((d) => d.id === id)?.label ?? "Removed device";
   const rows = list.data?.pages.flatMap((p) => p.enrollments) ?? [];
 
   return (
-    <div className="space-y-3 border-t border-border/50 bg-card/5 px-5 py-4">
-      <div className="flex items-center gap-1.5 text-sm font-semibold">
-        Device authorizations
-        <HelpTip label="About device authorizations">
-          Pre-authorizing lets this person use an existing household device for setup without
-          registering it themselves. A household can hold at most 100 live enrollments at once;
-          ending an enrollment frees its place.
-        </HelpTip>
-      </div>
-
-      {active ? (
-        <AuthorizeDeviceControls
-          device={device}
-          setDevice={setDevice}
-          deviceRows={deviceRows}
-          authorize={authorize}
-        />
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          This binding is revoked, so no new devices can be authorized.
-        </p>
-      )}
-      {authorize.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          {errorText(authorize.error)}
-        </p>
-      ) : null}
-
-      {list.isPending ? (
-        <p className="text-sm text-muted-foreground">Loading…</p>
-      ) : list.isError ? (
-        <p role="alert" className="text-sm text-destructive">
+    <div className="space-y-3 pb-2 pl-7 text-sm">
+      {list.isPending ? <p className="text-muted-foreground">Loading…</p> : null}
+      {list.isError ? (
+        <p role="alert" className="text-destructive">
           {errorText(list.error)}
         </p>
-      ) : rows.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No devices authorized yet.</p>
-      ) : (
-        <ul className="divide-y divide-border/50 rounded-xl border border-border/70">
+      ) : null}
+      {list.isSuccess && rows.length === 0 ? (
+        <p className="text-muted-foreground">No devices yet</p>
+      ) : null}
+      {rows.length > 0 ? (
+        <ul className="space-y-2">
           {rows.map((row) => (
-            <li
-              key={row.id}
-              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
-            >
-              <span className="text-sm font-medium">{label(row.device_id)}</span>
-              <span className="flex items-center gap-4 text-[0.8125rem] text-muted-foreground">
-                <StatusLabel
-                  tone={row.status === "enrolled" ? "success" : "muted"}
-                  label={row.status === "enrolled" ? "Enrolled" : row.status}
-                />
+            <li key={row.id} className="flex items-center gap-4">
+              <span className="min-w-0 flex-1 truncate">{label(row.device_id)}</span>
+              <span
+                className={row.status === "enrolled" ? "text-success" : "text-muted-foreground"}
+              >
+                {row.status === "enrolled" ? "Ready" : humanizeName(row.status)}
+              </span>
+              <span className="w-20 text-right text-muted-foreground">
                 <TimeAgo iso={row.created_at} />
               </span>
             </li>
           ))}
         </ul>
-      )}
+      ) : null}
       {list.hasNextPage ? (
         <Button
           variant="outline"
@@ -101,48 +69,50 @@ export function DeviceAuthorizations({
           {list.isFetchingNextPage ? <Spinner /> : null} Load more
         </Button>
       ) : null}
+      {active ? <AllowDevice household={household} binding={binding} devices={deviceRows} /> : null}
     </div>
   );
 }
 
-function AuthorizeDeviceControls({
-  device,
-  setDevice,
-  deviceRows,
-  authorize,
+function AllowDevice({
+  household,
+  binding,
+  devices,
 }: {
-  device: string | null;
-  setDevice: import("react").Dispatch<import("react").SetStateAction<string | null>>;
-  deviceRows: import("../../../api/types").NetworkDevice[];
-  authorize: import("@tanstack/react-query").UseMutationResult<
-    { ok: boolean; enrollment_id: string },
-    Error,
-    string,
-    unknown
-  >;
+  household: string;
+  binding: string;
+  devices: { id: string; label: string }[];
 }) {
+  const authorize = useAuthorizeDevice(household, binding);
+  const [device, setDevice] = useState<string | null>(null);
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Select value={device} onValueChange={(v) => setDevice(v as string | null)}>
-        <SelectTrigger className="w-64" aria-label="Device to authorize">
-          <SelectValue placeholder="Choose a household device" />
-        </SelectTrigger>
-        <SelectContent>
-          {deviceRows.map((d) => (
-            <SelectItem key={d.id} value={d.id}>
-              {d.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={!device || authorize.isPending}
-        onClick={() => device && authorize.mutate(device, { onSuccess: () => setDevice(null) })}
-      >
-        {authorize.isPending ? <Spinner /> : <ShieldPlus />} Authorize device
-      </Button>
-    </div>
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <Select value={device} onValueChange={(v) => setDevice(v as string | null)}>
+          <SelectTrigger className="w-64" aria-label="Device to allow">
+            <SelectValue placeholder="Choose a device" />
+          </SelectTrigger>
+          <SelectContent>
+            {devices.map((d) => (
+              <SelectItem key={d.id} value={d.id}>
+                {d.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button
+          variant="outline"
+          disabled={!device || authorize.isPending}
+          onClick={() => device && authorize.mutate(device, { onSuccess: () => setDevice(null) })}
+        >
+          {authorize.isPending ? <Spinner /> : null} Allow
+        </Button>
+      </div>
+      {authorize.isError ? (
+        <p role="alert" className="text-destructive">
+          {errorText(authorize.error)}
+        </p>
+      ) : null}
+    </>
   );
 }

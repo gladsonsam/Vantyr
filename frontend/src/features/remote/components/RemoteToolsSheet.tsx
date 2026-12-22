@@ -7,33 +7,14 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ChevronDown, X } from "lucide-react";
+import { X } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 
 export function RemoteToolGroup({ title, children }: { title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
   return (
     <section className="remote-tool-group">
-      <Button
-        type="button"
-        variant="ghost"
-        className="remote-tool-group-toggle"
-        aria-expanded={open}
-        aria-controls={id}
-        onClick={(event) => {
-          event.currentTarget.focus();
-          setOpen((value) => !value);
-        }}
-      >
-        <span>{title}</span>
-        <ChevronDown size={16} aria-hidden="true" />
-      </Button>
-      {open && (
-        <div id={id} className="remote-tool-group-content">
-          {children}
-        </div>
-      )}
+      <h3>{title}</h3>
+      <div className="remote-tool-group-content">{children}</div>
     </section>
   );
 }
@@ -84,10 +65,12 @@ function placeNear(trigger: HTMLElement | null): Placement {
  * tree, closes on Escape or an outside click, and returns focus to the trigger.
  */
 export function RemoteToolsSheet({
+  title,
   children,
   onClose,
   triggerRef,
 }: {
+  title: string;
   children: ReactNode;
   onClose: () => void;
   triggerRef: RefObject<HTMLButtonElement | null>;
@@ -160,16 +143,8 @@ export function RemoteToolsSheet({
         }
       >
         <header>
-          <div>
-            <h2 id={titleId}>Desktop tools</h2>
-          </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label="Close remote tools"
-            onClick={onClose}
-          >
+          <h2 id={titleId}>{title}</h2>
+          <Button type="button" variant="ghost" size="icon" aria-label="Close" onClick={onClose}>
             <X size={20} aria-hidden="true" />
           </Button>
         </header>

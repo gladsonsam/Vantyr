@@ -1,14 +1,13 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useEffect, useRef, useState } from "react";
-import { Copy } from "lucide-react";
-import { Alert, AlertDescription, AlertTitle } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
+import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import { errorText } from "@/api/client";
-import { SettingsCardBody, SettingsSection } from "@/features/settings/components/SettingsLayout";
+import { SectionCard } from "@/components/common/SectionCard";
 import { PendingApprovalsCard } from "./PendingApprovalsCard";
 import type { PendingAgentClaim } from "./PendingApprovalsCard";
 import { EnrollmentTokenForm } from "./EnrollmentTokenForm";
 import { PairingCodeList, type EnrollmentToken, type TokenUse } from "./PairingCodeList";
-import { formatEnrollmentOtp6 } from "./formatEnrollmentCode";
+import { PairingCodeResult, type EnrollmentResult } from "./PairingCodeResult";
 import type { EnrollmentTokenBody } from "./lib/enrollmentTokenForm";
 
 interface AgentEnrollmentSettingsProps {
@@ -57,12 +56,7 @@ export function AgentEnrollmentSettings({
 }: AgentEnrollmentSettingsProps) {
   const [listedAt] = useState(() => Date.now());
   const [enrollError, setEnrollError] = useState<string | null>(null);
-  const [enrollResult, setEnrollResult] = useState<{
-    token: string;
-    uses: number;
-    expires_at: string | null;
-  } | null>(null);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [enrollResult, setEnrollResult] = useState<EnrollmentResult | null>(null);
 
   const generateRequest = useRef(0);
   useEffect(
@@ -74,7 +68,6 @@ export function AgentEnrollmentSettings({
   const handleGenerate = async (body: EnrollmentTokenBody) => {
     const request = ++generateRequest.current;
     setEnrollError(null);
-    setCopyState("idle");
     try {
       const r = await onGenerateToken(body);
       if (generateRequest.current !== request) return;
@@ -92,101 +85,51 @@ export function AgentEnrollmentSettings({
     }
   };
 
-  const copyEnrollmentToken = async () => {
-    if (!enrollResult?.token) return;
-    try {
-      await navigator.clipboard.writeText(enrollResult.token);
-      setCopyState("copied");
-      window.setTimeout(() => setCopyState("idle"), 1800);
-    } catch {
-      setCopyState("failed");
-    }
-  };
-
   if (!isAdmin) return null;
 
   return (
-    <SettingsSection
-      title="Agent enrollment"
-      description="Generate a pairing code and enter it on the new device. A device that asks to join without a code waits below for your approval."
-    >
-      <SettingsCardBody className="flex flex-col gap-6 space-y-0">
-        {enrollClaimsError ? (
+    <>
+      {enrollClaimsError ? (
+        <ActionNotice
+          title="Couldn’t check for devices waiting for approval"
+          action={<RetryButton onClick={() => void onRefreshClaims()} />}
+        >
+          {enrollClaimsError}
+        </ActionNotice>
+      ) : null}
+      <PendingApprovalsCard
+        claims={enrollClaims}
+        loading={enrollClaimsLoading}
+        onRefresh={onRefreshClaims}
+        onApprove={onApproveClaim}
+        onReject={onRejectClaim}
+      />
+
+      <SectionCard
+        title="New pairing code"
+        help="Enter the code in the Vantyr app on the new device. Its password and modules can only be turned on there."
+        bodyClassName="flex flex-col gap-4"
+      >
+        <EnrollmentTokenForm layout="card" onGenerate={handleGenerate} />
+        {enrollError ? (
           <Alert variant="destructive">
-            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-              <span>Couldn't check for devices waiting for approval. {enrollClaimsError}</span>
-              <Button variant="outline" size="sm" onClick={() => void onRefreshClaims()}>
-                Try again
-              </Button>
-            </AlertDescription>
+            <AlertDescription>Couldn’t generate a code. {enrollError}</AlertDescription>
           </Alert>
         ) : null}
-        <PendingApprovalsCard
-          claims={enrollClaims}
-          loading={enrollClaimsLoading}
-          onRefresh={onRefreshClaims}
-          onApprove={onApproveClaim}
-          onReject={onRejectClaim}
-        />
-        <section aria-labelledby="new-code-heading" className="flex flex-col gap-4">
-          <h3 id="new-code-heading" className="text-base font-semibold">
-            New pairing code
-          </h3>
-          <EnrollmentTokenForm
-            layout="card"
-            onGenerate={handleGenerate}
-            extra={
-              enrollResult ? (
-                <Button variant="outline" onClick={() => void copyEnrollmentToken()}>
-                  <Copy /> {copyState === "copied" ? "Copied" : "Copy code"}
-                </Button>
-              ) : null
-            }
-          />
-          {enrollError ? (
-            <Alert variant="destructive">
-              <AlertDescription>Couldn't generate a code. {enrollError}</AlertDescription>
-            </Alert>
-          ) : null}
-          {enrollResult ? (
-            <Alert>
-              <AlertTitle className="text-success">Pairing code</AlertTitle>
-              <AlertDescription>
-                <span className="mt-1 block font-sans text-2xl font-bold tracking-widest text-foreground">
-                  {formatEnrollmentOtp6(enrollResult.token)}
-                </span>
-                <span className="mt-2 block text-sm">
-                  {enrollResult.uses === 1 ? "1 use" : `${enrollResult.uses} uses`}
-                  {enrollResult.expires_at
-                    ? ` / expires ${new Date(enrollResult.expires_at).toLocaleString()}`
-                    : " / no expiry"}
-                </span>
-                <span className="mt-1 block text-sm text-muted-foreground">
-                  Enter it on the new device. It is shown only now; the list below never shows the
-                  code again.
-                </span>
-                {copyState === "failed" ? (
-                  <span role="status" className="mt-1 block text-sm text-destructive">
-                    Couldn't copy automatically. Select the code and copy it by hand.
-                  </span>
-                ) : null}
-              </AlertDescription>
-            </Alert>
-          ) : null}
-        </section>
+        {enrollResult ? <PairingCodeResult result={enrollResult} /> : null}
+      </SectionCard>
 
-        <PairingCodeList
-          tokens={enrollTokens}
-          loading={enrollTokensLoading}
-          error={enrollTokensError}
-          listedAt={listedAt}
-          onRefresh={loadEnrollmentTokens}
-          onRevoke={onRevokeToken}
-          onRevokeAll={onRevokeAllTokens}
-          onListUses={onListTokenUses}
-          onClearError={() => setEnrollTokensError(null)}
-        />
-      </SettingsCardBody>
-    </SettingsSection>
+      <PairingCodeList
+        tokens={enrollTokens}
+        loading={enrollTokensLoading}
+        error={enrollTokensError}
+        listedAt={listedAt}
+        onRefresh={loadEnrollmentTokens}
+        onRevoke={onRevokeToken}
+        onRevokeAll={onRevokeAllTokens}
+        onListUses={onListTokenUses}
+        onClearError={() => setEnrollTokensError(null)}
+      />
+    </>
   );
 }

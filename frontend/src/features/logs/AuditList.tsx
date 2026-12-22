@@ -1,6 +1,5 @@
 import { Fragment, type Ref } from "react";
-import { ListPagination } from "@/components/common/ListPagination";
-import { fmtDayLabel, parseTimestamp } from "@/lib/utils";
+import { cn, fmtDayLabel, parseTimestamp } from "@/lib/utils";
 import { useAgentHref } from "@/features/devices/hooks/useAgentHref";
 import { AuditRowItem } from "./AuditRowItem";
 import type { AuditRow } from "./auditRows";
@@ -10,11 +9,7 @@ interface AuditListProps {
   title: string;
   newestFirst: boolean;
   nameOf: (agentId: string | null) => string | null;
-  showActor: boolean;
   showDevice: boolean;
-  page: number;
-  pages: number;
-  onPage: (page: number) => void;
   /** The rows belong to the previous filter while the new one loads. */
   stale: boolean;
   listRef: Ref<HTMLDivElement>;
@@ -27,17 +22,13 @@ function dayOf(row: AuditRow): { key: string; label: string } {
     : { key: "unknown", label: "Unknown date" };
 }
 
-/** The current page of records under one heading per day, with paging. */
+/** The current page of records under one heading per day. */
 export function AuditList({
   rows,
   title,
   newestFirst,
   nameOf,
-  showActor,
   showDevice,
-  page,
-  pages,
-  onPage,
   stale,
   listRef,
 }: AuditListProps) {
@@ -54,28 +45,29 @@ export function AuditList({
       ref={listRef}
       tabIndex={-1}
       aria-busy={stale}
-      className={`scroll-mt-20 overflow-hidden outline-none rounded-xl border border-border/70 bg-card/10 ${stale ? "opacity-60" : ""}`}
+      className={cn("scroll-mt-20 divide-y divide-border/50 outline-none", stale && "opacity-60")}
     >
       {days.map((day) => (
         <Fragment key={day.key}>
-          <h3 className="border-b border-border/70 px-4 py-2 text-xs font-medium text-muted-foreground">
+          <h3 className="bg-muted/30 px-5 py-1.5 text-xs font-medium text-muted-foreground">
             {day.label}
           </h3>
-          <ul aria-label={`${title}, ${day.label}, ${newestFirst ? "newest" : "oldest"} first`}>
+          <ul
+            aria-label={`${title}, ${day.label}, ${newestFirst ? "newest" : "oldest"} first`}
+            className="divide-y divide-border/50"
+          >
             {day.rows.map((row) => (
               <AuditRowItem
                 key={row.id}
                 row={row}
                 deviceName={nameOf(row.agent_id)}
                 deviceHref={row.agent_id ? agentHref(row.agent_id) : null}
-                showActor={showActor}
                 showDevice={showDevice}
               />
             ))}
           </ul>
         </Fragment>
       ))}
-      <ListPagination page={page} pages={pages} onPageChange={onPage} />
     </div>
   );
 }

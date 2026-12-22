@@ -19,7 +19,7 @@ function formScopesToApi(rows: ScopeFormRow[]): AlertRuleScope[] {
 export function newRuleForGroup(groupId: string, groupName: string): AlertRule {
   return {
     id: 0,
-    name: groupName ? `${groupName} — ` : "",
+    name: groupName ? `${groupName}: ` : "",
     channel: "url",
     pattern: "",
     match_mode: "substring",

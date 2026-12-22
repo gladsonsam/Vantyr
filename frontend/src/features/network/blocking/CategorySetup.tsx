@@ -1,12 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Check, Tags } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { errorText } from "@/api/client";
-import { homeCategories, homeCategoryKey } from "@/api/endpoints/homeCategories";
-import { HelpTip } from "@/components/common/HelpTip";
+import {
+  homeCategories,
+  homeCategoryKey,
+  type HomeCategorySetup,
+} from "@/api/endpoints/homeCategories";
+import { RetryButton } from "@/components/common/ActionNotice";
+import { SectionCard } from "@/components/common/SectionCard";
+import { SettingsRow } from "@/features/settings/components/SettingsLayout";
+import { TimeAgo } from "@/features/network/components/TimeAgo";
+import { cn } from "@/lib/utils";
 
+/** The category names shown in the query log and used by alerts. It never changes what is blocked. */
 export function CategorySetup({ home }: { home: string }) {
   const cache = useQueryClient();
   const status = useQuery({
@@ -26,154 +34,95 @@ export function CategorySetup({ home }: { home: string }) {
   });
   const value = status.data;
   const busy = setup.isPending || value?.phase === "downloading" || value?.phase === "importing";
-  const label = categorySetupLabel(status, setup.isPending);
+  const failed = status.isError || Boolean(value?.update_failed);
+  const askOwner =
+    value?.unavailable_reason === "instance_admin_required" &&
+    (!value.ready || value.update_failed);
   return (
-    <section aria-label="Website categories" className="space-y-3 border-y border-border py-5">
-      <CategorySetupStatus status={status} busy={busy} value={value} label={label} setup={setup} />
-      {value?.unavailable_reason === "instance_admin_required" &&
-      (!value.ready || value.update_failed) ? (
-        <p className="text-sm text-muted-foreground">
-          Ask the person who set up Vantyr to manage categories.
-        </p>
-      ) : null}
-      {setup.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          {errorText(setup.error)}
-        </p>
-      ) : null}
-      {value ? <CategorySourceDetails value={value} /> : null}
-    </section>
+    <SectionCard rows label="Website categories">
+      <SettingsRow
+        label="Website categories"
+        help={<CategoryHelp value={value} />}
+        error={setup.isError ? errorText(setup.error) : null}
+      >
+        <div className="flex flex-wrap items-center gap-3 md:justify-end">
+          <span
+            role="status"
+            className={cn(
+              "flex items-center gap-2 text-sm",
+              failed && !busy ? "text-warning" : "text-muted-foreground",
+            )}
+          >
+            {status.isPending || busy ? <Spinner /> : null}
+            {askOwner
+              ? "Ask the person who set up Vantyr to turn these on"
+              : categorySetupLabel(status, setup.isPending)}
+          </span>
+          {status.isError ? <RetryButton onClick={() => void status.refetch()} /> : null}
+          {value?.can_prepare ? (
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => setup.mutate()}>
+              {prepareLabel(value)}
+            </Button>
+          ) : null}
+          {value?.unavailable_reason === "custom_source" ? (
+            <Button
+              variant="outline"
+              size="sm"
+              nativeButton={false}
+              render={<Link to="/settings?section=data" />}
+            >
+              Settings
+            </Button>
+          ) : null}
+        </div>
+      </SettingsRow>
+    </SectionCard>
   );
 }
 
-function CategorySetupStatus({
-  status,
-  busy,
-  value,
-  label,
-  setup,
-}: {
-  status: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/endpoints/homeCategories").HomeCategorySetup,
-    Error
-  >;
-  busy: boolean;
-  value: import("@/api/endpoints/homeCategories").HomeCategorySetup | undefined;
-  label: string;
-  setup: import("@tanstack/react-query").UseMutationResult<
-    { accepted: true },
-    Error,
-    void,
-    unknown
-  >;
-}) {
+function CategoryHelp({ value }: { value: HomeCategorySetup | undefined }) {
   return (
-    <div className="flex flex-wrap items-center gap-3">
-      <Tags className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <CategorySetupSummary status={status} busy={busy} value={value} label={label} />
-      {status.isError ? (
-        <Button variant="outline" onClick={() => void status.refetch()}>
-          Retry
-        </Button>
-      ) : value?.can_prepare ? (
-        <Button variant="outline" disabled={busy} onClick={() => setup.mutate()}>
-          {value.update_failed ? "Try again" : value.ready ? "Update" : "Set up categories"}
-        </Button>
-      ) : value?.unavailable_reason === "custom_source" ? (
-        <Link
-          to="/settings?section=data"
-          className="text-sm text-primary underline underline-offset-4"
-        >
-          Advanced settings
-        </Link>
-      ) : null}
-    </div>
-  );
-}
-
-function CategorySourceDetails({
-  value,
-}: {
-  value: import("@/api/endpoints/homeCategories").HomeCategorySetup;
-}) {
-  return (
-    <details className="text-xs text-muted-foreground">
-      <summary className="cursor-pointer">List details</summary>
-      <div className="mt-2 space-y-2">
-        {value?.builtin_source ? (
+    <>
+      Names websites in the query log and alerts. It doesn’t block anything.
+      {value?.builtin_source ? (
+        <>
+          {" "}
+          From{" "}
           <a
             href="https://dsi.ut-capitole.fr/blacklists/"
             target="_blank"
             rel="noopener noreferrer"
             className="underline underline-offset-4"
           >
-            Setup source: UT Capitole categories
+            UT Capitole
           </a>
-        ) : (
-          <p>Custom category source</p>
-        )}
-        {value?.last_updated_at ? (
-          <p>Last prepared {new Date(value.last_updated_at).toLocaleString()}</p>
-        ) : null}
-      </div>
-    </details>
+          {value.last_updated_at ? (
+            <>
+              , updated <TimeAgo iso={value.last_updated_at} />
+            </>
+          ) : null}
+          .
+        </>
+      ) : null}
+    </>
   );
 }
 
-function CategorySetupSummary({
-  status,
-  busy,
-  value,
-  label,
-}: {
-  status: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/endpoints/homeCategories").HomeCategorySetup,
-    Error
-  >;
-  busy: boolean;
-  value: import("@/api/endpoints/homeCategories").HomeCategorySetup | undefined;
-  label: string;
-}) {
-  return (
-    <div className="min-w-0 flex-1">
-      <div className="flex items-center gap-2">
-        <h3 className="text-sm font-semibold">Website categories</h3>
-        <HelpTip>
-          Downloads shared category lists for activity and alerts. Your blocking choices stay
-          unchanged. Some websites may remain unclassified.
-        </HelpTip>
-      </div>
-      <p role="status" className="mt-1 flex items-center gap-2 text-sm text-muted-foreground">
-        {status.isPending || busy ? (
-          <Spinner />
-        ) : !status.isError && value?.ready ? (
-          <Check className="size-4" aria-hidden="true" />
-        ) : null}
-        {label}
-      </p>
-    </div>
-  );
+function prepareLabel(value: HomeCategorySetup): string {
+  if (value.update_failed) return "Try again";
+  return value.ready ? "Update" : "Set up";
 }
 
 function categorySetupLabel(
-  status: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/endpoints/homeCategories").HomeCategorySetup,
-    Error
-  >,
+  status: import("@tanstack/react-query").UseQueryResult<HomeCategorySetup, Error>,
   starting: boolean,
-) {
+): string {
   const value = status.data;
-  let label = "Not set up";
-  if (status.isPending) label = "Loading…";
-  else if (status.isError) label = "Couldn’t load category setup.";
-  else if (value?.phase === "downloading") label = "Downloading…";
-  else if (value?.phase === "importing") label = "Preparing…";
-  else if (starting) label = "Starting…";
-  else if (value?.update_failed)
-    label = value.ready
-      ? "Using saved categories / update needs attention"
-      : "Setup needs another try";
-  else if (value?.ready) label = `${value.category_count} categories ready`;
-
-  return label;
+  if (status.isPending) return "Loading…";
+  if (status.isError) return "Couldn’t load";
+  if (value?.phase === "downloading") return "Downloading…";
+  if (value?.phase === "importing") return "Preparing…";
+  if (starting) return "Starting…";
+  if (value?.update_failed) return value.ready ? "Couldn’t update" : "Setup didn’t finish";
+  return value?.ready ? `${value.category_count} categories` : "Not set up";
 }

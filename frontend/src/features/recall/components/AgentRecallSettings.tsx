@@ -1,23 +1,18 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleAlert, CircleCheck, Info } from "lucide-react";
+import { CircleAlert } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
-import { Card, CardContent } from "@vantyr/ui/components/card";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { ToggleGroup, ToggleGroupItem } from "@vantyr/ui/components/toggle-group";
+import { notify } from "@/app/providers/notifications";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
+import { SaveBar } from "@/features/settings/components/SaveBar";
+import { SettingsCardBody, SettingsSection } from "@/features/settings/components/SettingsLayout";
 import { RecallSettingsFields } from "./RecallSettingsFields";
 import { api, errorText } from "@/api";
 import { moduleQueries } from "@/api/queries/modules";
 import { recallKeys, recallQueries } from "@/api/queries/recall";
 import { useServerDraft } from "@/hooks/useServerDraft";
-import {
-  deviceCaptureState,
-  sameRecallSettings,
-  type CaptureTone,
-} from "@/features/recall/lib/captureStatus";
-import { cn } from "@/lib/utils";
+import { deviceCaptureState, sameRecallSettings } from "@/features/recall/lib/captureStatus";
 import type {
   AgentRecallSettings as Layers,
   DeviceModuleStatus,
@@ -25,9 +20,6 @@ import type {
 } from "@/api/types";
 
 type Mode = "inherit" | "custom";
-
-/** The server sends changed capture settings to a connected device right away. */
-const SENT = "A connected device is sent it now; others get it when they next connect.";
 
 /**
  * Per-agent Recall capture override.
@@ -74,111 +66,104 @@ function AgentRecallForm({
 
   if (form.loading) {
     return (
-      <Card className="gap-0 py-0">
-        <CardContent className="flex items-center gap-2 p-5 text-sm text-muted-foreground">
-          <Spinner aria-label="Loading capture settings" /> Loading capture settings…
-        </CardContent>
-      </Card>
+      <SettingsSection title="Recording">
+        <p
+          role="status"
+          className="flex items-center gap-2 px-5 py-4 text-sm text-muted-foreground"
+        >
+          <Spinner /> Loading…
+        </p>
+      </SettingsSection>
     );
   }
   if (!form.layers) {
     return (
       <LoadFailedCard
-        message={form.error ?? "Capture settings are unavailable."}
+        message="Couldn’t load Recall settings"
+        detail={form.error ?? undefined}
         onRetry={form.reload}
       />
     );
   }
 
   const { layers, mode, draft } = form;
+  const effective = layers.effective ?? layers.global;
+  const locked = !isAdmin || form.saving;
   return (
-    <Card className="gap-0 py-0">
-      <CardContent className="flex flex-col gap-5 p-5 text-sm">
-        <CaptureSummary layers={layers} status={deviceQuery.data ?? null} canOperate={canOperate} />
-
-        {form.error && (
+    <SettingsSection
+      title="Recording"
+      action={
+        <SegmentToggle
+          label="Capture settings"
+          value={mode}
+          onChange={form.chooseMode}
+          options={[
+            { value: "inherit", label: "Default", disabled: locked },
+            { value: "custom", label: "Custom", disabled: locked },
+          ]}
+        />
+      }
+    >
+      <DevicePermission
+        recording={effective.enabled}
+        status={deviceQuery.data ?? null}
+        loading={canOperate && deviceQuery.isPending}
+        canOperate={canOperate}
+      />
+      {form.error && (
+        <SettingsCardBody>
           <Alert variant="destructive">
             <AlertDescription>{form.error}</AlertDescription>
           </Alert>
-        )}
-        {form.saved && !form.error && (
-          <p role="status" className="text-success">
-            {form.saved}
-          </p>
-        )}
-
-        <ToggleGroup
-          size="sm"
-          spacing={0}
-          className="w-fit max-w-full rounded-lg bg-muted/70 p-0.5"
-          aria-label="Capture settings mode"
-          value={[mode]}
-          disabled={form.saving || !isAdmin}
-          onValueChange={(value) => {
-            const next = value[0] as Mode | undefined;
-            if (next) form.chooseMode(next);
-          }}
-        >
-          <ToggleGroupItem
-            value="inherit"
-            aria-label="Fleet defaults"
-            className="rounded-md! px-2.5 aria-pressed:bg-background pointer-coarse:h-9"
-          >
-            Fleet defaults
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="custom"
-            aria-label="Custom"
-            className="rounded-md! px-2.5 aria-pressed:bg-background pointer-coarse:h-9"
-          >
-            Custom
-          </ToggleGroupItem>
-        </ToggleGroup>
-
-        <RecallSettingsFields
-          value={mode === "custom" ? draft : layers.global}
-          defaults={mode === "custom" ? layers.global : undefined}
-          recordNote={null}
-          onChange={form.edit}
-          disabled={!isAdmin || form.saving || mode === "inherit"}
-        />
-
-        <CaptureSaveAction isAdmin={isAdmin} form={form} />
-      </CardContent>
-    </Card>
+        </SettingsCardBody>
+      )}
+      <RecallSettingsFields
+        value={mode === "custom" ? draft : layers.global}
+        defaults={mode === "custom" ? layers.global : undefined}
+        onChange={form.edit}
+        disabled={locked || mode === "inherit"}
+      />
+      <SaveBar
+        dirty={form.dirty}
+        saving={form.saving}
+        note={saveNote(mode, form.savedMode)}
+        onSave={form.save}
+        onDiscard={form.discard}
+      />
+    </SettingsSection>
   );
 }
 
-const TONE: Record<CaptureTone, { Icon: typeof Info; className: string }> = {
-  success: { Icon: CircleCheck, className: "text-success" },
-  warning: { Icon: CircleAlert, className: "text-warning" },
-  muted: { Icon: Info, className: "text-muted-foreground" },
-};
+/** What saving does to the link with the defaults, said only when that is about to change. */
+function saveNote(mode: Mode, savedMode: Mode): string | undefined {
+  if (mode === savedMode) return undefined;
+  return mode === "custom"
+    ? "Later changes to the defaults won’t reach this device."
+    : "This device’s own values are dropped.";
+}
 
-/** What is saved (the request) above what the device itself reports (its permission), kept apart. */
-function CaptureSummary({
-  layers,
+/**
+ * A saved "record" is only a request until the device itself allows it, so a device that does not (or
+ * has not said) is called out; one that does needs no line.
+ */
+function DevicePermission({
+  recording,
   status,
+  loading,
   canOperate,
 }: {
-  layers: Layers;
+  recording: boolean;
   status: DeviceModuleStatus | null;
+  loading: boolean;
   canOperate: boolean;
 }) {
-  const effective = layers.effective ?? layers.global;
-  const device = deviceCaptureState(effective.enabled, status, canOperate);
-  const { Icon, className } = TONE[device.tone];
+  const device = deviceCaptureState(recording, status, canOperate);
+  if (loading || device.tone !== "warning") return null;
   return (
-    <div className="flex flex-col gap-1">
-      <h3 className="text-base font-medium">
-        {effective.enabled ? "Saved: record this screen" : "Saved: do not record"} /{" "}
-        {layers.override ? "custom for this device" : "fleet defaults"}
-      </h3>
-      <p className={cn("flex items-start gap-2", className)}>
-        <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-        <span>{device.text}</span>
-      </p>
-    </div>
+    <p role="status" className="flex items-start gap-2 px-5 py-3 text-sm text-warning">
+      <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+      <span>{device.text}</span>
+    </p>
   );
 }
 
@@ -194,20 +179,18 @@ function useAgentRecallSettingsForm(agentId: string, isAdmin: boolean) {
     { mode: "inherit", draft: null },
   );
   const { mode, draft } = form;
-  const [saved, setSaved] = useState<string | null>(null);
 
   const saveSettings = useMutation({
     mutationFn: async (next: { mode: Mode; draft: RecallSettings }) => {
       if (next.mode === "inherit") {
         await api.agentRecallSettingsDelete(agentId);
-        return `Using fleet defaults. ${SENT}`;
+        return "Using the default Recall settings";
       }
       await api.agentRecallSettingsPut(agentId, next.draft);
-      return `Saved. ${SENT}`;
+      return "Recall settings saved";
     },
-    onMutate: () => setSaved(null),
     onSuccess: (message) => {
-      setSaved(message);
+      notify.success(message);
       void queryClient.invalidateQueries({ queryKey: recallKeys.agentSettings(agentId) });
     },
   });
@@ -227,17 +210,14 @@ function useAgentRecallSettingsForm(agentId: string, isAdmin: boolean) {
     savedMode,
     dirty,
     loading: layersQuery.isPending,
-    saved,
     saving: saveSettings.isPending,
     error: failure ? errorText(failure) : null,
     reload: () => void layersQuery.refetch(),
     chooseMode: (next: Mode) => {
-      setSaved(null);
       saveSettings.reset();
       setForm((prev) => ({ ...prev, mode: next }));
     },
     edit: (patch: Partial<RecallSettings>) => {
-      setSaved(null);
       saveSettings.reset();
       setForm((prev) => ({
         ...prev,
@@ -245,7 +225,6 @@ function useAgentRecallSettingsForm(agentId: string, isAdmin: boolean) {
       }));
     },
     discard: () => {
-      setSaved(null);
       saveSettings.reset();
       if (layers) setForm({ mode: savedMode, draft: savedDraft });
     },
@@ -254,35 +233,4 @@ function useAgentRecallSettingsForm(agentId: string, isAdmin: boolean) {
       saveSettings.mutate({ mode, draft });
     },
   };
-}
-
-type RecallForm = ReturnType<typeof useAgentRecallSettingsForm>;
-
-function CaptureSaveAction({ isAdmin, form }: { isAdmin: boolean; form: RecallForm }) {
-  if (!isAdmin)
-    return <p className="text-muted-foreground">Only admins can change capture settings.</p>;
-  const { mode, savedMode, dirty, saving } = form;
-  // Say what saving does to the link with the fleet defaults only when that is about to change.
-  const consequence =
-    mode === "custom" && savedMode === "inherit"
-      ? "Saving keeps these values for this device only: later changes to the fleet defaults will not apply to it."
-      : mode === "inherit" && savedMode === "custom"
-        ? "Saving drops this device's custom values: it follows the fleet defaults again."
-        : null;
-  return (
-    <div className="flex flex-col gap-3">
-      {consequence && <p className="text-muted-foreground">{consequence}</p>}
-      <div className="flex flex-wrap gap-2">
-        <Button onClick={form.save} disabled={saving || !dirty}>
-          {saving && <Spinner />}{" "}
-          {saving ? "Saving…" : mode === "inherit" ? "Use fleet defaults" : "Save"}
-        </Button>
-        {dirty && (
-          <Button variant="outline" disabled={saving} onClick={form.discard}>
-            Discard changes
-          </Button>
-        )}
-      </div>
-    </div>
-  );
 }

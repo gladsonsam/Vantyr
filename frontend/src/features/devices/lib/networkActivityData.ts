@@ -1,3 +1,22 @@
+import {
+  AppWindow,
+  AudioLines,
+  Bot,
+  BriefcaseBusiness,
+  Camera,
+  Code2,
+  FileText,
+  Folder,
+  Gamepad2,
+  Globe,
+  LockKeyhole,
+  Mail,
+  MessageCircle,
+  Music2,
+  Network,
+  ShoppingBag,
+  Video,
+} from "lucide-react";
 import type { RouterApplication } from "@/api/endpoints/routerObservations";
 export interface DnsObservation {
   domain: string | null;
@@ -90,4 +109,67 @@ export function dnsDomainRows(
       });
   }
   return [...rows.values()].sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt));
+}
+
+export function formatTraffic(n: number): string {
+  if (n < 1000) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = n / 1000;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return `${value.toLocaleString(undefined, { maximumFractionDigits: value >= 100 ? 0 : 1 })} ${units[unit]}`;
+}
+
+export function categoryColor(label: string): string {
+  if (/encrypt/i.test(label)) return "#94a3b8";
+  if (/unidentified|more categories/i.test(label)) return "#64748b";
+  if (/social/i.test(label)) return "#a78bfa";
+  if (/stream|video/i.test(label)) return "#fbbf24";
+  if (/file/i.test(label)) return "#22d3ee";
+  if (/generative|\bai\b/i.test(label)) return "#f472b6";
+  if (/message|voip/i.test(label)) return "#2dd4bf";
+  if (/email/i.test(label)) return "#fb7185";
+  if (/business/i.test(label)) return "#fb923c";
+  return "#60a5fa";
+}
+
+function categoryIcon(label: string) {
+  if (/email/i.test(label)) return Mail;
+  if (/social|messag|communication|voip/i.test(label)) return MessageCircle;
+  if (/stream|video/i.test(label)) return Video;
+  if (/music|audio/i.test(label)) return AudioLines;
+  if (/game/i.test(label)) return Gamepad2;
+  if (/shop|commerce/i.test(label)) return ShoppingBag;
+  if (/encrypt/i.test(label)) return LockKeyhole;
+  if (/network|protocol|utility|infrastructure/i.test(label)) return Network;
+  if (/web|search/i.test(label)) return Globe;
+  if (/generative|\bai\b/i.test(label)) return Bot;
+  if (/file/i.test(label)) return Folder;
+  if (/business/i.test(label)) return BriefcaseBusiness;
+  return AppWindow;
+}
+
+/** A stand-in for apps without a brand icon of their own. */
+export function applicationIcon(app: RouterApplication) {
+  const n = app.name ?? "";
+  if (/youtube/i.test(n)) return Video;
+  if (/instagram/i.test(n)) return Camera;
+  if (/github/i.test(n)) return Code2;
+  if (/spotify|music/i.test(n)) return Music2;
+  if (/mail|outlook/i.test(n)) return Mail;
+  if (/chatgpt|claude|grok/i.test(n)) return Bot;
+  if (/whatsapp|messenger|slack|telegram/i.test(n)) return MessageCircle;
+  if (/docs|office/i.test(n)) return FileText;
+  if (/cursor|visual studio|docker/i.test(n)) return Code2;
+  return categoryIcon(applicationCategory(app));
+}
+
+export function blockedReason(reason: string) {
+  if (/list|filter/i.test(reason)) return "Blocklist";
+  if (/service/i.test(reason)) return "Blocked service";
+  if (/profile|rule|deny/i.test(reason)) return "Device rule";
+  return "Blocked";
 }

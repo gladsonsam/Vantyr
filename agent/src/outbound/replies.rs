@@ -101,6 +101,9 @@ impl DirEntry {
 pub struct DirList<'a> {
     pub path: &'a str,
     pub items: &'a [DirEntry],
+    /// Why the folder couldn't be read; left out when it could.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
 }
 
 /// `file_chunk`: one base64 slice of a downloaded file, or the error that ended it
@@ -264,6 +267,7 @@ mod tests {
             to_value(&DirList {
                 path: "__this_pc__",
                 items: &items,
+                error: None,
             }),
             json!({
                 "type": "dir_list",

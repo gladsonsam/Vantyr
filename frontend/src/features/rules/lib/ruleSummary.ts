@@ -5,13 +5,14 @@ import type {
   AppBlockRule,
   ScheduledScriptSchedule,
 } from "@/api/types";
+import { fmtDateTime } from "@/lib/utils";
 import { scopeLabels } from "./alertRuleSummary";
 import { DAY_OPTIONS, minuteToTime } from "../rulesUtils";
 import { joinOvernight, type ScheduleWindow } from "./scheduleRows";
 
 type ScopeLike = { kind: string; group_id?: string | null; agent_id?: string | null };
 
-/** Every place a rule or script applies, one label each ("All devices", "Group / Lab", "Agent / Alpha"). */
+/** Every place a rule or script applies, one label each ("All devices", "Lab", "Alpha"). */
 export function ruleScopeLabels(
   scopes: ScopeLike[] | undefined,
   groups: AgentGroup[],
@@ -89,25 +90,11 @@ export function scheduleLabels(schedules: ScheduleWindow[] | undefined | null): 
   return [...[...sameDay].map(([range, days]) => `${dayList(days)} ${range}`), ...overnight];
 }
 
-/** What a scheduled rule does when it is on: when it applies, in the device's own time. */
-export function scheduleCaption(schedules: ScheduleWindow[] | undefined | null): string {
-  return !schedules || schedules.length === 0 ? "Always" : "Only during set hours (device time)";
-}
-
-/** Plural-aware count line shown above a list: "3 rules / 2 on". */
-export function enabledCount(items: { enabled: boolean }[], noun: string): string {
-  const on = items.filter((i) => i.enabled).length;
-  const word = items.length === 1 ? noun : `${noun}s`;
-  return on === items.length
-    ? `${items.length} ${word} / all on`
-    : `${items.length} ${word} / ${on} on`;
-}
-
 /** When a script fires, one label per schedule ("Every day at 03:00", "Mondays at 02:00", "Every hour at :15"). */
 export function scriptScheduleLabels(
   schedules: ScheduledScriptSchedule[] | undefined | null,
 ): string[] {
-  if (!schedules || schedules.length === 0) return ["Never (run now only)"];
+  if (!schedules || schedules.length === 0) return ["Only when run"];
   return schedules.map((s) => {
     if (s.frequency === "hourly") return `Every hour at :${String(s.fire_minute).padStart(2, "0")}`;
     if (s.frequency === "daily") return `Every day at ${minuteToTime(s.fire_minute)}`;
@@ -118,10 +105,6 @@ export function scriptScheduleLabels(
     return `${day ? `${day}s` : "Weekly"} at ${minuteToTime(s.fire_minute)}`;
   });
 }
-
-const SHELL_LABEL: Record<string, string> = { powershell: "PowerShell", cmd: "CMD", bash: "Bash" };
-
-export const shellLabel = (shell: string): string => SHELL_LABEL[shell] ?? shell;
 
 export type RunTone = "ok" | "bad" | "wait" | "muted";
 
@@ -181,4 +164,13 @@ export function runCountsSummary(counts: Record<string, number>): { text: string
   }
   const text = keys.map((k) => `${counts[k]} ${WORD[k] ?? k}`).join(", ");
   return { text, tone: runStatus(keys[0]).tone };
+}
+
+/** The outcome and exact time of the newest run, as one line of plain text. */
+export function lastRunText(
+  run: { time: string; counts: Record<string, number> } | undefined,
+  failed: boolean,
+): string {
+  if (failed) return "Unknown";
+  return run ? `${runCountsSummary(run.counts).text}, ${fmtDateTime(run.time)}` : "Never";
 }

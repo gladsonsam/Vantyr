@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorText } from "@/api";
+import { notify } from "@/app/providers/notifications";
 import { ruleKeys } from "@/api/queries/rules";
 import type { ScheduledScript } from "@/api/types";
 import type { ScheduledScriptBody } from "../lib/scheduledScriptForm";
 
 /**
  * The changes the scheduled script list makes. A refused switch or run is kept as `actionError`; a refused
- * save or delete stays on its mutation so the dialog that asked for it can show it. `saved` is what last succeeded.
+ * save or delete stays on its mutation so the dialog that asked for it can show it.
  */
 export function useScheduledScriptMutations({
   onSaved,
@@ -20,7 +21,6 @@ export function useScheduledScriptMutations({
 }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
   // Scripts and their run feed share the `scheduledScripts` key prefix, so this reloads both.
   const refreshScripts = () =>
     queryClient.invalidateQueries({ queryKey: ruleKeys.scheduledScripts() });
@@ -32,7 +32,7 @@ export function useScheduledScriptMutations({
     },
     onSuccess: async (_data, { id, body }) => {
       onSaved();
-      setSaved(`${id === null ? "Added" : "Saved"} “${body.name}”.`);
+      notify.success(`${id === null ? "Added" : "Saved"} “${body.name}”`);
       await refreshScripts();
     },
   });
@@ -41,7 +41,7 @@ export function useScheduledScriptMutations({
     mutationFn: (r: ScheduledScript) => api.scheduledScriptsDelete(r.id),
     onSuccess: async (_data, r) => {
       onDeleted();
-      setSaved(`Deleted “${r.name}”.`);
+      notify.success(`Deleted “${r.name}”`);
       await refreshScripts();
     },
   });
@@ -57,8 +57,8 @@ export function useScheduledScriptMutations({
     mutationFn: (r: ScheduledScript) => api.scheduledScriptsTrigger(r.id),
     onSuccess: async (res, r) => {
       onRunRequested();
-      setSaved(
-        `Sent “${r.name}” to its ${res.agent_count} ${res.agent_count === 1 ? "device" : "devices"}. Offline devices skip it; results appear in Run history.`,
+      notify.success(
+        `Sent “${r.name}” to ${res.agent_count} ${res.agent_count === 1 ? "device" : "devices"}`,
       );
       await refreshScripts();
     },
@@ -68,5 +68,5 @@ export function useScheduledScriptMutations({
     },
   });
 
-  return { save, remove, toggle, trigger, actionError, setActionError, saved, setSaved };
+  return { save, remove, toggle, trigger, actionError, setActionError };
 }

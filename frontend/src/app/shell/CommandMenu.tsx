@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent } from "react";
-import type { LucideIcon } from "lucide-react";
+import { Monitor, type LucideIcon } from "lucide-react";
 import {
   Command,
   CommandDialog,
@@ -55,7 +55,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   pages: CommandPage[];
   /** Offered first, only while a device is open; `heading` names it. */
-  tools?: { heading: string; items: CommandTool[] };
+  tools?: { heading: string; items: CommandTool[]; onOverview: () => void };
   agents?: Agent[];
   onSelectAgent?: (agentId: string) => void;
 }
@@ -116,6 +116,16 @@ export function CommandMenu({
           {tools && tools.items.length > 0 && (
             <>
               <CommandGroup heading={tools.heading}>
+                <CommandItem
+                  value="Overview live screen remote control desktop"
+                  onSelect={() => run(tools.onOverview)}
+                >
+                  <Monitor />
+                  <span className="shrink-0">Overview</span>
+                  <CommandShortcut className="hidden min-w-0 truncate sm:inline">
+                    Live screen and today
+                  </CommandShortcut>
+                </CommandItem>
                 {tools.items.map((tool) => (
                   <CommandItem
                     key={tool.id}

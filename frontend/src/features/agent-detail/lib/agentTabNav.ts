@@ -1,6 +1,5 @@
 import {
   Activity,
-  Monitor,
   Cpu,
   FolderOpen,
   Keyboard,
@@ -19,7 +18,6 @@ import {
 } from "lucide-react";
 
 export const TAB_KEYS = [
-  "live",
   "activity",
   "recall",
   "specs",
@@ -66,7 +64,7 @@ export interface AgentNavGroup {
  * `ACTIVITY_VIEWS`. The URL stays `?tab=<TabKey>`, so every tool keeps its address.
  */
 export const AGENT_NAV_GROUPS: AgentNavGroup[] = [
-  { label: null, tabs: ["live", "activity", "recall"] },
+  { label: null, tabs: ["activity", "recall"] },
   { label: "Control", tabs: ["control", "files", "terminal", "scripts", "software"] },
   { label: "System", tabs: ["specs", "logs", "settings"] },
 ];
@@ -107,12 +105,6 @@ interface AgentTabDefinition {
 }
 
 export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
-  live: {
-    label: "Screen",
-    hint: "Watch and control the screen",
-    keywords: ["live", "remote", "view", "control", "desktop"],
-    icon: Monitor,
-  },
   activity: {
     label: "Timeline",
     hint: "What happened, hour by hour",
@@ -182,7 +174,7 @@ export const AGENT_TAB_META: Record<TabKey, AgentTabDefinition> = {
   control: {
     label: "Blocking",
     hint: "Block apps and network access",
-    keywords: ["control", "block", "firewall", "internet", "overview", "restrict"],
+    keywords: ["control", "block", "firewall", "internet", "restrict"],
     icon: ShieldBan,
   },
   terminal: {

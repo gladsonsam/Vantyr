@@ -1,111 +1,87 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { HelpTip } from "@/components/common/HelpTip";
-import StatusMark, { type StatusMarkStatus } from "@/components/react-bits/StatusMark";
-import { UnavailableSection } from "@/features/network/components/AvailabilityGate";
+import { Button } from "@vantyr/ui/components/button";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { useProxyQuery } from "@/features/network/runtime/useRuntimeQueries";
 import type { TrustState } from "@/features/network/runtime/types";
 import { cn } from "@/lib/utils";
-import { OverviewCard } from "../OverviewCard";
 
-const TITLE = "HTTPS inspection";
-
-const TRUST: Record<TrustState, { label: string; mark: StatusMarkStatus; text: string }> = {
-  not_enabled: { label: "Not set up", mark: "cancelled", text: "text-muted-foreground" },
-  pending_trust: {
-    label: "Waiting for devices to trust it",
-    mark: "running",
-    text: "text-warning",
-  },
-  trusted: { label: "Trusted", mark: "done", text: "text-success" },
-  rotating: { label: "Rotating", mark: "running", text: "text-warning" },
-  retired: { label: "Retired", mark: "cancelled", text: "text-muted-foreground" },
+const TRUST: Record<TrustState, { label: string; tone?: string }> = {
+  not_enabled: { label: "Not set up" },
+  pending_trust: { label: "Waiting for devices", tone: "text-warning" },
+  trusted: { label: "Trusted" },
+  rotating: { label: "Being replaced", tone: "text-warning" },
+  retired: { label: "Retired" },
 };
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+function Row({ label, tone, children }: { label: string; tone?: string; children: ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-4 py-3 text-sm first:pt-0 last:pb-0">
+    <div className="flex items-center justify-between gap-4 px-5 py-3 text-sm">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="flex min-w-0 items-center gap-2 text-right font-medium">{children}</dd>
+      <dd className={cn("min-w-0 truncate text-right font-medium tabular-nums", tone)}>
+        {children}
+      </dd>
     </div>
   );
 }
 
-/** Whether the proxy may look inside HTTPS, who trusts its certificate, and what affects this device. */
+/** Whether the proxy may look inside HTTPS, who trusts its certificate, and what is skipped here. */
 export function HttpsInspectionCard({ label }: { label: string }) {
   const query = useProxyQuery();
   if (query.isPending) return null;
-  if (query.isError) return <UnavailableSection title={TITLE} reason="Couldn’t load the proxy." />;
-  if (query.data.state === "unavailable") {
-    return <UnavailableSection title={TITLE} reason={query.data.reason} />;
-  }
+  if (query.isError)
+    return (
+      <LoadFailedCard
+        message="Couldn’t load HTTPS inspection"
+        onRetry={() => void query.refetch()}
+      />
+    );
+  if (query.data.state === "unavailable") return null;
   const inspection = query.data.data.inspection;
-  if (inspection.state === "unavailable") {
-    return <UnavailableSection title={TITLE} reason={inspection.reason} />;
-  }
+  if (inspection.state === "unavailable") return null;
   const info = inspection.data;
   const trust = TRUST[info.trust];
   const exceptions = info.exceptions.filter((e) => e.scopeLabel === label);
   return (
-    <OverviewCard
-      title={TITLE}
-      help={
-        <HelpTip label="About HTTPS inspection">
-          Inspection is an opt-in for the whole network. It only applies to devices that trust the
-          Vantyr certificate authority, and apps that pin their own certificates stop working when
-          inspected.
-        </HelpTip>
-      }
+    <SectionCard
+      rows
+      title="HTTPS inspection"
       action={
-        <Link
-          to="/proxy/inspection"
-          className="inline-flex h-8 items-center rounded-md px-2 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+        <Button
+          variant="ghost"
+          size="sm"
+          nativeButton={false}
+          render={<Link to="/proxy/inspection" />}
         >
           Settings
-        </Link>
+        </Button>
       }
     >
-      <dl className="divide-y divide-border/60">
-        <Row label="Inspection">
-          <span
-            className={cn(
-              "flex items-center gap-1.5",
-              info.enabled ? "text-success" : "text-muted-foreground",
-            )}
-          >
-            {info.enabled ? "On" : "Off"}
-          </span>
-        </Row>
-        <Row label="Certificate">
-          <span className={cn("flex items-center gap-2", trust.text)}>
-            <StatusMark status={trust.mark} size={16} color="currentColor" />
+      {info.enabled ? (
+        <dl className="divide-y divide-border/50">
+          <Row label="Certificate" tone={trust.tone}>
             {trust.label}
-          </span>
-        </Row>
-        <Row label="Devices trusting it">
-          <span className="tabular-nums">
+          </Row>
+          <Row label="Devices trusting it">
             {info.trustingDevices} of {info.totalDevices}
-          </span>
-        </Row>
-        {exceptions.length > 0 ? (
-          <Row label="Skipped for this device">
-            <span className="min-w-0 truncate tabular-nums">
-              {exceptions.map((e) => e.host).join(", ")}
-              <span className="ml-2 font-sans text-xs font-normal text-muted-foreground">
-                until <TimeAgo iso={exceptions[0].expiresAt} />
+          </Row>
+          {exceptions.map((exception) => (
+            <Row key={exception.host} label="Skipped here">
+              {exception.host}
+              <span className="ml-2 font-normal text-muted-foreground">
+                until <TimeAgo iso={exception.expiresAt} />
               </span>
-            </span>
-          </Row>
-        ) : null}
-        {info.pinnedApps.length > 0 ? (
-          <Row label="Apps you listed as not inspectable">
-            <span className="min-w-0 truncate">
-              {info.pinnedApps.map((a) => a.name).join(", ")}
-            </span>
-          </Row>
-        ) : null}
-      </dl>
-    </OverviewCard>
+            </Row>
+          ))}
+          {info.pinnedApps.length > 0 ? (
+            <Row label="Skipped apps">{info.pinnedApps.map((a) => a.name).join(", ")}</Row>
+          ) : null}
+        </dl>
+      ) : (
+        <SectionEmpty>Off</SectionEmpty>
+      )}
+    </SectionCard>
   );
 }

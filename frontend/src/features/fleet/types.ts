@@ -1,5 +1,6 @@
 import type { Agent, AgentLiveStatus } from "@/api/types";
 import type { OsKind } from "@/components/common/OsBadge";
+import type { AgentUpdateState } from "@/features/agent-update/agentUpdates";
 
 /** Connectivity/activity states for a fleet row. */
 export type FleetStatus = "connected" | "ok" | "active" | "afk" | "offline" | "blocked" | "danger";
@@ -23,5 +24,7 @@ export interface FleetRow extends Agent {
   statusLabel: string;
   user: string;
   version: string | null;
-  updateNeeded: boolean;
+  update: AgentUpdateState;
+  /** Why the server could not pass on the last update request. */
+  updateError?: string;
 }

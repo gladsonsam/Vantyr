@@ -17,14 +17,12 @@ export function ConsoleCertificate({
   return (
     <section
       aria-labelledby="console-certificate-title"
-      className="space-y-4 rounded-xl border p-4"
+      className="space-y-4 border-t border-border/50 pt-4"
     >
-      <div className="flex items-center gap-2">
-        <ShieldCheck className="size-5" aria-hidden="true" />
-        <h3 id="console-certificate-title" className="font-medium">
-          {review.usable ? "Trust this console?" : "Certificate needs attention"}
-        </h3>
-      </div>
+      <h4 id="console-certificate-title" className="flex items-center gap-2 text-sm font-semibold">
+        <ShieldCheck className="size-4" aria-hidden="true" />
+        {review.usable ? "Trust this console?" : "This certificate can’t be used"}
+      </h4>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
         <dt className="text-muted-foreground">Console</dt>
         <dd className="break-all">{address}</dd>
@@ -38,15 +36,12 @@ export function ConsoleCertificate({
         <p className="mt-2 break-all tabular-nums text-xs">{review.sha256}</p>
       </details>
       {review.usable ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" disabled={busy} onClick={approve}>
-            Trust and connect
-          </Button>
-          <span className="text-xs text-muted-foreground">This connection only</span>
-        </div>
+        <Button type="button" disabled={busy} onClick={approve}>
+          Trust and connect
+        </Button>
       ) : (
         <p className="text-sm text-destructive">
-          Use a valid console certificate or open connection options.
+          Install a valid certificate on the console, or add its file under More options.
         </p>
       )}
     </section>

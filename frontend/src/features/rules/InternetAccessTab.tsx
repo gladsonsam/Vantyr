@@ -12,7 +12,7 @@ import { InternetScheduleDialog } from "./components/InternetScheduleDialog";
 import { RuleTabLayout } from "./components/RuleTabLayout";
 import { internetRuleTitle, useInternetRuleMutations } from "./hooks/useInternetRuleMutations";
 import { useRuleListView } from "./hooks/useRuleListView";
-import { enabledCount, ruleScopeLabels } from "./lib/ruleSummary";
+import { ruleScopeLabels } from "./lib/ruleSummary";
 
 interface InternetAccessTabProps {
   groups: AgentGroup[];
@@ -37,7 +37,7 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
   const scopeText = (r: InternetBlockRule | null) =>
     r ? ruleScopeLabels(r.scopes, groups, agentsById).join(", ") : "";
 
-  const { create, toggle, scheduleSave, remove, actionError, setActionError, saved, setSaved } =
+  const { create, toggle, scheduleSave, remove, actionError, setActionError } =
     useInternetRuleMutations({
       onCreated: () => setShowCreate(false),
       onScheduleSaved: () => setScheduleRule(null),
@@ -52,19 +52,16 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
 
   const openCreate = () => {
     create.reset();
-    setSaved(null);
     setShowCreate(true);
   };
   const onToggle = (r: InternetBlockRule) => {
     setActionError(null);
-    setSaved(null);
     if (!r.enabled && r.schedules.length === 0) setEnableRule(r);
     else toggle.mutate(r);
   };
   const onAction = (r: InternetBlockRule, action: InternetRuleAction) => {
     if (action === "schedule") {
       scheduleSave.reset();
-      setSaved(null);
       setScheduleRule(r);
     } else {
       remove.reset();
@@ -130,20 +127,10 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
       createLabel="New rule"
       query={rulesQuery}
       total={rules.length}
-      countSummary={enabledCount(rules, "rule")}
       list={list}
-      searchLabel="Search internet block rules"
-      searchPlaceholder="Search rules…"
-      empty={{
-        title: "No internet block rules yet",
-        description:
-          "A rule cuts internet access for all devices, a group or one agent, always or during set hours.",
-        icon: <Globe />,
-      }}
+      empty={{ title: "No internet block rules yet", icon: <Globe /> }}
       actionError={actionError}
       onDismissAction={() => setActionError(null)}
-      saved={saved}
-      onDismissSaved={() => setSaved(null)}
       onCreate={openCreate}
       rows={
         <InternetRuleList

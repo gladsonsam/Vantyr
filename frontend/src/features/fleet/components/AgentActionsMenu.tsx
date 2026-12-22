@@ -1,4 +1,4 @@
-import { MoreHorizontal, SquareArrowOutUpRight, Trash2 } from "lucide-react";
+import { ArrowUpCircle, MoreHorizontal, SquareArrowOutUpRight, Trash2 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   DropdownMenu,
@@ -20,11 +20,12 @@ export type PowerAction = "wake" | "lock" | "restart" | "shutdown";
 
 export interface AgentActionHandlers {
   onOpen: (row: FleetRow) => void;
-  onLive: (row: FleetRow) => void;
   onActivity: (row: FleetRow) => void;
   /** Jump straight into one of the device's tools. */
   onOpenTool: (row: FleetRow, tab: AgentQuickToolKey) => void;
   onPower: (row: FleetRow, action: PowerAction) => void;
+  /** Install the latest agent on the device. */
+  onUpdate: (row: FleetRow) => void;
   onRemove?: (row: FleetRow) => void;
   canOperate: boolean;
   removalBusy?: boolean;
@@ -37,9 +38,8 @@ export function AgentActionsMenu({
   row: FleetRow;
   handlers: AgentActionHandlers;
 }) {
-  const { onOpen, onLive, onActivity, onOpenTool, onPower, onRemove, canOperate, removalBusy } =
+  const { onOpen, onActivity, onOpenTool, onPower, onUpdate, onRemove, canOperate, removalBusy } =
     handlers;
-  const live = AGENT_QUICK_TOOL_META.live;
   const activity = AGENT_QUICK_TOOL_META.activity;
   const wake = AGENT_POWER_ACTION_META.wake;
   const lock = AGENT_POWER_ACTION_META.lock;
@@ -77,9 +77,6 @@ export function AgentActionsMenu({
           <DropdownMenuItem onClick={() => onOpen(row)}>
             <SquareArrowOutUpRight /> Open device
           </DropdownMenuItem>
-          <DropdownMenuItem disabled={!row.online} onClick={() => onLive(row)}>
-            <live.icon /> {live.label}
-          </DropdownMenuItem>
           <DropdownMenuItem onClick={() => onActivity(row)}>
             <activity.icon /> {activity.label}
           </DropdownMenuItem>
@@ -95,6 +92,11 @@ export function AgentActionsMenu({
               </DropdownMenuItem>
             );
           })}
+          {canOperate && (row.update === "available" || row.update === "failed") && (
+            <DropdownMenuItem onClick={() => onUpdate(row)}>
+              <ArrowUpCircle /> Update agent
+            </DropdownMenuItem>
+          )}
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>

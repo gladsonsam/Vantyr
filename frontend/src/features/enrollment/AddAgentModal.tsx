@@ -1,14 +1,13 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@vantyr/ui/components/dialog";
 import { api } from "@/api";
+import { CopyTextButton } from "@/components/common/CopyTextButton";
 import { enrollmentKeys, enrollmentQueries } from "@/api/queries/enrollment";
 import { EnrollmentTokenForm } from "./EnrollmentTokenForm";
-import { formatEnrollmentOtp6 } from "./formatEnrollmentCode";
 import type { EnrollmentTokenBody } from "./lib/enrollmentTokenForm";
+import { PairingCodeResult, type EnrollmentResult } from "./PairingCodeResult";
 import { PendingApprovalsCard, type PendingAgentClaim } from "./PendingApprovalsCard";
 
 type AgentSetupHints = {
@@ -34,8 +33,8 @@ function messageOf(e: unknown): string | null {
 function discoveryProblem(h: AgentSetupHints): string | null {
   if (h.mdns === "advertising") return null;
   if (h.mdns === "disabled_by_env")
-    return "LAN discovery is off on this server, so paste the URL on the device.";
-  return "The server has no public URL set (PUBLIC_BASE_URL), so the device cannot find it. Use the wss:// address you reach this dashboard on.";
+    return "Discovery is off on this server, so paste the address on the device.";
+  return "The server has no public address (PUBLIC_BASE_URL). Use the wss:// address you reach this dashboard on.";
 }
 
 export function AddAgentModal({ visible, onDismiss }: AddAgentModalProps) {
@@ -47,11 +46,7 @@ export function AddAgentModal({ visible, onDismiss }: AddAgentModalProps) {
   const hintsLoading = hintsQuery.isFetching;
 
   const [enrollError, setEnrollError] = useState<string | null>(null);
-  const [enrollResult, setEnrollResult] = useState<{
-    token: string;
-    uses: number;
-    expires_at: string | null;
-  } | null>(null);
+  const [enrollResult, setEnrollResult] = useState<EnrollmentResult | null>(null);
   // Pending approvals refresh every 5 s while the dialog is open (shared with the fleet page's card).
   const claimsQuery = useQuery({
     ...enrollmentQueries.claims(),
@@ -61,7 +56,6 @@ export function AddAgentModal({ visible, onDismiss }: AddAgentModalProps) {
   const claims: PendingAgentClaim[] = claimsQuery.data?.claims ?? NO_CLAIMS;
   const claimsLoading = claimsQuery.isFetching;
   const claimsError = messageOf(claimsQuery.error);
-  const [copied, setCopied] = useState<"wss" | "code" | null>(null);
 
   const loadClaims = () => queryClient.invalidateQueries({ queryKey: enrollmentKeys.claims() });
 
@@ -91,24 +85,7 @@ export function AddAgentModal({ visible, onDismiss }: AddAgentModalProps) {
     }
   };
 
-  const copyText = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
   const problem = hints ? discoveryProblem(hints) : null;
-
-  const copyWithFeedback = async (kind: "wss" | "code", text: string) => {
-    if (!(await copyText(text))) return;
-    setCopied(kind);
-    window.setTimeout(() => {
-      setCopied((current) => (current === kind ? null : current));
-    }, 1800);
-  };
 
   const approveClaim = async (claim: PendingAgentClaim, agentName: string) => {
     await api.approveAgentEnrollmentClaim(claim.id, { agent_name: agentName });
@@ -137,33 +114,15 @@ export function AddAgentModal({ visible, onDismiss }: AddAgentModalProps) {
               <AlertDescription>{problem}</AlertDescription>
             </Alert>
           ) : null}
-          <DiscoveryInstructions
-            hints={hints}
-            hintsLoading={hintsLoading}
-            copied={copied}
-            onCopy={copyWithFeedback}
-          />
+          <DiscoveryInstructions hints={hints} hintsLoading={hintsLoading} />
 
-          <EnrollmentTokenForm
-            layout="dialog"
-            onGenerate={generateEnrollmentToken}
-            extra={
-              enrollResult ? (
-                <Button
-                  variant="outline"
-                  onClick={() => void copyWithFeedback("code", enrollResult.token)}
-                >
-                  <Copy /> {copied === "code" ? "Copied" : "Copy code"}
-                </Button>
-              ) : null
-            }
-          />
+          <EnrollmentTokenForm layout="dialog" onGenerate={generateEnrollmentToken} />
           {enrollError ? (
             <Alert variant="destructive">
               <AlertDescription>{enrollError}</AlertDescription>
             </Alert>
           ) : null}
-          <PairingCodeResult enrollResult={enrollResult} />
+          {enrollResult ? <PairingCodeResult result={enrollResult} /> : null}
           <PendingApprovalsCard
             claims={claims}
             loading={claimsLoading}
@@ -185,67 +144,30 @@ export function AddAgentModal({ visible, onDismiss }: AddAgentModalProps) {
 function DiscoveryInstructions({
   hints,
   hintsLoading,
-  copied,
-  onCopy,
 }: {
   hints: AgentSetupHints | null;
   hintsLoading: boolean;
-  copied: "wss" | "code" | null;
-  onCopy: (kind: "wss" | "code", text: string) => Promise<void>;
 }) {
   return (
     <ol className="grid list-decimal gap-2.5 pl-5 text-sm marker:text-muted-foreground">
       <li>
         On the device, open Vantyr settings{" "}
-        <kbd className="rounded bg-muted px-1.5 py-0.5 font-sans text-xs">Ctrl+Shift+F12</kbd>.
+        <kbd className="rounded bg-muted px-1.5 py-0.5 font-sans text-xs">Ctrl+Shift+F12</kbd>
       </li>
       <li>
         {hints?.mdns === "advertising"
-          ? "Choose Discover server, or paste this address:"
-          : "Paste this server address:"}
+          ? "Choose Discover server, or paste this address"
+          : "Paste this server address"}
         {hintsLoading && !hints ? (
           <span className="mt-1.5 block text-muted-foreground">Loading…</span>
         ) : hints?.agent_wss_url ? (
-          <span className="mt-1.5 flex items-start gap-1.5">
-            <code className="min-w-0 rounded bg-muted px-2 py-1 font-sans text-xs break-all">
-              {hints.agent_wss_url}
-            </code>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="shrink-0"
-              onClick={() => void onCopy("wss", hints.agent_wss_url!)}
-            >
-              <Copy /> {copied === "wss" ? "Copied" : "Copy"}
-            </Button>
+          <span className="mt-1.5 flex items-center gap-2">
+            <span className="min-w-0 break-all select-all">{hints.agent_wss_url}</span>
+            <CopyTextButton text={hints.agent_wss_url} label="Copy" />
           </span>
         ) : null}
       </li>
-      <li>Generate a code, enter it under Request access, then approve the device here.</li>
+      <li>Generate a code, enter it on the device, then approve the device here</li>
     </ol>
-  );
-}
-
-function PairingCodeResult({
-  enrollResult,
-}: {
-  enrollResult: { token: string; uses: number; expires_at: string | null } | null;
-}) {
-  return (
-    <>
-      {enrollResult ? (
-        <div className="rounded-lg bg-muted/50 px-4 py-3">
-          <span className="block font-sans text-2xl font-bold tracking-widest">
-            {formatEnrollmentOtp6(enrollResult.token)}
-          </span>
-          <span className="mt-1 block text-xs text-muted-foreground">
-            {enrollResult.uses === 1 ? "1 use" : `${enrollResult.uses} uses`}
-            {enrollResult.expires_at
-              ? ` / expires ${new Date(enrollResult.expires_at).toLocaleString()}`
-              : ""}
-          </span>
-        </div>
-      ) : null}
-    </>
   );
 }

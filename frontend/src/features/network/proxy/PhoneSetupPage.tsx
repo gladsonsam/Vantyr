@@ -55,7 +55,7 @@ async function deviceRequest(path: "setup" | "status", init: RequestInit) {
     if (response.status === 401)
       throw new Error("This setup has expired or was removed. Ask a parent for a new setup link.");
     if (response.status === 429) throw new Error("Please wait a moment, then try again.");
-    throw new Error("Couldn’t reach web protection. Check your home Wi-Fi and try again.");
+    throw new Error("Couldn’t reach your home. Check your Wi-Fi and try again.");
   }
   return response.json() as Promise<unknown>;
 }
@@ -88,7 +88,7 @@ export function PhoneSetupPage() {
       });
       const parsed = z.object({ ready: z.boolean() }).safeParse(body);
       if (!parsed.success)
-        throw new Error("The app could not read this setup. Ask a parent to check for updates.");
+        throw new Error("This setup couldn’t be read. Ask a parent to update Vantyr.");
       return parsed.data;
     },
     enabled: Boolean(token) && !handoff && import.meta.env.VITE_VANTYR_DEMO_MODE !== "true",
@@ -114,7 +114,7 @@ export function PhoneSetupPage() {
         }),
       );
       if (!parsed.success)
-        throw new Error("The app could not read this setup. Ask a parent to check for updates.");
+        throw new Error("This setup couldn’t be read. Ask a parent to update Vantyr.");
       const value = parsed.data;
       const link = new URL(value.import_url);
       const remote = new URL(link.searchParams.get("url") ?? "");
@@ -129,9 +129,7 @@ export function PhoneSetupPage() {
         remote.search ||
         remote.hash
       )
-        throw new Error(
-          "The connection address did not match this Vantyr app. Ask a parent to check its secure address.",
-        );
+        throw new Error("This setup doesn’t match your home’s address. Ask a parent to check it.");
       // An app/Settings switch may reload Safari. Keep only the rotating,
       // short-lived capability in the fragment, never the device credential.
       window.history.replaceState(
@@ -158,7 +156,7 @@ export function PhoneSetupPage() {
             aria-pressed={phone === "apple"}
             onClick={() => setPhone("apple")}
           >
-            iPhone / iPad
+            iPhone or iPad
           </Button>
           <Button
             className="flex-1"
@@ -170,9 +168,7 @@ export function PhoneSetupPage() {
           </Button>
         </div>
         {!token || import.meta.env.VITE_VANTYR_DEMO_MODE === "true" ? (
-          <p className="text-sm">
-            Open the private setup link from a parent’s Network → Web protection page.
-          </p>
+          <p className="text-sm">Ask a parent for a setup link for this phone.</p>
         ) : !handoff ? (
           <PhoneSetupIntroduction
             ready={ready}
@@ -220,8 +216,8 @@ function CertificateStep({
       <ShieldCheck className="size-7 text-primary" aria-hidden="true" />
       <h2 className="text-lg font-medium">Approve your home certificate</h2>
       <p className="text-sm text-muted-foreground">
-        This lets your Vantyr home read supported HTTPS traffic. Install it only on a device you own
-        or manage.
+        It lets your home see and filter the websites opened on this phone. Only install it on your
+        own device.
       </p>
       <form
         action="/device/network/web-protection/certificate"
@@ -249,20 +245,21 @@ function CertificateStep({
       ) : (
         <p className="text-sm">
           In Settings, search for <strong>Install a certificate</strong>, choose{" "}
-          <strong>CA certificate</strong> and select Vantyr Home. Menu names vary by phone.
+          <strong>CA certificate</strong> and select Vantyr Home.
         </p>
       )}
       <details className="text-sm">
-        <summary className="cursor-pointer text-muted-foreground">
-          Certificate details & removal
-        </summary>
+        <summary className="cursor-pointer text-muted-foreground">Remove it later</summary>
         <div className="mt-3 space-y-2">
-          <p className="break-words">{handoff.certificate_subject}</p>
-          <p className="break-all tabular-nums text-xs">{handoff.certificate_fingerprint}</p>
           <p className="text-muted-foreground">
-            To remove it, delete the Vantyr profile in Apple’s VPN & Device Management settings, or
-            Vantyr Home from Android’s user credentials. Remove the connection in the connection app
-            too.
+            {phone === "apple"
+              ? "In Settings, open General, then VPN & Device Management, and delete the Vantyr profile."
+              : "In Settings, search for “User credentials” and delete Vantyr Home."}{" "}
+            Then delete the connection in sing-box.
+          </p>
+          <p className="text-xs break-words text-muted-foreground">
+            Certificate: {handoff.certificate_subject}
+            <span className="block break-all">{handoff.certificate_fingerprint}</span>
           </p>
         </div>
       </details>
@@ -286,8 +283,8 @@ function ConnectionStep({
     <section className="space-y-4">
       <h2 className="text-lg font-medium">Connect on home Wi-Fi</h2>
       <p className="text-sm text-muted-foreground">
-        Install sing-box, then add your private Vantyr connection. Accept the phone’s VPN prompt and
-        turn the connection on.
+        Install the sing-box app, add the connection and turn it on. Say yes when the phone asks
+        about a VPN.
       </p>
       <a
         href={`https://sing-box.sagernet.org/clients/${phone === "apple" ? "apple" : "android"}/`}
@@ -295,7 +292,7 @@ function ConnectionStep({
         rel="noopener noreferrer"
         className="inline-flex items-center gap-2 text-sm font-medium text-primary underline-offset-4 hover:underline"
       >
-        Get the connection app
+        Get sing-box
         <ExternalLink className="size-4" aria-hidden="true" />
       </a>
       <Button
@@ -304,15 +301,15 @@ function ConnectionStep({
           window.location.href = handoff.import_url;
         }}
       >
-        Add Vantyr connection
+        Add the connection
       </Button>
       <p className="text-sm text-muted-foreground">
         {handoff.mode === "home_wifi"
-          ? "Keep the connection on. Allow Wi-Fi access in the app so it can recognize Home automatically."
-          : "Keep this connection on at home. Turn it off when you leave."}
+          ? "Leave it on, and allow the app to see your Wi-Fi so it knows when you’re home."
+          : "Turn it on at home and off when you leave."}
       </p>
       <Button variant="outline" className="w-full" onClick={onNext}>
-        Next: check browsing
+        Next: check it works
       </Button>
     </section>
   );
@@ -355,10 +352,8 @@ function BrowsingCheck({ handoff }: { handoff: Handoff }) {
     result?.last_inspected_at && Number.isFinite(Date.parse(result.last_inspected_at));
   return (
     <section className="space-y-4">
-      <h2 className="text-lg font-medium">Check browsing</h2>
-      <p className="text-sm text-muted-foreground">
-        Open a website through the connection, then return here.
-      </p>
+      <h2 className="text-lg font-medium">Check it works</h2>
+      <p className="text-sm text-muted-foreground">Open a website, then come back here.</p>
       <Button
         className="w-full"
         onClick={() => {
@@ -370,21 +365,14 @@ function BrowsingCheck({ handoff }: { handoff: Handoff }) {
         Open a test website
       </Button>
       <div role="status" className="flex items-center gap-2 text-sm">
-        {inspected ? (
-          <>
-            <Check className="size-5 text-success" aria-hidden="true" />
-            HTTPS traffic seen
-          </>
-        ) : checking ? (
-          <>
-            <Spinner />
-            Waiting for website traffic…
-          </>
-        ) : result?.last_proxy_at ? (
-          "Connection seen; HTTPS inspection not yet seen."
-        ) : (
-          "Not checked yet"
-        )}
+        {inspected ? <Check className="size-5 text-success" aria-hidden="true" /> : null}
+        {checking ? <Spinner /> : null}
+        {checkText({
+          tried: attempt.id > 0 && !query.isError,
+          checking,
+          inspected: Boolean(inspected),
+          connected: Boolean(result?.last_proxy_at),
+        })}
       </div>
       {error ? (
         <p role="alert" className="text-sm text-destructive">
@@ -394,13 +382,29 @@ function BrowsingCheck({ handoff }: { handoff: Handoff }) {
       <details className="text-sm">
         <summary className="cursor-pointer text-muted-foreground">If a website won’t open</summary>
         <p className="mt-3 text-muted-foreground">
-          Check home Wi-Fi, turn the Vantyr connection on, and confirm certificate trust. Some apps
-          refuse user-installed certificates. This check confirms observed requests, not every app
-          or website.
+          Check that you’re on your home Wi-Fi, the connection is on and the certificate is trusted.
+          Some apps, like banking, may still not work.
         </p>
       </details>
     </section>
   );
+}
+
+function checkText({
+  tried,
+  checking,
+  inspected,
+  connected,
+}: {
+  tried: boolean;
+  checking: boolean;
+  inspected: boolean;
+  connected: boolean;
+}): string | null {
+  if (inspected) return "It works";
+  if (checking) return "Waiting for the website…";
+  if (connected) return "Connected, but the website wasn’t seen. Check the certificate step.";
+  return tried ? "No connection seen. Check the connection step." : null;
 }
 
 function PhoneSetupSteps({
@@ -473,13 +477,13 @@ function PhoneSetupIntroduction({
         <Smartphone className="size-7 text-primary" aria-hidden="true" />
         <h2 className="text-lg font-medium">Web protection at home</h2>
         <p className="text-sm text-muted-foreground">
-          Vantyr can read supported website traffic to filter it. You choose whether to install and
-          trust your home certificate.
+          Your home will be able to see and filter the websites opened on this phone. You approve
+          each step yourself.
         </p>
       </div>
       <Button className="w-full" disabled={!ready || pending} onClick={() => void continueSetup()}>
         {pending || (!ready && !error) ? <Spinner /> : null}
-        {ready ? "Continue" : "Preparing connection…"}
+        {ready ? "Continue" : "Getting ready…"}
       </Button>
     </>
   );

@@ -8,7 +8,7 @@ import type { RecallContextFilters } from "@/api/types";
 import { fleetServerScope } from "@/hooks/useVerifiedUser";
 import { RecallImage } from "./RecallImage";
 import { groupSearchHits } from "@/features/recall/lib/recallSearchGroups";
-import type { ReactNode } from "react";
+import type { ChangeEvent, ReactNode } from "react";
 import {
   useCallback,
   useEffect,
@@ -20,9 +20,23 @@ import {
 } from "react";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@vantyr/ui/components/input-group";
-import { ChevronRight, RefreshCw, Search as SearchIcon, X } from "lucide-react";
-import { Label } from "@vantyr/ui/components/label";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@vantyr/ui/components/input-group";
+import { Popover, PopoverContent, PopoverTrigger } from "@vantyr/ui/components/popover";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@vantyr/ui/components/select";
+import { Spinner } from "@vantyr/ui/components/spinner";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { Search as SearchIcon, SlidersHorizontal, X } from "lucide-react";
 import { api, errorText } from "@/api";
 import type { ScreenFrameSearchResult } from "@/api/types";
 import {
@@ -33,9 +47,8 @@ import {
   type SavedSearch,
 } from "@/features/recall/lib/recallRetrieval";
 import type { HistorySearchOpts } from "@/api";
-import { shortDateIn, timeIn } from "@/features/recall/lib/recallFormat";
+import { momentIn } from "@/features/recall/lib/recallFormat";
 import { onSessionExpired } from "@/api/sessionExpiry";
-import { HelpTip } from "@/components/common/HelpTip";
 
 /** Thumbnail width per result row. */
 const RESULT_W = 160;
@@ -48,7 +61,7 @@ function renderSnippet(snippet: string): ReactNode[] {
     offset += part.length;
     const m = /^\[\[\[(.*?)\]\]\]$/.exec(part);
     return m ? (
-      <strong key={key} className="text-success">
+      <strong key={key} className="text-primary">
         {m[1]}
       </strong>
     ) : (
@@ -193,7 +206,6 @@ function useRecallSearchModel({
         : [],
     });
   }
-  const [groupSimilar, setGroupSimilar] = useState(true);
   // The last executed search: read by the status line and the save/refresh
   // actions, so it lives in state rather than a ref.
   const [frozen, setFrozen] = useState<{
@@ -306,16 +318,11 @@ function useRecallSearchModel({
           context: snapshot.opts.context,
         });
         if (JSON.stringify(parseRecallFilters(res.filters)) !== JSON.stringify(expected))
-          throw new Error(
-            "The server returned different context filters. Clear filters and search again.",
-          );
+          throw new Error("The server searched with different filters. Clear them and try again.");
         const continuation = res.next_cursor ?? null;
-        if (res.has_more && !continuation)
-          throw new Error(
-            "Search is incomplete but has no continuation cursor. Search again to retry.",
-          );
+        if (res.has_more && !continuation) throw new Error("The search stopped early. Try again.");
         if (continuation && seenCursors.current.has(continuation))
-          throw new Error("Search pagination did not advance. Search again to retry.");
+          throw new Error("The search stopped early. Try again.");
         if (continuation) seenCursors.current.add(continuation);
         setResults((previous) =>
           valid()
@@ -361,7 +368,7 @@ function useRecallSearchModel({
     const selected = validSaved?.filters ?? normalized;
     if (!selected || new TextEncoder().encode(q).length > 4096) {
       invalidate();
-      setError(filterError ?? "OCR query exceeds 4096 UTF-8 bytes.");
+      setError(filterError ?? "That search is too long");
       return;
     }
     if (!q && !contextFiltersActive(selected)) return;
@@ -388,9 +395,7 @@ function useRecallSearchModel({
             : deviceTime(to, timezone);
       if (start == null || end == null || start >= end) {
         invalidate();
-        setError(
-          "Enter a valid start and later end in the device timezone. Ambiguous or skipped DST times are invalid.",
-        );
+        setError("Choose a start and a later end");
         return;
       }
       opts = {
@@ -497,7 +502,7 @@ function useRecallSearchModel({
       100,
     );
     if (writeItems(`${preferencesKey}:searches`, next)) setSaved(next);
-    else setError("Browser storage is unavailable; search was not saved.");
+    else setError("Couldn’t save the search in this browser");
   };
 
   return {
@@ -526,8 +531,6 @@ function useRecallSearchModel({
     setTo,
     setRestoredBounds,
     timezone,
-    groupSimilar,
-    setGroupSimilar,
     saveSearch,
     frozen,
     filters,
@@ -560,635 +563,508 @@ function SearchHit({
 }) {
   return (
     <button
+      type="button"
       onClick={() => onSeek(r.captured_at, r.monitor, r.id)}
-      title="Open this capture in the player"
-      className="flex min-h-11 w-full cursor-pointer items-center gap-3 px-3 py-2 text-left hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      className="flex min-w-0 flex-1 cursor-pointer items-center gap-4 px-5 py-2.5 text-left outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
     >
-      {/* A thumbnail makes a hit identifiable at a glance; a text snippet
-                    alone left you clicking through results to recognize the screen. */}
       <RecallImage
         src={api.historyBlobUrl(agentId, r.id, RESULT_W)}
         loading="lazy"
         style={{
           flex: "0 0 auto",
-          width: "clamp(48px, 20vw, 96px)",
+          width: "clamp(56px, 20vw, 96px)",
           aspectRatio: "16 / 9",
           objectFit: "cover",
           borderRadius: 6,
-          border: "1px solid var(--border)",
         }}
       />
-      <span className="flex min-w-0 flex-col gap-[3px]">
-        <span className="font-sans text-[11.5px] text-muted-foreground">
-          {shortDateIn(timezone, new Date(r.captured_at).getTime())} /{" "}
-          {timeIn(timezone, r.captured_at)}
-          {showDisplay && Number.isInteger(r.monitor) ? ` / Display ${r.monitor + 1}` : ""}
+      <span className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="line-clamp-2 text-sm [overflow-wrap:anywhere]">
+          {renderSnippet(r.snippet)}
         </span>
-        <span className="text-[13px] [overflow-wrap:anywhere]">{renderSnippet(r.snippet)}</span>
-        <RecallCaptureContext context={r.context} compact />
+        <RecallCaptureContext agentId={agentId} context={r.context} />
+      </span>
+      <span className="shrink-0 text-right text-sm text-muted-foreground tabular-nums max-sm:hidden">
+        {momentIn(timezone, Date.parse(r.captured_at))}
+        {showDisplay && Number.isInteger(r.monitor) ? (
+          <span className="block">Display {r.monitor + 1}</span>
+        ) : null}
       </span>
     </button>
   );
 }
 
-function SearchPanel({ model, props }: SearchPanelProps) {
-  return (
-    <div className="recall-search rounded-xl border border-border/80 bg-card/55 p-4 sm:p-5">
-      <SearchQueryControls model={model} props={props} />
-      <ActiveFilterChips model={model} />
-      <SearchOptions model={model} props={props} />
-      <SearchResultsStatus model={model} props={props} />
-      <SearchResults model={model} props={props} />
-    </div>
-  );
-}
-
-function SearchQueryControls({ model }: SearchPanelProps) {
-  const {
-    preferencesKey,
-    query,
-    setQuery,
-    invalidate,
-    runSearch,
-    filterError,
-    active,
-    results,
-    searching,
-    error,
-    linkedError,
-    setFilters,
-    setLinkedError,
-  } = model;
+/** Lookalike captures taken together read as one result, with the rest a click away. */
+function HitGroup({
+  hits,
+  ...rest
+}: { hits: ScreenFrameSearchResult[] } & Omit<Parameters<typeof SearchHit>[0], "hit">) {
+  const [open, setOpen] = useState(false);
+  const similar = hits.length - 1;
   return (
     <>
-      {preferencesKey === null && (
-        <p role="status" className="mb-2 text-sm text-muted-foreground">
-          Checking your account…
-        </p>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        <InputGroup className="h-9 min-w-0 flex-[1_1_220px]">
-          <InputGroupAddon>
-            <SearchIcon />
-          </InputGroupAddon>
-          <InputGroupInput
-            type="search"
-            value={query}
-            aria-label="Search screen text"
-            onChange={(e) => {
-              invalidate();
-              setQuery(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") runSearch();
-            }}
-            placeholder="Find text on screen"
-          />
-        </InputGroup>
-        <Button
-          className="max-sm:flex-1"
-          onClick={() => runSearch()}
-          disabled={
-            preferencesKey === null || Boolean(filterError) || (query.trim() === "" && !active)
-          }
-        >
-          Search
-        </Button>
-        {(query || active || results !== null || searching || error || linkedError) && (
+      <div className="flex items-center">
+        <SearchHit hit={hits[0]} {...rest} />
+        {similar > 0 ? (
           <Button
             variant="ghost"
-            onClick={() => {
-              invalidate();
-              setQuery("");
-              setFilters({ ...EMPTY_CONTEXT_FILTERS });
-              setLinkedError(null);
-            }}
+            size="sm"
+            className="mr-3 shrink-0 text-muted-foreground"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
           >
-            Clear
+            {open ? "Less" : `${similar} more`}
           </Button>
-        )}
+        ) : null}
       </div>
+      {open ? hits.slice(1).map((hit) => <SearchHit key={hit.id} hit={hit} {...rest} />) : null}
     </>
   );
 }
 
-/** Removable summary of every narrowing filter, so a short result list is never a mystery. */
+/** Sits in the page's toolbar row: the box fills what is left, and results wrap onto a full row. */
+function SearchPanel({ model, props }: SearchPanelProps) {
+  const { filterError, linkedError, clearFilters, error } = model;
+  const problem = filterError || linkedError;
+  return (
+    <>
+      <SearchBox model={model} />
+      <ActiveFilterChips model={model} />
+      {problem || error ? (
+        <p role="alert" className="flex w-full items-center gap-2 text-sm text-destructive">
+          {problem || error}
+          {problem ? (
+            <Button variant="ghost" size="sm" onClick={clearFilters}>
+              Clear filters
+            </Button>
+          ) : null}
+        </p>
+      ) : null}
+      <SearchResults model={model} props={props} />
+    </>
+  );
+}
+
+function SearchBox({ model }: { model: SearchModel }) {
+  const { preferencesKey, query, setQuery, invalidate, runSearch, filterError, active, searching } =
+    model;
+  const ready = preferencesKey !== null && !filterError && (query.trim() !== "" || active);
+  return (
+    <InputGroup className="min-w-0 flex-[1_1_16rem]">
+      <InputGroupAddon>{searching ? <Spinner /> : <SearchIcon />}</InputGroupAddon>
+      <InputGroupInput
+        type="search"
+        value={query}
+        aria-label="Search text on screen"
+        placeholder="Search text on screen"
+        onChange={(e) => {
+          invalidate();
+          setQuery(e.target.value);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && ready) runSearch();
+        }}
+      />
+      <InputGroupAddon align="inline-end">
+        {ready ? (
+          <InputGroupButton onClick={() => runSearch()} disabled={searching}>
+            Search
+          </InputGroupButton>
+        ) : null}
+        <SearchFilters model={model} ready={ready} />
+      </InputGroupAddon>
+    </InputGroup>
+  );
+}
+
+/** Every narrowing filter in use, removable, so a short result list is never a mystery. */
 function ActiveFilterChips({ model }: { model: SearchModel }) {
-  const { filters, setFilters, invalidate, active, query } = model;
+  const { filters, setFilters, invalidate, active } = model;
   if (!active) return null;
   const change = (next: Partial<RecallContextFilters>) => {
     invalidate();
     setFilters({ ...filters, ...next });
   };
-  const chips: {
-    key: string;
-    label: string;
-    remove: string;
-    onRemove: () => void;
-  }[] = [];
+  const chips: { key: string; label: string; onRemove: () => void }[] = [];
   if (filters.app?.trim())
     chips.push({
       key: "app",
-      label: `App ${filters.app_mode === "prefix" ? "starts with " : ""}${filters.app}`,
-      remove: "Remove app filter",
+      label: filters.app,
       onRemove: () => change({ app: "", app_mode: "exact" }),
     });
   if (filters.title?.trim())
     chips.push({
       key: "title",
-      label: `Title contains “${filters.title}”`,
-      remove: "Remove title filter",
+      label: `“${filters.title}”`,
       onRemove: () => change({ title: "" }),
     });
   if (filters.url_host?.trim())
     chips.push({
       key: "site",
-      label: `Site ${filters.url_host}`,
-      remove: "Remove site filter",
+      label: filters.url_host,
       onRemove: () => change({ url_host: "" }),
     });
   if (filters.context !== "all")
     chips.push({
       key: "context",
       label: filters.context === "known" ? "App known" : "App unknown",
-      remove: "Remove app-known filter",
       onRemove: () => change({ context: "all" }),
     });
   return (
-    <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+    <div className="flex w-full flex-wrap gap-1.5">
       {chips.map((chip) => (
         <Button
           key={chip.key}
           variant="secondary"
-          size="xs"
-          className="max-w-60 max-sm:h-8"
+          size="sm"
+          className="max-w-60"
           onClick={chip.onRemove}
-          aria-label={`${chip.remove}: ${chip.label}`}
-          title={chip.remove}
+          aria-label={`Remove filter: ${chip.label}`}
         >
           <span className="truncate">{chip.label}</span>
           <X />
         </Button>
       ))}
-      {!query.trim() && (
-        <span role="status">No search text, so the newest matching captures are shown.</span>
-      )}
     </div>
   );
 }
 
-function optionsSummary(model: SearchModel): string {
-  const { searchMonitor, scope, effectiveSort, active } = model;
-  const where = searchMonitor == null ? "all displays" : `display ${searchMonitor + 1}`;
-  const when =
-    scope === "retained"
-      ? "all retained history"
-      : scope === "selected"
-        ? "the loaded window"
-        : "custom dates";
-  return `Screen text on ${where} / ${when} / ${effectiveSort === "newest" ? "newest first" : "best match first"}${active ? " / filtered" : ""}`;
-}
-
-const selectClass =
-  "h-9 rounded-lg border border-input bg-input/30 px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50";
-
-/** Everything beyond the query box — one disclosure whose summary says what a search will cover. */
-function SearchOptions({ model, props }: SearchPanelProps) {
-  const { filterError, linkedError, clearFilters, restoredBounds } = model;
+function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <>
-      <details className="recall-context-filters mt-1">
-        <summary className="flex cursor-pointer items-center gap-1.5 text-sm text-muted-foreground">
-          <ChevronRight className="recall-options-chevron size-4 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 [overflow-wrap:anywhere]">{optionsSummary(model)}</span>
-        </summary>
-        <div className="grid gap-4 pb-1 pt-2">
-          <SearchScopeFields model={model} props={props} />
-          <SearchContextFields model={model} />
-          <SearchSaveRow model={model} />
-          <SavedSearches model={model} props={props} />
-          {restoredBounds && (
-            <p className="text-sm text-muted-foreground">
-              Restored exact range: {restoredBounds.from} – {restoredBounds.to}
-            </p>
-          )}
-        </div>
-      </details>
-      {(filterError || linkedError) && (
-        <p role="alert" className="mt-2 text-sm text-destructive">
-          {" "}
-          {filterError || linkedError}{" "}
-          <Button variant="outline" size="sm" onClick={clearFilters}>
-            Clear filters
-          </Button>
-        </p>
-      )}
-    </>
-  );
-}
-
-function SearchScopeFields({ model }: SearchPanelProps) {
-  const {
-    scope,
-    setScope,
-    range,
-    effectiveSort,
-    query,
-    invalidate,
-    setSort,
-    from,
-    setFrom,
-    to,
-    setTo,
-    setRestoredBounds,
-    timezone,
-  } = model;
-  return (
-    <div className="recall-retrieval-fields !my-0">
-      <Label>
-        Look in{" "}
-        <select
-          aria-label="Search scope"
-          value={scope}
-          onChange={(e) => {
-            invalidate();
-            setScope(e.target.value as typeof scope);
-          }}
-          className={selectClass}
-        >
-          <option value="retained">All retained history</option>
-          <option value="selected" disabled={!range}>
-            Selected playback range
-          </option>
-          <option value="dates">Custom dates</option>
-        </select>
-      </Label>
-      <Label>
-        Order{" "}
-        <select
-          aria-label="Search order"
-          value={effectiveSort}
-          disabled={!query.trim()}
-          onChange={(e) => {
-            invalidate();
-            setSort(e.target.value as "ranked" | "newest");
-          }}
-          className={selectClass}
-        >
-          <option value="ranked">Best match first</option>
-          <option value="newest">Newest first</option>
-        </select>
-      </Label>
-      {scope === "dates" && (
-        <>
-          <Label>
-            From{" "}
-            <Input
-              type="datetime-local"
-              aria-label="Search from"
-              value={from}
-              onChange={(e) => {
-                invalidate();
-                setFrom(e.target.value);
-                setRestoredBounds(null);
-              }}
-              className="h-9"
-            />
-          </Label>
-          <Label>
-            To{" "}
-            <Input
-              type="datetime-local"
-              aria-label="Search to"
-              value={to}
-              onChange={(e) => {
-                invalidate();
-                setTo(e.target.value);
-                setRestoredBounds(null);
-              }}
-              className="h-9"
-            />
-          </Label>
-          <span className="text-xs text-muted-foreground">
-            Device timezone: {timezone ?? "unavailable — date search disabled"}
-          </span>
-        </>
-      )}
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <span aria-hidden="true" className="text-xs text-muted-foreground">
+        {label}
+      </span>
+      {children}
     </div>
   );
 }
 
-function SearchSaveRow({ model }: { model: SearchModel }) {
-  const { groupSimilar, setGroupSimilar, saveSearch, preferencesKey, frozen, searching } = model;
+function Choice<T extends string>({
+  label,
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: T;
+  options: { value: T; label: string }[];
+  disabled?: boolean;
+  onChange: (value: T) => void;
+}) {
   return (
-    <div className="recall-retrieval-fields recall-retrieval-actions !my-0">
-      <Label className="recall-inline-check">
-        <input
-          type="checkbox"
-          checked={groupSimilar}
-          onChange={(e) => setGroupSimilar(e.target.checked)}
-          className="size-4.5 accent-primary"
-        />{" "}
-        Group similar captures
-      </Label>
-      <Button
-        variant="outline"
-        onClick={saveSearch}
-        disabled={!preferencesKey || !frozen || searching}
+    <Field label={label}>
+      <Select
+        value={value}
+        disabled={disabled}
+        onValueChange={(next) => {
+          if (next) onChange(next as T);
+        }}
       >
-        Save search
-      </Button>
-    </div>
+        <SelectTrigger aria-label={label} className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((option) => (
+            <SelectItem key={option.value} value={option.value}>
+              {option.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
   );
 }
 
-function SearchContextFields({ model }: { model: SearchModel }) {
-  const { active, filters, invalidate, setFilters, filterError, linkedError, clearFilters } = model;
+function SearchFilters({ model, ready }: { model: SearchModel; ready: boolean }) {
+  const [open, setOpen] = useState(false);
+  const close = () => setOpen(false);
+  const { active, scope, runSearch } = model;
   return (
-    <div>
-      <p className="flex items-center gap-1 text-sm font-medium">
-        Narrow by what was in the foreground
-        <HelpTip>
-          Uses the app in the foreground around each capture, which may differ from what is visible
-          on this display. App names match as recorded, including .exe. Titles match literally,
-          ignoring case. Sites match the exact host, without subdomains, and only for recordings
-          that include one.
-        </HelpTip>
-      </p>
-      <div className="recall-retrieval-fields !mb-0">
-        <Label>
-          App{" "}
-          <Input
-            aria-label="Foreground app around capture"
-            value={filters.app ?? ""}
-            maxLength={256}
-            placeholder="editor.exe"
-            onChange={(e) => {
-              invalidate();
-              setFilters({
-                ...filters,
-                app: e.target.value,
-                app_mode: e.target.value.trim() ? filters.app_mode : "exact",
-              });
-            }}
-            className="h-9"
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <InputGroupButton
+            size="icon-sm"
+            aria-label="Search filters"
+            title="Filters"
+            className={active || scope !== "retained" ? "text-primary" : undefined}
           />
-        </Label>
-        <Label>
-          Match{" "}
-          <select
-            aria-label="App match"
-            value={filters.app_mode}
-            disabled={!filters.app?.trim()}
-            onChange={(e) => {
-              invalidate();
-              setFilters({
-                ...filters,
-                app_mode: e.target.value as RecallContextFilters["app_mode"],
-              });
-            }}
-            className={selectClass}
-          >
-            <option value="exact">Exact</option>
-            <option value="prefix">Starts with</option>
-          </select>
-        </Label>
-        <Label>
-          Window title contains{" "}
-          <Input
-            aria-label="Foreground title contains"
-            value={filters.title ?? ""}
-            maxLength={1024}
-            onChange={(e) => {
-              invalidate();
-              setFilters({ ...filters, title: e.target.value });
-            }}
-            className="h-9"
-          />
-        </Label>
-        <Label>
-          Site{" "}
-          <Input
-            aria-label="Exact host"
-            value={filters.url_host ?? ""}
-            maxLength={253}
-            placeholder="docs.example.com"
-            onChange={(e) => {
-              invalidate();
-              setFilters({ ...filters, url_host: e.target.value });
-            }}
-            className="h-9"
-          />
-        </Label>
-        <Label>
-          App known{" "}
-          <select
-            aria-label="Capture context"
-            value={filters.context}
-            onChange={(e) => {
-              invalidate();
-              setFilters({
-                ...filters,
-                context: e.target.value as RecallContextFilters["context"],
-              });
-            }}
-            className={selectClass}
-          >
-            <option value="all">Any</option>
-            <option value="known">Known</option>
-            <option value="unknown">Unknown</option>
-          </select>
-        </Label>
+        }
+      >
+        <SlidersHorizontal />
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        className="max-h-[80dvh] w-[min(92vw,24rem)] gap-4 overflow-y-auto p-4"
+      >
+        <ScopeFields model={model} />
+        <ForegroundFields model={model} />
         <Button
-          variant="outline"
-          onClick={clearFilters}
-          disabled={!active && !filterError && !linkedError}
+          disabled={!ready}
+          onClick={() => {
+            runSearch();
+            close();
+          }}
         >
-          Clear filters
+          Search
         </Button>
-      </div>
+        <SavedSearches model={model} onRun={close} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function ScopeFields({ model }: { model: SearchModel }) {
+  const { scope, setScope, effectiveSort, query, invalidate, setSort, restoredBounds } = model;
+  const { from, setFrom, to, setTo, setRestoredBounds, timezone } = model;
+  const setBound = (set: (value: string) => void) => (event: ChangeEvent<HTMLInputElement>) => {
+    invalidate();
+    set(event.target.value);
+    setRestoredBounds(null);
+  };
+  return (
+    <div className="grid grid-cols-2 gap-3">
+      <Choice
+        label="When"
+        value={scope}
+        options={[
+          { value: "retained", label: "Any time" },
+          { value: "selected", label: "Time shown" },
+          { value: "dates", label: "Custom" },
+        ]}
+        onChange={(value) => {
+          invalidate();
+          setScope(value);
+        }}
+      />
+      <Choice
+        label="Order"
+        value={effectiveSort}
+        disabled={!query.trim()}
+        options={[
+          { value: "ranked", label: "Best match" },
+          { value: "newest", label: "Newest" },
+        ]}
+        onChange={(value) => {
+          invalidate();
+          setSort(value);
+        }}
+      />
+      {scope === "dates" ? (
+        <>
+          <Field label="From">
+            <Input
+              type="datetime-local"
+              aria-label="From"
+              value={from}
+              onChange={setBound(setFrom)}
+            />
+          </Field>
+          <Field label="To">
+            <Input type="datetime-local" aria-label="To" value={to} onChange={setBound(setTo)} />
+          </Field>
+          {restoredBounds ? (
+            <p className="col-span-2 text-sm text-muted-foreground">
+              {boundsText(restoredBounds, timezone)}
+            </p>
+          ) : null}
+        </>
+      ) : null}
     </div>
   );
 }
 
-function savedDetail(item: SavedSearch, timezone: string | null): string {
-  const parts: string[] = [];
-  if (item.filters?.app)
-    parts.push(
-      `app ${item.filters.app}${item.filters.app_mode === "prefix" ? " (starts with)" : ""}`,
-    );
-  if (item.filters?.title) parts.push(`title ${item.filters.title}`);
-  if (item.filters?.url_host) parts.push(`host ${item.filters.url_host}`);
-  if (item.filters?.context && item.filters.context !== "all")
-    parts.push(`${item.filters.context} context`);
-  parts.push(
-    item.scope === "range" && item.from && item.to
-      ? `${shortDateIn(timezone, Date.parse(item.from))} ${timeIn(timezone, item.from)} – ${shortDateIn(timezone, Date.parse(item.to))} ${timeIn(timezone, item.to)}`
-      : "all retained history",
-  );
-  parts.push(item.sort === "newest" ? "newest first" : "best match first");
-  parts.push(item.monitor == null ? "all displays" : `display ${item.monitor + 1}`);
-  return parts.join(" / ");
+function boundsText(bounds: { from: string; to: string }, timezone: string | null) {
+  return `${momentIn(timezone, Date.parse(bounds.from))} to ${momentIn(timezone, Date.parse(bounds.to))}`;
 }
 
-function SavedSearches({ model }: SearchPanelProps) {
+function ForegroundFields({ model }: { model: SearchModel }) {
+  const { filters, invalidate, setFilters } = model;
+  const change = (next: Partial<RecallContextFilters>) => {
+    invalidate();
+    setFilters({ ...filters, ...next });
+  };
+  const app = filters.app ?? "";
+  return (
+    <div className="grid grid-cols-2 gap-3 border-t border-border/50 pt-4">
+      <Field label="App">
+        <Input
+          aria-label="App"
+          value={app}
+          maxLength={256}
+          placeholder="chrome.exe"
+          onChange={(e) =>
+            change({
+              app: e.target.value,
+              app_mode: e.target.value.trim() ? filters.app_mode : "exact",
+            })
+          }
+        />
+      </Field>
+      <Choice
+        label="App name"
+        value={filters.app_mode}
+        disabled={!app.trim()}
+        options={[
+          { value: "exact", label: "Is exactly" },
+          { value: "prefix", label: "Starts with" },
+        ]}
+        onChange={(value) => change({ app_mode: value })}
+      />
+      <Field label="Window title">
+        <Input
+          aria-label="Window title"
+          value={filters.title ?? ""}
+          maxLength={1024}
+          onChange={(e) => change({ title: e.target.value })}
+        />
+      </Field>
+      <Field label="Website">
+        <Input
+          aria-label="Website"
+          value={filters.url_host ?? ""}
+          maxLength={253}
+          placeholder="docs.example.com"
+          onChange={(e) => change({ url_host: e.target.value })}
+        />
+      </Field>
+      <Choice
+        label="Captures"
+        value={filters.context}
+        options={[
+          { value: "all", label: "All" },
+          { value: "known", label: "App known" },
+          { value: "unknown", label: "App unknown" },
+        ]}
+        onChange={(value) => change({ context: value })}
+      />
+    </div>
+  );
+}
+
+/** What a saved search covers beyond its words, when it covers less than everything. */
+function savedDetail(item: SavedSearch, timezone: string | null): string {
+  return [
+    item.filters?.app,
+    item.filters?.title,
+    item.filters?.url_host,
+    item.scope === "range" && item.from && item.to
+      ? boundsText({ from: item.from, to: item.to }, timezone)
+      : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+function SavedSearches({ model, onRun }: { model: SearchModel; onRun: () => void }) {
   const { saved, setQuery, runSearch, preferencesKey, setSaved, setError, timezone } = model;
   if (saved.length === 0) return null;
   return (
-    <div aria-label="Saved searches" className="flex flex-col gap-2">
-      <p className="text-sm font-medium">Saved searches</p>
-      {saved.map((item, i) => (
-        <div key={JSON.stringify(item)} className="flex items-stretch gap-1.5">
-          <Button
-            variant="outline"
-            className="h-auto min-w-0 flex-1 flex-col items-start gap-0.5 py-2 text-left whitespace-normal break-words"
-            onClick={() => {
-              setQuery(item.query);
-              runSearch(item);
-            }}
-          >
-            <span>Run saved: {item.query || "Context only"}</span>
-            <span className="text-xs font-normal text-muted-foreground">
-              {savedDetail(item, timezone)}
-            </span>
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-auto min-h-9 w-9 shrink-0"
-            aria-label={`Remove saved search: ${item.query || "Context only"}`}
-            onClick={() => {
-              const next = saved.filter((_, j) => i !== j);
-              if (preferencesKey && writeItems(`${preferencesKey}:searches`, next)) setSaved(next);
-              else setError("Could not remove saved search.");
-            }}
-          >
-            <X />
-          </Button>
-        </div>
-      ))}
+    <div className="flex flex-col gap-1 border-t border-border/50 pt-4">
+      <span className="text-xs text-muted-foreground">Saved</span>
+      {saved.map((item, i) => {
+        const detail = savedDetail(item, timezone);
+        const name = item.query || detail || "Any text";
+        return (
+          <div key={JSON.stringify(item)} className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              className="min-w-0 flex-1 justify-start gap-2 px-2"
+              title={detail || undefined}
+              onClick={() => {
+                setQuery(item.query);
+                runSearch(item);
+                onRun();
+              }}
+            >
+              <span className="truncate">{name}</span>
+              {item.query && detail ? (
+                <span className="truncate font-normal text-muted-foreground">{detail}</span>
+              ) : null}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={`Remove saved search: ${name}`}
+              onClick={() => {
+                const next = saved.filter((_, j) => i !== j);
+                if (preferencesKey && writeItems(`${preferencesKey}:searches`, next))
+                  setSaved(next);
+                else setError("Couldn’t remove the saved search");
+              }}
+            >
+              <X />
+            </Button>
+          </div>
+        );
+      })}
     </div>
-  );
-}
-
-function SearchResultsStatus({ model }: SearchPanelProps) {
-  const { results, frozen, cursor, complete, runSearch, searching, filterError, error } = model;
-  return (
-    <>
-      {results !== null && (
-        <p
-          role="status"
-          className="mt-3 flex flex-wrap items-center gap-x-1.5 text-sm text-muted-foreground"
-        >
-          <span>
-            {results.length} {results.length === 1 ? "match" : "matches"} loaded
-            {frozen?.query ? <> for “{frozen.query}”</> : null}.{" "}
-            {cursor
-              ? "More matches available."
-              : complete === true
-                ? "Search complete."
-                : complete === false
-                  ? "Search incomplete."
-                  : "Completeness unknown."}
-          </span>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            onClick={() => runSearch()}
-            disabled={searching || Boolean(filterError)}
-            aria-label="Refresh search"
-            title="Run this search again"
-          >
-            <RefreshCw className={searching ? "animate-spin" : undefined} />
-          </Button>
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="pt-1 text-sm text-destructive">
-          {error}
-        </p>
-      )}
-    </>
   );
 }
 
 function SearchResults({ model, props }: SearchPanelProps) {
-  const {
-    results,
-    groupSimilar,
-    clearFilters,
-    runSearch,
-    searching,
-    filterError,
-    timezone,
-    searchMonitor,
-    cursor,
-    frozen,
-    fetchPage,
-  } = model;
+  const { results, searching, timezone, searchMonitor, cursor, complete, frozen } = model;
+  const { fetchPage, preferencesKey, saveSearch, invalidate, setQuery } = model;
   const { agentId, onSeek } = props;
-  const renderResult = (hit: ScreenFrameSearchResult) => (
-    <SearchHit
-      key={`${agentId}:${hit.id}`}
-      hit={hit}
-      agentId={agentId}
-      onSeek={onSeek}
-      timezone={timezone}
-      showDisplay={searchMonitor == null}
-    />
-  );
+  if (results === null) return null;
   return (
-    <>
-      {results !== null && (
-        <div className="mt-2 max-h-[min(24rem,55dvh)] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border/60 bg-muted/30">
-          {results.length === 0 ? (
-            <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm text-muted-foreground">
-              No retained screens matched this text and context in this scope. Older recordings may
-              have expired.
-              <Button variant="outline" size="sm" onClick={clearFilters}>
-                Clear filters
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => runSearch()}
-                disabled={searching || Boolean(filterError)}
-              >
-                Search again
-              </Button>
-            </div>
-          ) : (
-            (groupSimilar ? groupSearchHits(results) : results.map((hit) => [hit])).map((group) =>
-              group.length === 1 ? (
-                renderResult(group[0])
-              ) : (
-                <details key={`group:${agentId}:${group[0].id}`} className="recall-search-group">
-                  <summary title="Expand to choose a capture">
-                    {group.length} similar captures / Display {group[0].monitor + 1} /{" "}
-                    {shortDateIn(timezone, Date.parse(group[0].captured_at))}{" "}
-                    {timeIn(timezone, group[0].captured_at)}
-                  </summary>
-                  {group.map(renderResult)}
-                </details>
-              ),
-            )
-          )}
-        </div>
-      )}
-      {results !== null && cursor && (
-        <Button
-          variant="outline"
-          className="mt-2"
-          onClick={() => {
-            if (frozen) fetchPage(frozen, cursor);
-          }}
+    <SectionCard
+      className="w-full"
+      title={frozen?.query ? `“${frozen.query}”` : "Matches"}
+      count={results.length}
+      rows
+      bodyClassName="max-h-[min(26rem,55dvh)] overflow-y-auto"
+      action={
+        <>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={saveSearch}
+            disabled={!preferencesKey || !frozen || searching}
+          >
+            Save search
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Close results"
+            onClick={() => {
+              invalidate();
+              setQuery("");
+            }}
+          >
+            <X />
+          </Button>
+        </>
+      }
+    >
+      {results.length === 0 ? <SectionEmpty>Nothing found</SectionEmpty> : null}
+      {groupSearchHits(results).map((hits) => (
+        <HitGroup
+          key={`${agentId}:${hits[0].id}`}
+          hits={hits}
+          agentId={agentId}
+          onSeek={onSeek}
+          timezone={timezone}
+          showDisplay={searchMonitor == null}
+        />
+      ))}
+      {cursor && frozen ? (
+        <button
+          type="button"
           disabled={searching}
+          onClick={() => fetchPage(frozen, cursor)}
+          className="h-11 w-full cursor-pointer text-sm text-muted-foreground outline-none hover:bg-muted/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         >
-          Load more
-        </Button>
-      )}
-    </>
+          {searching ? "Loading…" : "Load more"}
+        </button>
+      ) : null}
+      {complete === false && !cursor ? (
+        <SectionEmpty>Some matches may be missing</SectionEmpty>
+      ) : null}
+    </SectionCard>
   );
 }
 

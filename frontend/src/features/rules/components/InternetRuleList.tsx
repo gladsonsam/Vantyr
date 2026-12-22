@@ -1,13 +1,12 @@
-import { CalendarClock, Globe, Clock, Users } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
+import { CalendarClock, Globe } from "lucide-react";
 import type { Agent, AgentGroup, InternetBlockRule } from "@/api/types";
 import { internetRuleTitle } from "../hooks/useInternetRuleMutations";
 import { ruleScopeLabels, scheduleLabels } from "../lib/ruleSummary";
-import { RuleDeleteMenu, RuleFact, RuleList, RuleRow } from "./RuleListRow";
+import { RuleAction, RuleMenu, RuleRow, RuleTable } from "./RuleListRow";
 
 export type InternetRuleAction = "schedule" | "delete";
 
-/** One row per internet block rule: whether it is on, who it blocks and when. */
+/** One row per internet block rule: who it blocks and when. */
 export function InternetRuleList({
   rules,
   groups,
@@ -24,12 +23,9 @@ export function InternetRuleList({
   onAction: (rule: InternetBlockRule, action: InternetRuleAction) => void;
 }) {
   return (
-    <RuleList label="Internet block rules">
+    <RuleTable label="Internet block rules" columns={["Name", "Blocks", "When"]}>
       {rules.map((r) => {
         const title = internetRuleTitle(r);
-        const scopes = ruleScopeLabels(r.scopes, groups, agentsById);
-        const when = scheduleLabels(r.schedules);
-        const scheduled = r.schedules.length > 0;
         return (
           <RuleRow
             key={r.id}
@@ -39,38 +35,23 @@ export function InternetRuleList({
             switchDisabled={switchesDisabled}
             onToggle={() => onToggle(r)}
             title={title}
-            state={!r.enabled && "Off, not blocking"}
-            facts={
-              <>
-                <RuleFact icon={Users} title={scopes.join(", ")}>
-                  Blocks {scopes.join(", ")}
-                </RuleFact>
-                <RuleFact icon={Clock}>
-                  {when.join(", ")}
-                  {scheduled && " / device time"}
-                </RuleFact>
-              </>
-            }
+            facts={[
+              { column: "Blocks", text: ruleScopeLabels(r.scopes, groups, agentsById).join(", ") },
+              { column: "When", text: scheduleLabels(r.schedules).join(", ") },
+            ]}
             actions={
               <>
-                <Button
-                  variant="outline"
-                  className="pointer-coarse:h-9"
-                  aria-label={`Edit schedule of ${title}`}
+                <RuleAction
+                  icon={CalendarClock}
+                  label={`Edit schedule of ${title}`}
                   onClick={() => onAction(r, "schedule")}
-                >
-                  <CalendarClock /> Edit schedule
-                </Button>
-                <RuleDeleteMenu
-                  title={title}
-                  deleteLabel="Delete rule…"
-                  onDelete={() => onAction(r, "delete")}
                 />
+                <RuleMenu title={title} onDelete={() => onAction(r, "delete")} />
               </>
             }
           />
         );
       })}
-    </RuleList>
+    </RuleTable>
   );
 }

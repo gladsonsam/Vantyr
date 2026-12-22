@@ -104,11 +104,9 @@ function InternetBlockRuleFormBody({
             </FormField>
           )}
         </RuleScheduleSection>
-        <p className="text-sm text-muted-foreground">
-          {scheduled
-            ? "Devices lose internet only during these hours, once they get the rule."
-            : "With no schedule, connected devices lose internet right away; offline devices when they reconnect."}
-        </p>
+        {!scheduled && (
+          <p className="text-sm text-warning">These devices lose internet right away.</p>
+        )}
       </fieldset>
       <DialogError prefix="Couldn’t create the rule" message={error} />
       <DialogFooter>

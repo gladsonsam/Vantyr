@@ -1,18 +1,16 @@
-import { useMemo, useState } from "react";
-import { Check, ShieldQuestion, X } from "lucide-react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { ShieldQuestion } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@vantyr/ui/components/alert-dialog";
 import { Button } from "@vantyr/ui/components/button";
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@vantyr/ui/components/card";
 import {
   Dialog,
   DialogContent,
@@ -24,6 +22,8 @@ import { Field, FieldLabel } from "@vantyr/ui/components/field";
 import { Input } from "@vantyr/ui/components/input";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SectionCard } from "@/components/common/SectionCard";
+import { TimeAgo } from "@/features/network/components/TimeAgo";
 
 export type PendingAgentClaim = {
   id: string;
@@ -37,40 +37,68 @@ export type PendingAgentClaim = {
   created_at: string;
 };
 
-function formatRelativeTime(value: string): string {
-  const timestamp = new Date(value).getTime();
-  if (!Number.isFinite(timestamp)) return "Unknown";
-  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (seconds < 60) return "Just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
+const version = (claim: PendingAgentClaim) =>
+  claim.agent_version ? `v${claim.agent_version.replace(/^v/i, "")}` : null;
+
+/** What the device says about itself, checked before letting it in. Unknown facts are left out. */
+function ClaimFacts({ claim }: { claim: PendingAgentClaim }) {
+  const facts: [string, ReactNode][] = [
+    ["Host", claim.hostname],
+    ["Address", claim.client_ip],
+    ["Agent", version(claim)],
+    ["First seen", <TimeAgo iso={claim.created_at} />],
+  ];
+  return (
+    <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
+      {facts
+        .filter(([, value]) => value)
+        .map(([label, value]) => (
+          <Fragment key={label}>
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="truncate">{value}</dd>
+          </Fragment>
+        ))}
+    </dl>
+  );
 }
 
-function ClaimMeta({ claim }: { claim: PendingAgentClaim }) {
+function ClaimRow({
+  claim,
+  onApprove,
+  onReject,
+}: {
+  claim: PendingAgentClaim;
+  onApprove: () => void;
+  onReject: () => void;
+}) {
   return (
-    <dl className="grid grid-cols-2 gap-x-6 gap-y-2 xl:grid-cols-4">
-      {[
-        ["Host", claim.hostname ?? "-"],
-        ["IP", claim.client_ip ?? "-"],
-        ["Agent", claim.agent_version ?? "-"],
-      ].map(([label, value]) => (
-        <div key={label} className="min-w-0">
-          <dt className="text-[11px] text-muted-foreground">{label}</dt>
-          <dd className="truncate font-sans text-xs">{value}</dd>
-        </div>
-      ))}
-      <div>
-        <dt className="text-[11px] text-muted-foreground">First seen</dt>
-        <dd className="font-sans text-xs">
-          <time dateTime={claim.created_at} title={new Date(claim.created_at).toLocaleString()}>
-            {formatRelativeTime(claim.created_at)}
-          </time>
-        </dd>
-      </div>
-    </dl>
+    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-5 py-2.5 text-sm sm:grid-cols-[minmax(0,1fr)_minmax(0,8rem)_5rem_auto]">
+      <span
+        className="truncate font-medium"
+        title={
+          claim.hostname && claim.hostname !== claim.requested_name ? claim.hostname : undefined
+        }
+      >
+        {claim.requested_name}
+      </span>
+      <span className="hidden truncate text-muted-foreground sm:block">{claim.client_ip}</span>
+      <span className="col-start-1 text-muted-foreground sm:col-start-3">
+        <TimeAgo iso={claim.created_at} />
+      </span>
+      <span className="col-start-2 row-span-2 row-start-1 flex gap-2 sm:col-start-4 sm:row-span-1">
+        <Button
+          size="sm"
+          variant="outline"
+          aria-label={`Reject ${claim.requested_name}`}
+          onClick={onReject}
+        >
+          Reject
+        </Button>
+        <Button size="sm" aria-label={`Approve ${claim.requested_name}`} onClick={onApprove}>
+          Approve
+        </Button>
+      </span>
+    </li>
   );
 }
 
@@ -97,7 +125,6 @@ export function PendingApprovalsCard({
   const [busy, setBusy] = useState(false);
 
   if (pending.length === 0) return null;
-  const single = pending.length === 1;
 
   const close = () => {
     if (busy) return;
@@ -120,78 +147,35 @@ export function PendingApprovalsCard({
 
   return (
     <>
-      <Card className="gap-0 border-warning/25 rounded-xl bg-card/10 py-0 shadow-none ring-0 border">
-        {!single && (
-          <CardHeader className="px-4 pt-3.5 pb-0 sm:px-5">
-            <CardTitle className="flex items-center gap-2">
-              <span className="flex size-6 items-center justify-center rounded-md bg-warning/15 text-warning">
-                <ShieldQuestion className="size-4" />
-              </span>
-              Pending approval
-              <span className="font-sans text-sm text-warning tabular-nums">{pending.length}</span>
-            </CardTitle>
-            {onRefresh && (
-              <CardAction>
-                <RefreshButton onClick={() => void onRefresh()} loading={loading} />
-              </CardAction>
-            )}
-          </CardHeader>
-        )}
-        <CardContent className="divide-y divide-foreground/[0.05] px-0 py-0.5">
+      <SectionCard
+        rows
+        title={
+          <span className="flex items-center gap-2">
+            <ShieldQuestion aria-hidden="true" className="size-4 text-warning" />
+            Waiting for approval
+          </span>
+        }
+        count={pending.length > 1 ? pending.length : undefined}
+        action={
+          onRefresh ? (
+            <RefreshButton onClick={() => void onRefresh()} loading={loading} />
+          ) : undefined
+        }
+      >
+        <ul className="divide-y divide-border/50">
           {pending.map((claim) => (
-            <div
+            <ClaimRow
               key={claim.id}
-              className="flex flex-wrap items-center gap-x-4 gap-y-2.5 px-4 py-3 sm:px-5"
-            >
-              {single && (
-                <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-warning/15 text-warning">
-                  <ShieldQuestion className="size-4" aria-hidden="true" />
-                </span>
-              )}
-              {/* One line of facts; the approve dialog shows the full breakdown before you commit. */}
-              <div className="min-w-0 flex-1 basis-48">
-                <div className="truncate font-medium">{claim.requested_name}</div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {[
-                    single ? "Wants to join" : null,
-                    claim.hostname && claim.hostname !== claim.requested_name
-                      ? claim.hostname
-                      : null,
-                    claim.client_ip,
-                    claim.agent_version ? `v${claim.agent_version.replace(/^v/i, "")}` : null,
-                    formatRelativeTime(claim.created_at),
-                  ]
-                    .filter(Boolean)
-                    .join(" / ")}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  aria-label={`Approve ${claim.requested_name}`}
-                  onClick={() => {
-                    setAgentName(claim.requested_name);
-                    setApproveClaim(claim);
-                  }}
-                >
-                  <Check /> Approve
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  aria-label={`Reject ${claim.requested_name}`}
-                  onClick={() => setRejectClaim(claim)}
-                >
-                  <X /> Reject
-                </Button>
-                {single && onRefresh && (
-                  <RefreshButton onClick={() => void onRefresh()} loading={loading} />
-                )}
-              </div>
-            </div>
+              claim={claim}
+              onApprove={() => {
+                setAgentName(claim.requested_name);
+                setApproveClaim(claim);
+              }}
+              onReject={() => setRejectClaim(claim)}
+            />
           ))}
-        </CardContent>
-      </Card>
+        </ul>
+      </SectionCard>
 
       <Dialog open={approveClaim !== null} onOpenChange={(open) => !open && close()}>
         <DialogContent className="sm:max-w-md">
@@ -220,9 +204,7 @@ export function PendingApprovalsCard({
                     onChange={(event) => setAgentName(event.target.value)}
                   />
                 </Field>
-                <div className="rounded-lg bg-muted/50 p-3">
-                  <ClaimMeta claim={approveClaim} />
-                </div>
+                <ClaimFacts claim={approveClaim} />
               </>
             )}
             {error && (
@@ -235,7 +217,7 @@ export function PendingApprovalsCard({
                 Cancel
               </Button>
               <Button type="submit" disabled={busy}>
-                {busy && <Spinner />} Approve device
+                {busy && <Spinner />} Approve
               </Button>
             </DialogFooter>
           </form>
@@ -248,12 +230,8 @@ export function PendingApprovalsCard({
             <AlertDialogTitle>
               Reject {rejectClaim?.requested_name ?? "this device"}?
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {rejectClaim
-                ? [rejectClaim.hostname, rejectClaim.client_ip].filter(Boolean).join(" / ")
-                : null}
-            </AlertDialogDescription>
           </AlertDialogHeader>
+          {rejectClaim ? <ClaimFacts claim={rejectClaim} /> : null}
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>

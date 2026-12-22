@@ -2,12 +2,13 @@ import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
+import { HelpTip } from "@/components/common/HelpTip";
 import { Switch } from "@/components/common/SettingsSwitch";
 import { groupNameProblem, type CategoryDraft, type CustomGroup } from "../lib/categoryDraft";
 
 const memberCount = (n: number) => `${n} ${n === 1 ? "category" : "categories"}`;
 
-/** The "Custom groups" section of the category manager: add, rename, hide and delete groups. */
+/** The "Groups" section of the category manager: add, rename, hide and delete groups. */
 export function CustomGroupsPanel({
   draft,
   onAdd,
@@ -34,29 +35,26 @@ export function CustomGroupsPanel({
   };
 
   return (
-    <section aria-labelledby="custom-groups-heading" className="rounded-lg bg-muted/50 px-3.5 py-3">
-      <h3 id="custom-groups-heading" className="font-heading text-base font-medium">
-        Custom groups
+    <section aria-labelledby="custom-groups-heading">
+      <h3 id="custom-groups-heading" className="flex items-center gap-1.5 font-medium">
+        Groups
+        <HelpTip>A group counts several categories as one in analytics.</HelpTip>
       </h3>
-      <p className="mt-0.5 text-sm text-muted-foreground">
-        A group rolls several list categories up under one name in analytics. Deleting a group
-        leaves its categories ungrouped.
-      </p>
-      <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+      <div className="mt-2 flex flex-col gap-2 sm:flex-row">
         <Input
           value={newGroupLabel}
           onChange={(event) => {
             setNewGroupLabel(event.target.value);
             setProblem(null);
           }}
-          placeholder="Group name (e.g. Entertainment)"
+          placeholder="New group name"
           onKeyDown={(event) => {
             if (event.key === "Enter") {
               event.preventDefault();
               add();
             }
           }}
-          className="h-9 bg-background/60"
+          className="h-9"
           aria-label="New group name"
           aria-invalid={problem ? true : undefined}
           aria-describedby={problem ? "new-group-problem" : undefined}
@@ -70,53 +68,51 @@ export function CustomGroupsPanel({
           {problem}
         </p>
       ) : null}
-      {liveGroups.length === 0 ? (
-        <p className="pt-3 text-sm text-muted-foreground">
-          No groups yet. Add one, save, then pick its categories in the list below.
-        </p>
-      ) : (
-        <ul className="grid grid-cols-1 gap-3 pt-3 sm:grid-cols-2 xl:grid-cols-3">
+      {liveGroups.length > 0 ? (
+        <ul className="divide-y divide-border/50 pt-2">
           {groups.map((g, idx) =>
             g.deleted ? null : (
               <li
                 key={g.isNew ? `new:${g.key}` : g.id}
-                className="flex flex-col gap-3 rounded-lg bg-background/50 px-3.5 py-3"
+                className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-4 gap-y-1 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_7rem_auto_auto]"
               >
-                <div className="flex items-center gap-2">
-                  <Input
-                    value={g.label}
-                    onChange={(event) => onPatch(idx, { label: event.target.value })}
-                    className="h-9"
-                    aria-label={`Name of group ${g.key}`}
-                    aria-invalid={g.label.trim() ? undefined : true}
-                  />
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Delete group ${g.label || g.key}`}
-                    onClick={() => onDelete(idx)}
-                  >
-                    <Trash2 />
-                  </Button>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Switch
-                    checked={g.hidden}
-                    onCheckedChange={(checked) => onPatch(idx, { hidden: checked })}
-                    aria-label={`Hide ${g.label || g.key} in analytics`}
-                  />
-                  <span className="text-sm">Hide in analytics</span>
-                </div>
-                <p className="text-xs text-muted-foreground">
+                <Input
+                  value={g.label}
+                  onChange={(event) => onPatch(idx, { label: event.target.value })}
+                  className="h-9"
+                  aria-label={`Name of group ${g.key}`}
+                  aria-invalid={g.label.trim() ? undefined : true}
+                />
+                <span className="hidden text-muted-foreground tabular-nums sm:block">
                   {g.isNew
-                    ? "Not saved yet. Save to start assigning categories."
+                    ? "Not saved"
                     : memberCount(ut1Cats.filter((c) => c.groupId === g.id).length)}
-                </p>
+                </span>
+                <span className="flex items-center gap-2">
+                  <Switch
+                    checked={!g.hidden}
+                    onCheckedChange={(checked) => onPatch(idx, { hidden: !checked })}
+                    aria-label={`Show ${g.label || g.key} in analytics`}
+                  />
+                  <span aria-hidden="true" className="w-12 text-muted-foreground">
+                    {g.hidden ? "Hidden" : "Shown"}
+                  </span>
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-muted-foreground"
+                  aria-label={`Delete group ${g.label || g.key}`}
+                  title="Delete"
+                  onClick={() => onDelete(idx)}
+                >
+                  <Trash2 />
+                </Button>
               </li>
             ),
           )}
         </ul>
-      )}
+      ) : null}
     </section>
   );
 }

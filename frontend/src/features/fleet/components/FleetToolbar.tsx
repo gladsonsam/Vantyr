@@ -1,15 +1,16 @@
-import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowDownUp,
   Bookmark,
   BookmarkPlus,
-  Eye,
+  Columns3,
+  Ellipsis,
   LayoutGrid,
   List,
   Search,
   Star,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
@@ -72,7 +73,8 @@ function directionLabel(key: FleetSort["key"], direction: FleetSort["direction"]
 export type StatusCounts = Record<FleetStatusFilter, number>;
 
 interface Props {
-  extraActions?: ReactNode;
+  /** Opens the list of removed devices, for those who can restore one. */
+  onShowRemoved?: () => void;
   current: Omit<SavedFleetView, "name">;
   counts: StatusCounts;
   preferences: FleetPreferences;
@@ -100,7 +102,7 @@ const STATUS_TABS: { value: FleetStatusFilter; label: string }[] = [
 ];
 
 export function FleetToolbar({
-  extraActions,
+  onShowRemoved,
   current,
   counts,
   preferences,
@@ -169,7 +171,7 @@ export function FleetToolbar({
           </InputGroupAddon>
           <InputGroupInput
             aria-label="Search fleet devices"
-            placeholder="Search devices…"
+            placeholder="Search devices"
             maxLength={512}
             value={current.search}
             onChange={(event) => onSearch(event.target.value)}
@@ -203,63 +205,28 @@ export function FleetToolbar({
           <Toggle
             variant="outline"
             size="default"
+            className="size-9 px-0 aria-pressed:text-warning"
             aria-label="Favorites only"
-            title="Show favorites only"
+            title="Favorites only"
             pressed={current.favoritesOnly}
             disabled={!ready}
             onPressedChange={onFavoritesOnly}
-            className="aria-pressed:text-warning"
           >
             <Star fill={current.favoritesOnly ? "currentColor" : "none"} />
-            <span className="hidden sm:inline">Favorites</span>
           </Toggle>
 
           <FleetSortMenu current={current} onSort={onSort} />
 
-          <SavedFleetViewsMenu
+          <MoreMenu
             ready={ready}
             preferences={preferences}
             onApply={onApply}
             setSaveOpen={setSaveOpen}
             onRemove={onRemove}
+            onShowRemoved={onShowRemoved}
+            columns={current.view === "table" ? columns : []}
+            onToggleColumn={onToggleColumn}
           />
-
-          {columns.length > 0 && current.view === "table" && onToggleColumn && (
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button
-                    variant="outline"
-                    size="default"
-                    title="Choose columns"
-                    aria-label="View options"
-                  />
-                }
-              >
-                <Eye />
-                <span className="hidden sm:inline">View</span>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-52">
-                <DropdownMenuGroup>
-                  <DropdownMenuLabel>Toggle columns</DropdownMenuLabel>
-                  {columns.map((column) => (
-                    <DropdownMenuCheckboxItem
-                      key={column.id}
-                      checked={column.visible}
-                      onCheckedChange={() => onToggleColumn(column.id)}
-                    >
-                      {column.label}
-                    </DropdownMenuCheckboxItem>
-                  ))}
-                </DropdownMenuGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-
-          {extraActions}
-          {extraActions && (
-            <div className="hidden h-5 w-px bg-border/70 md:block" aria-hidden="true" />
-          )}
 
           {/* The table never renders on phones (useFleetTable forces the grid there),
               so the view switch is dead UI below md. */}
@@ -344,11 +311,9 @@ function SaveFleetViewDialog({
               value={name}
               onChange={(event) => setName(event.target.value)}
             />
-            <FieldDescription>
-              {full
-                ? "You already have 20 views. Remove one first."
-                : "Saving an existing name replaces that view."}
-            </FieldDescription>
+            {full ? (
+              <FieldDescription>You already have 20 views. Remove one first.</FieldDescription>
+            ) : null}
           </Field>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setSaveOpen(false)}>
@@ -424,59 +389,55 @@ function FleetSortMenu({
   );
 }
 
-function SavedFleetViewsMenu({
+/** Everything about the list that is not used every day: saved views, columns, removed devices. */
+function MoreMenu({
   ready,
   preferences,
   onApply,
   setSaveOpen,
   onRemove,
-}: {
-  ready: boolean;
-  preferences: FleetPreferences;
-  onApply: (view: SavedFleetView) => void;
-  setSaveOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
-  onRemove: (name: string) => void;
+  onShowRemoved,
+  columns,
+  onToggleColumn,
+}: Pick<Props, "ready" | "preferences" | "onApply" | "onRemove" | "onShowRemoved"> & {
+  setSaveOpen: (open: boolean) => void;
+  columns: NonNullable<Props["columns"]>;
+  onToggleColumn: Props["onToggleColumn"];
 }) {
+  const { views } = preferences;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
         render={
-          <Button
-            variant="outline"
-            size="default"
-            title="Saved views"
-            aria-label="Views"
-            disabled={!ready}
-          />
+          <Button variant="outline" size="icon" title="More" aria-label="More list options" />
         }
       >
-        <Bookmark />
-        <span className="hidden sm:inline">Views</span>
+        <Ellipsis />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-60">
-        <DropdownMenuGroup>
-          <DropdownMenuLabel>Saved views</DropdownMenuLabel>
-          {preferences.views.length === 0 ? (
-            <div className="px-1.5 py-1 text-xs text-muted-foreground">No saved views yet.</div>
-          ) : (
-            preferences.views.map((view) => (
-              <DropdownMenuItem key={view.name} onClick={() => onApply(view)}>
-                <Bookmark /> <span className="truncate">{view.name}</span>
-              </DropdownMenuItem>
-            ))
-          )}
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => setSaveOpen(true)}>
-          <BookmarkPlus /> Save current view…
+      <DropdownMenuContent align="end" className="w-52">
+        {views.length > 0 ? (
+          <>
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Views</DropdownMenuLabel>
+              {views.map((view) => (
+                <DropdownMenuItem key={view.name} onClick={() => onApply(view)}>
+                  <Bookmark /> <span className="truncate">{view.name}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
+        <DropdownMenuItem disabled={!ready} onClick={() => setSaveOpen(true)}>
+          <BookmarkPlus /> Save this view
         </DropdownMenuItem>
-        {preferences.views.length > 0 && (
+        {views.length > 0 ? (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>
               <Trash2 /> Remove a view
             </DropdownMenuSubTrigger>
             <DropdownMenuSubContent>
-              {preferences.views.map((view) => (
+              {views.map((view) => (
                 <DropdownMenuItem
                   key={view.name}
                   variant="destructive"
@@ -487,7 +448,30 @@ function SavedFleetViewsMenu({
               ))}
             </DropdownMenuSubContent>
           </DropdownMenuSub>
-        )}
+        ) : null}
+        {columns.length > 0 && onToggleColumn ? (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              <Columns3 /> Columns
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              {columns.map((column) => (
+                <DropdownMenuCheckboxItem
+                  key={column.id}
+                  checked={column.visible}
+                  onCheckedChange={() => onToggleColumn(column.id)}
+                >
+                  {column.label}
+                </DropdownMenuCheckboxItem>
+              ))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        ) : null}
+        {onShowRemoved ? (
+          <DropdownMenuItem onClick={onShowRemoved}>
+            <Undo2 /> Removed devices
+          </DropdownMenuItem>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
   );

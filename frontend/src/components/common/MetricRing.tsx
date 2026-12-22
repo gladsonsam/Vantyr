@@ -76,7 +76,7 @@ export function MetricRing({
             strokeDasharray={circumference}
             strokeDashoffset={offset}
             className={cn(
-              "transition-[stroke-dashoffset] duration-300 ease-out",
+              "transition-[stroke-dashoffset] duration-200 ease-out",
               metricColorClass(variant, tone),
             )}
           />

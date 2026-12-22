@@ -24,7 +24,7 @@ export function EmptyState({
   iconVariant = "default",
 }: EmptyStateProps) {
   return (
-    <Empty className="rounded-xl border border-dashed border-border/70 bg-card/10">
+    <Empty className="rounded-xl border border-border/70 bg-card/40">
       <EmptyHeader>
         {icon ? <EmptyMedia variant={iconVariant}>{icon}</EmptyMedia> : null}
         <EmptyTitle>{title}</EmptyTitle>

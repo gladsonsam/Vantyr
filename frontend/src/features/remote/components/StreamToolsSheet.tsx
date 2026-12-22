@@ -1,7 +1,8 @@
 import { RemoteStatus } from "./RemoteStatus";
 import type { RefObject } from "react";
-import { Volume2, VolumeX } from "lucide-react";
+import { Minus, Plus } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
+import { Switch } from "@/components/common/SettingsSwitch";
 import type { MonitorInfo } from "@/api/types";
 import {
   STREAM_PRESET_OPTIONS,
@@ -26,7 +27,7 @@ const REMOTE_KEYS: [label: string, key: string][] = [
 const SELECT_CLASS =
   "h-9 w-full min-w-0 rounded-lg border border-input bg-input/30 px-2.5 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50";
 
-/** "More tools": gestures, clipboard, remote keys, view & stream, audio & notification, help. */
+/** What opens from the toolbar: the clipboard on its own, or view, keys, touch and notification. */
 type StreamToolsProps = {
   triggerRef: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
@@ -44,7 +45,7 @@ type StreamToolsProps = {
     onMode: (mode: TouchMode) => void;
     onAction: (action: TouchAction) => void;
   };
-  clipboard: { open: boolean; supported: boolean; onToggle: () => void };
+  clipboard: { open: boolean; supported: boolean };
   onKey: (key: string) => void;
   onClipboardShortcut: (key: "c" | "v") => void;
   view: {
@@ -63,15 +64,9 @@ type StreamToolsProps = {
     onMonitor: (index: number) => void;
     onReconnect: (() => void) | null;
   };
-  audio: {
-    show: boolean;
-    disabled: boolean;
-    active: boolean;
-    onToggle: () => void;
-    note?: string;
-  };
+  /** Why there is no desktop sound, when that needs saying. */
+  audioNote?: string;
   onNotify: (() => void) | null;
-  activeApp?: string;
   /** Whether going fullscreen also takes control. */
   fullscreenControl: { enabled: boolean; onChange: (enabled: boolean) => void };
 };
@@ -87,244 +82,245 @@ export function StreamToolsSheet({
   onClipboardShortcut,
   view,
   stream,
-  audio,
+  audioNote,
   onNotify,
-  activeApp,
   fullscreenControl,
 }: StreamToolsProps) {
-  const { agentId, inputEnabled, pointerEnabled, leaseToken } = control;
   return (
-    <RemoteToolsSheet triggerRef={triggerRef} onClose={onClose}>
-      <RemoteStatus
-        error={message.alert ? message.text : ""}
-        note={message.alert ? "" : message.text}
-        onReconnect={stream.onReconnect}
-      />
-      <section className="remote-tool-group">
-        <Button
-          type="button"
-          variant="ghost"
-          className="remote-tool-group-toggle"
-          aria-expanded={clipboard.open}
-          onClick={clipboard.onToggle}
-        >
-          Text clipboard
-          <span aria-hidden="true">{clipboard.open ? "−" : "+"}</span>
-        </Button>
-        {clipboard.open && (
-          <div className="remote-tool-group-content">
-            {inputEnabled && leaseToken ? (
-              <RemoteClipboardPanel
-                key={`${agentId}:${leaseToken}`}
-                agentId={agentId}
-                controlToken={leaseToken}
-                supported={clipboard.supported}
-              />
-            ) : (
-              <p role="status">Take control to use the clipboard.</p>
-            )}
-          </div>
-        )}
-      </section>
-      <RemoteToolGroup title="Pointer & gestures">
-        <div className="remote-tool-fields">
-          <label>
-            Touch mode{" "}
-            <select
-              className={SELECT_CLASS}
-              aria-label="Touch mode"
-              value={touch.mode}
-              onChange={(event) => touch.onMode(event.target.value as TouchMode)}
-            >
-              <option value="direct">Direct touch</option>
-              <option value="trackpad">Trackpad</option>
-            </select>
-          </label>
-          <label>
-            Touch action{" "}
-            <select
-              className={SELECT_CLASS}
-              aria-label="Touch action"
-              value={touch.action}
-              onChange={(event) => touch.onAction(event.target.value as TouchAction)}
-            >
-              <option value="tap" disabled={!pointerEnabled}>
-                Tap / move pointer
-              </option>
-              <option value="right" disabled={!pointerEnabled}>
-                Right click
-              </option>
-              <option value="drag" disabled={!pointerEnabled}>
-                Drag
-              </option>
-              <option value="scroll" disabled={!inputEnabled}>
-                Scroll
-              </option>
-              <option value="pan">Pan local view</option>
-            </select>
-          </label>
-        </div>
-        <p className="remote-tool-hint">Trackpad: swipe moves, tap clicks.</p>
-      </RemoteToolGroup>
-      <RemoteToolGroup title="Remote keys">
-        <div className="remote-tool-buttons">
-          <Button
-            variant="outline"
-            type="button"
-            disabled={!inputEnabled}
-            onClick={() => onClipboardShortcut("c")}
-          >
-            Copy selection on device
-          </Button>
-          <Button
-            variant="outline"
-            type="button"
-            disabled={!inputEnabled}
-            onClick={() => onClipboardShortcut("v")}
-          >
-            Paste device clipboard
-          </Button>
-        </div>
-        <div className="remote-shortcuts">
-          {REMOTE_KEYS.map(([label, key]) => (
-            <Button
-              variant="outline"
-              key={key}
-              type="button"
-              disabled={!inputEnabled}
-              aria-label={`Remote ${key}`}
-              onClick={() => onKey(key)}
-            >
-              {label}
-            </Button>
-          ))}
-        </div>
-      </RemoteToolGroup>
-      <RemoteToolGroup title="View & stream">
-        <div className="remote-tool-buttons">
-          <Button
-            variant="outline"
-            type="button"
-            aria-label="Zoom in locally"
-            disabled={!view.enabled || view.zoom >= 4}
-            onClick={view.onZoomIn}
-          >
-            Zoom +
-          </Button>
-          <Button
-            variant="outline"
-            type="button"
-            aria-label="Zoom out locally"
-            disabled={!view.enabled || view.zoom <= 1}
-            onClick={view.onZoomOut}
-          >
-            Zoom −
-          </Button>
-          <Button variant="outline" type="button" onClick={view.onFit}>
-            Fit view ({view.zoom}×)
-          </Button>
-        </div>
-        <div className="remote-tool-fields">
-          <label>
-            Stream quality{" "}
-            <select
-              className={SELECT_CLASS}
-              aria-label="Stream quality"
-              disabled={stream.disabled}
-              value={stream.preset}
-              onChange={(event) => stream.onPreset(event.target.value as StreamPreset)}
-            >
-              {STREAM_PRESET_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {stream.monitors && (
-            <label>
-              Monitor{" "}
-              <select
-                className={SELECT_CLASS}
-                aria-label="Monitor"
-                disabled={stream.disabled}
-                value={stream.selectedMonitor}
-                onChange={(event) => stream.onMonitor(Number(event.target.value))}
-              >
-                {stream.monitors.map((monitor, index) => (
-                  <option
-                    key={
-                      monitor.index ??
-                      `${monitor.name}:${monitor.x}:${monitor.y}:${monitor.primary}`
-                    }
-                    value={index}
-                  >
-                    {monitorLabel(monitor, index)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-        </div>
-        <p className="remote-tool-hint">
-          {STREAM_PRESET_OPTIONS.find((option) => option.value === stream.preset)?.description}
-        </p>
-        {stream.onReconnect && (
-          <Button variant="outline" type="button" onClick={stream.onReconnect}>
-            Reconnect live view
-          </Button>
-        )}
-      </RemoteToolGroup>
-      <RemoteToolGroup title="Fullscreen">
-        <div className="remote-tool-buttons">
-          <Button
-            variant="outline"
-            type="button"
-            aria-pressed={fullscreenControl.enabled}
-            onClick={() => fullscreenControl.onChange(!fullscreenControl.enabled)}
-          >
-            Fullscreen also takes control: {fullscreenControl.enabled ? "On" : "Off"}
-          </Button>
-        </div>
-      </RemoteToolGroup>
-      <AudioTools audio={audio} onNotify={onNotify} />
-      <RemoteToolGroup title="Help">
-        <p className="remote-tool-hint">Pan and zoom only change your view.</p>
-        <p className="remote-tool-hint">
-          Use Clipboard to bring copied device text back to this browser. Ctrl+Alt+Del is
-          unavailable.
-        </p>
-        {activeApp && <p className="remote-tool-hint">Active app: {activeApp}</p>}
-      </RemoteToolGroup>
+    <RemoteToolsSheet
+      title={clipboard.open ? "Clipboard" : "Screen tools"}
+      triggerRef={triggerRef}
+      onClose={onClose}
+    >
+      {message.alert ? (
+        <RemoteStatus error={message.text} note="" onReconnect={stream.onReconnect} />
+      ) : null}
+      {clipboard.open ? (
+        <ClipboardTools control={control} supported={clipboard.supported} />
+      ) : (
+        <>
+          <ViewTools
+            view={view}
+            stream={stream}
+            audioNote={audioNote}
+            fullscreenControl={fullscreenControl}
+          />
+          {control.inputEnabled ? (
+            <KeyTools onKey={onKey} onClipboardShortcut={onClipboardShortcut} onNotify={onNotify} />
+          ) : null}
+          <TouchTools control={control} touch={touch} />
+        </>
+      )}
     </RemoteToolsSheet>
   );
 }
 
-function AudioTools({ audio, onNotify }: Pick<StreamToolsProps, "audio" | "onNotify">) {
+function ClipboardTools({
+  control: { agentId, inputEnabled, leaseToken },
+  supported,
+}: Pick<StreamToolsProps, "control"> & { supported: boolean }) {
   return (
-    <RemoteToolGroup title="Audio & notification">
-      <div className="remote-tool-buttons">
-        {audio.show && (
+    <div className="remote-tool-group-content">
+      {inputEnabled && leaseToken ? (
+        <RemoteClipboardPanel
+          key={`${agentId}:${leaseToken}`}
+          agentId={agentId}
+          controlToken={leaseToken}
+          supported={supported}
+        />
+      ) : (
+        <p role="status">Take control to use the clipboard.</p>
+      )}
+    </div>
+  );
+}
+
+function ViewTools({
+  view,
+  stream,
+  audioNote,
+  fullscreenControl,
+}: Pick<StreamToolsProps, "view" | "stream" | "audioNote" | "fullscreenControl">) {
+  return (
+    <RemoteToolGroup title="View">
+      <div className="remote-tool-fields">
+        <label>
+          Quality{" "}
+          <select
+            className={SELECT_CLASS}
+            aria-label="Stream quality"
+            disabled={stream.disabled}
+            value={stream.preset}
+            onChange={(event) => stream.onPreset(event.target.value as StreamPreset)}
+          >
+            {STREAM_PRESET_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value} title={option.description}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {stream.monitors && (
+          <label>
+            Monitor{" "}
+            <select
+              className={SELECT_CLASS}
+              aria-label="Monitor"
+              disabled={stream.disabled}
+              value={stream.selectedMonitor}
+              onChange={(event) => stream.onMonitor(Number(event.target.value))}
+            >
+              {stream.monitors.map((monitor, index) => (
+                <option
+                  key={
+                    monitor.index ?? `${monitor.name}:${monitor.x}:${monitor.y}:${monitor.primary}`
+                  }
+                  value={index}
+                >
+                  {monitorLabel(monitor, index)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      <div className="remote-tool-row">
+        Zoom
+        <span className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            type="button"
+            aria-label="Zoom out"
+            disabled={!view.enabled || view.zoom <= 1}
+            onClick={view.onZoomOut}
+          >
+            <Minus aria-hidden="true" />
+          </Button>
+          <Button
+            variant="ghost"
+            type="button"
+            className="min-w-14 tabular-nums"
+            title="Fit the whole screen"
+            aria-label={`Zoom ${view.zoom} times: fit the whole screen`}
+            onClick={view.onFit}
+          >
+            {Math.round(view.zoom * 100)}%
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            type="button"
+            aria-label="Zoom in"
+            disabled={!view.enabled || view.zoom >= 4}
+            onClick={view.onZoomIn}
+          >
+            <Plus aria-hidden="true" />
+          </Button>
+        </span>
+      </div>
+      <label className="remote-tool-row">
+        Fullscreen takes control
+        <Switch
+          checked={fullscreenControl.enabled}
+          onCheckedChange={(next) => fullscreenControl.onChange(next)}
+        />
+      </label>
+      {audioNote && <p className="remote-tool-hint">{audioNote}</p>}
+    </RemoteToolGroup>
+  );
+}
+
+function KeyTools({
+  onKey,
+  onClipboardShortcut,
+  onNotify,
+}: Pick<StreamToolsProps, "onKey" | "onClipboardShortcut" | "onNotify">) {
+  return (
+    <RemoteToolGroup title="Send to the device">
+      <div className="remote-shortcuts">
+        {REMOTE_KEYS.map(([label, key]) => (
           <Button
             variant="outline"
+            key={key}
             type="button"
-            disabled={audio.disabled}
-            aria-pressed={audio.active}
-            onClick={audio.onToggle}
+            aria-label={`Remote ${key}`}
+            onClick={() => onKey(key)}
           >
-            {audio.active ? (
-              <Volume2 size={17} aria-hidden="true" />
-            ) : (
-              <VolumeX size={17} aria-hidden="true" />
-            )}
-            {audio.active ? "Mute desktop audio" : "Hear desktop audio"}
+            {label}
           </Button>
-        )}
-        <Button variant="outline" type="button" disabled={!onNotify} onClick={() => onNotify?.()}>
-          Send notification
-        </Button>
+        ))}
       </div>
-      {audio.note && <p className="remote-tool-hint">{audio.note}</p>}
+      <div className="remote-tool-buttons">
+        <Button
+          variant="outline"
+          type="button"
+          title="Presses Ctrl+C on the device"
+          onClick={() => onClipboardShortcut("c")}
+        >
+          Copy
+        </Button>
+        <Button
+          variant="outline"
+          type="button"
+          title="Presses Ctrl+V on the device"
+          onClick={() => onClipboardShortcut("v")}
+        >
+          Paste
+        </Button>
+        {onNotify ? (
+          <Button variant="outline" type="button" onClick={onNotify}>
+            Notification…
+          </Button>
+        ) : null}
+      </div>
+    </RemoteToolGroup>
+  );
+}
+
+function TouchTools({
+  control: { inputEnabled, pointerEnabled },
+  touch,
+}: Pick<StreamToolsProps, "control" | "touch">) {
+  return (
+    <RemoteToolGroup title="Touch">
+      <div className="remote-tool-fields">
+        <label>
+          Mode{" "}
+          <select
+            className={SELECT_CLASS}
+            aria-label="Touch mode"
+            value={touch.mode}
+            onChange={(event) => touch.onMode(event.target.value as TouchMode)}
+          >
+            <option value="direct">Direct</option>
+            <option value="trackpad">Trackpad</option>
+          </select>
+        </label>
+        <label>
+          Action{" "}
+          <select
+            className={SELECT_CLASS}
+            aria-label="Touch action"
+            value={touch.action}
+            onChange={(event) => touch.onAction(event.target.value as TouchAction)}
+          >
+            <option value="tap" disabled={!pointerEnabled}>
+              Tap
+            </option>
+            <option value="right" disabled={!pointerEnabled}>
+              Right click
+            </option>
+            <option value="drag" disabled={!pointerEnabled}>
+              Drag
+            </option>
+            <option value="scroll" disabled={!inputEnabled}>
+              Scroll
+            </option>
+            <option value="pan">Move the view</option>
+          </select>
+        </label>
+      </div>
     </RemoteToolGroup>
   );
 }

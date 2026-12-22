@@ -1,227 +1,113 @@
 import { useState } from "react";
-import { History, Undo2 } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@vantyr/ui/components/dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@vantyr/ui/components/select";
+import { Eye, GitCompare, Server, Undo2 } from "lucide-react";
 import { errorText, isApiError } from "@/api";
-import type { NetworkPolicyVersion } from "@/api/types/network";
 import {
   parseReportedRevision,
   usePolicyMutations,
-  useSetDesiredPolicyMutation,
   type GatewayStatus,
 } from "@/api/queries/network";
-import HoldButton from "@/components/react-bits/HoldButton";
-import StatusMark, { type StatusMarkStatus } from "@/components/react-bits/StatusMark";
-import { HelpTip } from "@/components/common/HelpTip";
-import { SettingsSection } from "@/features/network/components/SettingsSection";
+import type { NetworkPolicyVersion } from "@/api/types/network";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { RowActions } from "@/features/network/components/RowActions";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { CONFLICT_MESSAGE, formatBytes, shortHash } from "./policyDraft";
+import { ConfirmActionDialog } from "@/features/rules/components/ConfirmActionDialog";
+import { cn } from "@/lib/utils";
+import { Button } from "@vantyr/ui/components/button";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
+import { AssignRevisionDialog } from "./AssignRevisionDialog";
+import { CONFLICT_MESSAGE } from "./policyDraft";
 import { CompareRevisionDialog, ViewRevisionDialog } from "./PolicyRevisionDialogs";
 
-interface RevisionFacts {
-  desiredFor: GatewayStatus[];
-  reportedBy: GatewayStatus[];
-  failing: boolean;
+type Action = "view" | "compare" | "assign" | "rollback";
+
+interface RevisionState {
+  label: string;
+  tone: string;
+  /** Names the gateways behind the state, on hover. */
+  gateways?: string;
+  problem?: string;
 }
 
-function factsFor(revision: number, statuses: GatewayStatus[]): RevisionFacts {
-  const desiredFor = statuses.filter((s) => s.desired?.revision === revision);
-  const reportedBy = statuses.filter(
-    (s) =>
-      s.observation !== null &&
-      parseReportedRevision(s.observation.reportedAppliedRevision) === revision,
+/** Where a revision stands. "In use" is what the gateways themselves reported. */
+function revisionState(revision: number, statuses: GatewayStatus[]): RevisionState {
+  const assigned = statuses.filter((s) => s.desired?.revision === revision);
+  const using = statuses.filter(
+    (s) => parseReportedRevision(s.observation?.reportedAppliedRevision ?? null) === revision,
   );
-  const failing = desiredFor.some((s) => s.observation?.reportedFailure);
-  return { desiredFor, reportedBy, failing };
-}
-
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
-/** The one status line for a revision. "Reported" is the gateway's own, unverified claim. */
-function statusFor(f: RevisionFacts): { mark: StatusMarkStatus; text: string } {
-  const parts: string[] = [];
-  if (f.desiredFor.length > 0) parts.push(`Desired for ${plural(f.desiredFor.length, "gateway")}`);
-  if (f.reportedBy.length > 0) {
-    parts.push(`Reported applied by ${plural(f.reportedBy.length, "gateway")} (unverified)`);
+  const inUse = new Set(using);
+  const names = (list: GatewayStatus[]) => list.map((s) => s.gateway.label).join(", ");
+  const failed = assigned.find((s) => s.observation?.reportedFailure);
+  if (failed) {
+    return {
+      label: "Failed",
+      tone: "text-destructive",
+      problem: `${failed.gateway.label}: ${failed.observation?.reportedFailure}`,
+    };
   }
-  if (parts.length === 0) return { mark: "pending", text: "Saved, not assigned to a gateway" };
-  if (f.failing)
-    return { mark: "failed", text: `${parts.join(" / ")} / a gateway reports a failure` };
-  return { mark: f.reportedBy.length > 0 ? "done" : "running", text: parts.join(" / ") };
-}
-
-function conflictAware(error: unknown): string {
-  if (isApiError(error) && error.status === 409) return CONFLICT_MESSAGE;
-  return errorText(error);
-}
-
-function AssignDialog({
-  household,
-  revision,
-  statuses,
-  onClose,
-}: {
-  household: string;
-  revision: number;
-  statuses: GatewayStatus[];
-  onClose: () => void;
-}) {
-  const assign = useSetDesiredPolicyMutation(household);
-  const [gatewayId, setGatewayId] = useState("");
-  const choices = statuses.filter((s) => s.gateway.enabled && !s.gateway.revoked_at);
-  const chosen = choices.find((s) => s.gateway.id === gatewayId);
-  return (
-    <Dialog open onOpenChange={(open) => (open ? null : onClose())}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Assign r{revision} to a gateway</DialogTitle>
-        </DialogHeader>
-        {choices.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No active gateway to assign to.</p>
-        ) : (
-          <div className="space-y-2">
-            <Select value={gatewayId} onValueChange={(v) => setGatewayId(v ?? "")}>
-              <SelectTrigger aria-label="Gateway" className="w-full">
-                <SelectValue placeholder="Choose a gateway" />
-              </SelectTrigger>
-              <SelectContent>
-                {choices.map((s) => (
-                  <SelectItem key={s.gateway.id} value={s.gateway.id}>
-                    {s.gateway.label} ({s.gateway.kind.toUpperCase()})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            {chosen?.desired ? (
-              <p className="text-[0.8125rem] text-muted-foreground">
-                Replaces r{chosen.desired.revision} as this gateway’s desired revision.
-              </p>
-            ) : null}
-          </div>
-        )}
-        {assign.isError ? (
-          <p role="alert" className="text-[0.8125rem] font-medium text-destructive">
-            {conflictAware(assign.error)}
-          </p>
-        ) : null}
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            disabled={!chosen || assign.isPending}
-            onClick={() => assign.mutate({ gateway: gatewayId, revision }, { onSuccess: onClose })}
-          >
-            {assign.isPending ? "Assigning…" : "Assign as desired"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
+  if (assigned.some((s) => !inUse.has(s)))
+    return { label: "Waiting for gateway", tone: "text-warning", gateways: names(assigned) };
+  if (assigned.length > 0)
+    return { label: "In use", tone: "text-success", gateways: names(assigned) };
+  if (using.length > 0)
+    return { label: "Being replaced", tone: "text-warning", gateways: names(using) };
+  return { label: "Not in use", tone: "text-muted-foreground" };
 }
 
 function RevisionRow({
   version,
   latest,
-  facts,
-  rollbackBusy,
-  onRollback,
-  onAssign,
-  onView,
-  onCompare,
-  error,
+  state,
+  onAction,
 }: {
   version: NetworkPolicyVersion;
   latest: boolean;
-  facts: RevisionFacts;
-  rollbackBusy: boolean;
-  onRollback: () => void;
-  onAssign: () => void;
-  onView: () => void;
-  onCompare: () => void;
-  error: string | null;
+  state: RevisionState;
+  onAction: (action: Action) => void;
 }) {
-  const status = statusFor(facts);
+  const copyOf = version.rolled_back_from_revision;
   return (
-    <li className="px-5 py-4">
-      <div className="flex items-start gap-4">
-        <div className="pt-0.5">
-          <StatusMark
-            status={status.mark}
-            size={22}
-            color="var(--muted-foreground)"
-            doneColor="var(--success)"
-            errorColor="var(--destructive)"
-          />
-        </div>
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-baseline gap-x-3">
-            <span className="text-sm font-semibold">Revision {version.revision}</span>
-            {latest ? <span className="text-xs text-muted-foreground">Latest</span> : null}
-            {version.rolled_back_from_revision !== null ? (
-              <span className="text-xs text-muted-foreground">
-                Rolled back from r{version.rolled_back_from_revision}
-              </span>
-            ) : null}
-          </div>
-          <div className="text-[0.8125rem] leading-5">{status.text}</div>
-          <div className="text-xs text-muted-foreground">
-            {version.published_by ?? "Unknown author"} / <TimeAgo iso={version.published_at} /> /{" "}
-            <span className="tabular-nums" title={version.body_sha256}>
-              {shortHash(version.body_sha256)}
-            </span>{" "}
-            / {formatBytes(version.body_bytes)}
-          </div>
-          {error ? (
-            <p role="alert" className="text-[0.8125rem] font-medium text-destructive">
-              {error}
-            </p>
-          ) : null}
-        </div>
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <Button variant="outline" size="sm" onClick={onView}>
-            View
-          </Button>
-          <Button variant="outline" size="sm" onClick={onCompare}>
-            Compare
-          </Button>
-          <Button variant="outline" size="sm" onClick={onAssign}>
-            Assign to gateway…
-          </Button>
-          {latest ? null : (
-            <HoldButton
-              size="sm"
-              icon={<Undo2 className="size-4" />}
-              holdTime={900}
-              glow={false}
-              doneLabel="New revision saved"
-              backgroundColor="var(--muted)"
-              textColor="var(--foreground)"
-              fillColor="var(--primary)"
-              fillTextColor="var(--primary-foreground)"
-              disabled={rollbackBusy}
-              ariaLabel={`Hold to roll back to revision ${version.revision}`}
-              onHold={onRollback}
-            >
-              Roll back to this revision
-            </HoldButton>
-          )}
-        </div>
-      </div>
-    </li>
+    <TableRow>
+      <TableCell className="whitespace-nowrap">
+        <span className="font-medium">Revision {version.revision}</span>
+        {copyOf === null ? null : (
+          <span className="ml-3 hidden text-muted-foreground lg:inline">Copy of {copyOf}</span>
+        )}
+      </TableCell>
+      <TableCell>
+        <span className={cn("font-medium whitespace-nowrap", state.tone)} title={state.gateways}>
+          {state.label}
+        </span>
+        {state.problem ? (
+          <span className="block text-[0.8125rem] text-destructive">{state.problem}</span>
+        ) : null}
+      </TableCell>
+      <TableCell className="hidden max-w-0 truncate text-muted-foreground sm:table-cell">
+        {version.published_by ?? "Unknown"}
+      </TableCell>
+      <TableCell className="text-right whitespace-nowrap text-muted-foreground">
+        <TimeAgo iso={version.published_at} />
+      </TableCell>
+      <TableCell className="w-px">
+        <RowActions
+          name={`revision ${version.revision}`}
+          actions={[
+            { label: "View", icon: <Eye />, onSelect: () => onAction("view") },
+            { label: "Compare", icon: <GitCompare />, onSelect: () => onAction("compare") },
+            { label: "Assign", icon: <Server />, onSelect: () => onAction("assign") },
+            ...(latest
+              ? []
+              : [{ label: "Roll back", icon: <Undo2 />, onSelect: () => onAction("rollback") }]),
+          ]}
+        />
+      </TableCell>
+    </TableRow>
   );
 }
 
@@ -230,113 +116,122 @@ export function PolicyHistoryCard({
   household,
   versions,
   statuses,
+  statesKnown,
   hasMore,
   loadingMore,
   onLoadMore,
+  onSaved,
 }: {
   household: string;
   versions: NetworkPolicyVersion[];
   statuses: GatewayStatus[];
+  /** False when the gateways could not be loaded, so nothing can be said about what is in use. */
+  statesKnown: boolean;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
+  onSaved: (revision: number) => void;
 }) {
   const { rollback } = usePolicyMutations(household);
-  const [assigning, setAssigning] = useState<number | null>(null);
-  const [viewing, setViewing] = useState<number | null>(null);
-  const [comparing, setComparing] = useState<number | null>(null);
-  const [failed, setFailed] = useState<{ revision: number; message: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const latestRevision = versions[0]?.revision;
+  const [open, setOpen] = useState<{ action: Action; revision: number } | null>(null);
+  const latest = versions[0]?.revision;
+  const close = () => setOpen(null);
 
-  const doRollback = (source: number) => {
-    setFailed(null);
-    setNotice(null);
+  const rollBack = (source: number) =>
     rollback.mutate(
       {
         source_revision: source,
-        ...(latestRevision !== undefined ? { expected_revision: latestRevision } : {}),
+        ...(latest === undefined ? {} : { expected_revision: latest }),
       },
-      {
-        onSuccess: (saved) =>
-          setNotice(
-            `Saved as revision ${saved.revision}, copied from r${source}. It is not assigned to any gateway yet.`,
-          ),
-        onError: (error) => setFailed({ revision: source, message: conflictAware(error) }),
-      },
+      { onSuccess: (saved) => onSaved(saved.revision), onSettled: close },
     );
-  };
 
   return (
-    <SettingsSection
-      title="History"
-      description="Every saved revision, newest first. A revision is a proposal until a gateway is told to use it."
-      icon={<History />}
-      action={
-        <HelpTip label="About rolling back">
-          Rolling back never edits or deletes history. It saves a copy of the chosen revision as a
-          new revision, which you then assign to gateways. History is bounded; the oldest revisions
-          are pruned except ones a gateway still wants.
-        </HelpTip>
-      }
-    >
-      {notice ? (
-        <p role="status" className="px-5 py-3 text-[0.8125rem] text-success">
-          {notice}
+    <SectionCard rows title="History">
+      {rollback.isError ? (
+        <p role="alert" className="px-5 py-3 text-sm font-medium text-destructive">
+          {rollbackError(rollback.error)}
         </p>
       ) : null}
-      {versions.length === 0 ? (
-        <p className="px-5 py-4 text-sm text-muted-foreground">
-          No revisions yet. Compose the first one below.
+      {statesKnown ? null : (
+        <p role="alert" className="px-5 py-3 text-sm font-medium text-destructive">
+          Couldn’t load the gateways, so it isn’t known which revision is in use.
         </p>
+      )}
+      {versions.length === 0 ? (
+        <SectionEmpty>No policies yet</SectionEmpty>
       ) : (
-        <ul className="divide-y divide-border/50">
-          {versions.map((v) => (
-            <RevisionRow
-              key={v.revision}
-              version={v}
-              latest={v.revision === latestRevision}
-              facts={factsFor(v.revision, statuses)}
-              rollbackBusy={rollback.isPending}
-              onRollback={() => doRollback(v.revision)}
-              onAssign={() => setAssigning(v.revision)}
-              onView={() => setViewing(v.revision)}
-              onCompare={() => setComparing(v.revision)}
-              error={failed?.revision === v.revision ? failed.message : null}
-            />
-          ))}
-        </ul>
+        <Table className="[&_td]:px-5 [&_th]:px-5">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Revision</TableHead>
+              <TableHead>State</TableHead>
+              <TableHead className="hidden w-1/3 sm:table-cell">Saved by</TableHead>
+              <TableHead className="text-right">Saved</TableHead>
+              <TableHead>
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {versions.map((v) => (
+              <RevisionRow
+                key={v.revision}
+                version={v}
+                latest={v.revision === latest}
+                state={
+                  statesKnown
+                    ? revisionState(v.revision, statuses)
+                    : { label: "Unknown", tone: "text-muted-foreground" }
+                }
+                onAction={(action) => setOpen({ action, revision: v.revision })}
+              />
+            ))}
+          </TableBody>
+        </Table>
       )}
       {hasMore ? (
-        <div className="px-5 py-3">
-          <Button variant="outline" size="sm" disabled={loadingMore} onClick={onLoadMore}>
+        <div className="px-5 py-3 text-center">
+          <Button variant="ghost" size="sm" disabled={loadingMore} onClick={onLoadMore}>
             {loadingMore ? "Loading…" : "Load more"}
           </Button>
         </div>
       ) : null}
-      {viewing !== null ? (
-        <ViewRevisionDialog
-          household={household}
-          revision={viewing}
-          onClose={() => setViewing(null)}
-        />
+      {open?.action === "view" ? (
+        <ViewRevisionDialog household={household} revision={open.revision} onClose={close} />
       ) : null}
-      {comparing !== null ? (
+      {open?.action === "compare" ? (
         <CompareRevisionDialog
           household={household}
-          revision={comparing}
+          revision={open.revision}
           versions={versions}
-          onClose={() => setComparing(null)}
+          onClose={close}
         />
       ) : null}
-      {assigning !== null ? (
-        <AssignDialog
+      {open?.action === "assign" ? (
+        <AssignRevisionDialog
           household={household}
-          revision={assigning}
+          revision={open.revision}
           statuses={statuses}
-          onClose={() => setAssigning(null)}
+          onClose={close}
         />
       ) : null}
-    </SettingsSection>
+      <ConfirmActionDialog
+        open={open?.action === "rollback"}
+        pending={rollback.isPending}
+        title={open ? `Roll back to revision ${open.revision}?` : ""}
+        confirmLabel="Roll back"
+        onClose={close}
+        onConfirm={() => {
+          if (open) rollBack(open.revision);
+        }}
+      >
+        This saves a copy as a new revision, ready to assign to a gateway.
+      </ConfirmActionDialog>
+    </SectionCard>
   );
+}
+
+function rollbackError(error: unknown): string {
+  return isApiError(error) && error.status === 409 ? CONFLICT_MESSAGE : errorText(error);
 }

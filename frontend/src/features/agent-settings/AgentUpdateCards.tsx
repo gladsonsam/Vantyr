@@ -1,134 +1,155 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleCheck, CircleHelp, Clock, CloudDownload } from "lucide-react";
+import { CloudDownload } from "lucide-react";
 import { api, errorText } from "@/api";
 import { settingsKeys, settingsQueries } from "@/api/queries/settings";
 import { useServerVersionPayload } from "@/api/serverVersionStore";
-import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
-import { Card, CardContent } from "@vantyr/ui/components/card";
+import { Button, buttonVariants } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { ToggleGroup, ToggleGroupItem } from "@vantyr/ui/components/toggle-group";
+import { SectionCard } from "@/components/common/SectionCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
+import {
+  SettingsCardBody,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/components/SettingsLayout";
+import { notify } from "@/app/providers/notifications";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { cn } from "@/lib/utils";
-import { normalizeVersion } from "@/features/fleet/lib/fleetUtils";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import type { OsKind } from "@/components/common/OsBadge";
+import {
+  agentUpdateState,
+  requestAgentUpdate,
+  useAgentUpdateRequests,
+  type AgentUpdateState,
+} from "@/features/agent-update/agentUpdates";
+import { useNow } from "@/features/network/lib/useNow";
 import {
   autoUpdateChoice,
-  autoUpdateEffective,
-  updateRequestOutcome,
   versionLabel,
   versionState,
   type AutoUpdateChoice,
-  type UpdateRequest,
   type VersionState,
 } from "./updatePolicy";
 
-const VERSION_STATUS: Record<VersionState, { text: string; Icon: typeof Clock; tone: string }> = {
-  available: { text: "A newer version is available", Icon: CloudDownload, tone: "text-warning" },
-  current: { text: "Up to date", Icon: CircleCheck, tone: "text-success" },
-  "latest-unknown": {
-    text: "The latest version is unknown",
-    Icon: CircleHelp,
-    tone: "text-muted-foreground",
-  },
-  "installed-unknown": {
-    text: "This device has not reported its version",
-    Icon: CircleHelp,
-    tone: "text-muted-foreground",
-  },
+const VERSION_STATUS: Record<VersionState, { text: string; tone: string }> = {
+  available: { text: "Update available", tone: "text-warning" },
+  current: { text: "Up to date", tone: "text-success" },
+  "latest-unknown": { text: "Latest version unknown", tone: "text-muted-foreground" },
+  "installed-unknown": { text: "Not reported yet", tone: "text-muted-foreground" },
 };
 
-function timeOf(at: number) {
-  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
+const UPDATE_STATUS: Partial<Record<AgentUpdateState, string>> = {
+  offline: "Turn the device on to update it",
+  manual: "Update it on the device",
+  updating: "Updating, the device goes offline for a moment",
+};
 
-/** Installed version against the latest, with an admin "Update now" when a newer one exists. */
+/** Installed version against the latest, and the update itself when there is one. */
 export function AgentUpdateCard({
   agentId,
   agentOnline,
   agentVersion,
-  isAdmin,
+  os,
+  canOperate,
 }: {
   agentId: string;
   agentOnline: boolean;
   agentVersion: string | null;
-  isAdmin: boolean;
+  os: OsKind;
+  canOperate: boolean;
 }) {
-  const latestAgentVersion = useServerVersionPayload()?.latest_agent_version ?? null;
-  const state = versionState(agentVersion, latestAgentVersion);
-  const queryClient = useQueryClient();
-  const [request, setRequest] = useState<UpdateRequest | null>(null);
-  const updateNow = useMutation({
-    mutationFn: () => api.agentUpdateNow(agentId),
-    // Only the command was sent. Whether the update happened is read from the version the device reports afterwards.
-    onSuccess: () => {
-      setRequest({ at: Date.now(), from: normalizeVersion(agentVersion) });
-      return queryClient.invalidateQueries({ queryKey: ["agents"] });
-    },
+  const payload = useServerVersionPayload();
+  const latest = payload?.latest_agent_version ?? null;
+  const request = useAgentUpdateRequests()[agentId];
+  const now = useNow();
+  const update = agentUpdateState({
+    version: agentVersion,
+    latest,
+    online: agentOnline,
+    os,
+    request,
+    now,
   });
-  const outcome = updateRequestOutcome(request, agentVersion);
-  const { text, Icon, tone } = VERSION_STATUS[state];
-  const waiting = outcome?.kind === "waiting";
+  const { text, tone } = VERSION_STATUS[versionState(agentVersion, latest)];
+  const start = () => void requestAgentUpdate(agentId, agentVersion);
 
   return (
-    <Card className="gap-0 py-0">
-      <CardContent className="flex flex-col gap-4 p-5 text-sm">
-        <dl className="flex flex-wrap gap-x-10 gap-y-3">
-          <div>
-            <dt className="text-muted-foreground">Installed</dt>
-            <dd className="text-lg font-semibold tabular-nums">{versionLabel(agentVersion)}</dd>
-          </div>
-          <div>
-            <dt className="text-muted-foreground">Latest</dt>
-            <dd className="text-lg font-semibold tabular-nums">
-              {versionLabel(latestAgentVersion)}
-            </dd>
-          </div>
-        </dl>
-        <p className={cn("flex items-center gap-2", tone)}>
-          <Icon aria-hidden="true" className="size-4 shrink-0" />
-          <span>{text}</span>
-        </p>
-
-        {updateNow.error && (
-          <Alert variant="destructive">
-            <AlertDescription>{errorText(updateNow.error)}</AlertDescription>
-          </Alert>
-        )}
-        {outcome?.kind === "changed" && (
-          <p role="status" className="text-success">
-            The device now reports v{outcome.to} (was v{outcome.from}).
-          </p>
-        )}
-        {waiting && (
-          <p role="status" className="flex items-start gap-2 text-muted-foreground">
-            <Clock aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-            <span>
-              Update requested at {timeOf(outcome.at)}. It is not finished until the device restarts
-              and reports a new version.
+    <SettingsSection
+      title="Agent version"
+      action={
+        canOperate ? (
+          <UpdateAction
+            update={update}
+            latest={latest}
+            url={payload?.releases_url}
+            onStart={start}
+          />
+        ) : undefined
+      }
+    >
+      {update === "failed" ? (
+        <SettingsCardBody>
+          <ActionNotice
+            title="The update didn’t finish"
+            action={canOperate ? <RetryButton onClick={start} /> : undefined}
+          >
+            {request?.error ?? `Still on ${versionLabel(agentVersion)} after 5 minutes.`}
+          </ActionNotice>
+        </SettingsCardBody>
+      ) : null}
+      <SettingsRow label="Installed" layout="switch">
+        <span className="flex flex-wrap justify-end gap-x-5 text-sm">
+          {update === "failed" ? null : (
+            <span role="status" className={cn("font-medium", tone)}>
+              {UPDATE_STATUS[update] ?? text}
             </span>
-          </p>
-        )}
-
-        {state === "available" && isAdmin && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <Button
-              disabled={updateNow.isPending || !agentOnline}
-              onClick={() => updateNow.mutate()}
-            >
-              {updateNow.isPending && <Spinner />} {waiting ? "Request again" : "Update now"}
-            </Button>
-            {!agentOnline && (
-              <span className="text-muted-foreground">Available when the device is online.</span>
-            )}
-          </div>
-        )}
-        {state === "available" && !isAdmin && (
-          <p className="text-muted-foreground">Only admins can start an update.</p>
-        )}
-      </CardContent>
-    </Card>
+          )}
+          <span className="tabular-nums">{versionLabel(agentVersion)}</span>
+        </span>
+      </SettingsRow>
+      {/* Up to date says it already; the latest number only matters when it is another one. */}
+      {versionState(agentVersion, latest) === "current" ? null : (
+        <SettingsRow label="Latest" layout="switch">
+          <span className="text-sm tabular-nums">{versionLabel(latest)}</span>
+        </SettingsRow>
+      )}
+    </SettingsSection>
   );
+}
+
+function UpdateAction({
+  update,
+  latest,
+  url,
+  onStart,
+}: {
+  update: AgentUpdateState;
+  latest: string | null;
+  url: string | undefined;
+  onStart: () => void;
+}) {
+  if (update === "available" || update === "updating") {
+    const updating = update === "updating";
+    return (
+      <Button size="sm" disabled={updating} onClick={onStart}>
+        {updating ? <Spinner /> : <CloudDownload />} {updating ? "Updating" : "Update now"}
+      </Button>
+    );
+  }
+  if (update === "manual" && url) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        className={buttonVariants({ variant: "outline", size: "sm" })}
+      >
+        <CloudDownload /> Get {versionLabel(latest)}
+      </a>
+    );
+  }
+  return null;
 }
 
 /** Whether this agent installs updates by itself: the global default, or forced on or off here. */
@@ -144,83 +165,56 @@ export function AgentAutoUpdateCard({ agentId, isAdmin }: { agentId: string; isA
       enabled === null
         ? api.agentAutoUpdateAgentDelete(agentId)
         : api.agentAutoUpdateAgentPut(agentId, { enabled }),
-    onSuccess: (s) => queryClient.setQueryData(settingsKeys.agentAutoUpdate(agentId), s),
+    onSuccess: (s) => {
+      queryClient.setQueryData(settingsKeys.agentAutoUpdate(agentId), s);
+      notify.success("Automatic updates saved");
+    },
   });
 
   if (autoUpdQuery.isPending) return null;
   if (!autoUpdQuery.data) {
     return (
       <LoadFailedCard
-        message={
-          autoUpdQuery.error
-            ? errorText(autoUpdQuery.error)
-            : "Automatic update settings are unavailable."
-        }
+        message="Couldn’t load automatic updates"
+        detail={autoUpdQuery.error ? errorText(autoUpdQuery.error) : undefined}
         onRetry={() => void autoUpdQuery.refetch()}
       />
     );
   }
 
   const choice = autoUpdateChoice(override);
-  const defaultLabel =
-    globalEnabled == null ? "Server default" : `Server default (${globalEnabled ? "on" : "off"})`;
   const choose = (next: AutoUpdateChoice) => {
     if (!isAdmin || next === choice) return;
     save.mutate(next === "inherit" ? null : next === "on");
   };
   const error = save.error ?? autoUpdQuery.error;
+  const disabled = save.isPending || !isAdmin;
 
   return (
-    <Card className="gap-0 py-0">
-      <CardContent className="flex flex-col gap-3 p-5 text-sm">
-        <h3 className="text-base font-medium">Automatic updates</h3>
-        {error && (
-          <Alert variant="destructive">
-            <AlertDescription>{errorText(error)}</AlertDescription>
-          </Alert>
-        )}
-        <div className="flex items-center gap-3">
-          <ToggleGroup
-            size="sm"
-            spacing={0}
-            className="max-w-full flex-wrap rounded-lg bg-muted/70 p-0.5"
-            aria-label="Install new versions automatically on this device"
-            value={[choice]}
-            disabled={save.isPending || !isAdmin}
-            onValueChange={(value) => {
-              const next = value[0] as AutoUpdateChoice | undefined;
-              if (next) choose(next);
-            }}
-          >
-            <ToggleGroupItem
-              value="inherit"
-              className="rounded-md! px-2.5 aria-pressed:bg-background pointer-coarse:h-9"
-            >
-              {defaultLabel}
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="on"
-              className="rounded-md! px-2.5 aria-pressed:bg-background pointer-coarse:h-9"
-            >
-              On
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="off"
-              className="rounded-md! px-2.5 aria-pressed:bg-background pointer-coarse:h-9"
-            >
-              Off
-            </ToggleGroupItem>
-          </ToggleGroup>
-          {save.isPending && <Spinner />}
-        </div>
-        <p className="text-muted-foreground">{autoUpdateEffective(globalEnabled, override)}</p>
-        {save.isSuccess && !error && (
-          <p role="status" className="text-success">
-            Saved. A connected device is sent it now; others get it when they next connect.
-          </p>
-        )}
-        {!isAdmin && <p className="text-muted-foreground">Only admins can change this.</p>}
-      </CardContent>
-    </Card>
+    <SectionCard rows label="Automatic updates">
+      <SettingsRow
+        label="Update automatically"
+        error={error ? errorText(error) : undefined}
+        controlClassName="md:items-center md:gap-3"
+      >
+        {save.isPending && <Spinner />}
+        <SegmentToggle
+          label="Update automatically"
+          className="w-fit"
+          value={choice}
+          onChange={choose}
+          options={[
+            { value: "inherit", label: defaultLabel(globalEnabled), disabled },
+            { value: "on", label: "On", disabled },
+            { value: "off", label: "Off", disabled },
+          ]}
+        />
+      </SettingsRow>
+    </SectionCard>
   );
+}
+
+function defaultLabel(globalEnabled: boolean | null): string {
+  if (globalEnabled === null) return "Default";
+  return globalEnabled ? "Default (on)" : "Default (off)";
 }

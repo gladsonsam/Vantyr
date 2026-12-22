@@ -1,3 +1,4 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -13,16 +14,24 @@ import {
 import { networkQueries } from "@/api/queries/network";
 import type { NetworkDevice } from "@/api/types/network";
 import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
+import { EmptyState } from "@/components/common/EmptyState";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
+import { SectionCard } from "@/components/common/SectionCard";
+import { PageLoading } from "@/features/network/components/PageLoading";
 import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
 import { useNetworkHousehold } from "../access/networkScope";
 import { useNetworkAdmin } from "../access/useNetworkAdmin";
+import { cn } from "@/lib/utils";
 import { HomeWifiSelector } from "./HomeWifiSelector";
 
 export function HomeWebProtectionPage() {
   const { id } = useNetworkHousehold();
   const admin = useNetworkAdmin(id);
-  return admin ? <Devices home={id} /> : <p>Ask a parent to set up web protection.</p>;
+  return admin ? (
+    <Devices home={id} />
+  ) : (
+    <p className="text-sm text-muted-foreground">Ask a parent to set up web protection.</p>
+  );
 }
 
 function Devices({ home }: { home: string }) {
@@ -71,12 +80,7 @@ function Devices({ home }: { home: string }) {
     devices.data?.devices.filter((device) => ["phone", "tablet"].includes(device.device_type)) ??
     [];
   const pending = setup.isPending || remove.isPending;
-  if (devices.isPending || saved.isPending)
-    return (
-      <div role="status">
-        <Spinner /> Loading devices…
-      </div>
-    );
+  if (devices.isPending || saved.isPending) return <PageLoading />;
   if (devices.isError || saved.isError)
     return (
       <LoadFailedCard
@@ -89,22 +93,16 @@ function Devices({ home }: { home: string }) {
     );
   return (
     <div className="space-y-6">
-      <SettingsPageHeader
-        title="Web protection"
-        description="Add extra website filtering to a phone or tablet."
-      />
+      <SettingsPageHeader title="Web protection" />
       <HomeWifiSelector home={home} />
-      <Link
-        to="/network/web-requests"
-        className="inline-flex items-center gap-2 text-sm font-medium text-primary underline-offset-4 hover:underline"
-      >
-        Web requests
-        <ExternalLink className="size-4" aria-hidden="true" />
-      </Link>
       {saved.data?.service.activity?.needs_attention ? (
-        <p role="status" className="text-sm text-destructive">
-          Web activity isn’t being saved. The connection needs attention.
-        </p>
+        <ActionNotice
+          tone="warning"
+          title="Web activity isn’t being saved"
+          action={<RetryButton label="Check again" onClick={() => void saved.refetch()} />}
+        >
+          The server couldn’t store the latest requests. It keeps trying.
+        </ActionNotice>
       ) : null}
       {link ? (
         <PrivateSetup
@@ -115,53 +113,54 @@ function Devices({ home }: { home: string }) {
         />
       ) : null}
       {setup.isError || remove.isError ? (
-        <p role="alert" className="text-sm text-destructive">
+        <ActionNotice
+          title={setup.isError ? "Couldn’t set up the device" : "Couldn’t remove the device"}
+        >
           {errorText(setup.error ?? remove.error)}
-        </p>
+        </ActionNotice>
       ) : null}
       {eligible.length ? (
-        <ul className="divide-y divide-border rounded-xl border border-border">
-          {eligible.map((device) => {
-            const savedSetup = saved.data?.devices.find((row) => row.device_id === device.id);
-            const current =
-              savedSetup &&
-              !savedSetup.revoked_at &&
-              savedSetup.authorization_current !== false &&
-              Date.parse(savedSetup.expires_at) > saved.dataUpdatedAt;
-            return (
-              <WebProtectionDevice
-                device={device}
-                current={current}
-                pending={pending}
-                wifi={wifi}
-                setConfirm={setConfirm}
-                setup={setup}
-                savedSetup={savedSetup}
-                key={device.id}
-              />
-            );
-          })}
-        </ul>
+        <SectionCard title="Phones and tablets" rows>
+          <ul className="divide-y divide-border/50">
+            {eligible.map((device) => {
+              const savedSetup = saved.data?.devices.find((row) => row.device_id === device.id);
+              const current =
+                savedSetup &&
+                !savedSetup.revoked_at &&
+                savedSetup.authorization_current !== false &&
+                Date.parse(savedSetup.expires_at) > saved.dataUpdatedAt;
+              return (
+                <WebProtectionDevice
+                  device={device}
+                  current={current}
+                  pending={pending}
+                  wifi={wifi}
+                  setConfirm={setConfirm}
+                  setup={setup}
+                  savedSetup={savedSetup}
+                  key={device.id}
+                />
+              );
+            })}
+          </ul>
+        </SectionCard>
       ) : (
-        <div className="space-y-3 rounded-xl border border-border p-6">
-          <Smartphone className="size-6 text-muted-foreground" aria-hidden="true" />
-          <p>Add a phone or tablet to get started.</p>
-          <Link
-            to="/network/household"
-            className="text-sm font-medium text-primary underline-offset-4 hover:underline"
-          >
-            People & devices
-          </Link>
-        </div>
+        <EmptyState
+          title="No phones or tablets"
+          icon={<Smartphone />}
+          iconVariant="icon"
+          action={
+            <Button
+              variant="outline"
+              size="sm"
+              nativeButton={false}
+              render={<Link to="/network/household" />}
+            >
+              Add a device
+            </Button>
+          }
+        />
       )}
-      <details className="text-sm">
-        <summary className="cursor-pointer text-muted-foreground">How it works</summary>
-        <p className="mt-3 max-w-prose text-muted-foreground">
-          The phone connects through your home using a supported connection app. You approve a home
-          certificate on the phone. Some apps do not accept this certificate; DNS blocking remains
-          separate. Removing access here does not remove the phone’s connection or certificate.
-        </p>
-      </details>
       <WebProtectionConfirmation
         confirm={confirm}
         pending={pending}
@@ -202,72 +201,70 @@ function PrivateSetup({
     /^#[A-Za-z0-9_-]{43}$/.test(url.hash) &&
     /^[A-Za-z0-9+/=]+$/.test(setup.setup_qr_svg_base64);
   return (
-    <section
-      aria-label={`Set up ${device.label}`}
-      className="space-y-4 rounded-xl border border-border p-5"
-    >
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="font-medium">Set up {device.label}</h2>
-        <Button size="icon" variant="ghost" aria-label="Close private setup" onClick={onClose}>
+    <SectionCard
+      title={`Set up ${device.label}`}
+      action={
+        <Button size="icon-sm" variant="ghost" aria-label="Close setup" onClick={onClose}>
           <X aria-hidden="true" />
         </Button>
-      </div>
+      }
+    >
       {!valid || expired ? (
         <p role="status" className="text-sm">
-          This setup link is unavailable. Close it and set up again.
+          This link has ended. Close it and set up again.
         </p>
       ) : (
-        <>
-          <div className="flex flex-col items-start gap-5 sm:flex-row sm:items-center">
-            <img
-              width={208}
-              height={208}
-              src={`data:image/svg+xml;base64,${setup.setup_qr_svg_base64}`}
-              alt={`Private setup code for ${device.label}`}
-              className="size-52 rounded-lg bg-white p-2"
-            />
-            <div className="space-y-3">
-              <p className="text-sm">Scan with this phone’s camera.</p>
-              <p className="text-sm text-muted-foreground">Private link / expires in 10 minutes</p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    void Promise.resolve()
-                      .then(() => navigator.clipboard.writeText(setup.setup_url))
-                      .then(
-                        () => {
-                          setCopied(true);
-                          setCopyError(false);
-                        },
-                        () => setCopyError(true),
-                      );
-                  }}
-                >
-                  <Copy aria-hidden="true" />
-                  {copied ? "Copied" : "Copy link"}
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => window.open(setup.setup_url, "_blank", "noopener,noreferrer")}
-                >
-                  <ExternalLink aria-hidden="true" />
-                  Open here
-                </Button>
-              </div>
-              {copyError ? (
-                <p role="alert" className="text-sm text-destructive">
-                  Couldn’t copy. Scan the code instead.
-                </p>
-              ) : null}
-              <p role="status" className="sr-only">
-                {copied ? "Setup link copied" : ""}
-              </p>
+        <div className="flex flex-col items-start gap-5 sm:flex-row sm:items-center">
+          <img
+            width={208}
+            height={208}
+            src={`data:image/svg+xml;base64,${setup.setup_qr_svg_base64}`}
+            alt={`Private setup code for ${device.label}`}
+            className="size-52 rounded-lg bg-white p-2"
+          />
+          <div className="space-y-3">
+            <p className="text-sm">
+              Scan this with the phone’s camera within{" "}
+              {Math.max(1, Math.round(Math.min(setup.expires_in_seconds, 600) / 60))} minutes.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  void Promise.resolve()
+                    .then(() => navigator.clipboard.writeText(setup.setup_url))
+                    .then(
+                      () => {
+                        setCopied(true);
+                        setCopyError(false);
+                      },
+                      () => setCopyError(true),
+                    );
+                }}
+              >
+                <Copy aria-hidden="true" />
+                {copied ? "Copied" : "Copy link"}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => window.open(setup.setup_url, "_blank", "noopener,noreferrer")}
+              >
+                <ExternalLink aria-hidden="true" />
+                Open here
+              </Button>
             </div>
+            {copyError ? (
+              <p role="alert" className="text-sm text-destructive">
+                Couldn’t copy. Scan the code instead.
+              </p>
+            ) : null}
+            <p role="status" className="sr-only">
+              {copied ? "Setup link copied" : ""}
+            </p>
           </div>
-        </>
+        </div>
       )}
-    </section>
+    </SectionCard>
   );
 }
 
@@ -299,16 +296,21 @@ function WebProtectionDevice({
   savedSetup: import("@/api/endpoints/homeWebProtection").HomeWebDevice | undefined;
 }) {
   return (
-    <li key={device.id} className="flex flex-wrap items-center gap-3 p-4">
-      <Smartphone className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <div className="min-w-0 flex-1">
-        <p className="break-words font-medium">{device.label}</p>
-        <p className="text-sm text-muted-foreground">
-          {current ? "Setup saved / connection not yet verified here" : "Not set up"}
-        </p>
-      </div>
+    <li className="flex items-center gap-3 px-5 py-3 text-sm">
+      <Smartphone
+        className={cn("size-4 shrink-0", current ? "text-success" : "text-muted-foreground")}
+        aria-hidden="true"
+      />
+      <span className="min-w-0 flex-1 truncate font-medium" title={device.label}>
+        {device.label}
+      </span>
+      <span className={cn("max-sm:hidden", current ? "text-success" : "text-muted-foreground")}>
+        {current ? "Ready to connect" : "Not set up"}
+      </span>
       <Button
-        variant={current ? "outline" : "default"}
+        variant="outline"
+        size="sm"
+        title={wifi.data?.scope ? undefined : "Choose your home Wi-Fi first"}
         disabled={pending || !wifi.data?.scope}
         onClick={() => (current ? setConfirm({ device, action: "replace" }) : setup.mutate(device))}
       >
@@ -318,7 +320,7 @@ function WebProtectionDevice({
       {savedSetup ? (
         <Button
           variant="ghost"
-          size="icon"
+          size="icon-sm"
           aria-label={`Remove web protection for ${device.label}`}
           disabled={pending}
           onClick={() => setConfirm({ device, action: "remove" })}
@@ -359,10 +361,8 @@ function WebProtectionConfirmation({
     <ConfirmDeleteDialog
       open={confirm !== null}
       pending={pending}
-      title={
-        confirm?.action === "replace" ? "Replace this phone’s setup?" : "Remove web protection?"
-      }
-      confirmLabel={confirm?.action === "replace" ? "Replace setup" : "Remove access"}
+      title={confirm?.action === "replace" ? "Set this device up again?" : "Remove web protection?"}
+      confirmLabel={confirm?.action === "replace" ? "Set up again" : "Remove"}
       onClose={() => setConfirm(null)}
       onConfirm={() => {
         if (confirm) {

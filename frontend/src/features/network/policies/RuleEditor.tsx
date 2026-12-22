@@ -19,7 +19,7 @@ import {
 
 const KINDS = Object.keys(MATCHER_LABEL) as SupportedMatcherKind[];
 
-export function RuleRow({
+function RuleRow({
   rule,
   denyOnly,
   error,
@@ -38,7 +38,7 @@ export function RuleRow({
   const path = isPathKind(rule.kind);
   return (
     <li className="space-y-2 py-3">
-      <div className="grid gap-2 md:grid-cols-[11rem_minmax(0,1fr)_6.5rem_auto] md:items-center">
+      <div className="grid gap-2 @lg:grid-cols-[11rem_minmax(0,1fr)_6.5rem_auto] @lg:items-center">
         <Select
           value={rule.kind}
           onValueChange={(v) => {
@@ -111,7 +111,13 @@ export function RuleRow({
             </SelectContent>
           </Select>
         )}
-        <Button variant="ghost" size="icon-sm" aria-label="Remove rule" onClick={onRemove}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Remove rule"
+          onClick={onRemove}
+        >
           <X />
         </Button>
       </div>
@@ -123,16 +129,11 @@ export function RuleRow({
       />
       {path ? (
         <p className="text-xs text-muted-foreground">
-          Applies to web requests only, never to DNS lookups. The part after a ? is never matched,
-          and a page you can only see inside a secure connection needs HTTPS inspection to be seen
-          at all.
+          Pages inside secure sites are only matched when HTTPS inspection is on.
         </p>
       ) : null}
       {rule.schedule ? (
-        <p className="text-xs text-muted-foreground">
-          Keeps the schedule it had in the revision you started from. Editing schedules is not
-          supported here yet.
-        </p>
+        <p className="text-xs text-muted-foreground">Keeps its schedule from the last revision.</p>
       ) : null}
       {shown ? (
         <p role="alert" className="text-xs font-medium text-destructive">
@@ -160,7 +161,7 @@ export function RuleList({
   onChange: (rules: EditorRule[]) => void;
 }) {
   return (
-    <div>
+    <div className="@container">
       {rules.length > 0 ? (
         <ul className="divide-y divide-border/50">
           {rules.map((rule, i) => (
@@ -175,12 +176,13 @@ export function RuleList({
           ))}
         </ul>
       ) : (
-        <p className="py-2 text-sm text-muted-foreground">No rules.</p>
+        <p className="text-sm text-muted-foreground">No rules.</p>
       )}
       <Button
+        type="button"
         variant="outline"
         size="sm"
-        className="mt-2"
+        className="mt-3"
         onClick={() => onChange([...rules, newRule(prefix, newEffect)])}
       >
         <Plus /> Add rule

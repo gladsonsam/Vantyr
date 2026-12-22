@@ -1,57 +1,30 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Button } from "@vantyr/ui/components/button";
-import { HelpTip } from "@/components/common/HelpTip";
 import { Label } from "@vantyr/ui/components/label";
 import { STALE_MESSAGE } from "./dnsEditor";
 
 export function Field({
   label,
   id,
-  help,
   error,
-  hint,
   children,
 }: {
   label: string;
   id: string;
-  help?: ReactNode;
   error?: string | null;
-  hint?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className="space-y-2">
-      <div className="flex items-center gap-1.5">
-        <Label htmlFor={id}>{label}</Label>
-        {help ? <HelpTip label={`About ${label}`}>{help}</HelpTip> : null}
-      </div>
+      <Label htmlFor={id}>{label}</Label>
       {children}
       {error ? (
         <p role="alert" className="text-xs text-destructive">
           {error}
         </p>
-      ) : hint ? (
-        <p className="text-xs text-muted-foreground">{hint}</p>
       ) : null}
     </div>
   );
-}
-
-/** Status as coloured text; never a chip. */
-export function ToneText({
-  tone,
-  children,
-}: {
-  tone: "success" | "warning" | "destructive" | "muted";
-  children: ReactNode;
-}) {
-  const color = {
-    success: "text-success",
-    warning: "text-warning",
-    destructive: "text-destructive",
-    muted: "text-muted-foreground",
-  }[tone];
-  return <span className={`inline-flex items-center gap-1.5 ${color}`}>{children}</span>;
 }
 
 /**
@@ -76,10 +49,7 @@ export function DnsBasisGuard({
   }, []);
   if (!stale) return null;
   return (
-    <div
-      role="alert"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 px-4 py-3 text-sm"
-    >
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm">
       <span className="text-warning">{STALE_MESSAGE}</span>
       <Button type="button" variant="outline" size="sm" onClick={onReload}>
         Reload

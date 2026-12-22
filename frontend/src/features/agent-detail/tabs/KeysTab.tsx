@@ -1,8 +1,5 @@
-import { Checkbox } from "@vantyr/ui/components/checkbox";
 import { Button } from "@vantyr/ui/components/button";
-import { DataTable } from "@/components/common/data-table/DataTable";
 import { DataTableColumnHeader } from "@/components/common/data-table/DataTableColumnHeader";
-import { DataTablePagination } from "@/components/common/data-table/DataTablePagination";
 import { createDataTableColumns } from "@/components/common/data-table/features";
 import { useDataTable } from "@/components/common/data-table/useDataTable";
 import { useId, useMemo, useState } from "react";
@@ -14,15 +11,9 @@ import { AppIcon } from "@/components/common/AppIcon";
 import type { AgentInfo, KeySession } from "@/api/types";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import { CapabilityNotice } from "@/features/agent-detail/components/CapabilityNotice";
-import {
-  LoadFailed,
-  MonitoringToolbar,
-} from "@/features/agent-detail/components/MonitoringToolbar";
-import {
-  isLongText,
-  listCountLabel,
-  titleRestatesApp,
-} from "@/features/agent-detail/lib/monitoring";
+import { MonitoringCard } from "@/features/agent-detail/components/MonitoringCard";
+import { isLongText, titleRestatesApp } from "@/features/agent-detail/lib/monitoring";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { DayTimeCell } from "@/components/common/data-table/DayTimeCell";
 
 interface KeystrokeEvent {
@@ -96,7 +87,7 @@ function TypedText({ text }: { text: string }) {
           aria-controls={id}
           onClick={() => setOpen((v) => !v)}
         >
-          {open ? "Show less" : `Show all ${text.length.toLocaleString()} characters`}
+          {open ? "Show less" : "Show all"}
         </Button>
       ) : null}
     </div>
@@ -121,38 +112,34 @@ function keystrokeColumns(agentId: string, showCorrected: boolean) {
       meta: { className: "whitespace-nowrap text-[13px] text-muted-foreground tabular-nums" },
     }),
     columnHelper.accessor("exe_name", {
-      header: ({ column }) => <DataTableColumnHeader column={column} title="Application" />,
+      header: ({ column }) => <DataTableColumnHeader column={column} title="App" />,
       cell: ({ row, table }) => {
         const item = row.original;
+        const window = titleRestatesApp(item.window_title, item.app_display, item.exe_name)
+          ? null
+          : item.window_title;
         return (
-          <div className="flex items-center gap-2">
-            <AppIcon agentId={agentId} exeName={item.exe_name} size={16} />
-            <button
-              type="button"
-              onClick={() => table.setGlobalFilter(item.exe_name ?? "")}
-              title={`Only show ${item.exe_name}`}
-              className="inline-flex min-h-7 cursor-pointer items-center p-0 text-left hover:underline max-sm:min-h-7 pointer-coarse:min-h-9"
-            >
-              {prettyAppLabel({ exeName: item.exe_name, appDisplay: item.app_display })}
-            </button>
+          <div className="flex items-start gap-2.5">
+            <AppIcon agentId={agentId} exeName={item.exe_name} size={18} />
+            <div className="min-w-0">
+              <button
+                type="button"
+                onClick={() => table.setGlobalFilter(item.exe_name ?? "")}
+                title={`Only show ${item.exe_name}`}
+                className="block max-w-full cursor-pointer truncate text-left hover:underline"
+              >
+                {prettyAppLabel({ exeName: item.exe_name, appDisplay: item.app_display })}
+              </button>
+              {window ? (
+                <div className="truncate text-[13px] text-muted-foreground" title={window}>
+                  {window}
+                </div>
+              ) : null}
+            </div>
           </div>
         );
       },
-      meta: { className: "whitespace-nowrap" },
-    }),
-    columnHelper.accessor("window_title", {
-      header: ({ column }) => <DataTableColumnHeader column={column} title="Window" />,
-      // A window called just like its app adds nothing to the row.
-      cell: ({ row }) => {
-        const item = row.original;
-        return titleRestatesApp(item.window_title, item.app_display, item.exe_name)
-          ? null
-          : item.window_title;
-      },
-      meta: {
-        className:
-          "max-w-56 text-[13px] text-muted-foreground whitespace-normal wrap-break-word max-sm:basis-full",
-      },
+      meta: { className: "sm:w-64 sm:max-w-64 whitespace-nowrap" },
     }),
     columnHelper.display({
       id: "keys",
@@ -167,16 +154,13 @@ function keystrokeColumns(agentId: string, showCorrected: boolean) {
         />
       ),
       meta: {
-        className:
-          "min-w-64 max-w-xl font-sans text-xs whitespace-normal wrap-break-word max-sm:order-first max-sm:basis-full",
+        className: "min-w-64 text-sm whitespace-normal wrap-break-word max-sm:basis-full",
       },
     }),
   ]);
 }
 
-const KEYS_LIMIT = 500;
-const KEYS_PAGE = { limit: KEYS_LIMIT };
-const SESSIONS = { one: "typing session", many: "typing sessions" };
+const KEYS_PAGE = { limit: 500 };
 const NO_KEYSTROKES: KeystrokeEvent[] = [];
 
 function toKeystrokeEvents({ rows }: { rows: KeySession[] }): KeystrokeEvent[] {
@@ -206,7 +190,6 @@ export function KeysTab({ agentId, agentInfo }: KeysTabProps) {
     select: toKeystrokeEvents,
   });
   const items = keysQuery.data ?? NO_KEYSTROKES;
-  const loading = keysQuery.isFetching;
 
   const columns = useMemo(() => keystrokeColumns(agentId, showCorrected), [agentId, showCorrected]);
   const table = useDataTable({
@@ -215,7 +198,6 @@ export function KeysTab({ agentId, agentInfo }: KeysTabProps) {
     initialSorting: [{ id: "timestamp", desc: true }],
     filterFn: matchesKeystroke,
   });
-  const filteringText = String(table.state.globalFilter ?? "");
 
   if (!keysAvailable) {
     return (
@@ -228,57 +210,23 @@ export function KeysTab({ agentId, agentInfo }: KeysTabProps) {
   }
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
-      <MonitoringToolbar
-        title="Typed text"
-        searchLabel="Search keystrokes"
-        placeholder="Search typing"
-        query={filteringText}
-        onQueryChange={table.setGlobalFilter}
-        count={listCountLabel({
-          shown: table.getFilteredRowModel().rows.length,
-          loaded: items.length,
-          limit: KEYS_LIMIT,
-          noun: SESSIONS,
-        })}
-        onRefresh={() => void keysQuery.refetch()}
-        refreshing={loading && items.length > 0}
-        actions={
-          <label
-            className="flex cursor-pointer items-center gap-2 px-1 text-sm text-muted-foreground"
-            title="Show every key press, including backspaces, instead of the text as typed"
-          >
-            <Checkbox
-              checked={showRaw}
-              onCheckedChange={(checked) => setShowRaw(checked === true)}
-              aria-label="Show raw keys"
-            />
-            Raw keys
-          </label>
-        }
-      />
-      {keysQuery.isError ? (
-        <LoadFailed what="typed text" onRetry={() => void keysQuery.refetch()} />
-      ) : null}
-      <div className="px-2 py-2">
-        <DataTable
-          dayGroupColumn="timestamp"
-          table={table}
-          loading={loading}
-          loadingText="Loading keystrokes…"
-          emptyText={
-            keysQuery.isError
-              ? "Nothing to show."
-              : filteringText
-                ? "No typing matches this search."
-                : "No keystrokes recorded yet."
-          }
-          bodyClassName="[&_td]:align-top"
+    <MonitoringCard
+      title="Keystrokes"
+      table={table}
+      query={keysQuery}
+      dayGroupColumn="timestamp"
+      empty="No typing recorded yet"
+      actions={
+        <SegmentToggle<"text" | "keys">
+          label="Show"
+          value={showRaw ? "keys" : "text"}
+          onChange={(next) => setShowRaw(next === "keys")}
+          options={[
+            { value: "text", label: "Text" },
+            { value: "keys", label: "Every key" },
+          ]}
         />
-      </div>
-      <div className="border-t border-foreground/[0.06] px-5 py-1 empty:hidden">
-        <DataTablePagination table={table} />
-      </div>
-    </div>
+      }
+    />
   );
 }

@@ -294,7 +294,6 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
   const disabled = !ready || busy !== null;
   return (
     <section className="remote-clipboard-panel" aria-label="Text clipboard">
-      <p>64 KiB max. Nothing transfers automatically.</p>
       {clipboardNote && <p role="note">{clipboardNote}</p>}
       {!supported && <p role="status">Clipboard not supported on this device.</p>}
       {supported && !ready && !message && !error && <p role="status">Verifying permission…</p>}

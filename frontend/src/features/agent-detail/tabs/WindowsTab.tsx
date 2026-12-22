@@ -1,12 +1,10 @@
 import { Activity, History } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
-import { DataTable } from "@/components/common/data-table/DataTable";
 import { DataTableColumnHeader } from "@/components/common/data-table/DataTableColumnHeader";
-import { DataTablePagination } from "@/components/common/data-table/DataTablePagination";
 import { createDataTableColumns } from "@/components/common/data-table/features";
 import { useDataTable } from "@/components/common/data-table/useDataTable";
 import { useCallback, useMemo } from "react";
-import { useQueries } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { agentQueries } from "@/api/queries/agents";
 import { prettyAppLabel } from "@/lib/appNames";
@@ -14,16 +12,15 @@ import { AppIcon } from "@/components/common/AppIcon";
 import { applyActivityStateToSearchParams } from "@/features/activity/activityUrl";
 import { useAgentToolsPath } from "@/features/agent-detail/agentToolsPath";
 import { agentRecallHref } from "@/features/recall/lib/recallUrl";
-import type { AgentInfo, WindowEvent as WindowEventRow, WindowTopRow } from "@/api/types";
+import type { AgentInfo, WindowEvent as WindowEventRow } from "@/api/types";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import { CapabilityNotice } from "@/features/agent-detail/components/CapabilityNotice";
 import {
-  LoadFailed,
-  MonitoringToolbar,
+  MonitoringCard,
   ROW_ACTIONS_CLASS,
   ROW_ACTION_BUTTON_CLASS,
-} from "@/features/agent-detail/components/MonitoringToolbar";
-import { listCountLabel, titleRestatesApp } from "@/features/agent-detail/lib/monitoring";
+} from "@/features/agent-detail/components/MonitoringCard";
+import { titleRestatesApp } from "@/features/agent-detail/lib/monitoring";
 import { DayTimeCell } from "@/components/common/data-table/DayTimeCell";
 
 interface WindowEvent {
@@ -33,14 +30,6 @@ interface WindowEvent {
   app_display?: string;
   timestamp: string;
   user?: string | null;
-}
-
-interface TopWindowRow {
-  app: string;
-  app_display?: string;
-  title: string;
-  focus_count: number;
-  last_ts: string;
 }
 
 interface WindowsTabProps {
@@ -100,16 +89,16 @@ function windowColumns(
       meta: { className: "whitespace-nowrap" },
     }),
     columnHelper.accessor("window_title", {
-      header: ({ column }) => <DataTableColumnHeader column={column} title="Window title" />,
+      header: ({ column }) => <DataTableColumnHeader column={column} title="Window" />,
       cell: ({ row }) => {
         const item = row.original;
         const title = titleRestatesApp(item.window_title, item.app_display, item.exe_name)
           ? ""
           : item.window_title;
         return (
-          <div className="flex items-start justify-between gap-2.5">
-            <span className="min-w-0 wrap-break-word">
-              {title || <span className="text-muted-foreground">Untitled window</span>}
+          <div className="flex items-center justify-between gap-2.5">
+            <span className="min-w-0 truncate text-muted-foreground" title={title || undefined}>
+              {title}
             </span>
             <span className={ROW_ACTIONS_CLASS}>
               {item.window_title?.trim() ? (
@@ -140,18 +129,13 @@ function windowColumns(
           </div>
         );
       },
-      meta: { className: "w-full max-sm:order-first max-sm:basis-full" },
+      meta: { className: "w-full max-w-0 max-sm:basis-full" },
     }),
   ]);
 }
 
-const WINDOWS_LIMIT = 500;
-const WINDOWS_PAGE = { limit: WINDOWS_LIMIT };
-const FOCUS_EVENTS = { one: "focus change", many: "focus changes" };
-const TOP_CHIPS = 3;
-const TOP_WINDOWS_PAGE = { limit: 20 };
+const WINDOWS_PAGE = { limit: 500 };
 const NO_WINDOWS: WindowEvent[] = [];
-const NO_TOP_WINDOWS: TopWindowRow[] = [];
 
 function toWindowEvents({ rows }: { rows: WindowEventRow[] }): WindowEvent[] {
   return rows.map((row, i) => ({
@@ -168,40 +152,15 @@ function toWindowEvents({ rows }: { rows: WindowEventRow[] }): WindowEvent[] {
   }));
 }
 
-function toTopWindows({ rows }: { rows: WindowTopRow[] }): TopWindowRow[] {
-  return rows.map((row) => ({
-    app: row.app ?? "",
-    app_display: row.app_display ?? "",
-    title: row.title ?? "",
-    focus_count: row.focus_count ?? 0,
-    last_ts: row.last_ts ?? "",
-  }));
-}
-
 export function WindowsTab({ agentId, agentInfo }: WindowsTabProps) {
   const navigate = useNavigate();
   const activeWindowAvailable = capabilityAvailable(agentInfo, "active_window");
-  const [windowsQuery, topWindowsQuery] = useQueries({
-    queries: [
-      {
-        ...agentQueries.windows(agentId, WINDOWS_PAGE),
-        enabled: activeWindowAvailable,
-        select: toWindowEvents,
-      },
-      {
-        ...agentQueries.topWindows(agentId, TOP_WINDOWS_PAGE),
-        enabled: activeWindowAvailable,
-        select: toTopWindows,
-      },
-    ],
+  const windowsQuery = useQuery({
+    ...agentQueries.windows(agentId, WINDOWS_PAGE),
+    enabled: activeWindowAvailable,
+    select: toWindowEvents,
   });
   const items = windowsQuery.data ?? NO_WINDOWS;
-  const topItems = topWindowsQuery.data ?? NO_TOP_WINDOWS;
-  const loading = windowsQuery.isFetching || topWindowsQuery.isFetching;
-  const fetchWindows = () => {
-    void windowsQuery.refetch();
-    void topWindowsQuery.refetch();
-  };
 
   const toolsPath = useAgentToolsPath();
   const openInActivity = useCallback(
@@ -228,7 +187,6 @@ export function WindowsTab({ agentId, agentInfo }: WindowsTabProps) {
     initialSorting: [{ id: "timestamp", desc: true }],
     filterFn: matchesWindow,
   });
-  const filteringText = String(table.state.globalFilter ?? "");
 
   if (!activeWindowAvailable) {
     return (
@@ -240,73 +198,13 @@ export function WindowsTab({ agentId, agentInfo }: WindowsTabProps) {
     );
   }
 
-  const failed = windowsQuery.isError;
-  const topChips = topItems.filter((t) => t.title.trim() || t.app).slice(0, TOP_CHIPS);
-
   return (
-    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
-      <MonitoringToolbar
-        title="App windows"
-        searchLabel="Search windows"
-        placeholder="Search windows"
-        query={filteringText}
-        onQueryChange={table.setGlobalFilter}
-        count={listCountLabel({
-          shown: table.getFilteredRowModel().rows.length,
-          loaded: items.length,
-          limit: WINDOWS_LIMIT,
-          noun: FOCUS_EVENTS,
-        })}
-        onRefresh={fetchWindows}
-        refreshing={loading && items.length > 0}
-      />
-      {topChips.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 px-4 pt-2 sm:px-5">
-          <span className="text-[13px] text-muted-foreground">Most focused</span>
-          {topChips.map((t) => {
-            const label = titleRestatesApp(t.title, t.app_display, t.app)
-              ? prettyAppLabel({ exeName: t.app, appDisplay: t.app_display })
-              : t.title;
-            const query = t.title.trim() || t.app;
-            const active = filteringText === query;
-            return (
-              <Button
-                key={`${t.app}|${t.title}`}
-                variant={active ? "secondary" : "outline"}
-                size="sm"
-                className="h-7 max-w-64 gap-1.5 pointer-coarse:h-9"
-                aria-pressed={active}
-                title={`${label} / focused ${t.focus_count} times. ${active ? "Show everything again" : "Only show this"}`}
-                onClick={() => table.setGlobalFilter(active ? "" : query)}
-              >
-                <AppIcon agentId={agentId} exeName={t.app} size={14} />
-                <span className="truncate">{label}</span>
-                <span className="text-muted-foreground tabular-nums">{t.focus_count}</span>
-              </Button>
-            );
-          })}
-        </div>
-      )}
-      {failed ? <LoadFailed what="window history" onRetry={fetchWindows} /> : null}
-      <div className="px-2 py-2">
-        <DataTable
-          dayGroupColumn="timestamp"
-          table={table}
-          loading={loading}
-          loadingText="Loading windows…"
-          emptyText={
-            failed
-              ? "Nothing to show."
-              : filteringText
-                ? "No windows match this search."
-                : "No windows recorded yet."
-          }
-          bodyClassName="[&_td]:align-top"
-        />
-      </div>
-      <div className="border-t border-foreground/[0.06] px-5 py-1 empty:hidden">
-        <DataTablePagination table={table} />
-      </div>
-    </div>
+    <MonitoringCard
+      title="Apps"
+      table={table}
+      query={windowsQuery}
+      dayGroupColumn="timestamp"
+      empty="No apps recorded yet"
+    />
   );
 }

@@ -40,7 +40,6 @@ export function useScreenStream({
 }) {
   const useVideo = videoEnabled && typeof VideoDecoder !== "undefined";
   const [streaming, setStreaming] = useState(false);
-  const [everLoaded, setEverLoaded] = useState(false);
   const [error, setError] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<string | null>(null);
   const [stalled, setStalled] = useState(false);
@@ -135,7 +134,6 @@ export function useScreenStream({
     setStreaming(status.streaming);
     setError(status.error);
     if (status.streaming) {
-      setEverLoaded(true);
       lastFrameAtMsRef.current = Date.now();
     }
     // Lock the container to the remote screen's exact aspect ratio.
@@ -202,7 +200,6 @@ export function useScreenStream({
   ) {
     setPrevStatusScope({ agentId, streamEnabled, session });
     setStreaming(false);
-    setEverLoaded(false);
     setError(false);
     setAspectRatio(null);
     setStalled(false);
@@ -263,7 +260,6 @@ export function useScreenStream({
     streamUrl,
     session,
     streaming,
-    everLoaded,
     error: error || tuningError,
     tuningError,
     aspectRatio,

@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { KeyRound, ShieldOff } from "lucide-react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { ChevronRight, ShieldOff } from "lucide-react";
+import { Link, Navigate, useNavigate } from "react-router-dom";
 import { isApiError } from "@/api";
 import { useEnrollmentContexts } from "@/api/queries/network";
 import { Button } from "@vantyr/ui/components/button";
@@ -8,9 +8,8 @@ import { Input } from "@vantyr/ui/components/input";
 import { usePageHeader } from "@/app/shell/usePageHeader";
 import { EmptyState } from "@/components/common/EmptyState";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
-import { HelpTip } from "@/components/common/HelpTip";
+import { SectionCard } from "@/components/common/SectionCard";
 import { PageLoading } from "@/features/network/components/PageLoading";
-import { SettingsRow, SettingsSection } from "@/features/settings/components/SettingsLayout";
 
 /** Accepts a pasted enrollment link or a bare household id. */
 function householdFromInput(raw: string): string | null {
@@ -34,9 +33,8 @@ function PasteLinkForm() {
       <Input
         value={value}
         onChange={(event) => setValue(event.target.value)}
-        placeholder="Paste an enrollment link or household id"
-        aria-label="Enrollment link or household id"
-        className="tabular-nums"
+        placeholder="Paste a setup link"
+        aria-label="Setup link"
       />
       <Button type="submit" disabled={!id}>
         Open
@@ -51,33 +49,23 @@ function PasteLinkForm() {
  */
 export function EnrollChooser() {
   usePageHeader({
-    title: "Enroll a device",
-    description: "Choose the network sign-in you want to enroll a device for.",
+    title: "Set up your devices",
   });
   const query = useEnrollmentContexts();
-  const navigate = useNavigate();
 
   if (query.isPending) return <PageLoading />;
   if (query.isError) {
     const status = isApiError(query.error) ? query.error.status : 0;
     if (status === 401)
       return (
-        <EmptyState
-          title="Sign in to enroll a device"
-          description="Enrollment is tied to your dashboard account."
-          icon={<ShieldOff className="size-5" />}
-          iconVariant="icon"
-        />
+        <EmptyState title="Sign in to set up a device" icon={<ShieldOff />} iconVariant="icon" />
       );
     return (
-      <LoadFailedCard
-        message="Couldn’t load your network sign-ins."
-        onRetry={() => void query.refetch()}
-      />
+      <LoadFailedCard message="Couldn’t load your homes" onRetry={() => void query.refetch()} />
     );
   }
 
-  const { contexts, has_more, next_offset, pagination_limited } = query.data;
+  const { contexts, has_more } = query.data;
   if (contexts.length === 1 && !has_more) {
     return (
       <Navigate to={`/network/enroll/${encodeURIComponent(contexts[0].household_id)}`} replace />
@@ -86,67 +74,41 @@ export function EnrollChooser() {
 
   if (contexts.length === 0) {
     return (
-      <div className="mx-auto w-full max-w-3xl space-y-8">
+      <div className="mx-auto w-full max-w-3xl space-y-6">
         <EmptyState
-          title="Nothing to enroll yet"
-          description="No enrollment is set up for your account. Ask an administrator to link your account to a person and grant BYOD enrollment."
-          icon={<ShieldOff className="size-5" />}
+          title="You can’t set up devices yet"
+          description="Ask whoever runs your home network to give you access."
+          icon={<ShieldOff />}
           iconVariant="icon"
         />
-        <SettingsSection
-          title="Have an enrollment link?"
-          icon={<KeyRound />}
-          description="Paste a household enrollment link or id to open it directly."
-        >
-          <div className="px-5 py-4">
-            <PasteLinkForm />
-          </div>
-        </SettingsSection>
+        <SectionCard title="Have a setup link?">
+          <PasteLinkForm />
+        </SectionCard>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-8">
-      <SettingsSection
-        title="My network sign-ins"
-        icon={<KeyRound />}
-        description="The households and people your dashboard account can enroll devices for."
-        help="Names are labels from the household, not proof of who is using a device or of network coverage."
-      >
+    <div className="mx-auto w-full max-w-3xl space-y-6">
+      <SectionCard rows title="Choose a home">
         {contexts.map((c) => (
-          <SettingsRow
+          <Link
             key={`${c.household_id}:${c.binding_id}`}
-            label={c.household_name || c.household_id}
-            description={c.person_display_name || c.person_id}
+            to={`/network/enroll/${encodeURIComponent(c.household_id)}`}
+            className="flex min-h-13 items-center gap-4 px-5 py-2 text-sm outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
           >
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate(`/network/enroll/${encodeURIComponent(c.household_id)}`)}
-            >
-              Open
-            </Button>
-          </SettingsRow>
+            <span className="min-w-0 flex-1 truncate font-medium">
+              {c.household_name || "Unnamed home"}
+            </span>
+            <span className="min-w-0 truncate text-muted-foreground">{c.person_display_name}</span>
+            <ChevronRight className="size-4 text-muted-foreground" aria-hidden="true" />
+          </Link>
         ))}
-        {has_more ? (
-          <p className="flex items-center gap-2 px-5 py-3 text-[0.8125rem] text-muted-foreground">
-            {next_offset === null || pagination_limited
-              ? "More sign-ins exist than this list can show."
-              : "More sign-ins exist than are listed."}
-            <HelpTip label="About this list">
-              The server returned only part of your list and gave no way to fetch the rest. Paste an
-              enrollment link below to open a household that is not listed.
-            </HelpTip>
-          </p>
-        ) : null}
-      </SettingsSection>
+      </SectionCard>
       {has_more ? (
-        <SettingsSection title="Open another household" icon={<KeyRound />}>
-          <div className="px-5 py-4">
-            <PasteLinkForm />
-          </div>
-        </SettingsSection>
+        <SectionCard title="Not in the list?">
+          <PasteLinkForm />
+        </SectionCard>
       ) : null}
     </div>
   );

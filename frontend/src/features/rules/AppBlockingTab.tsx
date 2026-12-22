@@ -11,7 +11,7 @@ import { AppBlockRuleDialog, type AppBlockRuleDialogTarget } from "./components/
 import { RuleTabLayout } from "./components/RuleTabLayout";
 import { appBlockTitle, useAppBlockMutations } from "./hooks/useAppBlockMutations";
 import { useRuleListView } from "./hooks/useRuleListView";
-import { appBlockScopeLabels, enabledCount } from "./lib/ruleSummary";
+import { appBlockScopeLabels } from "./lib/ruleSummary";
 
 interface AppBlockingTabProps {
   groups: AgentGroup[];
@@ -33,11 +33,10 @@ export function AppBlockingTab({ groups, agents }: AppBlockingTabProps) {
   const agentsById = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a])), [agents]);
   const contextAgentId = agents[0]?.id ?? "";
 
-  const { toggle, save, remove, actionError, setActionError, saved, setSaved } =
-    useAppBlockMutations({
-      onSaved: () => setRuleDialog(null),
-      onDeleted: () => setDeleteRule(null),
-    });
+  const { toggle, save, remove, actionError, setActionError } = useAppBlockMutations({
+    onSaved: () => setRuleDialog(null),
+    onDeleted: () => setDeleteRule(null),
+  });
   const haystack = useCallback(
     (r: AppBlockRule) => [r.name, r.exe_pattern, ...appBlockScopeLabels(r, groups, agentsById)],
     [groups, agentsById],
@@ -46,7 +45,6 @@ export function AppBlockingTab({ groups, agents }: AppBlockingTabProps) {
 
   const openRuleDialog = (target: NonNullable<AppBlockRuleDialogTarget>) => {
     save.reset();
-    setSaved(null);
     setRuleDialog(target);
   };
   const onAction = (r: AppBlockRule, action: AppBlockAction) => {
@@ -97,20 +95,10 @@ export function AppBlockingTab({ groups, agents }: AppBlockingTabProps) {
       createLabel="New rule"
       query={rulesQuery}
       total={rules.length}
-      countSummary={enabledCount(rules, "rule")}
       list={list}
-      searchLabel="Search app block rules"
-      searchPlaceholder="Search rules…"
-      empty={{
-        title: "No app block rules yet",
-        description:
-          "An app block rule closes an app every time it starts on the devices you choose.",
-        icon: <ShieldBan />,
-      }}
+      empty={{ title: "No app block rules yet", icon: <ShieldBan /> }}
       actionError={actionError}
       onDismissAction={() => setActionError(null)}
-      saved={saved}
-      onDismissSaved={() => setSaved(null)}
       onCreate={() => openRuleDialog({ mode: "create" })}
       rows={
         <AppBlockList
@@ -121,7 +109,6 @@ export function AppBlockingTab({ groups, agents }: AppBlockingTabProps) {
           switchesDisabled={toggle.isPending}
           onToggle={(r) => {
             setActionError(null);
-            setSaved(null);
             toggle.mutate(r);
           }}
           onAction={onAction}

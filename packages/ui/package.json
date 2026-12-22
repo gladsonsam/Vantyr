@@ -15,20 +15,20 @@
     "lint:fix": "oxlint --fix ."
   },
   "dependencies": {
-    "@base-ui/react": "^1.9.0",
+    "@base-ui/react": "^1.10.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
-    "lucide-react": "^1.80.0",
-    "tailwind-merge": "^3.7.1"
+    "lucide-react": "^1.95.0",
+    "tailwind-merge": "^3.7.3"
   },
   "peerDependencies": {
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@types/react": "^19.3.2",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "typescript": "^6.0.3"
+    "typescript": "^7.1.2"
   }
 }

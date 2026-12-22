@@ -65,43 +65,31 @@ function useDemoFrameSource({
     detectsStalls: false,
     selfLive: online,
     stop,
-    render: ({ layout, streamEnabled: enabled, visible, transform }) =>
-      layout === "embedded" ? (
-        <>
-          {online && <DemoScreen agentId={agentId} />}
-          {enabled && streamUrl && (
-            <img
-              key={`${agentId}-mjpeg-${session}`}
-              ref={imgRef}
-              src={streamUrl}
-              alt="Agent screen"
-              onLoad={onLoad}
-              onError={onError}
-              style={{
-                transform,
-                position: "absolute",
-                inset: 0,
-                width: "100%",
-                height: "100%",
-                objectFit: "contain",
-                display: visible ? "block" : "none",
-                ...(online ? { opacity: 0 } : {}),
-              }}
-            />
-          )}
-        </>
-      ) : (
-        <img
-          key={enabled && session ? `${agentId}-mjpeg-${session}` : `${agentId}-mjpeg-off`}
-          ref={imgRef}
-          src={enabled ? streamUrl : ""}
-          alt="Agent screen"
-          className="vantyr-screen-image"
-          style={{ transform }}
-          onLoad={onLoad}
-          onError={onError}
-        />
-      ),
+    render: ({ streamEnabled: enabled, visible, transform }) => (
+      <>
+        {online && <DemoScreen agentId={agentId} />}
+        {enabled && streamUrl && (
+          <img
+            key={`${agentId}-mjpeg-${session}`}
+            ref={imgRef}
+            src={streamUrl}
+            alt="Agent screen"
+            onLoad={onLoad}
+            onError={onError}
+            style={{
+              transform,
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              objectFit: "contain",
+              display: visible ? "block" : "none",
+              ...(online ? { opacity: 0 } : {}),
+            }}
+          />
+        )}
+      </>
+    ),
   };
 }
 

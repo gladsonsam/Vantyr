@@ -1,3 +1,5 @@
+import { prettyAppLabel } from "@/lib/appNames";
+import { isLockScreenApp } from "./sessionTimeline";
 import { IDLE_APP } from "./appColor";
 import type { Session } from "./sessionAggregator";
 
@@ -18,7 +20,7 @@ export function computeDayStats(sessions: Session[]): DayStats {
   for (const s of sessions) {
     alerts += s.alertEvents?.length ?? 0;
     keystrokes += s.keystrokeCount;
-    if (s.appName === IDLE_APP) {
+    if (s.appName === IDLE_APP || isLockScreenApp(s.appName)) {
       idleSecs += s.duration;
       continue;
     }
@@ -26,7 +28,12 @@ export function computeDayStats(sessions: Session[]): DayStats {
     const key = s.appName.toLowerCase();
     const prev = byApp.get(key);
     if (prev) prev.secs += s.duration;
-    else byApp.set(key, { exe: s.appName, name: s.appDisplayName || s.appName, secs: s.duration });
+    else
+      byApp.set(key, {
+        exe: s.appName,
+        name: prettyAppLabel({ exeName: s.appName, appDisplay: s.appDisplayName }),
+        secs: s.duration,
+      });
   }
   const apps = [...byApp.values()].sort((a, b) => b.secs - a.secs);
   return { activeSecs, idleSecs, alerts, keystrokes, apps };

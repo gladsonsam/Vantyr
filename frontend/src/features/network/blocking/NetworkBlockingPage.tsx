@@ -1,32 +1,44 @@
-import { useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Check, Dices, ExternalLink, EyeOff, ShieldCheck, Trash2 } from "lucide-react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { Dices, EyeOff, Megaphone, ShieldAlert } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
-import { Input } from "@vantyr/ui/components/input";
-import { Switch } from "@/components/common/SettingsSwitch";
-import { Spinner } from "@vantyr/ui/components/spinner";
 import { api } from "@/api";
 import { dnsKeys } from "@/api/queries/dnsManagement";
-import type {
-  DnsDesiredView,
-  DnsOperation,
-  DnsSubscriptionSource,
-  DnsBlockingList,
-} from "@/api/types";
+import type { DnsBlockingList, DnsOperation, DnsSubscriptionSource } from "@/api/types";
+import { RetryButton } from "@/components/common/ActionNotice";
+import { SectionEmpty } from "@/components/common/SectionCard";
+import { ApplyingText, GatewayNotice } from "@/features/network/dns-status/GatewayNotice";
+import { useGatewayProgress } from "@/features/network/dns-status/gatewayState";
+import { BlockListHead, BlockListRow } from "@/features/network/dns/BlockListRow";
 import { DnsCustomRulesCard } from "@/features/network/dns/DnsCustomRulesCard";
 import { DnsListsCard } from "@/features/network/dns/DnsListsCard";
 import { RequireDnsManagement } from "@/features/network/dns/dnsManagementContext";
+import { CUSTOM_DOMAINS_ID } from "@/features/network/dns/dnsQuickRules";
+import { SERVICE_PRESETS } from "@/features/network/dns/dnsServicePresets";
 import {
-  customBlockedDomains,
-  setCustomBlockedDomains,
-} from "@/features/network/dns/dnsQuickRules";
-import type { DnsEditor } from "@/features/network/dns/dnsEditor";
+  categoryName,
+  listInUse,
+  listReport,
+  useListRefresh,
+} from "@/features/network/dns/listStatus";
+import { LinkRow } from "@/features/network/dns/SettingRow";
+import type { DnsManagement } from "@/features/network/dns/useDnsConfig";
+import { SettingsSection } from "@/features/network/components/SettingsSection";
+import { cn } from "@/lib/utils";
+import { BlockedWebsitesCard } from "./BlockedWebsitesCard";
 import { CategorySetup } from "./CategorySetup";
 
+const CATEGORY_ICON = {
+  mixed: Megaphone,
+  adult: EyeOff,
+  gambling: Dices,
+  security: ShieldAlert,
+} as const;
+
+/** The changes that leave exactly `selected` of the suggested lists on. */
 function operations(
   lists: DnsBlockingList[],
-  selected: Set<string>,
+  selected: ReadonlySet<string>,
   saved: DnsSubscriptionSource[],
 ): DnsOperation[] {
   const result: DnsOperation[] = [];
@@ -40,414 +52,149 @@ function operations(
   return result;
 }
 
-function BlockingControls({
-  householdId,
-  desired,
-  editor,
-  customRules,
-}: {
-  householdId: string;
-  desired: DnsDesiredView | null;
-  editor: DnsEditor;
-  customRules: boolean;
-}) {
-  const catalog = useQuery({
-    queryKey: [...dnsKeys.root(householdId), "blocking-catalog"],
-    queryFn: () => api.dnsBlockingCatalog(householdId),
-  });
-  const status = useQuery({
-    queryKey: dnsKeys.status(householdId),
-    queryFn: () => api.dnsStatus(householdId),
-    refetchInterval: 5000,
-  });
-  const [domain, setDomain] = useState("");
-  const [message, setMessage] = useState<string | null>(null);
-  const lists = catalog.data?.lists ?? [];
-  const saved = desired?.config.sources ?? [];
-  const enabled = saved.filter((source) => source.enabled);
-  const activeIds = new Set(enabled.map((source) => source.id));
-  const familyIds = lists.map((list) => list.id);
-  const familyEnabled = familyIds.length > 0 && familyIds.every((id) => activeIds.has(id));
-  const gateways = status.data?.gateways ?? [];
-  const version = desired?.config_version ?? 0;
-  const applied = gateways.filter(
-    (gateway) =>
-      gateway.status?.applied?.config_version === version &&
-      !gateway.status.applied.last_error &&
-      status.dataUpdatedAt - Date.parse(gateway.status.received_at) < 120000,
-  );
-  const reportedSources = gateways.flatMap((gateway) => gateway.status?.sources ?? []);
-  const problem = reportedSources.find(
-    (source) =>
-      enabled.some((saved) => saved.id === source.id) &&
-      ["unavailable", "failed_with_last_good", "quarantined"].includes(source.download),
-  );
-  const applyError = gateways.some((server) => server.status?.applied?.last_error);
-  const ready =
-    enabled.length > 0 &&
-    applied.length > 0 &&
-    enabled.every((source) =>
-      applied.some((gateway) =>
-        gateway.status?.sources.some(
-          (report) =>
-            report.id === source.id &&
-            ["fresh", "stale", "failed_with_last_good"].includes(report.download) &&
-            (report.rule_count ?? 0) > 0,
-        ),
-      ),
-    );
-
-  const apply = async (ids: Set<string>) => {
-    const ops = operations(lists, ids, saved);
-    if (ops.length === 0) {
-      setMessage("These lists are already enabled.");
-      return;
-    }
-    setMessage(null);
-    if (await editor.run(ops, version)) {
-      setMessage("Updating protection…");
-      void status.refetch();
-    }
-  };
-  const customDomains = customBlockedDomains(desired);
-  const saveDomains = async (domains: typeof customDomains) => {
-    if (await editor.run(setCustomBlockedDomains(desired, domains), version)) setDomain("");
-  };
-  const addDomain = (event: FormEvent) => {
-    event.preventDefault();
-    const value = domain.trim().toLowerCase().replace(/\.$/, "");
-    if (!value || customDomains.some((item) => item.value === value)) return;
-    void saveDomains([...customDomains, { type: "suffix", value }]);
-  };
-  return (
-    <div className="space-y-6">
-      <RecommendedBlocking
-        editor={editor}
-        catalog={catalog}
-        familyEnabled={familyEnabled}
-        apply={apply}
-        activeIds={activeIds}
-        familyIds={familyIds}
-        ready={ready}
-      />
-      <BlockingStatus
-        status={status}
-        ready={ready}
-        problem={problem}
-        applyError={applyError}
-        enabled={enabled}
-        message={message}
-      />
-      <BlocklistSelection
-        enabled={enabled}
-        catalog={catalog}
-        lists={lists}
-        applied={applied}
-        activeIds={activeIds}
-        problem={problem}
-        editor={editor}
-        apply={apply}
-      />
-
-      <CategorySetup home={householdId} />
-      <section aria-labelledby="custom-blocked-domains" className="space-y-3">
-        <h3 id="custom-blocked-domains" className="text-sm font-semibold">
-          Websites you block
-        </h3>
-        <form onSubmit={addDomain} className="flex max-w-xl gap-2">
-          <Input
-            aria-label="Domain to block"
-            placeholder="example.com"
-            value={domain}
-            maxLength={253}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setDomain(event.target.value)}
-          />
-          <Button
-            type="submit"
-            variant="outline"
-            disabled={
-              !domain.trim() || editor.busy || editor.conflict || customDomains.length >= 512
-            }
-          >
-            Block domain
-          </Button>
-        </form>
-        <p className="text-xs text-muted-foreground">Includes subdomains.</p>
-        {customDomains.length ? (
-          <ul className="divide-y divide-border rounded-xl border border-border">
-            {customDomains.map((item, index) => (
-              <li
-                key={item.value}
-                className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
-              >
-                <span className="min-w-0 truncate">{item.value}</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label={`Remove ${item.value}`}
-                  disabled={editor.busy || editor.conflict}
-                  onClick={() => void saveDomains(customDomains.filter((_, i) => i !== index))}
-                >
-                  <Trash2 className="size-4" />
-                </Button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-      </section>
-      <Link
-        to="/network/dns/services"
-        className="flex items-center justify-between gap-4 rounded-xl border border-border px-4 py-4 text-sm outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <span>
-          <span className="block font-medium">Apps and services</span>
-          <span className="text-muted-foreground">Block popular apps with one switch</span>
-        </span>
-        <ArrowRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-      </Link>
-      {customRules ? <DnsCustomRulesCard desired={desired} editor={editor} /> : null}
-      <details className="rounded-xl border border-border px-4 py-3">
-        <summary className="cursor-pointer text-sm font-medium">Lists & updates</summary>
-        <div className="pt-5">
-          <DnsListsCard householdId={householdId} desired={desired} editor={editor} />
-        </div>
-      </details>
-      <details className="text-xs text-muted-foreground">
-        <summary className="cursor-pointer">Blocking limits</summary>
-        <p className="mt-2">
-          Domain blocking cannot remove ads served from the same address as a video or page.
-        </p>
-      </details>
-    </div>
-  );
-}
-
 export function NetworkBlockingPage() {
   return (
     <RequireDnsManagement>
-      {(props) => <BlockingControls {...props} customRules={!!props.supported.custom_rules} />}
+      {(management) => <Blocking management={management} />}
     </RequireDnsManagement>
   );
 }
 
-function RecommendedBlocking({
-  editor,
-  catalog,
-  familyEnabled,
-  apply,
-  activeIds,
-  familyIds,
-  ready,
-}: {
-  editor: DnsEditor;
-  catalog: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/types").DnsBlockingCatalog,
-    Error
-  >;
-  familyEnabled: boolean;
-  apply: (ids: Set<string>) => Promise<void>;
-  activeIds: Set<string>;
-  familyIds: string[];
-  ready: boolean;
-}) {
+function Blocking({ management }: { management: DnsManagement }) {
+  const { householdId, desired, editor, supported } = management;
+  const catalog = useQuery({
+    queryKey: [...dnsKeys.root(householdId), "blocking-catalog"],
+    queryFn: () => api.dnsBlockingCatalog(householdId),
+  });
+  const progress = useGatewayProgress(householdId, desired?.config_version ?? 0);
+  const suggested = new Set((catalog.data?.lists ?? []).map((list) => list.id));
   return (
-    <section
-      aria-labelledby="recommended-blocking"
-      className="flex flex-wrap items-center justify-between gap-5 rounded-xl border border-border bg-muted/20 p-5"
-    >
-      <div className="max-w-xl">
-        <h3
-          id="recommended-blocking"
-          className="mb-1 flex items-center gap-2 text-sm font-semibold"
-        >
-          <ShieldCheck className="size-4 text-primary" />
-          Family protection
-        </h3>
-        <p className="text-sm text-muted-foreground">Ads & tracking / Adult content / Gambling</p>
-      </div>
-      <Button
-        disabled={editor.busy || editor.conflict || !catalog.data || familyEnabled}
-        onClick={() => void apply(new Set([...activeIds, ...familyIds]))}
-      >
-        {editor.busy ? <Spinner /> : familyEnabled ? <Check className="size-4" /> : null}
-        {familyEnabled
-          ? ready
-            ? "Family protection on"
-            : "Finishing setup…"
-          : "Turn on family protection"}
-      </Button>
-    </section>
-  );
-}
-
-function BlocklistSelection({
-  enabled,
-  catalog,
-  lists,
-  applied,
-  activeIds,
-  problem,
-  editor,
-  apply,
-}: {
-  enabled: DnsSubscriptionSource[];
-  catalog: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/types").DnsBlockingCatalog,
-    Error
-  >;
-  lists: DnsBlockingList[];
-  applied: import("@/api/types").DnsGatewayStatus[];
-  activeIds: Set<string>;
-  problem: import("@/api/types").DnsSourceStatus | undefined;
-  editor: DnsEditor;
-  apply: (ids: Set<string>) => Promise<void>;
-}) {
-  return (
-    <section aria-labelledby="blocklist-selection" className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h3 id="blocklist-selection" className="text-sm font-semibold">
-          What to block
-        </h3>
-        <span className="text-xs text-muted-foreground">{enabled.length} enabled</span>
-      </div>
-      {catalog.isPending ? (
-        <div className="flex gap-2 py-6 text-sm text-muted-foreground">
-          <Spinner />
-          Loading suggested lists…
-        </div>
-      ) : catalog.isError ? (
-        <div role="alert" className="text-sm text-destructive">
-          Couldn’t load suggested lists.{" "}
-          <button type="button" onClick={() => void catalog.refetch()} className="underline">
-            Retry
-          </button>
-        </div>
-      ) : (
-        <div className="divide-y divide-border rounded-xl border border-border">
-          {lists.map((list) => {
-            const sourceReport = applied
-              .flatMap((server) => server.status?.sources ?? [])
-              .find((source) => source.id === list.id);
-            const Icon =
-              list.category === "adult"
-                ? EyeOff
-                : list.category === "gambling"
-                  ? Dices
-                  : ShieldCheck;
-            const usable =
-              sourceReport &&
-              ["fresh", "stale", "failed_with_last_good"].includes(sourceReport.download) &&
-              (sourceReport.rule_count ?? 0) > 0;
-            return (
-              <div key={list.id} className="flex items-start gap-3 px-4 py-4">
-                <Icon className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <div className="min-w-0 flex-1">
-                  <label
-                    htmlFor={`blocking-${list.id}`}
-                    className="cursor-pointer text-sm font-medium"
-                  >
-                    {list.category === "mixed" ? "Ads & tracking" : list.title}
-                  </label>
-                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                    {activeIds.has(list.id) ? (
-                      <span>
-                        {usable
-                          ? "Active"
-                          : problem?.id === list.id
-                            ? "Needs attention"
-                            : "Turning on…"}
-                      </span>
-                    ) : null}
-                    <details>
-                      <summary className="cursor-pointer underline-offset-4 hover:underline">
-                        About this list
-                      </summary>
-                      <div className="mt-2 flex flex-wrap items-center gap-4">
-                        <span>
-                          {list.source.metadata.publisher} / {list.source.metadata.title}
-                        </span>
-                        <a
-                          href={list.homepage}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 underline-offset-4 hover:underline"
-                        >
-                          Source
-                          <ExternalLink className="size-3" />
-                        </a>
-                        <a
-                          href={list.license_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="underline-offset-4 hover:underline"
-                        >
-                          Licence
-                        </a>
-                      </div>
-                    </details>
-                  </div>
-                </div>
-                <Switch
-                  id={`blocking-${list.id}`}
-                  className="mt-1"
-                  checked={activeIds.has(list.id)}
-                  disabled={editor.busy || editor.conflict}
-                  onCheckedChange={(checked) => {
-                    const next = new Set(activeIds);
-                    if (checked) next.add(list.id);
-                    else next.delete(list.id);
-                    void apply(next);
-                  }}
-                />
-              </div>
-            );
-          })}
-        </div>
+    <div className="space-y-6">
+      <GatewayNotice progress={progress} />
+      <WhatToBlock management={management} catalog={catalog} progress={progress} />
+      <BlockedWebsitesCard desired={desired} editor={editor} />
+      {/* Until the suggestions are known, their lists would show up here with a second switch. */}
+      {catalog.isPending ? null : (
+        <DnsListsCard
+          householdId={householdId}
+          desired={desired}
+          editor={editor}
+          gateways={progress.status.data?.gateways}
+          suggested={suggested}
+        />
       )}
-    </section>
-  );
-}
-
-function BlockingStatus({
-  status,
-  ready,
-  problem,
-  applyError,
-  enabled,
-  message,
-}: {
-  status: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/types").DnsStatusView,
-    Error
-  >;
-  ready: boolean;
-  problem: import("@/api/types").DnsSourceStatus | undefined;
-  applyError: boolean;
-  enabled: DnsSubscriptionSource[];
-  message: string | null;
-}) {
-  return (
-    <div role="status" className="text-sm">
-      {status.isError ? (
-        <span className="text-muted-foreground">
-          Couldn’t check protection status.{" "}
-          <button type="button" className="underline" onClick={() => void status.refetch()}>
-            Retry
-          </button>
-        </span>
-      ) : ready ? (
-        <span className="text-success">
-          <Check className="mr-1 inline size-4" /> Blocking active
-        </span>
-      ) : problem || applyError ? (
-        <span className="text-warning">A list needs attention. See update details.</span>
-      ) : enabled.length > 0 ? (
-        <span className="text-muted-foreground">{message ?? "Updating protection…"}</span>
-      ) : (
-        <span className="text-muted-foreground">Choose what to block below.</span>
-      )}
+      {supported.custom_rules ? <DnsCustomRulesCard desired={desired} editor={editor} /> : null}
+      <CategorySetup home={householdId} />
     </div>
+  );
+}
+
+function WhatToBlock({
+  management,
+  catalog,
+  progress,
+}: {
+  management: DnsManagement;
+  catalog: import("@tanstack/react-query").UseQueryResult<
+    import("@/api/types").DnsBlockingCatalog,
+    Error
+  >;
+  progress: ReturnType<typeof useGatewayProgress>;
+}) {
+  const { householdId, desired, editor } = management;
+  const refresh = useListRefresh(householdId);
+  const lists = catalog.data?.lists ?? [];
+  const sources = new Map((desired?.config.sources ?? []).map((source) => [source.id, source]));
+  const active = new Set([...sources.values()].filter((s) => s.enabled).map((s) => s.id));
+  const allOn = lists.every((list) => active.has(list.id));
+  const apply = (ids: ReadonlySet<string>) =>
+    void editor.run(operations(lists, ids, [...sources.values()]), desired?.config_version ?? 0);
+  const toggle = (id: string, on: boolean) => {
+    const next = new Set(active);
+    if (on) next.add(id);
+    else next.delete(id);
+    apply(next);
+  };
+  return (
+    <SettingsSection
+      title="What to block"
+      help="Ads that come from the same address as the page itself, like on YouTube, can’t be blocked this way."
+      action={
+        <>
+          <ApplyingText progress={progress} />
+          {catalog.isError ? <RetryButton onClick={() => void catalog.refetch()} /> : null}
+          {allOn ? null : (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={editor.busy || editor.conflict}
+              onClick={() => apply(new Set([...active, ...lists.map((list) => list.id)]))}
+            >
+              Turn on all
+            </Button>
+          )}
+        </>
+      }
+    >
+      {lists.length ? (
+        <BlockListHead label="Category" />
+      ) : (
+        <SectionEmpty>{catalog.isError ? "Couldn’t load the categories" : "Loading…"}</SectionEmpty>
+      )}
+      {lists.map((list) => {
+        const report = listReport(progress.status.data?.gateways, list.id);
+        const enabled = active.has(list.id);
+        const Icon = CATEGORY_ICON[list.category];
+        return (
+          <BlockListRow
+            key={list.id}
+            title={categoryName(list)}
+            icon={
+              <Icon
+                aria-hidden="true"
+                className={cn(
+                  "size-5 shrink-0",
+                  enabled && listInUse(report) ? "text-primary" : "text-muted-foreground",
+                )}
+              />
+            }
+            source={sources.get(list.id)}
+            enabled={enabled}
+            report={report}
+            about={{
+              publisher: list.source.metadata.publisher,
+              homepage: list.homepage,
+              license: list.license_url,
+            }}
+            desired={desired}
+            editor={editor}
+            refresh={refresh}
+            onToggle={(on) => toggle(list.id, on)}
+          />
+        );
+      })}
+      <LinkRow to="/network/dns/services" label="Apps and services">
+        <BlockedApps selected={desired?.config.selected_services ?? []} />
+      </LinkRow>
+    </SettingsSection>
+  );
+}
+
+/** The icons of the blocked apps, so the row says what is behind it. */
+function BlockedApps({ selected }: { selected: string[] }) {
+  const ids = selected.filter((id) => id !== CUSTOM_DOMAINS_ID);
+  const icons = SERVICE_PRESETS.filter((item) => ids.includes(item.definition.id)).slice(0, 6);
+  return (
+    <span className="flex items-center gap-2.5 text-muted-foreground">
+      {icons.map((item) => (
+        <HugeiconsIcon
+          key={item.definition.id}
+          icon={item.icon}
+          className="size-4.5 text-primary max-sm:hidden"
+          aria-hidden="true"
+        />
+      ))}
+      <span className="tabular-nums">{ids.length ? `${ids.length} blocked` : "None blocked"}</span>
+    </span>
   );
 }

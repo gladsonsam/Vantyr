@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   ChevronDown,
@@ -17,11 +17,15 @@ import { RemoteStatus } from "./RemoteStatus";
 import { RemoteSoftwareKeyboard, type RemoteKeyboardHandle } from "./RemoteSoftwareKeyboard";
 
 /**
- * The four primary live-screen actions (take/release control, software keyboard, more tools,
- * maximize), the current error or connection note, and the keyboard tray.
+ * One row under the live screen: take or release control, a note when something is in the way, and
+ * the tools as icons. Keyboard and clipboard join them once you are in control.
  */
 type ToolbarProps = {
+  /** What is on the screen; stands where the note goes while there is none. */
+  inFront: ReactNode;
   control: {
+    /** Whether this person and this device allow control at all; without it there is no button. */
+    possible: boolean;
     active: boolean;
     acquiring: boolean;
     allowed: boolean;
@@ -31,6 +35,8 @@ type ToolbarProps = {
     /** Maximize and take control in one click. */
     onFullscreen: () => void;
     fullscreenActive: boolean;
+    /** The plain fullscreen button takes control too, so it needs no second button. */
+    fullscreenTakesControl: boolean;
   };
   /** Keyboard note beside the session mode (empty when there is nothing to say). */
   hint: string;
@@ -70,7 +76,7 @@ type ToolbarProps = {
   onReconnect: (() => void) | null;
   /** Input or control error (announced as an alert). */
   error: string;
-  /** Why control is unavailable or what the stream is doing. */
+  /** Why control is unavailable or what the stream is doing; empty when all is well. */
   note: string;
   /**
    * Maximized view: the toolbar becomes an on-demand overlay behind a corner handle, and only
@@ -81,22 +87,12 @@ type ToolbarProps = {
 
 export function StreamToolbar({
   control,
+  inFront,
   hint,
-  keyboard: {
-    open: keyboardOpen,
-    enabled: keyboardEnabled,
-    ref: keyboardRef,
-    onToggle: onToggleKeyboard,
-    onText: onKeyboardText,
-  },
+  keyboard,
   tools: { open: toolsOpen, triggerRef, onOpen: onOpenTools },
   maximize,
-  clipboard: {
-    ref: clipboardRef,
-    open: clipboardOpen,
-    enabled: clipboardEnabled,
-    onOpen: onOpenClipboard,
-  },
+  clipboard,
   audio,
   onReconnect,
   error,
@@ -106,8 +102,8 @@ export function StreamToolbar({
   return (
     <>
       {immersive && <ImmersiveHandle chrome={immersive} />}
-      {immersive && error && !toolsOpen && (
-        <div className="remote-fs-alert">
+      {error && !toolsOpen && (
+        <div className={`remote-fs-alert${immersive ? "" : " is-windowed"}`}>
           <RemoteStatus error={error} note="" onReconnect={onReconnect} />
         </div>
       )}
@@ -118,129 +114,36 @@ export function StreamToolbar({
         aria-label="Remote input tools"
         inert={immersive ? !immersive.visible : undefined}
       >
-        <SessionStatus
-          active={control.active}
-          busy={control.busy}
-          hint={hint}
-          immersive={immersive !== null}
-        />
         <div className="remote-primary-actions">
           <div className="remote-control-group">
-            <ControlButton control={control} />
-            <FullscreenControlButton control={control} />
+            <PrimaryActions control={control} onReconnect={onReconnect} />
           </div>
+          <ToolbarStatus control={control} note={note} hint={hint} inFront={inFront} />
           <div className="remote-quiet-tools">
-            <Button
-              type="button"
-              variant={keyboardOpen ? "secondary" : "ghost"}
-              data-short-label="Keyboard"
-              aria-label="Software keyboard"
-              title="Software keyboard"
-              disabled={!keyboardEnabled}
-              aria-expanded={keyboardOpen}
-              className="remote-tool"
-              onClick={onToggleKeyboard}
-            >
-              <Keyboard aria-hidden="true" />
-              <span className="remote-tool-label">Keyboard</span>
-            </Button>
-            <Button
-              ref={clipboardRef}
-              type="button"
-              variant="ghost"
-              data-short-label="Clipboard"
-              aria-label="Open clipboard"
-              title="Transfer text between this browser and the device"
-              aria-haspopup="dialog"
-              aria-expanded={clipboardOpen}
-              disabled={!clipboardEnabled}
-              className="remote-tool"
-              onClick={onOpenClipboard}
-            >
-              <Clipboard aria-hidden="true" />
-              <span className="remote-tool-label">Clipboard</span>
-            </Button>
+            <KeyboardButton keyboard={keyboard} />
+            <ClipboardButton clipboard={clipboard} />
             <AudioButton audio={audio} />
-            {onReconnect && (
-              <Button
-                type="button"
-                variant="ghost"
-                data-short-label="Reconnect"
-                aria-label="Reconnect live view"
-                title="Reconnect live view"
-                className="remote-tool"
-                onClick={onReconnect}
-              >
-                <RefreshCw aria-hidden="true" />
-                <span className="remote-tool-label">Reconnect</span>
-              </Button>
-            )}
+            <ReconnectButton control={control} onReconnect={onReconnect} />
             <Button
               ref={triggerRef}
               type="button"
               variant="ghost"
               data-short-label="Tools"
-              aria-label="More tools"
-              title="More tools"
+              aria-label="Screen tools"
+              title="Screen tools"
               aria-haspopup="dialog"
-              aria-expanded={toolsOpen}
+              aria-expanded={toolsOpen && !clipboard.open}
               className="remote-tool"
               onClick={onOpenTools}
             >
               <MoreHorizontal aria-hidden="true" />
-              <span className="remote-tool-label">More tools</span>
             </Button>
             <MaximizeButton maximize={maximize} />
           </div>
         </div>
-        {!immersive && (
-          <div
-            className={`w-full min-w-0 basis-full${toolsOpen ? " invisible" : ""}`}
-            aria-hidden={toolsOpen}
-          >
-            <RemoteStatus error={error} note={note} onReconnect={onReconnect} />
-          </div>
-        )}
-        {keyboardOpen && (
-          <div className="remote-keyboard-tray">
-            <RemoteSoftwareKeyboard
-              ref={keyboardRef}
-              enabled={keyboardEnabled}
-              onText={onKeyboardText}
-            />
-          </div>
-        )}
+        <KeyboardTray keyboard={keyboard} />
       </div>
     </>
-  );
-}
-
-/** Mode and keyboard hint; maximized, only the hint stays (the desktop itself shows the mode). */
-function SessionStatus({
-  active,
-  busy,
-  hint,
-  immersive,
-}: {
-  active: boolean;
-  busy: boolean;
-  hint: string;
-  immersive: boolean;
-}) {
-  if (immersive && !hint) return null;
-  return (
-    <div className="remote-session-status">
-      {!immersive && (
-        <span className={`remote-session-mode${active ? " is-controlling" : ""}`}>
-          {active ? "Controlling" : busy ? "Someone else is controlling" : "Viewing"}
-        </span>
-      )}
-      {hint && (
-        <span className="remote-input-hint" aria-live="polite">
-          {hint}
-        </span>
-      )}
-    </div>
   );
 }
 
@@ -261,6 +164,67 @@ function ImmersiveHandle({ chrome }: { chrome: NonNullable<ToolbarProps["immersi
     >
       <ChevronDown aria-hidden="true" />
     </Button>
+  );
+}
+
+/** Nothing to control until the picture is back, so reconnecting is the main button. */
+function needsReconnect(control: ToolbarProps["control"]): boolean {
+  return !control.allowed && !control.active;
+}
+
+/** Beside the controls: what is in the way, or else the app that is open. */
+function ToolbarStatus({
+  control,
+  note,
+  hint,
+  inFront,
+}: Pick<ToolbarProps, "control" | "note" | "hint" | "inFront">) {
+  const status = [control.busy ? "Someone else is controlling" : note, hint]
+    .filter(Boolean)
+    .join(" ");
+  const showApp = !status && Boolean(inFront);
+  return (
+    <>
+      <p className={showApp ? "sr-only" : "remote-session-status"} role="status" aria-live="polite">
+        {status}
+      </p>
+      {showApp ? <div className="remote-session-status">{inFront}</div> : null}
+    </>
+  );
+}
+
+/** For when control still works but something went wrong; otherwise it is the main button. */
+function ReconnectButton({ control, onReconnect }: Pick<ToolbarProps, "control" | "onReconnect">) {
+  if (!onReconnect || needsReconnect(control)) return null;
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      data-short-label="Reconnect"
+      aria-label="Reconnect"
+      title="Reconnect"
+      className="remote-tool"
+      onClick={onReconnect}
+    >
+      <RefreshCw aria-hidden="true" />
+    </Button>
+  );
+}
+
+function PrimaryActions({ control, onReconnect }: Pick<ToolbarProps, "control" | "onReconnect">) {
+  if (onReconnect && needsReconnect(control))
+    return (
+      <Button type="button" className="remote-control-button" onClick={onReconnect}>
+        <RefreshCw aria-hidden="true" />
+        <span>Reconnect</span>
+      </Button>
+    );
+  if (!control.possible) return null;
+  return (
+    <>
+      <ControlButton control={control} />
+      <FullscreenControlButton control={control} />
+    </>
   );
 }
 
@@ -290,9 +254,9 @@ function ControlButton({ control }: Pick<ToolbarProps, "control">) {
   );
 }
 
-/** Takes control and goes fullscreen from one click; hidden once either is already done. */
+/** Takes control and goes fullscreen from one click, where the fullscreen button does not already. */
 function FullscreenControlButton({ control }: Pick<ToolbarProps, "control">) {
-  if (control.active || control.fullscreenActive) return null;
+  if (control.active || control.fullscreenActive || control.fullscreenTakesControl) return null;
   return (
     <Button
       type="button"
@@ -306,6 +270,57 @@ function FullscreenControlButton({ control }: Pick<ToolbarProps, "control">) {
     >
       <Maximize2 aria-hidden="true" />
       <span>Fullscreen control</span>
+    </Button>
+  );
+}
+
+function KeyboardButton({ keyboard }: Pick<ToolbarProps, "keyboard">) {
+  if (!keyboard.enabled) return null;
+  return (
+    <Button
+      type="button"
+      variant={keyboard.open ? "secondary" : "ghost"}
+      data-short-label="Keyboard"
+      aria-label="Software keyboard"
+      title="Software keyboard"
+      aria-expanded={keyboard.open}
+      className="remote-tool"
+      onClick={keyboard.onToggle}
+    >
+      <Keyboard aria-hidden="true" />
+    </Button>
+  );
+}
+
+function KeyboardTray({
+  keyboard: { open, enabled, ref, onText },
+}: Pick<ToolbarProps, "keyboard">) {
+  if (!open) return null;
+  return (
+    <div className="remote-keyboard-tray">
+      <RemoteSoftwareKeyboard ref={ref} enabled={enabled} onText={onText} />
+    </div>
+  );
+}
+
+function ClipboardButton({
+  clipboard: { ref, open, enabled, onOpen },
+}: Pick<ToolbarProps, "clipboard">) {
+  if (!enabled) return null;
+  return (
+    <Button
+      ref={ref}
+      type="button"
+      variant="ghost"
+      data-short-label="Clipboard"
+      aria-label="Clipboard"
+      title="Clipboard"
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      className="remote-tool"
+      onClick={onOpen}
+    >
+      <Clipboard aria-hidden="true" />
     </Button>
   );
 }
@@ -332,18 +347,17 @@ function AudioButton({ audio }: Pick<ToolbarProps, "audio">) {
       onClick={audio.onToggle}
     >
       {audio.active ? <Volume2 aria-hidden="true" /> : <VolumeX aria-hidden="true" />}
-      <span className="remote-tool-label">{text}</span>
     </Button>
   );
 }
 
 function MaximizeButton({ maximize }: Pick<ToolbarProps, "maximize">) {
-  const maximizeLabel = maximize.maximized ? "Exit fullscreen" : "Maximize view";
+  const maximizeLabel = maximize.maximized ? "Exit fullscreen" : "Fullscreen";
   return (
     <Button
       type="button"
       variant="ghost"
-      data-short-label={maximize.maximized ? "Exit" : "Expand"}
+      data-short-label={maximize.maximized ? "Exit" : "Fullscreen"}
       aria-label={maximizeLabel}
       title={maximize.title ?? maximizeLabel}
       disabled={maximize.disabled}
@@ -351,9 +365,6 @@ function MaximizeButton({ maximize }: Pick<ToolbarProps, "maximize">) {
       onClick={maximize.onToggle}
     >
       {maximize.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
-      <span className="remote-tool-label remote-fullscreen-label">
-        {maximize.maximized ? "Exit fullscreen" : "Fullscreen"}
-      </span>
     </Button>
   );
 }

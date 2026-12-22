@@ -82,13 +82,13 @@ export function GroupsPage() {
 
       {data.staleError && (
         <PageNotice
-          message={`Couldn’t refresh groups: ${data.staleError}. The list may be out of date.`}
+          message={`Couldn’t refresh groups: ${data.staleError}`}
           onRetry={data.retryGroups}
         />
       )}
       {data.agentsError && (
         <PageNotice
-          message={`Couldn’t load devices: ${data.agentsError}. Members may show as unknown.`}
+          message={`Couldn’t load devices: ${data.agentsError}`}
           onRetry={data.retryAgents}
         />
       )}

@@ -1,16 +1,21 @@
 import { useQuery } from "@tanstack/react-query";
-import { LogIn, PowerOff } from "lucide-react";
+import { PowerOff } from "lucide-react";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
 import { networkQueries } from "@/api/queries/network";
-import { HoldAction } from "@/features/network/gateways/HoldAction";
-import { SettingsSection } from "@/features/network/components/SettingsSection";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { RowActions } from "@/features/network/components/RowActions";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import type { ProxyAccessView } from "@/features/network/runtime/types";
 import { useEndProxySessionMutation } from "@/features/network/runtime/useRuntimeQueries";
 
-/**
- * Live proxy sign-ins. "Signed in via the proxy as X" is evidence from one credential, not proof of
- * who is using the device.
- */
+/** Whose sign-in is being used on which device now. Not proof of who is holding it. */
 export function SessionsCard({
   household,
   access,
@@ -26,52 +31,65 @@ export function SessionsCard({
   const sessions = access.sessions.filter((s) => !s.revoked);
 
   return (
-    <SettingsSection
-      title="Sessions"
-      icon={<LogIn />}
-      description="Proxy sign-in is evidence only. It does not prove who is using the device."
-    >
-      {sessions.length === 0 ? (
-        <p className="px-5 py-4 text-sm text-muted-foreground">
-          No one is signed in via the proxy.
+    <SectionCard rows title="Signed in now">
+      {end.isError ? (
+        <p role="alert" className="px-5 py-3 text-sm text-destructive">
+          Couldn’t sign them out. Try again.
         </p>
+      ) : null}
+      {sessions.length === 0 ? (
+        <SectionEmpty>Nobody is signed in</SectionEmpty>
       ) : (
-        <ul className="divide-y divide-border/50">
-          {sessions.map((session) => (
-            <li
-              key={session.id}
-              className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
-            >
-              <div className="min-w-0 space-y-1">
-                <div className="text-sm font-medium">
-                  Signed in via the proxy as {session.personLabel}
-                </div>
-                <div className="text-sm text-muted-foreground">
-                  {deviceLabel.get(session.deviceId) ?? "Unknown device"}
-                </div>
-                <div className="text-[0.8125rem] text-muted-foreground">
-                  Started <TimeAgo iso={session.startedAt} />
-                  {" / "}
-                  Last active <TimeAgo iso={session.lastActiveAt} />
-                  {" / "}
-                  Expires <TimeAgo iso={session.expiresAt} />
-                </div>
-              </div>
+        <Table className="[&_td]:px-5 [&_th]:px-5">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Person</TableHead>
+              <TableHead className="w-full">Device</TableHead>
+              <TableHead className="hidden text-right sm:table-cell">Signed in</TableHead>
+              <TableHead className="text-right">Last active</TableHead>
               {isAdmin ? (
-                <HoldAction
-                  icon={<PowerOff className="size-4" />}
-                  ariaLabel={`Hold to end the session for ${session.personLabel}`}
-                  doneLabel="Ended"
-                  disabled={end.isPending}
-                  onHold={() => end.mutate(session.id)}
-                >
-                  End session
-                </HoldAction>
+                <TableHead>
+                  <span className="sr-only">Actions</span>
+                </TableHead>
               ) : null}
-            </li>
-          ))}
-        </ul>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {sessions.map((session) => (
+              <TableRow key={session.id}>
+                <TableCell className="font-medium whitespace-nowrap">
+                  {session.personLabel}
+                </TableCell>
+                <TableCell className="max-w-0 truncate text-muted-foreground">
+                  {deviceLabel.get(session.deviceId) ?? "Unknown device"}
+                </TableCell>
+                <TableCell className="hidden text-right whitespace-nowrap text-muted-foreground sm:table-cell">
+                  <TimeAgo iso={session.startedAt} />
+                </TableCell>
+                <TableCell className="text-right whitespace-nowrap text-muted-foreground">
+                  <TimeAgo iso={session.lastActiveAt} />
+                </TableCell>
+                {isAdmin ? (
+                  <TableCell className="w-px">
+                    <RowActions
+                      name={`${session.personLabel}’s sign-in`}
+                      actions={[
+                        {
+                          label: "Sign out",
+                          icon: <PowerOff />,
+                          disabled: end.isPending,
+                          confirm: { title: `Sign ${session.personLabel} out?` },
+                          onSelect: () => end.mutateAsync(session.id).catch(() => undefined),
+                        },
+                      ]}
+                    />
+                  </TableCell>
+                ) : null}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       )}
-    </SettingsSection>
+    </SectionCard>
   );
 }

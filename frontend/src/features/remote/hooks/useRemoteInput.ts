@@ -255,9 +255,7 @@ export function useRemoteInput({
   // Rotation, browser chrome and software-keyboard changes can shrink the stage.
   // Cancel a gesture before reclamping the local view to the new dimensions.
   useEffect(() => {
-    const stage = containerRef.current?.querySelector<HTMLElement>(
-      ".screen-remote-stage, .vantyr-screen-frame",
-    );
+    const stage = containerRef.current?.querySelector<HTMLElement>(".screen-remote-stage");
     if (!stage) return;
     const resize = () => {
       releasePointer();

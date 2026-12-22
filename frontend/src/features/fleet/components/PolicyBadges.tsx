@@ -32,3 +32,18 @@ export function PolicyBadges({ row }: { row: FleetRow }) {
     </Tooltip>
   );
 }
+
+/** The internet block as a single icon, for cards. */
+export function InternetBlockMark({ row }: { row: FleetRow }) {
+  if (!row.internetBlocked) return null;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span role="img" aria-label="Internet blocked" className="text-destructive" />}
+      >
+        <Globe className="size-4" />
+      </TooltipTrigger>
+      <TooltipContent className="max-w-64">Internet blocked. {EXPLANATION}</TooltipContent>
+    </Tooltip>
+  );
+}

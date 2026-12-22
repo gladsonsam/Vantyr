@@ -58,9 +58,7 @@ export function ScheduledScriptDialog({ target, onClose, ...rest }: ScheduledScr
       <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="break-words">
-            {target?.mode === "edit"
-              ? `Edit script / ${target.script.name}`
-              : "New scheduled script"}
+            {target?.mode === "edit" ? `Edit ${target.script.name}` : "New scheduled script"}
           </DialogTitle>
         </DialogHeader>
         {target && <ScheduledScriptFormBody target={target} onClose={onClose} {...rest} />}

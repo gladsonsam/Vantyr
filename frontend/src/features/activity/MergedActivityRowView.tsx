@@ -6,14 +6,6 @@ import { alertChannelLabel } from "./alertChannels";
 import type { ActivityUrlState } from "./activityUrl";
 import { isHttpUrl, type MergedActivityRow } from "./sessionTimeline";
 
-/** Left rule hue per row kind: windows info-blue, pages/URLs brand, alerts destructive. */
-const KIND_BORDER: Record<MergedActivityRow["kind"], string> = {
-  window: "border-l-info",
-  page: "border-l-primary",
-  url: "border-l-primary",
-  alert: "border-l-destructive",
-};
-
 const KIND_LABEL: Record<MergedActivityRow["kind"], string> = {
   window: "Window",
   page: "Page",
@@ -30,9 +22,7 @@ const KIND_ICON: Record<MergedActivityRow["kind"], LucideIcon> = {
 
 function clock(time: string | undefined): string {
   const date = parseTimestamp(time);
-  return date
-    ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-    : "—";
+  return date ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "—";
 }
 
 /** One evidence row: time, kind icon (named for screen readers), content, optional action. */
@@ -49,20 +39,9 @@ function RowShell({
 }) {
   const Icon = KIND_ICON[kind];
   return (
-    <div
-      className={cn(
-        "flex items-start gap-2.5 border-l-2 py-2 pl-3 not-first:border-t",
-        KIND_BORDER[kind],
-      )}
-    >
-      <span
-        title={fmtDateTimePrecise(time)}
-        className="w-[4.5rem] shrink-0 pt-px tabular-nums text-[11.5px] text-muted-foreground"
-      >
-        {clock(time)}
-      </span>
+    <div className="flex items-start gap-3 text-sm">
       <Icon
-        size={13}
+        size={16}
         aria-hidden="true"
         className={cn(
           "mt-0.5 shrink-0",
@@ -72,6 +51,12 @@ function RowShell({
       <span className="sr-only">{KIND_LABEL[kind]}</span>
       <div className="flex min-w-0 flex-1 flex-col gap-1">{children}</div>
       {action}
+      <span
+        title={fmtDateTimePrecise(time)}
+        className="shrink-0 pt-0.5 text-xs text-muted-foreground tabular-nums"
+      >
+        {clock(time)}
+      </span>
     </div>
   );
 }
@@ -97,24 +82,17 @@ function SearchAction({ label, onClick }: { label: string; onClick: () => void }
 
 function WindowLine({ title }: { title: string }) {
   return (
-    <span title={title} className="min-w-0 truncate text-[12.5px] text-foreground">
+    <span title={title} className="min-w-0 truncate text-foreground">
       {title}
     </span>
   );
 }
 
 /** Renders a captured URL as a link only when its scheme is http(s); otherwise plain text. */
-function UrlRow({ url, browser }: { url: string; browser?: string }) {
+function UrlRow({ url }: { url: string }) {
   const text = url.length > 120 ? url.slice(0, 120) + "…" : url;
   const className = "group/url flex min-w-0 items-baseline gap-2 text-info no-underline";
-  const inner = (
-    <>
-      <span className="truncate tabular-nums text-[11.5px] group-hover/url:underline">{text}</span>
-      {browser ? (
-        <span className="shrink-0 text-[10.5px] text-muted-foreground">{browser}</span>
-      ) : null}
-    </>
-  );
+  const inner = <span className="truncate text-xs group-hover/url:underline">{text}</span>;
   return isHttpUrl(url) ? (
     <a href={url} target="_blank" rel="noreferrer" title={url} className={className}>
       {inner}
@@ -202,7 +180,7 @@ function PageActivityRow({
       }
     >
       {row.kind === "page" ? <WindowLine title={row.window.window_title} /> : null}
-      <UrlRow url={u.url} browser={u.browser} />
+      <UrlRow url={u.url} />
     </RowShell>
   );
 }
@@ -220,13 +198,13 @@ function AlertActivityRow({
   return (
     <RowShell kind="alert" time={ev.created_at}>
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-        <span className="text-[12.5px] font-semibold text-warning">{ruleName}</span>
+        <span className="font-medium text-destructive">{ruleName}</span>
         <span className="text-xs text-muted-foreground">{alertChannelLabel(ev.channel)}</span>
       </div>
       {triggerText ? (
         isHttpUrl(triggerText) ? (
           <a
-            className="tabular-nums text-[12px] text-info no-underline [word-break:break-word] hover:underline"
+            className="text-xs text-info no-underline [word-break:break-word] hover:underline"
             href={triggerText}
             target="_blank"
             rel="noreferrer"
@@ -236,7 +214,7 @@ function AlertActivityRow({
           </a>
         ) : (
           <span
-            className="tabular-nums text-[12px] text-muted-foreground [word-break:break-word]"
+            className="text-xs text-muted-foreground [word-break:break-word]"
             title={triggerText}
           >
             {triggerText}
@@ -259,7 +237,7 @@ function AlertActivityRow({
           />
         </button>
       ) : ev.screenshot_requested ? (
-        <span className="text-[11px] text-muted-foreground">Screenshot pending</span>
+        <span className="text-xs text-muted-foreground">Screenshot pending</span>
       ) : null}
     </RowShell>
   );

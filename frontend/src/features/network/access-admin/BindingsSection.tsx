@@ -1,11 +1,10 @@
 import { useState } from "react";
-import { ChevronDown, ChevronRight, UserRoundCheck, UserRoundX } from "lucide-react";
+import { ChevronRight, UserRoundX } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { errorText } from "@/api";
 import { networkQueries, useBindingMutations, useBindings } from "@/api/queries/network";
 import type { NetworkBinding } from "@/api/types";
 import { userQueries } from "@/api/queries/users";
-import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
 import { Label } from "@vantyr/ui/components/label";
 import {
@@ -15,14 +14,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@vantyr/ui/components/select";
-import { HelpTip } from "@/components/common/HelpTip";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { QueryError } from "@/features/network/components/QueryError";
 import { PageLoading } from "@/features/network/components/PageLoading";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { StatusLabel } from "@/features/network/enroll/StatusLabel";
+import { RowActions } from "@/features/network/components/RowActions";
 import { FormDialog } from "@/features/network/household/FormDialog";
-import { HoldAction } from "@/features/network/gateways/HoldAction";
-import { SettingsSection } from "@/features/settings/components/SettingsLayout";
+import { cn } from "@/lib/utils";
 import { DeviceAuthorizations } from "./DeviceAuthorizations";
 
 function AddBindingForm({
@@ -41,12 +47,10 @@ function AddBindingForm({
   const chosenUser = users ? user : userId.trim() || null;
   return (
     <FormDialog
-      trigger="Map a person"
-      title="Map a person to a dashboard user"
-      submitLabel="Create mapping"
-      disabledReason={
-        persons.length === 0 ? "Add a person on the Household page first." : undefined
-      }
+      trigger="Link account"
+      title="Link an account"
+      submitLabel="Link"
+      disabledReason={persons.length === 0 ? "Add a person on the People page first." : undefined}
       canSubmit={Boolean(person && chosenUser)}
       onSubmit={() =>
         create.mutateAsync({ person_id: person as string, user_id: chosenUser as string })
@@ -61,7 +65,7 @@ function AddBindingForm({
         <Label htmlFor="bind-person">Person</Label>
         <Select value={person} onValueChange={(v) => setPerson(v as string | null)}>
           <SelectTrigger id="bind-person" className="w-full">
-            <SelectValue placeholder="Choose person" />
+            <SelectValue placeholder="Choose a person" />
           </SelectTrigger>
           <SelectContent>
             {persons.map((p) => (
@@ -73,11 +77,11 @@ function AddBindingForm({
         </Select>
       </div>
       <div className="space-y-2">
-        <Label htmlFor="bind-user">Dashboard user</Label>
+        <Label htmlFor="bind-user">Signs in as</Label>
         {users ? (
           <Select value={user} onValueChange={(v) => setUser(v as string | null)}>
             <SelectTrigger id="bind-user" className="w-full">
-              <SelectValue placeholder="Choose user" />
+              <SelectValue placeholder="Choose an account" />
             </SelectTrigger>
             <SelectContent>
               {users.map((u) => (
@@ -93,11 +97,10 @@ function AddBindingForm({
               id="bind-user"
               value={userId}
               onChange={(event) => setUserId(event.target.value)}
-              placeholder="Dashboard user id"
-              className="tabular-nums"
+              placeholder="Account ID"
             />
             <p className="text-xs text-muted-foreground">
-              The user list isn’t available to your account, so enter the user’s id.
+              You can’t see the list of accounts, so enter the ID.
             </p>
           </>
         )}
@@ -106,102 +109,155 @@ function AddBindingForm({
   );
 }
 
-/** Principal bindings: which dashboard user acts as which person. */
+// Names come from the server on each link; ids are only the fallback.
+const personName = (b: NetworkBinding) => b.person_display_name || b.person_id;
+const accountName = (b: NetworkBinding) =>
+  b.dashboard_display_name || b.dashboard_username || b.dashboard_user;
+
+function BindingRows({
+  household,
+  binding,
+  busy,
+  onRevoke,
+}: {
+  household: string;
+  binding: NetworkBinding;
+  busy: boolean;
+  onRevoke: () => Promise<unknown>;
+}) {
+  const [open, setOpen] = useState(false);
+  const person = personName(binding);
+  return (
+    <>
+      <TableRow className={cn(open && "border-b-0")}>
+        <TableCell className="max-w-0">
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-label={`Devices ${person} may set up`}
+            onClick={() => setOpen(!open)}
+            className="flex max-w-full items-center gap-3 rounded-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className={cn("size-4 shrink-0 text-muted-foreground", open && "rotate-90")}
+            />
+            <span className="truncate" title={person}>
+              {person}
+            </span>
+          </button>
+        </TableCell>
+        <TableCell
+          className="max-w-48 truncate text-muted-foreground"
+          title={binding.dashboard_username || undefined}
+        >
+          {accountName(binding)}
+        </TableCell>
+        <TableCell className="whitespace-nowrap text-muted-foreground max-sm:hidden">
+          <TimeAgo iso={binding.created_at} />
+        </TableCell>
+        <TableCell className={binding.active ? "text-success" : "text-muted-foreground"}>
+          {binding.active ? "Linked" : "Ended"}
+        </TableCell>
+        <TableCell className="w-px">
+          {binding.active ? (
+            <RowActions
+              name={person}
+              actions={[
+                {
+                  label: "Unlink",
+                  icon: <UserRoundX />,
+                  disabled: busy,
+                  confirm: {
+                    title: `Unlink ${person}?`,
+                    detail: "Every device they set up is signed out and must be set up again.",
+                  },
+                  onSelect: onRevoke,
+                },
+              ]}
+            />
+          ) : null}
+        </TableCell>
+      </TableRow>
+      {open ? (
+        <TableRow className="hover:bg-transparent">
+          <TableCell colSpan={5}>
+            <DeviceAuthorizations
+              household={household}
+              binding={binding.id}
+              active={binding.active}
+            />
+          </TableCell>
+        </TableRow>
+      ) : null}
+    </>
+  );
+}
+
+/** Which account signs in as which person. */
 export function BindingsSection({ household }: { household: string }) {
   const bindings = useBindings(household);
   const persons = useQuery(networkQueries.persons(household));
   const users = useQuery({ ...userQueries.list(), retry: false });
   const { revoke } = useBindingMutations(household);
-  const [open, setOpen] = useState<string | null>(null);
 
   if (bindings.isPending) return <PageLoading />;
   if (bindings.isError)
     return (
       <QueryError
-        title="Person mappings"
+        title="Linked accounts"
         error={bindings.error}
         scope="network_admin"
         onRetry={() => void bindings.refetch()}
       />
     );
 
-  const personRows = persons.data?.persons ?? [];
-  const userRows = users.data?.users ?? null;
-  // Labels come from the server on each binding; ids are only the fallback.
-  const personName = (b: NetworkBinding) => b.person_display_name || b.person_id;
-  const userName = (b: NetworkBinding) =>
-    b.dashboard_display_name || b.dashboard_username || b.dashboard_user;
   const rows = bindings.data.bindings;
-
   return (
-    <SettingsSection
-      title="Person mappings"
-      icon={<UserRoundCheck />}
-      description="Which dashboard user acts as which person when enrolling their own devices."
-      help="A mapping lets an existing dashboard user enroll devices as an existing person. Revoking or changing it ends everything that hung off it: that person’s enrolled devices, setup grants and verified sessions."
-      action={<AddBindingForm household={household} persons={personRows} users={userRows} />}
+    <SectionCard
+      rows
+      title="Linked accounts"
+      action={
+        <AddBindingForm
+          household={household}
+          persons={persons.data?.persons ?? []}
+          users={users.data?.users ?? null}
+        />
+      }
     >
-      {rows.length === 0 ? (
-        <p className="px-5 py-4 text-sm text-muted-foreground">
-          No one is mapped yet. Map a person to a dashboard user to let them enroll their devices.
-        </p>
-      ) : (
-        rows.map((b) => (
-          <div key={b.id}>
-            <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-              <div className="min-w-0">
-                <div className="text-sm font-semibold">{personName(b)}</div>
-                <div className="text-[0.8125rem] text-muted-foreground">
-                  Dashboard user {userName(b)}
-                  {b.dashboard_username && b.dashboard_display_name !== b.dashboard_username
-                    ? ` (${b.dashboard_username})`
-                    : ""}{" "}
-                  / created <TimeAgo iso={b.created_at} />
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-4">
-                <StatusLabel
-                  tone={b.active ? "success" : "muted"}
-                  label={b.active ? "Active" : "Revoked"}
-                />
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-expanded={open === b.id}
-                  onClick={() => setOpen(open === b.id ? null : b.id)}
-                >
-                  {open === b.id ? <ChevronDown /> : <ChevronRight />} Devices
-                </Button>
-                {b.active ? (
-                  <span className="flex items-center gap-1.5">
-                    <HoldAction
-                      icon={<UserRoundX />}
-                      ariaLabel={`Revoke mapping for ${personName(b)}`}
-                      doneLabel="Revoked"
-                      disabled={revoke.isPending}
-                      onHold={() => revoke.mutate(b.id)}
-                    >
-                      Hold to revoke
-                    </HoldAction>
-                    <HelpTip label="About revoking">
-                      Revoking invalidates this person’s enrolled devices, setup grants and verified
-                      sessions. They would need to be mapped and enroll again.
-                    </HelpTip>
-                  </span>
-                ) : null}
-              </div>
-            </div>
-            {open === b.id ? (
-              <DeviceAuthorizations household={household} binding={b.id} active={b.active} />
-            ) : null}
-          </div>
-        ))
-      )}
       {revoke.isError ? (
         <p role="alert" className="px-5 py-3 text-sm text-destructive">
           {errorText(revoke.error)}
         </p>
       ) : null}
-    </SettingsSection>
+      {rows.length === 0 ? (
+        <SectionEmpty>No linked accounts yet</SectionEmpty>
+      ) : (
+        <Table className="[&_td]:px-5 [&_th]:px-5">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-full">Person</TableHead>
+              <TableHead>Signs in as</TableHead>
+              <TableHead className="max-sm:hidden">Added</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead>
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((b) => (
+              <BindingRows
+                key={b.id}
+                household={household}
+                binding={b}
+                busy={revoke.isPending}
+                onRevoke={() => revoke.mutateAsync(b.id).catch(() => undefined)}
+              />
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </SectionCard>
   );
 }

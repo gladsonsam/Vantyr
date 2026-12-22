@@ -1,4 +1,3 @@
-import { errorText } from "@/api";
 import type { NetworkSetupGrantIssued } from "@/api/types";
 import { Button } from "@vantyr/ui/components/button";
 import {
@@ -11,13 +10,24 @@ import {
 } from "@vantyr/ui/components/dialog";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { CopyTextButton } from "@/components/common/CopyTextButton";
-import { HelpTip } from "@/components/common/HelpTip";
-import { KeyValueCard, KeyValueGrid } from "@/components/common/resource-detail/KeyValueCard";
-import { fmtDateTime } from "@/lib/utils";
-import { formatCountdown, purposeLabel, useSecondsLeft } from "./enrollLib";
+import { enrollErrorText, formatCountdown, useSecondsLeft } from "./enrollLib";
+
+function CodeRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="space-y-1.5">
+      <div className="text-sm font-medium">{label}</div>
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1 rounded-md bg-muted px-3 py-2 text-sm break-all select-all">
+          {value}
+        </div>
+        <CopyTextButton text={value} />
+      </div>
+    </div>
+  );
+}
 
 /**
- * The setup grant secret, shown exactly once. It closes only through an explicit button, and the
+ * The setup code and its password, shown exactly once. It closes only through an explicit button, and the
  * parent drops it from state on close.
  */
 export function SecretDialog({
@@ -42,54 +52,27 @@ export function SecretDialog({
         {issued ? (
           <>
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2">
-                Setup grant for {deviceLabel}
-                <HelpTip label="About setup grants">
-                  This secret is neither a proxy sign-in credential nor a gateway token. No
-                  certificate or setup script is delivered with it. It only lets you verify this
-                  device against your dashboard sign-in session.
-                </HelpTip>
-              </DialogTitle>
-              <DialogDescription className="text-warning">
-                Copy it now. It won’t be shown again.
+              <DialogTitle>Sign in {deviceLabel}</DialogTitle>
+              <DialogDescription className={left > 0 ? "text-warning" : "text-destructive"}>
+                {left > 0
+                  ? `Shown only once. It stops working in ${formatCountdown(left)}.`
+                  : "This code has expired. Close it and get a new one."}
               </DialogDescription>
             </DialogHeader>
-            <div className="space-y-3">
-              <div>
-                <div className="mb-1 text-xs text-muted-foreground">Grant id</div>
-                <div className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all">
-                  {issued.grant_id}
-                </div>
-              </div>
-              <div>
-                <div className="mb-1 text-xs text-muted-foreground">Secret</div>
-                <div className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all">
-                  {issued.secret}
-                </div>
-              </div>
-            </div>
-            <KeyValueGrid className="sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-2">
-              <KeyValueCard label="Purpose" format="text">
-                {purposeLabel(issued.purpose)}
-              </KeyValueCard>
-              <KeyValueCard label="Expires in" format="text" title={fmtDateTime(issued.expires_at)}>
-                {left > 0 ? formatCountdown(left) : "Expired"}
-              </KeyValueCard>
-            </KeyValueGrid>
-            <div className="flex flex-wrap gap-2">
-              <CopyTextButton text={issued.secret} label="Copy secret" />
-              <CopyTextButton text={issued.grant_id} label="Copy grant id" />
-            </div>
+            <CodeRow label="Code" value={issued.grant_id} />
+            <CodeRow label="Password" value={issued.secret} />
             {verifyError ? (
               <p role="alert" className="text-sm text-destructive">
-                {errorText(verifyError)}
+                {enrollErrorText(verifyError)}
               </p>
             ) : null}
             <DialogFooter>
-              <Button variant="outline" disabled={verifying || left === 0} onClick={onVerify}>
-                {verifying ? <Spinner /> : null} Verify this device now
+              <Button variant="outline" onClick={onClose}>
+                Close
               </Button>
-              <Button onClick={onClose}>I have saved it</Button>
+              <Button disabled={verifying || left === 0} onClick={onVerify}>
+                {verifying ? <Spinner /> : null} Sign in now
+              </Button>
             </DialogFooter>
           </>
         ) : null}

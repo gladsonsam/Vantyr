@@ -1,43 +1,416 @@
-import { useMemo, useState } from "react";
-import { FilePlus2, Plus, X } from "lucide-react";
+import { useMemo, useState, type FormEvent } from "react";
+import { Plus, X } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Input } from "@vantyr/ui/components/input";
+import { Spinner } from "@vantyr/ui/components/spinner";
 import { errorText, isApiError } from "@/api";
-import type { NetworkPolicyVersion } from "@/api/types/network";
+import { policyToDraft, usePolicyCurrent, usePolicyMutations } from "@/api/queries/network";
+import type { NetworkPolicyVersion, NetworkPolicyView } from "@/api/types/network";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import { SectionCard } from "@/components/common/SectionCard";
+import { PageLoading } from "@/features/network/components/PageLoading";
+import { ComposerSection } from "./ComposerSection";
 import { DeviceAssignments } from "./DeviceAssignments";
 import { PersonRules } from "./PersonRules";
 import { RuleList } from "./RuleEditor";
-import { policyToDraft, usePolicyCurrent, usePolicyMutations } from "@/api/queries/network";
-import SlideCommit from "@/components/react-bits/SlideCommit";
-import { HelpTip } from "@/components/common/HelpTip";
-import { SettingsCardBody, SettingsSection } from "@/features/network/components/SettingsSection";
 import {
   CONFLICT_MESSAGE,
-  LIMITS,
-  countRules,
-  draftSizeBytes,
   editorFromDraft,
   emptyEditor,
-  formatBytes,
   issueList,
   newRuleId,
   toDraft,
   validateEditor,
+  type EditorIssues,
   type EditorProfile,
   type EditorState,
 } from "./policyDraft";
 import { droppedText, readError } from "./policyViewLib";
 
+/** Where the form's content came from: the revision it copies and what could not be copied. */
+interface Origin {
+  state: EditorState;
+  revision: number | null;
+  dropped: string[];
+}
+
+function originFrom(view: NetworkPolicyView): Origin {
+  const { draft, dropped } = policyToDraft(view);
+  return {
+    state: editorFromDraft(draft),
+    revision: view.revision,
+    dropped: [
+      ...dropped.map(droppedText),
+      ...(view.policy.default_effect !== "deny" ? ["allowing everything else"] : []),
+    ],
+  };
+}
+
+const emptyOrigin = (timezone: string): Origin => ({
+  state: emptyEditor(timezone),
+  revision: null,
+  dropped: [],
+});
+
+/**
+ * Device assignments, rules for a person and temporary approvals must be carried by every new revision:
+ * leaving them out is a 409, never a quiet removal. So such a policy can't be restarted from empty.
+ */
+function hasProtectedContent(view: NetworkPolicyView | undefined): boolean {
+  const head = view?.policy;
+  if (!head) return false;
+  return (
+    Boolean(head.device_profile_assignments) ||
+    Object.keys(head.person_rules ?? {}).length > 0 ||
+    head.exceptions.length > 0
+  );
+}
+
+function publishErrorText(error: unknown): string {
+  return isApiError(error) && error.status === 409 ? CONFLICT_MESSAGE : errorText(error);
+}
+
+/** Writes a NEW revision, starting from the latest one. Saving assigns it to no gateway. */
+export function PolicyComposer({
+  household,
+  timezone,
+  latest,
+  onSaved,
+  onClose,
+}: {
+  household: string;
+  timezone: string;
+  latest: NetworkPolicyVersion | undefined;
+  onSaved: (revision: number) => void;
+  onClose: () => void;
+}) {
+  const current = usePolicyCurrent(household);
+  const [chosen, setChosen] = useState<{ origin: Origin; key: number } | null>(null);
+  const view = current.data?.policy;
+  const restart = (origin: Origin) => setChosen((c) => ({ origin, key: (c?.key ?? 0) + 1 }));
+
+  if (!chosen && latest && current.isPending) return <PageLoading />;
+  if (!chosen && latest && !view) {
+    return (
+      <ActionNotice
+        title="Couldn’t load the latest revision"
+        action={
+          <>
+            <RetryButton pending={current.isFetching} onClick={() => void current.refetch()} />
+            <Button variant="ghost" size="sm" onClick={() => restart(emptyOrigin(timezone))}>
+              Start empty
+            </Button>
+            <Button variant="ghost" size="sm" onClick={onClose}>
+              Cancel
+            </Button>
+          </>
+        }
+      >
+        {readError(current.error)}
+      </ActionNotice>
+    );
+  }
+  return (
+    <ComposerForm
+      key={chosen?.key ?? 0}
+      household={household}
+      origin={chosen?.origin ?? (view && latest ? originFrom(view) : emptyOrigin(timezone))}
+      latest={latest}
+      current={view}
+      onRestart={(from) => restart(from ? originFrom(from) : emptyOrigin(timezone))}
+      onSaved={onSaved}
+      onClose={onClose}
+    />
+  );
+}
+
+function ComposerForm({
+  household,
+  origin: initialOrigin,
+  latest,
+  current,
+  onRestart,
+  onSaved,
+  onClose,
+}: {
+  household: string;
+  origin: Origin;
+  latest: NetworkPolicyVersion | undefined;
+  current: NetworkPolicyView | undefined;
+  /** Throws this draft away and starts from a revision, or from nothing. */
+  onRestart: (from: NetworkPolicyView | null) => void;
+  onSaved: (revision: number) => void;
+  onClose: () => void;
+}) {
+  const { publish } = usePolicyMutations(household);
+  // Fixed when the form opens: a refetch must not swap the draft under the person writing it.
+  const [origin] = useState(initialOrigin);
+  const [state, setState] = useState(origin.state);
+  const [tried, setTried] = useState(false);
+  const issues = useMemo(() => validateEditor(state), [state]);
+  const isProtected = hasProtectedContent(current);
+  const problems = issueList(issues);
+  const mustRestart = isProtected && origin.revision === null;
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    setTried(true);
+    if (problems.length > 0 || mustRestart) return;
+    try {
+      const saved = await publish.mutateAsync(toDraft(state, origin.revision ?? latest?.revision));
+      onSaved(saved.revision);
+    } catch {
+      // Shown from the mutation's own error below the form.
+    }
+  };
+
+  return (
+    <form onSubmit={(event) => void save(event)}>
+      <SectionCard
+        rows
+        title="New revision"
+        action={
+          <StartActions
+            from={origin.revision}
+            current={current}
+            canStartEmpty={!isProtected}
+            onRestart={onRestart}
+          />
+        }
+      >
+        {origin.dropped.length > 0 ? (
+          <p role="status" className="px-5 py-3 text-sm font-medium text-warning">
+            This revision leaves out {origin.dropped.join(", ")}.
+          </p>
+        ) : null}
+        <ComposerSection title="Blocked for everyone">
+          <RuleList
+            rules={state.baseline}
+            denyOnly
+            prefix="base"
+            errors={issues.rules}
+            onChange={(baseline) => setState((s) => ({ ...s, baseline }))}
+          />
+        </ComposerSection>
+        <DeviceProfiles
+          profiles={state.profiles}
+          issues={issues}
+          onChange={(profiles) => setState((s) => ({ ...s, profiles }))}
+        />
+        <DeviceAssignments
+          household={household}
+          assignments={state.assignments}
+          profiles={state.profiles}
+          locked={Boolean(current?.policy.device_profile_assignments)}
+          onChange={(assignments) => setState((s) => ({ ...s, assignments }))}
+        />
+        <PersonRules
+          household={household}
+          people={state.personRules}
+          errors={issues.persons}
+          ruleErrors={issues.rules}
+          onChange={(personRules) => setState((s) => ({ ...s, personRules }))}
+        />
+        <PolicySettings
+          state={state}
+          issues={issues.settings}
+          onChange={(patch) => setState((s) => ({ ...s, ...patch }))}
+        />
+        <div className="space-y-3 px-5 py-4">
+          {tried ? <Problems problems={problems} /> : null}
+          {mustRestart ? (
+            <p role="alert" className="text-sm font-medium text-destructive">
+              Start from the latest revision. It has rules a new one must keep.
+            </p>
+          ) : null}
+          {publish.isError ? (
+            <p role="alert" className="text-sm font-medium text-destructive">
+              {publishErrorText(publish.error)}
+            </p>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="ghost" disabled={publish.isPending} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={publish.isPending || mustRestart}>
+              {publish.isPending ? <Spinner /> : null} Save revision
+            </Button>
+          </div>
+        </div>
+      </SectionCard>
+    </form>
+  );
+}
+
+function StartActions({
+  from,
+  current,
+  canStartEmpty,
+  onRestart,
+}: {
+  from: number | null;
+  current: NetworkPolicyView | undefined;
+  canStartEmpty: boolean;
+  onRestart: (from: NetworkPolicyView | null) => void;
+}) {
+  return (
+    <>
+      {current && current.revision !== from ? (
+        <Button type="button" variant="outline" size="sm" onClick={() => onRestart(current)}>
+          Start from revision {current.revision}
+        </Button>
+      ) : null}
+      {from !== null && canStartEmpty ? (
+        <Button type="button" variant="outline" size="sm" onClick={() => onRestart(null)}>
+          Start empty
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
+function Problems({ problems }: { problems: string[] }) {
+  if (problems.length === 0) return null;
+  const more = problems.length - 4;
+  return (
+    <ul className="space-y-0.5 text-sm text-destructive" role="alert">
+      {[...new Set(problems.slice(0, 4))].map((p) => (
+        <li key={p}>{p}</li>
+      ))}
+      {more > 0 ? <li>And {more} more</li> : null}
+    </ul>
+  );
+}
+
+function DeviceProfiles({
+  profiles,
+  issues,
+  onChange,
+}: {
+  profiles: EditorProfile[];
+  issues: EditorIssues;
+  onChange: (profiles: EditorProfile[]) => void;
+}) {
+  const update = (index: number, patch: Partial<EditorProfile>) =>
+    onChange(profiles.map((p, i) => (i === index ? { ...p, ...patch } : p)));
+  return (
+    <ComposerSection
+      title="Device profiles"
+      help="A named set of rules you can give to several devices. Anything a profile doesn’t allow is blocked."
+    >
+      {profiles.map((profile, i) => (
+        <div key={profile.key} className="space-y-3 border-b border-border/50 pb-4">
+          <div className="flex items-center gap-2">
+            <Input
+              aria-label="Profile name"
+              placeholder="kids-tablets"
+              className="max-w-64"
+              autoComplete="off"
+              spellCheck={false}
+              aria-invalid={issues.profiles[profile.key] ? true : undefined}
+              value={profile.profileId}
+              onChange={(e) => update(i, { profileId: e.target.value.trim() })}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Remove profile"
+              onClick={() => onChange(profiles.filter((_, j) => j !== i))}
+            >
+              <X />
+            </Button>
+          </div>
+          {issues.profiles[profile.key] && profile.profileId !== "" ? (
+            <p role="alert" className="text-xs font-medium text-destructive">
+              {issues.profiles[profile.key]}
+            </p>
+          ) : null}
+          <RuleList
+            rules={profile.rules}
+            denyOnly={false}
+            prefix="dev"
+            errors={issues.rules}
+            onChange={(rules) => update(i, { rules })}
+          />
+        </div>
+      ))}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={() =>
+          onChange([...profiles, { key: newRuleId("profile"), profileId: "", rules: [] }])
+        }
+      >
+        <Plus /> Add profile
+      </Button>
+    </ComposerSection>
+  );
+}
+
+function PolicySettings({
+  state,
+  issues,
+  onChange,
+}: {
+  state: EditorState;
+  issues: EditorIssues["settings"];
+  onChange: (patch: Partial<EditorState>) => void;
+}) {
+  return (
+    <ComposerSection title="Settings">
+      <div className="flex flex-wrap items-start gap-x-8 gap-y-4">
+        <label className="space-y-1.5 text-sm font-medium">
+          Timezone
+          <Input
+            className="w-56"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={issues.timezone ? true : undefined}
+            value={state.timezone}
+            onChange={(e) => onChange({ timezone: e.target.value.trim() })}
+          />
+          <FieldError message={issues.timezone} />
+        </label>
+        <NumberField
+          label="Keep working offline for"
+          unit="minutes"
+          value={state.staleAfterMinutes}
+          error={issues.stale}
+          onChange={(staleAfterMinutes) => onChange({ staleAfterMinutes })}
+        />
+        <NumberField
+          label="Keep activity for"
+          unit="days"
+          value={state.eventRetentionDays}
+          error={issues.retention}
+          onChange={(eventRetentionDays) => onChange({ eventRetentionDays })}
+        />
+      </div>
+    </ComposerSection>
+  );
+}
+
+function FieldError({ message }: { message?: string }) {
+  if (!message) return null;
+  return (
+    <p role="alert" className="text-xs font-medium text-destructive">
+      {message}
+    </p>
+  );
+}
+
 function NumberField({
   label,
   value,
-  suffix,
+  unit,
   error,
   onChange,
 }: {
   label: string;
   value: number;
-  suffix: string;
+  unit: string;
   error?: string;
   onChange: (n: number) => void;
 }) {
@@ -53,473 +426,9 @@ function NumberField({
           value={Number.isFinite(value) ? value : ""}
           onChange={(e) => onChange(e.target.value === "" ? Number.NaN : Number(e.target.value))}
         />
-        <span className="text-xs font-normal text-muted-foreground">{suffix}</span>
+        <span className="text-sm font-normal text-muted-foreground">{unit}</span>
       </div>
-      {error ? (
-        <p role="alert" className="text-xs font-medium text-destructive">
-          {error}
-        </p>
-      ) : null}
+      <FieldError message={error} />
     </label>
   );
-}
-
-/**
- * Compose a NEW revision, empty or from the current (highest saved) one. Publishing creates a new
- * immutable revision from exactly this content and leaves earlier revisions in history; content
- * the composer cannot carry over is listed before you publish, and saving assigns it to no gateway.
- */
-export function PolicyComposer({
-  household,
-  timezone,
-  latest,
-}: {
-  household: string;
-  timezone: string;
-  latest: NetworkPolicyVersion | undefined;
-}) {
-  const { publish } = usePolicyMutations(household);
-  const [state, setState] = useState<EditorState>(() => emptyEditor(timezone));
-  const [commitKey, setCommitKey] = useState(0);
-  const [base, setBase] = useState<{ revision: number; dropped: string[] } | null>(null);
-  const current = usePolicyCurrent(household);
-  const [saved, setSaved] = useState<string | null>(null);
-
-  const issues = useMemo(() => validateEditor(state), [state]);
-  // Protected content in the current revision (device assignments, permanent person rules, temporary
-  // approvals) must be carried by every new revision: omitting it is a 409, never a quiet removal.
-  const head = current.data?.policy.policy;
-  const headManagesAssignments = Boolean(head?.device_profile_assignments);
-  const headProtected = policyHasProtectedContent(head);
-  const problems = [
-    ...(headProtected && !base
-      ? [
-          "The current revision carries device assignments, person rules or temporary approvals, so a new revision must carry them. Start from the current revision.",
-        ]
-      : []),
-    ...issueList(issues),
-  ];
-  const total = countRules(state);
-
-  const startFromCurrent = () => {
-    if (!current.data) return;
-    const view = current.data.policy;
-    const { draft, dropped } = policyToDraft(view);
-    setState(editorFromDraft(draft));
-    setSaved(null);
-    setBase({
-      revision: view.revision,
-      dropped: [
-        ...dropped.map(droppedText),
-        ...(view.policy.default_effect !== "deny"
-          ? ["the household default (it becomes block)"]
-          : []),
-      ],
-    });
-  };
-  const startEmpty = () => {
-    setState(emptyEditor(timezone));
-    setBase(null);
-    setSaved(null);
-  };
-
-  const setProfiles = (profiles: EditorProfile[]) => setState((s) => ({ ...s, profiles }));
-  const publishError = policyPublishError(publish.isError, publish.error);
-
-  return (
-    <SettingsSection
-      title="New revision"
-      description={
-        latest
-          ? `Start from the current revision (r${latest.revision}) or from scratch. Publishing creates a new revision from exactly the content you compose; earlier revisions stay in history.`
-          : "Compose the first revision."
-      }
-      icon={<FilePlus2 />}
-      action={
-        <PolicyDraftActions
-          latest={latest}
-          current={current}
-          startFromCurrent={startFromCurrent}
-          headProtected={headProtected}
-          startEmpty={startEmpty}
-        />
-      }
-    >
-      <SettingsCardBody className="space-y-8">
-        {current.isError && latest ? (
-          <p role="alert" className="text-[0.8125rem] font-medium text-destructive">
-            Couldn’t load the current revision: {readError(current.error, "current revision")}
-          </p>
-        ) : null}
-        {<PolicyDraftOrigin base={base} />}
-
-        <div className="space-y-2">
-          <div>
-            <h4 className="text-sm font-medium">Household baseline</h4>
-            <p className="text-xs text-muted-foreground">
-              Block rules only. Nothing below overrides them.
-            </p>
-          </div>
-          <RuleList
-            rules={state.baseline}
-            denyOnly
-            prefix="base"
-            errors={issues.rules}
-            onChange={(baseline) => setState((s) => ({ ...s, baseline }))}
-          />
-        </div>
-
-        <PolicyDeviceProfiles state={state} issues={issues} setProfiles={setProfiles} />
-
-        <PersonRules
-          household={household}
-          people={state.personRules}
-          errors={issues.persons}
-          ruleErrors={issues.rules}
-          onChange={(personRules) => setState((s) => ({ ...s, personRules }))}
-        />
-
-        {state.exceptions && state.exceptions.length > 0 ? (
-          <p className="rounded-xl border border-border/70 px-4 py-3 text-[0.8125rem] text-muted-foreground">
-            {state.exceptions.length} temporary approval{state.exceptions.length === 1 ? "" : "s"}{" "}
-            are carried into this revision unchanged and in order. Create, revoke or remove them
-            under “Temporary approvals” instead.
-          </p>
-        ) : null}
-
-        <DeviceAssignments
-          household={household}
-          assignments={state.assignments}
-          profiles={state.profiles}
-          locked={headManagesAssignments}
-          onChange={(assignments) => setState((s) => ({ ...s, assignments }))}
-        />
-
-        <div className="space-y-1.5">
-          <h4 className="text-sm font-medium">Not supported yet</h4>
-          <ul className="space-y-1 text-[0.8125rem] text-muted-foreground">
-            <li>
-              Temporary approvals are created, revoked and removed under “Temporary approvals”.
-            </li>
-            <li>Category and match-everything rules: the server refuses them for now.</li>
-          </ul>
-        </div>
-
-        <div className="space-y-3">
-          <h4 className="text-sm font-medium">Settings</h4>
-          <div className="flex flex-wrap items-start gap-x-8 gap-y-4">
-            <label className="space-y-1.5 text-sm font-medium">
-              Timezone
-              <Input
-                className="w-56"
-                autoComplete="off"
-                spellCheck={false}
-                aria-invalid={issues.settings.timezone ? true : undefined}
-                value={state.timezone}
-                onChange={(e) => setState((s) => ({ ...s, timezone: e.target.value.trim() }))}
-              />
-              {issues.settings.timezone ? (
-                <p role="alert" className="text-xs font-medium text-destructive">
-                  {issues.settings.timezone}
-                </p>
-              ) : null}
-            </label>
-            <NumberField
-              label="Keep last policy for"
-              suffix="minutes if the server is unreachable"
-              value={state.staleAfterMinutes}
-              error={issues.settings.stale}
-              onChange={(n) => setState((s) => ({ ...s, staleAfterMinutes: n }))}
-            />
-            <NumberField
-              label="Keep events for"
-              suffix="days"
-              value={state.eventRetentionDays}
-              error={issues.settings.retention}
-              onChange={(n) => setState((s) => ({ ...s, eventRetentionDays: n }))}
-            />
-          </div>
-          <p className="text-xs text-muted-foreground">
-            The household default is always block. Limits: {LIMITS.maxRules} rules, 64 KiB.
-          </p>
-        </div>
-
-        <PolicyPublishControls
-          total={total}
-          state={state}
-          latest={latest}
-          base={base}
-          problems={problems}
-          publishError={publishError}
-          saved={saved}
-          commitKey={commitKey}
-          publish={publish}
-          setSaved={setSaved}
-          setState={setState}
-          timezone={timezone}
-          setBase={setBase}
-          setCommitKey={setCommitKey}
-        />
-      </SettingsCardBody>
-    </SettingsSection>
-  );
-}
-
-function PolicyDeviceProfiles({
-  state,
-  issues,
-  setProfiles,
-}: {
-  state: EditorState;
-  issues: import("./policyDraft").EditorIssues;
-  setProfiles: (profiles: EditorProfile[]) => void;
-}) {
-  return (
-    <div className="space-y-4">
-      <div>
-        <h4 className="text-sm font-medium">Device profiles</h4>
-        <p className="text-xs text-muted-foreground">
-          Rules for a named group of devices. Anything not matched is blocked by the household
-          default.
-        </p>
-      </div>
-      {state.profiles.map((profile, i) => (
-        <div
-          key={profile.key}
-          className="space-y-2 rounded-xl border border-border/70 bg-card/10 px-4 py-3"
-        >
-          <div className="flex items-center gap-2">
-            <Input
-              aria-label="Profile id"
-              placeholder="profile-id"
-              className="max-w-64"
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={issues.profiles[profile.key] ? true : undefined}
-              value={profile.profileId}
-              onChange={(e) =>
-                setProfiles(
-                  state.profiles.map((p, j) =>
-                    j === i ? { ...p, profileId: e.target.value.trim() } : p,
-                  ),
-                )
-              }
-            />
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Remove profile"
-              onClick={() => setProfiles(state.profiles.filter((_, j) => j !== i))}
-            >
-              <X />
-            </Button>
-          </div>
-          {issues.profiles[profile.key] && profile.profileId !== "" ? (
-            <p role="alert" className="text-xs font-medium text-destructive">
-              {issues.profiles[profile.key]}
-            </p>
-          ) : null}
-          <RuleList
-            rules={profile.rules}
-            denyOnly={false}
-            prefix="dev"
-            errors={issues.rules}
-            onChange={(rules) =>
-              setProfiles(state.profiles.map((p, j) => (j === i ? { ...p, rules } : p)))
-            }
-          />
-        </div>
-      ))}
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={() =>
-          setProfiles([...state.profiles, { key: newRuleId("profile"), profileId: "", rules: [] }])
-        }
-      >
-        <Plus /> Add device profile
-      </Button>
-    </div>
-  );
-}
-
-function PolicyDraftActions({
-  latest,
-  current,
-  startFromCurrent,
-  headProtected,
-  startEmpty,
-}: {
-  latest: NetworkPolicyVersion | undefined;
-  current: import("@tanstack/react-query").UseQueryResult<
-    import("@/api/types/network").NetworkPolicyViewResponse,
-    Error
-  >;
-  startFromCurrent: () => void;
-  headProtected: boolean;
-  startEmpty: () => void;
-}) {
-  return (
-    <>
-      {latest ? (
-        <Button variant="outline" size="sm" disabled={!current.data} onClick={startFromCurrent}>
-          {current.isPending
-            ? "Loading current…"
-            : `Start from current (r${current.data?.policy.revision ?? latest.revision})`}
-        </Button>
-      ) : null}
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={headProtected}
-        title={
-          headProtected
-            ? "The current revision has assignments, person rules or approvals, so a new revision starts from it."
-            : undefined
-        }
-        onClick={startEmpty}
-      >
-        Start empty
-      </Button>
-      <HelpTip label="About composing a revision">
-        “Current” is the highest saved revision, not necessarily the one a gateway is using.
-        Publishing saves a new revision with exactly the rules listed here; it does not merge with
-        the latest one. Saving applies nothing: assign the revision to a gateway from History
-        afterwards.
-      </HelpTip>
-    </>
-  );
-}
-
-function PolicyDraftOrigin({ base }: { base: { revision: number; dropped: string[] } | null }) {
-  if (base)
-    return (
-      <div
-        role="status"
-        className="space-y-1 rounded-xl border border-border/70 px-4 py-3 text-[0.8125rem]"
-      >
-        <div>Started from r{base.revision}.</div>
-        <div
-          className={base.dropped.length > 0 ? "font-medium text-warning" : "text-muted-foreground"}
-        >
-          {base.dropped.length > 0
-            ? `Publishing creates a new revision using exactly the content below; r${base.revision} remains in history. The new revision will omit: ${base.dropped.join(", ")}.`
-            : `Nothing was left out. Publishing creates a new revision using exactly the content below; r${base.revision} remains in history.`}
-        </div>
-      </div>
-    );
-  return null;
-}
-
-function PolicyPublishControls({
-  total,
-  state,
-  latest,
-  base,
-  problems,
-  publishError,
-  saved,
-  commitKey,
-  publish,
-  setSaved,
-  setState,
-  timezone,
-  setBase,
-  setCommitKey,
-}: {
-  total: number;
-  state: EditorState;
-  latest: NetworkPolicyVersion | undefined;
-  base: { revision: number; dropped: string[] } | null;
-  problems: string[];
-  publishError: string | null;
-  saved: string | null;
-  commitKey: number;
-  publish: import("@tanstack/react-query").UseMutationResult<
-    import("@/api/types/network").NetworkPolicySaved,
-    Error,
-    import("@/api/types/network").NetworkPolicyDraft,
-    unknown
-  >;
-  setSaved: import("react").Dispatch<import("react").SetStateAction<string | null>>;
-  setState: import("react").Dispatch<import("react").SetStateAction<EditorState>>;
-  timezone: string;
-  setBase: import("react").Dispatch<
-    import("react").SetStateAction<{ revision: number; dropped: string[] } | null>
-  >;
-  setCommitKey: import("react").Dispatch<import("react").SetStateAction<number>>;
-}) {
-  return (
-    <div className="space-y-3 border-t border-border/50 pt-5">
-      <div className="space-y-1 text-[0.8125rem]">
-        <div className="font-medium">
-          {total} rule{total === 1 ? "" : "s"} ({state.baseline.length} baseline,{" "}
-          {total - state.baseline.length} in {state.profiles.length} profile
-          {state.profiles.length === 1 ? "" : "s"}) / about {formatBytes(draftSizeBytes(state))}
-        </div>
-        <div className="text-muted-foreground">
-          {latest
-            ? `Latest saved is r${latest.revision} (${formatBytes(latest.body_bytes)}). This saves a new revision with exactly the content above; ${base ? `r${base.revision}` : "earlier revisions"} remain in history and no gateway is assigned automatically. If someone publishes first, it is refused.`
-            : "No revision exists yet, so this becomes the first."}
-        </div>
-      </div>
-      {problems.length > 0 ? (
-        <ul className="space-y-0.5 text-xs text-destructive" role="alert">
-          {problems.slice(0, 4).map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-          {problems.length > 4 ? <li>and {problems.length - 4} more</li> : null}
-        </ul>
-      ) : null}
-      {publishError ? (
-        <p role="alert" className="text-[0.8125rem] font-medium text-destructive">
-          {publishError}
-        </p>
-      ) : null}
-      {saved ? (
-        <p role="status" className="text-[0.8125rem] text-success">
-          {saved}
-        </p>
-      ) : null}
-      <SlideCommit
-        key={commitKey}
-        label="Slide to publish revision"
-        doneLabel="Saved"
-        errorLabel="Not saved"
-        disabled={problems.length > 0 || publish.isPending}
-        onConfirm={async () => {
-          setSaved(null);
-          const result = await publish.mutateAsync(
-            toDraft(state, base?.revision ?? latest?.revision),
-          );
-          setSaved(
-            `Saved as revision ${result.revision}. It is not assigned to any gateway yet; assign it from History.`,
-          );
-          return result;
-        }}
-        onDone={() => {
-          setState(emptyEditor(timezone));
-          setBase(null);
-          setCommitKey((k) => k + 1);
-        }}
-      />
-    </div>
-  );
-}
-
-function policyHasProtectedContent(
-  head: NonNullable<ReturnType<typeof usePolicyCurrent>["data"]>["policy"]["policy"] | undefined,
-) {
-  const headManagesAssignments = Boolean(head?.device_profile_assignments);
-  const headHasPersonRules = Object.keys(head?.person_rules ?? {}).length > 0;
-  const headHasApprovals = (head?.exceptions.length ?? 0) > 0;
-  return headManagesAssignments || headHasPersonRules || headHasApprovals;
-}
-
-function policyPublishError(failed: boolean, error: unknown) {
-  return failed
-    ? isApiError(error) && error.status === 409
-      ? CONFLICT_MESSAGE
-      : errorText(error)
-    : null;
 }

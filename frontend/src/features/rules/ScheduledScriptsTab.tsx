@@ -17,8 +17,7 @@ import { ScriptRunHistoryDialog } from "./components/ScriptRunHistoryDialog";
 import { useRuleListView } from "./hooks/useRuleListView";
 import { useScheduledScriptMutations } from "./hooks/useScheduledScriptMutations";
 import { useScheduledScriptRuns } from "./hooks/useScheduledScriptRuns";
-import { useSchedulerTimezone } from "./hooks/useSchedulerTimezone";
-import { enabledCount, ruleScopeLabels } from "./lib/ruleSummary";
+import { ruleScopeLabels } from "./lib/ruleSummary";
 
 interface ScheduledScriptsTabProps {
   groups: AgentGroup[];
@@ -33,7 +32,6 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
   const scriptsQuery = useQuery({ ...ruleQueries.scheduledScripts(), select: toScripts });
   const scripts = scriptsQuery.data ?? NO_SCRIPTS;
   const runs = useScheduledScriptRuns();
-  const timezone = useSchedulerTimezone();
 
   const [scriptDialog, setScriptDialog] = useState<ScheduledScriptDialogTarget>(null);
   const [historyScript, setHistoryScript] = useState<ScheduledScript | null>(null);
@@ -44,7 +42,7 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
   const scopeText = (s: ScheduledScript | null) =>
     s ? ruleScopeLabels(s.scopes, groups, agentsById).join(", ") : "";
 
-  const { save, remove, toggle, trigger, actionError, setActionError, saved, setSaved } =
+  const { save, remove, toggle, trigger, actionError, setActionError } =
     useScheduledScriptMutations({
       onSaved: () => setScriptDialog(null),
       onDeleted: () => setDeleteScript(null),
@@ -58,7 +56,6 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
 
   const openScriptDialog = (target: NonNullable<ScheduledScriptDialogTarget>) => {
     save.reset();
-    setSaved(null);
     setScriptDialog(target);
   };
   const onAction = (r: ScheduledScript, action: ScriptAction) => {
@@ -119,20 +116,10 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
       createLabel="New script"
       query={scriptsQuery}
       total={scripts.length}
-      countSummary={enabledCount(scripts, "script")}
       list={list}
-      searchLabel="Search scheduled scripts"
-      searchPlaceholder="Search scripts…"
-      empty={{
-        title: "No scheduled scripts yet",
-        description:
-          "A scheduled script runs a PowerShell or CMD script on agents every hour, day or week.",
-        icon: <FileCode />,
-      }}
+      empty={{ title: "No scheduled scripts yet", icon: <FileCode /> }}
       actionError={actionError}
       onDismissAction={() => setActionError(null)}
-      saved={saved}
-      onDismissSaved={() => setSaved(null)}
       banners={
         runs.failed && (
           <ErrorBanner
@@ -150,12 +137,10 @@ export function ScheduledScriptsTab({ groups, agents }: ScheduledScriptsTabProps
           agentsById={agentsById}
           lastRuns={runs.lastRuns}
           runsFailed={runs.failed}
-          timezone={timezone}
           switchesDisabled={toggle.isPending}
           runDisabled={trigger.isPending}
           onToggle={(r) => {
             setActionError(null);
-            setSaved(null);
             toggle.mutate(r);
           }}
           onAction={onAction}

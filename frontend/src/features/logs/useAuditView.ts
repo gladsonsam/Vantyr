@@ -73,11 +73,9 @@ export function useAuditView(agentId: string | undefined, scope: AuditScope) {
     if (next <= 1 || next >= pages) listRef.current?.focus({ preventScroll: true });
   };
 
-  const actors = new Set(matching.map((row) => row.actor));
   return {
     auditQuery,
     rows,
-    scoped,
     matching,
     shown,
     hiddenViews,
@@ -86,7 +84,6 @@ export function useAuditView(agentId: string | undefined, scope: AuditScope) {
     goToPage,
     listRef,
     nameOf: (id: string | null) => (id ? (agents?.[id]?.name ?? null) : null),
-    uniformActor: matching.length > 1 && actors.size === 1 ? [...actors][0] : null,
     filters: {
       status,
       setStatus,

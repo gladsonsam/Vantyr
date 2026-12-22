@@ -1,9 +1,7 @@
-import { Popover, PopoverTrigger, PopoverContent } from "@vantyr/ui/components/popover";
-import { WakeDialog } from "@/components/common/WakeDialog";
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Network, Plus, TriangleAlert } from "lucide-react";
+import { Plus } from "lucide-react";
 import { api } from "@/api";
 import { enrollmentKeys, enrollmentQueries } from "@/api/queries/enrollment";
 import type { PendingAgentClaim } from "@/features/enrollment/PendingApprovalsCard";
@@ -12,7 +10,7 @@ import { PageActions } from "@/app/shell/AppShell";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { FleetOverview } from "@/features/fleet/components/FleetOverview";
 import { PendingApprovalsCard } from "@/features/enrollment/PendingApprovalsCard";
-import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { Button } from "@vantyr/ui/components/button";
 import {
   useFleetPreferenceScope,
@@ -22,8 +20,10 @@ import type { TabKey } from "@/features/agent-detail/lib/agentTabNav";
 import { useAgents } from "@/app/providers/useAgents";
 import { useSession } from "@/app/providers/useSession";
 import { usePageHeader } from "@/app/shell/usePageHeader";
+import { useWake } from "@/features/devices/wake/useWake";
 import { useFleetActions } from "@/features/fleet/hooks/useFleetActions";
 import { deviceHrefForAgent } from "@/features/devices/lib/agentHref";
+import { openDevice, preloadDevicePages } from "@/features/devices/lib/deviceTransition";
 import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
 
 const NO_CLAIMS: PendingAgentClaim[] = [];
@@ -34,8 +34,8 @@ export function OverviewPage() {
   const { agents, liveStatus, agentInfo, agentInfoReceivedAtMs, initialized, refresh } =
     useAgents();
   const fleetActions = useFleetActions();
-  const [wakeIds, setWakeIds] = useState<string[]>([]);
-  const { rows: deviceRows, hasHousehold, partialError } = useDeviceRows();
+  const { wake } = useWake();
+  const { rows: deviceRows, partialError } = useDeviceRows();
   // Devices that connect without an agent share the grid with the agent devices.
   const agentless = deviceRows.filter((row) => row.origin === "household" && row.agentId === null);
   const loadingAgents = !initialized;
@@ -54,7 +54,6 @@ export function OverviewPage() {
   const enrollClaims: PendingAgentClaim[] = claimsQuery.isError
     ? NO_CLAIMS
     : (claimsQuery.data?.claims ?? NO_CLAIMS);
-  const enrollClaimsLoading = claimsQuery.isFetching;
   const preferenceScope = useFleetPreferenceScope();
   const [preferences, updatePreferences] = useFleetPreferences(preferenceScope);
   // Drop favorites for devices that no longer exist.
@@ -66,6 +65,7 @@ export function OverviewPage() {
       }));
     }
   }, [agents, loadingAgents, preferences.favorites, updatePreferences]);
+  useEffect(preloadDevicePages, []);
   const canOperate = currentUser?.role !== "viewer";
 
   const loadEnrollmentClaims = async () => {
@@ -89,7 +89,6 @@ export function OverviewPage() {
   // The status tabs and the sidebar badge already carry the counts.
   usePageHeader({
     title: "Devices",
-    description: "Every device and the ways it connects to Vantyr.",
   });
 
   // Opening a device shows its Overview; the quick actions open a tool in its Agent tab.
@@ -99,36 +98,12 @@ export function OverviewPage() {
           search: `?tab=${tab}${scroll ? "&scroll=activity" : ""}`,
         })
       : deviceHrefForAgent(agentId, deviceRows);
-    if (href) navigate(href);
+    if (href) openDevice(agentId, () => navigate(href));
   };
 
   return (
     <>
       <PageActions>
-        {(hasHousehold || partialError) && (
-          <Popover>
-            <PopoverTrigger render={<Button variant="outline" />}>
-              {partialError ? (
-                <TriangleAlert className="text-warning" aria-hidden="true" />
-              ) : (
-                <Network aria-hidden="true" />
-              )}
-              Network
-            </PopoverTrigger>
-            <PopoverContent className="w-80">
-              <Alert role="status">
-                <AlertDescription>
-                  {partialError
-                    ? "Some network data could not be loaded. The device list may be incomplete."
-                    : "Agent, router and DNS sources are available."}
-                </AlertDescription>
-                <Button variant="outline" size="sm" onClick={() => void refreshDevices()}>
-                  Refresh sources
-                </Button>
-              </Alert>
-            </PopoverContent>
-          </Popover>
-        )}
         {isAdmin && (
           <Button onClick={() => setAddAgentOpen(true)}>
             <Plus /> Enroll agent
@@ -143,21 +118,22 @@ export function OverviewPage() {
           }}
         />
       </PageActions>
+      {partialError && (
+        <ActionNotice
+          tone="warning"
+          title="Some network devices may be missing"
+          action={<RetryButton onClick={() => void refreshDevices()} />}
+        />
+      )}
       {isAdmin && claimsQuery.isError && (
-        <Alert variant="destructive">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>Couldn't check for devices waiting for approval.</span>
-            <Button variant="outline" size="sm" onClick={() => void loadEnrollmentClaims()}>
-              Try again
-            </Button>
-          </AlertDescription>
-        </Alert>
+        <ActionNotice
+          title="Couldn’t check for devices waiting for approval"
+          action={<RetryButton onClick={() => void loadEnrollmentClaims()} />}
+        />
       )}
       {isAdmin && (
         <PendingApprovalsCard
           claims={enrollClaims}
-          loading={enrollClaimsLoading}
-          onRefresh={loadEnrollmentClaims}
           onApprove={approveEnrollmentClaim}
           onReject={rejectEnrollmentClaim}
         />
@@ -171,9 +147,10 @@ export function OverviewPage() {
         loadingAgents={loadingAgents}
         otherDevices={agentless}
         onSelectAgent={openAgent}
-        onOpenScreen={(agentId) => openAgent(agentId, "live")}
         onRefresh={refreshDevices}
-        onBatchWake={setWakeIds}
+        onBatchWake={(ids) => {
+          for (const id of ids) void wake({ id, name: agents[id]?.name ?? "the device" });
+        }}
         onBulkScript={() => {}}
         onBulkAddToGroup={isAdmin ? () => {} : undefined}
         onBatchLock={fleetActions.lock}
@@ -188,13 +165,6 @@ export function OverviewPage() {
               }
             : undefined
         }
-      />
-      <WakeDialog
-        open={wakeIds.length > 0}
-        onOpenChange={(open) => {
-          if (!open) setWakeIds([]);
-        }}
-        onSend={(opts) => fleetActions.wake(wakeIds, opts)}
       />
       <AddAgentModal visible={addAgentOpen} onDismiss={() => setAddAgentOpen(false)} />
     </>

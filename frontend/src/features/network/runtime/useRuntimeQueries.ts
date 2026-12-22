@@ -20,18 +20,6 @@ export function keepPreviousWithinScope<T>(scope: string) {
     previousQuery && previousQuery.queryKey[2] === scope ? previous : undefined;
 }
 
-/** Gateway and policy state changes on its own, so these refresh in the background. */
-const LIVE_REFETCH_MS = 15_000;
-
-export function useOverviewQuery() {
-  const runtime = useNetworkRuntime();
-  return useQuery({
-    queryKey: runtimeKey(runtime.scope, "overview"),
-    queryFn: () => runtime.overview(),
-    refetchInterval: LIVE_REFETCH_MS,
-  });
-}
-
 export function usePolicyQuery() {
   const runtime = useNetworkRuntime();
   return useQuery({

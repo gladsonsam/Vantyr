@@ -89,8 +89,6 @@ export function RecallPage() {
     <RecallAgentPicker
       agents={agents}
       selectedAgent={selectedAgent}
-      agentId={agentId}
-      unavailableAgent={unavailableAgent}
       loadingAgents={loadingAgents}
       onChange={(value) => {
         if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
@@ -110,10 +108,7 @@ export function RecallPage() {
       )}
       {unavailableAgent && (
         <div role="status" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-          Linked agent “{agentId}” is unavailable or has no recorded Recall history.
-          {agents.length > 0
-            ? " Choose an agent with history from the picker."
-            : " No agents with Recall history are currently available."}
+          That device has no recordings.{agents.length > 0 ? " Choose another." : ""}
         </div>
       )}
       <RecallView
@@ -129,9 +124,7 @@ export function RecallPage() {
         onSearchStateChange={syncSearch}
         onStateChange={syncUrl}
         emptyMessage={
-          agents.length === 0 && !loadingAgents
-            ? "No agents have recorded screen history yet."
-            : undefined
+          agents.length === 0 && !loadingAgents ? "Nothing has been recorded yet." : undefined
         }
       >
         {(ctx) => <RecallDayPanel {...ctx} />}
@@ -224,48 +217,39 @@ function useRecallUrlWriters({
 function RecallAgentPicker({
   agents,
   selectedAgent,
-  agentId,
-  unavailableAgent,
   loadingAgents,
   onChange,
 }: {
   agents: Agent[];
   selectedAgent: Agent | null;
-  agentId: string | null;
-  unavailableAgent: boolean;
   loadingAgents: boolean;
   onChange: (value: string | null) => void;
 }) {
   return (
-    <div className="grid w-full min-w-0 gap-1 sm:w-60">
+    <div className="w-full min-w-0 sm:w-52">
       <Select
         value={selectedAgent?.id ?? ""}
         onValueChange={onChange}
         disabled={loadingAgents || agents.length === 0}
       >
-        <SelectTrigger className="h-9 w-full" aria-label="Agent with screen history">
-          <SelectValue placeholder={loadingAgents ? "Loading agents…" : "Choose an agent"} />
+        <SelectTrigger className="h-9 w-full" aria-label="Device">
+          <SelectValue placeholder={loadingAgents ? "Loading…" : "Choose a device"} />
         </SelectTrigger>
         <SelectContent>
           {agents.length === 0 ? (
             <SelectItem value="__empty" disabled>
-              No agents
+              No devices
             </SelectItem>
           ) : (
             agents.map((a) => (
               <SelectItem key={a.id} value={a.id}>
                 <span className="truncate">{a.name}</span>
-                <span className={a.online ? "text-success" : "text-muted-foreground"}>
-                  {a.online ? "Online" : "Offline"}
-                </span>
+                {a.online ? null : <span className="text-muted-foreground">Offline</span>}
               </SelectItem>
             ))
           )}
         </SelectContent>
       </Select>
-      {unavailableAgent && (
-        <p className="text-xs text-muted-foreground">Unavailable agent ({agentId})</p>
-      )}
     </div>
   );
 }
@@ -275,7 +259,7 @@ function useRecallAgentOptions() {
     queries: [agentQueries.overview(), recallQueries.devices()],
   });
   const loadingAgents = overviewQuery.isPending || devicesQuery.isPending;
-  const error = overviewQuery.isError || devicesQuery.isError ? "Failed to load agents." : null;
+  const error = overviewQuery.isError || devicesQuery.isError ? "Couldn’t load devices" : null;
   const agentsWithHistory = useMemo<Agent[] | null>(() => {
     if (!overviewQuery.data || !devicesQuery.data) return null;
     const withHistory = new Set(devicesQuery.data.agent_ids);

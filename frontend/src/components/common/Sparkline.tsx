@@ -45,7 +45,7 @@ export function Sparkline({
       focusable="false"
     >
       {line ? (
-        <>
+        <g className="animate-draw-in">
           <path d={`${line} L${lastX},${H} L0,${H} Z`} fill="currentColor" fillOpacity={0.12} />
           <path
             d={line}
@@ -56,7 +56,7 @@ export function Sparkline({
             strokeLinejoin="round"
             vectorEffect="non-scaling-stroke"
           />
-        </>
+        </g>
       ) : null}
     </svg>
   );

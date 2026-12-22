@@ -6,9 +6,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@vantyr/ui/components/dropdown-menu";
-import { DataTable } from "@/components/common/data-table/DataTable";
 import { DataTableColumnHeader } from "@/components/common/data-table/DataTableColumnHeader";
-import { DataTablePagination } from "@/components/common/data-table/DataTablePagination";
 import { createDataTableColumns } from "@/components/common/data-table/features";
 import { useDataTable } from "@/components/common/data-table/useDataTable";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -27,17 +25,11 @@ import { CapabilityNotice } from "@/features/agent-detail/components/CapabilityN
 import { isAdminRole } from "@/features/auth/permissions";
 import type { DashboardRole } from "@/api/types";
 import {
-  LoadFailed,
-  MonitoringToolbar,
+  MonitoringCard,
   ROW_ACTIONS_CLASS,
   ROW_ACTION_BUTTON_CLASS,
-} from "@/features/agent-detail/components/MonitoringToolbar";
-import {
-  categoryOf,
-  listCountLabel,
-  sharedValue,
-  splitUrl,
-} from "@/features/agent-detail/lib/monitoring";
+} from "@/features/agent-detail/components/MonitoringCard";
+import { categoryOf, splitUrl } from "@/features/agent-detail/lib/monitoring";
 import { copyToClipboard } from "@/lib/utils";
 import { DayTimeCell } from "@/components/common/data-table/DayTimeCell";
 
@@ -79,10 +71,8 @@ function matchesUrl(item: URLEvent, filteringText: string): boolean {
   );
 }
 
-const URLS_LIMIT = 500;
-const URLS_PAGE = { limit: URLS_LIMIT };
+const URLS_PAGE = { limit: 500 };
 const NO_URLS: URLEvent[] = [];
-const VISITS = { one: "visit", many: "visits" };
 
 function toUrlEvents({ rows }: { rows: UrlVisit[] }): URLEvent[] {
   return rows.map((row) => ({
@@ -242,29 +232,20 @@ function urlColumns(
         const item = row.original;
         const { host, rest, href } = splitUrl(item.url);
         return (
-          <div className="flex min-w-0 items-start justify-between gap-2.5">
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-baseline gap-x-2 max-sm:flex-wrap">
-                <a
-                  href={href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title={item.url}
-                  className="max-w-full shrink-0 truncate text-sm font-medium text-foreground hover:underline"
-                >
-                  {host || "—"}
-                </a>
-                {item.title ? (
-                  <span className="truncate text-[13px] text-muted-foreground max-sm:basis-full">
-                    {item.title}
-                  </span>
-                ) : null}
-              </div>
-              {rest ? (
-                <div className="truncate text-xs text-muted-foreground" title={item.url}>
-                  {rest}
-                </div>
-              ) : null}
+          <div className="flex min-w-0 items-center justify-between gap-2.5">
+            <div className="flex min-w-0 flex-1 items-baseline gap-x-3 max-sm:flex-wrap">
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={item.url}
+                className="max-w-full shrink-0 truncate font-medium text-foreground hover:underline"
+              >
+                {host || "—"}
+              </a>
+              <span className="truncate text-muted-foreground max-sm:basis-full">
+                {item.title || rest}
+              </span>
             </div>
             <UrlRowActions
               key={`${item.id}:${item.url}:${item.timestamp}`}
@@ -302,22 +283,14 @@ function urlColumns(
           </div>
         );
       },
-      // One browser on every row is a fact about the list, not about each visit (see the line under the search).
+      // One browser on every row says nothing about each visit.
       meta: { className: "whitespace-nowrap", hideWhenUniform: true },
     }),
   ]);
 }
 
 /** Admin-only history actions. */
-function CategorizeMenu({
-  disabled,
-  pending,
-  onRun,
-}: {
-  disabled: boolean;
-  pending: boolean;
-  onRun: () => void;
-}) {
+function CategorizeMenu({ pending, onRun }: { pending: boolean; onRun: () => void }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -328,26 +301,11 @@ function CategorizeMenu({
         <MoreHorizontal />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuItem
-          disabled={disabled || pending}
-          title={disabled ? "Nothing to categorize." : undefined}
-          onClick={onRun}
-        >
+        <DropdownMenuItem disabled={pending} onClick={onRun}>
           {pending ? "Categorizing…" : "Categorize history"}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
-  );
-}
-
-/** What every visit has in common (columns that hide while rows agree leave their one value here). */
-function SharedFacts({ values }: { values: string[] }) {
-  return (
-    <>
-      {values.filter(Boolean).map((value) => (
-        <span key={value}>/ {value}</span>
-      ))}
-    </>
   );
 }
 
@@ -363,7 +321,6 @@ export function UrlsTab({ agentId, agentInfo, dashboardRole = null }: UrlsTabPro
     select: toUrlEvents,
   });
   const items = urlsQuery.data ?? NO_URLS;
-  const loading = urlsQuery.isFetching;
 
   const backfill = useMutation({
     // Backend: POST /agents/:id/url-category-backfill is admin-only.
@@ -402,12 +359,7 @@ export function UrlsTab({ agentId, agentInfo, dashboardRole = null }: UrlsTabPro
     initialSorting: [{ id: "timestamp", desc: true }],
     filterFn: matchesUrl,
   });
-  const filteringText = String(table.state.globalFilter ?? "");
-
   const hasUncategorized = useMemo(() => items.some((r) => !r.category), [items]);
-  // Columns that hide while every row agrees still owe the reader that one value.
-  const sharedBrowser = useMemo(() => sharedValue(items.map((r) => r.browser)), [items]);
-  const sharedCategory = useMemo(() => sharedValue(items.map((r) => r.category ?? "")), [items]);
 
   if (!urlTrackingAvailable) {
     return (
@@ -420,56 +372,17 @@ export function UrlsTab({ agentId, agentInfo, dashboardRole = null }: UrlsTabPro
   }
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border/70 bg-card/10">
-      <MonitoringToolbar
-        title="Websites visited"
-        searchLabel="Search URLs"
-        placeholder="Search websites"
-        query={filteringText}
-        onQueryChange={table.setGlobalFilter}
-        count={listCountLabel({
-          shown: table.getFilteredRowModel().rows.length,
-          loaded: items.length,
-          limit: URLS_LIMIT,
-          noun: VISITS,
-        })}
-        detail={
-          <SharedFacts values={[sharedBrowser === "—" ? "" : sharedBrowser, sharedCategory]} />
-        }
-        onRefresh={() => void urlsQuery.refetch()}
-        refreshing={loading && items.length > 0}
-        actions={
-          canAdmin ? (
-            <CategorizeMenu
-              disabled={!hasUncategorized}
-              pending={backfill.isPending}
-              onRun={() => backfill.mutate()}
-            />
-          ) : null
-        }
-      />
-      {urlsQuery.isError ? (
-        <LoadFailed what="website visits" onRetry={() => void urlsQuery.refetch()} />
-      ) : null}
-      <div className="px-2 py-2">
-        <DataTable
-          dayGroupColumn="timestamp"
-          table={table}
-          loading={loading}
-          loadingText="Loading websites…"
-          emptyText={
-            urlsQuery.isError
-              ? "Nothing to show."
-              : filteringText
-                ? "No visits match this search."
-                : "No websites visited yet."
-          }
-          bodyClassName="[&_td]:align-top"
-        />
-      </div>
-      <div className="border-t border-foreground/[0.06] px-5 py-1 empty:hidden">
-        <DataTablePagination table={table} />
-      </div>
-    </div>
+    <MonitoringCard
+      title="Websites"
+      table={table}
+      query={urlsQuery}
+      dayGroupColumn="timestamp"
+      empty="No websites recorded yet"
+      actions={
+        canAdmin && hasUncategorized ? (
+          <CategorizeMenu pending={backfill.isPending} onRun={() => backfill.mutate()} />
+        ) : null
+      }
+    />
   );
 }

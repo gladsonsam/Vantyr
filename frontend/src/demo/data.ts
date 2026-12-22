@@ -50,7 +50,8 @@ export const demoUsers: DashboardUser[] = [
 
 export const demoAgents: Agent[] = [
   agent("desktop", "Desktop", true, 0.25, "0.2.9"),
-  agent("laptop", "Laptop", true, 0.1, "0.2.9"),
+  agent("laptop", "Laptop", true, 0.1, "0.2.8"),
+  agent("office", "Office PC", false, 20, "0.2.8"),
 ];
 
 export const demoLiveStatus: Record<string, AgentLiveStatus> = {
@@ -143,7 +144,7 @@ Object.assign(demoAgentInfo["desktop"], {
     clipboard: "supported",
     audio_capture: "limited",
     software_inventory: "supported",
-    terminal: "needs_permission",
+    terminal: "supported",
     system_control: "unsupported",
   },
   drives: [

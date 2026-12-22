@@ -13,7 +13,8 @@ import { useServerVersionPayload } from "@/api/serverVersionStore";
 import type { OsKind } from "@/components/common/OsBadge";
 import type { FleetStatus } from "@/features/fleet/types";
 import type { FleetRow } from "@/features/fleet/types";
-import { isNewerVersion } from "@/features/fleet/lib/fleetUtils";
+import { shortUserName } from "@/features/fleet/lib/fleetUtils";
+import { agentUpdateState, useAgentUpdateRequests } from "@/features/agent-update/agentUpdates";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 
 /**
@@ -27,7 +28,6 @@ export interface FleetTableProps {
   agentInfo: Record<string, AgentInfo | null>;
   agentInfoReceivedAtMs: Record<string, number>;
   onSelectAgent: (agentId: string, tab?: TabKey, scroll?: boolean) => void;
-  onOpenScreen: (agentId: string) => void;
   onRefresh: () => void;
   onBatchWake: (agentIds: string[]) => void;
   onBulkScript: (agentIds: string[]) => void;
@@ -188,6 +188,7 @@ export function useFleetTable({
     return () => clearInterval(timer);
   }, []);
 
+  const updateRequests = useAgentUpdateRequests();
   const rows = useMemo<FleetRow[]>(() => {
     return Object.values(agents).map((agent) => {
       const id = agent.id;
@@ -197,7 +198,11 @@ export function useFleetTable({
       const status = liveStatus[id];
       const displayName =
         agent.name?.trim() || info?.config_agent_name?.trim() || info?.hostname?.trim() || id;
-      const version = agent.agent_version ?? info?.agent_version ?? null;
+      // The live report first: the inventory's copy is not refreshed when an updated agent reconnects.
+      const version =
+        agentInfo[id]?.agent_version ?? agent.agent_version ?? info?.agent_version ?? null;
+      const os = osFromInfo(info);
+      const request = updateRequests[id];
       const idleSecs =
         status?.activity === "afk"
           ? status.idleSinceMs != null
@@ -250,12 +255,20 @@ export function useFleetTable({
         ip: primaryIp(info) ?? "-",
         lastWindow: effectiveLiveStatus.window || "-",
         liveStatus: effectiveLiveStatus,
-        os: osFromInfo(info),
+        os,
         status: rowStatus,
         statusLabel: isAfk ? "Away" : isActive ? "Active" : "Offline",
-        user: info?.current_user || "-",
+        user: shortUserName(info?.current_user) || "-",
         version,
-        updateNeeded: isNewerVersion(versionPayload?.latest_agent_version, version),
+        update: agentUpdateState({
+          version,
+          latest: versionPayload?.latest_agent_version,
+          online: agent.online,
+          os,
+          request,
+          now: nowMs,
+        }),
+        updateError: request?.error,
       };
     });
   }, [
@@ -265,6 +278,7 @@ export function useFleetTable({
     enrichment,
     liveStatus,
     nowMs,
+    updateRequests,
     versionPayload?.latest_agent_version,
   ]);
 

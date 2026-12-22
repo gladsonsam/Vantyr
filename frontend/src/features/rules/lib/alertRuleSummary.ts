@@ -27,6 +27,24 @@ export function ruleMatchSummary(r: AlertRule): string {
   return r.pattern;
 }
 
+/** What sets a rule off, as a phrase: "Visits facebook.com", "CPU above 90%", "Offline for 10 min". */
+export function ruleTrigger(r: AlertRule): string {
+  switch (r.channel) {
+    case "url":
+      return `Visits ${r.pattern}`;
+    case "url_category":
+      return `Visits a site in ${r.pattern}`;
+    case "keys":
+      return `Types “${r.pattern}”`;
+    case "resource":
+      return `${METRIC_LABEL[r.metric ?? "cpu_pct"] ?? r.metric} ${r.comparator === "lt" ? "below" : "above"} ${r.threshold ?? 0}%`;
+    case "agent_offline":
+      return `Offline for ${fmtSeconds(r.duration_secs ?? 300)}`;
+    default:
+      return ruleMatchSummary(r) || channelLabel(r.channel);
+  }
+}
+
 /** The name a rule is listed under: its own name, or what it matches when it has none. */
 export const ruleTitle = (r: AlertRule): string =>
   r.name.trim() || ruleMatchSummary(r) || channelLabel(r.channel);
@@ -38,11 +56,6 @@ export function fmtSeconds(secs: number): string {
   return `${secs} s`;
 }
 
-/** How often a matching rule may fire again for the same agent. */
-export function cooldownLabel(secs: number): string {
-  return secs <= 0 ? "Fires on every match" : `At most once per ${fmtSeconds(secs)} per agent`;
-}
-
 /**
  * Every distinct place a rule applies, one label each, in the order the rule lists them.
  * A rule with no scope rows applies nowhere, which is said rather than left blank.
@@ -52,7 +65,7 @@ export function scopeLabels(
   groups: AgentGroup[],
   agentsById: Record<string, Agent>,
 ): string[] {
-  if (!scopes || scopes.length === 0) return ["No scope"];
+  if (!scopes || scopes.length === 0) return ["No devices"];
   const groupNames = new Map(groups.map((g) => [g.id, g.name]));
   const seen = new Set<string>();
   const labels: string[] = [];
@@ -61,8 +74,8 @@ export function scopeLabels(
       s.kind === "all"
         ? "All devices"
         : s.kind === "group"
-          ? `Group / ${(s.group_id ? groupNames.get(s.group_id) : undefined) ?? "unknown"}`
-          : `Agent / ${(s.agent_id ? agentsById[s.agent_id]?.name : undefined) ?? "unknown"}`;
+          ? ((s.group_id ? groupNames.get(s.group_id) : undefined) ?? "Unknown group")
+          : ((s.agent_id ? agentsById[s.agent_id]?.name : undefined) ?? "Unknown device");
     if (!seen.has(label)) {
       seen.add(label);
       labels.push(label);
@@ -70,13 +83,4 @@ export function scopeLabels(
   }
   // "All devices" already covers everything else the rule lists.
   return labels.includes("All devices") ? ["All devices"] : labels;
-}
-
-/** Counts shown above the list: "6 rules / 5 on". */
-export function ruleCountSummary(rules: AlertRule[]): string {
-  const on = rules.filter((r) => r.enabled).length;
-  const noun = rules.length === 1 ? "rule" : "rules";
-  return on === rules.length
-    ? `${rules.length} ${noun} / all on`
-    : `${rules.length} ${noun} / ${on} on`;
 }

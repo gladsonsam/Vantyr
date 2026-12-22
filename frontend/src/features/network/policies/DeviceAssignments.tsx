@@ -12,16 +12,16 @@ import { networkQueries, usePolicyCurrent, usePolicyMutations } from "@/api/quer
 import { errorText } from "@/api";
 import type { DisableDeviceProfilesResult } from "@/api/types";
 import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
-import { HelpTip } from "@/components/common/HelpTip";
+import { ComposerSection } from "./ComposerSection";
 import type { EditorProfile, EditorAssignments } from "./policyDraft";
 
+/** Select value for "no profile of its own". */
 const FALLBACK = "__fallback__";
 
 /**
- * Which device uses which device profile, published in the same revision as the profiles. A device that is
- * not assigned, and any device a gateway does not know, uses the fallback profile (which can allow nothing
- * itself). Assigning never identifies a person. Once a revision manages this, later revisions must carry
- * it: there is deliberately no way back to "not managed" here.
+ * Which device uses which profile. A device that is not assigned, and any device a gateway does not know,
+ * uses the profile for everything else (which can allow nothing itself). Once a revision manages this,
+ * later revisions must carry it, so "Stop managing" is its own saved step.
  */
 export function DeviceAssignments({
   household,
@@ -47,120 +47,107 @@ export function DeviceAssignments({
   const named = profiles.filter((p) => p.profileId !== "");
   const fallbackChoices = named.filter((p) => p.rules.every((r) => r.effect !== "allow"));
 
-  return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-1.5">
-        <h4 className="text-sm font-medium">Which devices use which profile</h4>
-        <HelpTip label="About device assignments">
-          Choose the profile each device follows. A device you do not list, and any device a gateway
-          does not recognise, follows the fallback profile, which must not allow anything on its
-          own. Assigning a profile does not identify a person or prove who is using the device.
-          Saving records your choice; it is not applied by saving, and the proxy does not receive
-          policy changes yet.
-        </HelpTip>
-      </div>
-
-      {assignments === null ? (
-        <div className="space-y-2 rounded-xl border border-border/70 px-4 py-3">
-          <p className="text-sm text-muted-foreground">
-            Not managed here. The profiles above are saved but not attached to any device, so each
-            gateway picks a profile from its own local setting.
-          </p>
+  if (assignments === null) {
+    return (
+      <ComposerSection title="Devices">
+        <p className="text-sm text-muted-foreground">
+          {named.length === 0
+            ? "Add a device profile first, then choose which devices use it."
+            : "Profiles aren’t attached to devices yet."}
+        </p>
+        {named.length === 0 ? null : (
           <Button
+            type="button"
             variant="outline"
             size="sm"
-            disabled={named.length === 0}
             onClick={() => onChange({ byDevice: {}, fallback: "" })}
           >
-            Manage devices from here
+            Assign devices
           </Button>
-          {named.length === 0 ? (
-            <p className="text-xs text-muted-foreground">Add a device profile first.</p>
-          ) : null}
-        </div>
-      ) : (
-        <div className="space-y-4 rounded-xl border border-border/70 px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-sm font-medium">Everything not assigned</p>
-              <p className="text-[0.8125rem] text-muted-foreground">
-                Devices you have not assigned and devices no gateway knows. Only profiles with no
-                allow rules can be the fallback.
-              </p>
-            </div>
-            <Select
-              value={assignments.fallback}
-              onValueChange={(v) =>
-                onChange({ ...assignments, fallback: (v as string | null) ?? "" })
-              }
-            >
-              <SelectTrigger aria-label="Fallback profile" className="w-52">
-                <SelectValue placeholder="Choose a profile" />
-              </SelectTrigger>
-              <SelectContent>
-                {fallbackChoices.map((p) => (
-                  <SelectItem key={p.key} value={p.profileId}>
-                    {p.profileId}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+        )}
+      </ComposerSection>
+    );
+  }
 
-          <DeviceProfileAssignments
-            devices={devices}
-            assignments={assignments}
-            onChange={onChange}
-            named={named}
-          />
+  const stopManaging = () => {
+    const head = current.data?.policy.revision;
+    if (head === undefined) return;
+    setFailure(null);
+    setOutcome(null);
+    disableDeviceProfiles
+      .mutateAsync({
+        expected_revision: head,
+        source_revision: head,
+        intent: "disable_managed_device_profile_selection",
+      })
+      .then(setOutcome)
+      .catch((e: unknown) => setFailure(errorText(e)))
+      .finally(() => setConfirming(false));
+  };
 
-          {locked ? (
-            <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">
-                The current revision already assigns devices, so every new revision carries this. To
-                stop managing them, use the button below: it saves a new revision from the current
-                one without the assignments, separately from the draft above.
-              </p>
-              <Button variant="outline" size="sm" onClick={() => setConfirming(true)}>
-                Stop managing devices…
-              </Button>
-              {failure ? (
-                <p role="alert" className="text-xs font-medium text-destructive">
-                  {failure}
-                </p>
-              ) : null}
-              {outcome ? <ProfileAssignmentOutcome outcome={outcome} gateways={gateways} /> : null}
-              <ConfirmDeleteDialog
-                open={confirming}
-                pending={disableDeviceProfiles.isPending}
-                title="Stop managing devices?"
-                confirmLabel="Stop managing"
-                onClose={() => setConfirming(false)}
-                onConfirm={() => {
-                  const head = current.data?.policy.revision;
-                  if (head === undefined) return;
-                  setFailure(null);
-                  setOutcome(null);
-                  disableDeviceProfiles
-                    .mutateAsync({
-                      expected_revision: head,
-                      source_revision: head,
-                      intent: "disable_managed_device_profile_selection",
-                    })
-                    .then(setOutcome)
-                    .catch((e: unknown) => setFailure(errorText(e)))
-                    .finally(() => setConfirming(false));
-                }}
-              />
-            </div>
-          ) : (
-            <Button variant="ghost" size="sm" onClick={() => onChange(null)}>
-              Don’t manage devices in this revision
-            </Button>
-          )}
-        </div>
-      )}
-    </div>
+  return (
+    <ComposerSection title="Devices">
+      <ul className="divide-y divide-border/50">
+        <DeviceProfileAssignments
+          devices={devices}
+          assignments={assignments}
+          onChange={onChange}
+          named={named}
+        />
+        <li className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+          <span className="text-sm">
+            All other devices
+            {fallbackChoices.length === 0 ? (
+              <span className="block text-[0.8125rem] text-muted-foreground">
+                Needs a profile without allow rules.
+              </span>
+            ) : null}
+          </span>
+          <Select
+            value={assignments.fallback}
+            onValueChange={(v) =>
+              onChange({ ...assignments, fallback: (v as string | null) ?? "" })
+            }
+          >
+            <SelectTrigger aria-label="Profile for all other devices" className="w-52">
+              <SelectValue placeholder="Choose a profile" />
+            </SelectTrigger>
+            <SelectContent>
+              {fallbackChoices.map((p) => (
+                <SelectItem key={p.key} value={p.profileId}>
+                  {p.profileId}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </li>
+      </ul>
+
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => (locked ? setConfirming(true) : onChange(null))}
+      >
+        Stop assigning devices
+      </Button>
+      {failure ? (
+        <p role="alert" className="text-xs font-medium text-destructive">
+          {failure}
+        </p>
+      ) : null}
+      {outcome ? <StoppedNotice outcome={outcome} gateways={gateways} /> : null}
+      <ConfirmDeleteDialog
+        open={confirming}
+        pending={disableDeviceProfiles.isPending}
+        title="Stop assigning devices?"
+        confirmLabel="Stop assigning"
+        onClose={() => setConfirming(false)}
+        onConfirm={stopManaging}
+      >
+        This saves a new revision right away. Changes in this form aren’t included.
+      </ConfirmDeleteDialog>
+    </ComposerSection>
   );
 }
 
@@ -179,7 +166,7 @@ function DeviceProfileAssignments({
   named: EditorProfile[];
 }) {
   return (
-    <ul className="divide-y divide-border/50">
+    <>
       {devices.isPending ? (
         <li className="py-3 text-sm text-muted-foreground">Loading devices…</li>
       ) : null}
@@ -187,10 +174,7 @@ function DeviceProfileAssignments({
         const chosen = assignments.byDevice[device.id];
         return (
           <li key={device.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
-            <span className="min-w-0 text-sm">
-              <span className="font-medium">{device.label}</span>
-              <span className="text-muted-foreground"> / {device.device_type}</span>
-            </span>
+            <span className="min-w-0 truncate text-sm">{device.label}</span>
             <Select
               value={chosen ?? FALLBACK}
               onValueChange={(v) => {
@@ -204,9 +188,7 @@ function DeviceProfileAssignments({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={FALLBACK}>
-                  Use the fallback{assignments.fallback ? ` (${assignments.fallback})` : ""}
-                </SelectItem>
+                <SelectItem value={FALLBACK}>Same as other devices</SelectItem>
                 {named.map((p) => (
                   <SelectItem key={p.key} value={p.profileId}>
                     {p.profileId}
@@ -221,11 +203,9 @@ function DeviceProfileAssignments({
         .filter(([id]) => devices.data && !devices.data.devices.some((d) => d.id === id))
         .map(([id, name]) => (
           <li key={id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
-            <span className="text-sm text-destructive">
-              A device that is no longer in this household ({id.slice(0, 8)}…) is assigned to “
-              {name}”. Remove it before publishing.
-            </span>
+            <span className="text-sm text-destructive">A deleted device still uses “{name}”.</span>
             <Button
+              type="button"
               variant="outline"
               size="sm"
               onClick={() => {
@@ -238,11 +218,11 @@ function DeviceProfileAssignments({
             </Button>
           </li>
         ))}
-    </ul>
+    </>
   );
 }
 
-function ProfileAssignmentOutcome({
+function StoppedNotice({
   outcome,
   gateways,
 }: {
@@ -252,25 +232,15 @@ function ProfileAssignmentOutcome({
     Error
   >;
 }) {
+  const behind = outcome.gateways_still_pinned_to_managed.map(
+    (id) => gateways.data?.gateways.find((g) => g.id === id)?.label ?? "a gateway",
+  );
   return (
-    <div role="status" className="space-y-1 text-[0.8125rem] text-muted-foreground">
-      <p>
-        Saved as revision {outcome.revision} without device assignments (changed:{" "}
-        {outcome.changed_fields.join(", ") || "nothing"}). Not applied.
-      </p>
-      {outcome.gateways_still_pinned_to_managed.length > 0 ? (
-        <p className="text-warning">
-          Still pinned to an older managed revision:{" "}
-          {outcome.gateways_still_pinned_to_managed
-            .map(
-              (id) =>
-                gateways.data?.gateways.find((g) => g.id === id)?.label ?? `${id.slice(0, 8)}…`,
-            )
-            .join(", ")}
-          . Disabling does not move them: set this revision as each gateway’s desired revision from
-          History.
-        </p>
+    <p role="status" className="text-[0.8125rem] text-muted-foreground">
+      Saved as revision {outcome.revision}.{" "}
+      {behind.length > 0 ? (
+        <span className="text-warning">Assign it to {behind.join(", ")} to use it.</span>
       ) : null}
-    </div>
+    </p>
   );
 }

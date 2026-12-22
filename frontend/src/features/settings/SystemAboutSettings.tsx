@@ -1,20 +1,14 @@
 import { useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
-import { Button } from "@vantyr/ui/components/button";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@vantyr/ui/components/table";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { errorText } from "@/api";
 import type { SettingsVersionPayload } from "@/api/serverVersionStore";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import { RefreshButton } from "@/components/common/RefreshButton";
 import { Switch } from "@/components/common/SettingsSwitch";
-import { KeyValueCard, KeyValueGrid } from "@/components/common/resource-detail/KeyValueCard";
+import { cn } from "@/lib/utils";
+import { DisclosureRow } from "./components/DisclosureRow";
 import { SettingsCardBody, SettingsRow, SettingsSection } from "./components/SettingsLayout";
 
 interface StorageTableItem {
@@ -50,7 +44,7 @@ interface SystemAboutSettingsProps {
 }
 
 function formatBytesAdaptive(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (!Number.isFinite(bytes) || bytes < 0) return "Unknown";
   if (bytes < 1024) return `${bytes} B`;
   const units = ["KB", "MB", "GB", "TB"];
   let value = bytes / 1024;
@@ -59,48 +53,44 @@ function formatBytesAdaptive(bytes: number): string {
     value /= 1024;
     idx += 1;
   }
-  return `${value.toFixed(2)} ${units[idx]}`;
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[idx]}`;
+}
+
+/** "window_events" as "Window events". */
+function tableLabel(name: string): string {
+  const words = name.replace(/_/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 function clock(ms: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-/** The one button that asks the server again. */
-function RefreshAction({
-  action,
-  loading,
-  onClick,
-}: {
-  action: string;
-  loading: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <Button variant="outline" size="sm" disabled={loading} onClick={onClick}>
-      {loading ? <Spinner /> : <RefreshCw />} {action}
-    </Button>
-  );
-}
-
-function StaleNotice({
-  children,
+function LoadProblem({
+  title,
+  detail,
   loading,
   onRetry,
 }: {
-  children: string;
+  title: string;
+  detail?: string | null;
   loading: boolean;
   onRetry: () => void;
 }) {
   return (
-    <Alert variant="destructive">
-      <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-        <span>{children}</span>
-        <Button variant="outline" size="sm" disabled={loading} onClick={onRetry}>
-          Try again
-        </Button>
-      </AlertDescription>
-    </Alert>
+    <SettingsCardBody>
+      <ActionNotice title={title} action={<RetryButton onClick={onRetry} pending={loading} />}>
+        {detail}
+      </ActionNotice>
+    </SettingsCardBody>
+  );
+}
+
+function LoadingRow() {
+  return (
+    <p role="status" className="flex items-center gap-2 px-5 py-4 text-sm text-muted-foreground">
+      <Spinner /> Loading…
+    </p>
   );
 }
 
@@ -111,26 +101,25 @@ export function SystemAboutSettings({
   autoUpdate,
 }: SystemAboutSettingsProps) {
   return (
-    <div className="flex flex-col gap-8">
-      <UpdatesCard isAdmin={isAdmin} version={version} autoUpdate={autoUpdate} />
-      <StorageUsageCard storage={storage} />
-    </div>
+    <>
+      <VersionCard isAdmin={isAdmin} version={version} autoUpdate={autoUpdate} />
+      <StorageCard storage={storage} />
+    </>
   );
 }
 
-/** What the version check proves: "Up to date" only from a fresh, successful answer that names a latest release. */
-function versionStatus(payload: SettingsVersionPayload): {
-  text: string;
-  tone: "ok" | "update" | "unknown";
-} {
+/** What the version check proves: "Up to date" only from a successful answer that names a latest release. */
+function versionStatus(payload: SettingsVersionPayload): { text: string; tone: string } {
   if (payload.server_update_available && payload.latest_server_release) {
-    return { text: `Update available: ${payload.latest_server_release}`, tone: "update" };
+    return { text: `${payload.latest_server_release} available`, tone: "text-warning" };
   }
-  if (!payload.latest_server_release) return { text: "Latest release unknown", tone: "unknown" };
-  return { text: "Up to date", tone: "ok" };
+  if (!payload.latest_server_release) {
+    return { text: "Latest release unknown", tone: "text-muted-foreground" };
+  }
+  return { text: "Up to date", tone: "text-success" };
 }
 
-function UpdatesCard({
+function VersionCard({
   isAdmin,
   version,
   autoUpdate,
@@ -138,163 +127,138 @@ function UpdatesCard({
   const payload = version.data;
   return (
     <SettingsSection
-      title="Server version"
-      help="The latest tag comes from the newest GitHub release, the same source as the server Docker images."
+      title="Version"
       action={
-        <RefreshAction
-          action="Check for updates"
+        <RefreshButton
+          label="Check for updates"
           loading={version.loading}
           onClick={version.onReload}
         />
       }
     >
-      <SettingsCardBody className="space-y-5">
-        {version.error && (
-          <StaleNotice loading={version.loading} onRetry={version.onReload}>
-            {payload
-              ? `Couldn't check GitHub just now. Showing the result from ${clock(version.updatedAt)}.`
-              : `Couldn't check for updates. ${version.error}`}
-          </StaleNotice>
-        )}
-        {payload ? (
-          <VersionDetails payload={payload} checkedAt={version.updatedAt} />
-        ) : !version.error ? (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Spinner /> Checking for updates…
-          </div>
-        ) : null}
-      </SettingsCardBody>
+      {version.error && (
+        <LoadProblem
+          title={
+            payload
+              ? `Couldn’t check for updates. Showing the result from ${clock(version.updatedAt)}`
+              : "Couldn’t check for updates"
+          }
+          detail={payload ? null : version.error}
+          loading={version.loading}
+          onRetry={version.onReload}
+        />
+      )}
+      {payload ? <VersionRows payload={payload} /> : null}
+      {!payload && !version.error ? <LoadingRow /> : null}
       <AutoUpdatePolicy isAdmin={isAdmin} autoUpdate={autoUpdate} />
     </SettingsSection>
   );
 }
 
-const STATUS_TONE = {
-  ok: "text-success",
-  update: "text-foreground",
-  unknown: "text-muted-foreground",
-} as const;
-
-function VersionDetails({
-  payload,
-  checkedAt,
-}: {
-  payload: SettingsVersionPayload;
-  checkedAt: number;
-}) {
+function VersionRows({ payload }: { payload: SettingsVersionPayload }) {
   const status = versionStatus(payload);
   return (
-    <div className="flex flex-col gap-3">
-      <p role="status" className={`text-sm font-medium ${STATUS_TONE[status.tone]}`}>
-        {status.text}
-        {checkedAt > 0 && (
-          <span className="font-normal text-muted-foreground"> / checked {clock(checkedAt)}</span>
-        )}
-      </p>
-      <KeyValueGrid className="lg:grid-cols-3 xl:grid-cols-3">
-        <Fact label="Running" value={payload.server_version} />
-        <Fact label="Latest release" value={payload.latest_server_release ?? "—"} />
-        <Fact label="Latest agent" value={payload.latest_agent_version ?? "—"} />
-      </KeyValueGrid>
-      {payload.releases_url ? (
-        <p className="text-sm">
-          <a
-            href={payload.releases_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-primary underline-offset-4 hover:underline"
-          >
-            Open releases on GitHub
-          </a>
-        </p>
-      ) : null}
-    </div>
+    <>
+      <SettingsRow label="Server" layout="switch">
+        <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-1 text-sm">
+          <span role="status" className={cn("font-medium", status.tone)}>
+            {status.text}
+          </span>
+          <span className="tabular-nums">{payload.server_version}</span>
+        </div>
+      </SettingsRow>
+      <SettingsRow label="Latest agent" layout="switch">
+        <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-1 text-sm">
+          {payload.releases_url ? (
+            <a
+              href={payload.releases_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            >
+              Releases <ExternalLink aria-hidden="true" className="size-3.5" />
+              <span className="sr-only">(opens in a new tab)</span>
+            </a>
+          ) : null}
+          <span className="tabular-nums">{payload.latest_agent_version ?? "Unknown"}</span>
+        </div>
+      </SettingsRow>
+    </>
   );
 }
 
-function Fact({ label, value }: { label: string; value: string }) {
-  return (
-    <KeyValueCard label={label} format="text">
-      {value}
-    </KeyValueCard>
-  );
-}
-
-function StorageUsageCard({ storage }: { storage: Loaded<StorageUsage> }) {
+function StorageCard({ storage }: { storage: Loaded<StorageUsage> }) {
   const usage = storage.data;
   return (
     <SettingsSection
-      title="Storage usage"
-      help="Total size is PostgreSQL pg_database_size (the entire database on disk). Details lists each table."
+      title="Storage"
       action={
-        <RefreshAction
-          action="Refresh usage"
+        <RefreshButton
+          label="Refresh storage"
           loading={storage.loading}
           onClick={storage.onReload}
         />
       }
     >
-      <SettingsCardBody className="space-y-5">
-        {storage.error && (
-          <StaleNotice loading={storage.loading} onRetry={storage.onReload}>
-            {usage
-              ? `Couldn't refresh usage. Showing the sizes from ${clock(storage.updatedAt)}.`
-              : `Couldn't load storage usage. ${storage.error}`}
-          </StaleNotice>
-        )}
-
-        {usage ? (
-          <>
-            <KeyValueGrid className="lg:grid-cols-3 xl:grid-cols-3">
-              <Fact label="Total database size" value={formatBytesAdaptive(usage.database_bytes)} />
-              <Fact label="Public schema" value={formatBytesAdaptive(usage.public_tables_bytes)} />
-              <Fact label="Other" value={formatBytesAdaptive(usage.other_bytes)} />
-            </KeyValueGrid>
-            {storage.updatedAt > 0 && (
-              <p className="-mt-3 text-xs text-muted-foreground">
-                As of {clock(storage.updatedAt)}
-              </p>
-            )}
-
-            <details className="group rounded-xl border border-border/70 px-4 py-3">
-              <summary className="cursor-pointer text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                Details by table ({usage.tables.length})
-              </summary>
-              <div className="flex flex-col gap-3 pt-3">
-                <p className="text-sm text-muted-foreground">
-                  Tables in <code className="font-sans text-xs">public</code>; partition children
-                  are rolled into their parent&apos;s size.
-                </p>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="px-3">Table</TableHead>
-                      <TableHead className="px-3">Size (with indexes)</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {usage.tables.map((item) => (
-                      <TableRow key={item.name}>
-                        <TableCell className="px-3 py-3.5 font-sans text-xs break-all">
-                          {item.name}
-                        </TableCell>
-                        <TableCell className="px-3 py-3.5">
-                          {formatBytesAdaptive(item.bytes)}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            </details>
-          </>
-        ) : !storage.error ? (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Spinner /> Loading storage usage…
-          </div>
-        ) : null}
-      </SettingsCardBody>
+      {storage.error && (
+        <LoadProblem
+          title={
+            usage
+              ? `Couldn’t refresh. Showing the sizes from ${clock(storage.updatedAt)}`
+              : "Couldn’t load storage usage"
+          }
+          detail={usage ? null : storage.error}
+          loading={storage.loading}
+          onRetry={storage.onReload}
+        />
+      )}
+      {usage ? (
+        <>
+          <SettingsRow label="Database" layout="switch">
+            <span className="text-sm tabular-nums">
+              {formatBytesAdaptive(usage.database_bytes)}
+            </span>
+          </SettingsRow>
+          <DisclosureRow label="By table">
+            <TableSizes usage={usage} />
+          </DisclosureRow>
+        </>
+      ) : null}
+      {!usage && !storage.error ? <LoadingRow /> : null}
     </SettingsSection>
+  );
+}
+
+/** What fills the database, largest first, with everything outside the app's own tables as one row. */
+function TableSizes({ usage }: { usage: StorageUsage }) {
+  const rows = [
+    ...usage.tables.map(({ name, bytes }) => ({ name, label: tableLabel(name), bytes })),
+    { name: "Outside the app’s own tables", label: "System", bytes: usage.other_bytes },
+  ]
+    .filter((row) => row.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes);
+  const largest = rows[0]?.bytes ?? 1;
+  return (
+    <ul className="divide-y divide-border/50">
+      {rows.map((row) => (
+        <li
+          key={row.name}
+          title={row.name}
+          className="grid grid-cols-[minmax(0,1fr)_5rem] items-center gap-4 px-5 py-2.5 text-sm sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_5rem]"
+        >
+          <span className="truncate">{row.label}</span>
+          <span aria-hidden="true" className="hidden h-1.5 rounded-full bg-muted sm:block">
+            <span
+              className="block h-full rounded-full bg-primary/70"
+              style={{ width: `${Math.max(1, (row.bytes / largest) * 100)}%` }}
+            />
+          </span>
+          <span className="text-right text-muted-foreground tabular-nums">
+            {formatBytesAdaptive(row.bytes)}
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -320,58 +284,45 @@ function AutoUpdatePolicy({
   };
 
   return (
-    <section aria-labelledby="global-auto-update-label" className="flex flex-col">
-      {autoUpdate.error && !autoUpdate.data ? (
-        <div className="px-5 py-4">
-          <StaleNotice loading={autoUpdate.loading} onRetry={autoUpdate.onReload}>
-            {`Couldn't load the agent auto-update default. ${autoUpdate.error}`}
-          </StaleNotice>
-        </div>
-      ) : enabled === null ? (
-        <div className="flex items-center gap-2 px-5 py-4 text-sm text-muted-foreground">
-          <Spinner /> Loading agent auto-update default…
-        </div>
-      ) : (
-        <>
-          {autoUpdate.error && (
-            <div className="px-5 pt-4">
-              <StaleNotice loading={autoUpdate.loading} onRetry={autoUpdate.onReload}>
-                Couldn&apos;t re-check the agent auto-update default, so it may be out of date.
-              </StaleNotice>
-            </div>
-          )}
-          <SettingsRow
-            layout="switch"
-            htmlFor="global-auto-update"
-            label={<span id="global-auto-update-label">Agent auto-updates by default</span>}
-            help="When on, the server tells connected Windows agents they may check GitHub releases and install updates (the policy is pushed over the WebSocket). A device can override this on its own Settings tab."
-            description={enabled ? "On" : "Off"}
-          >
-            <div className="flex items-center gap-3">
-              {saving && <Spinner />}
-              <Switch
-                id="global-auto-update"
-                checked={enabled}
-                disabled={!isAdmin || saving}
-                onCheckedChange={(checked) => void change(checked)}
-                aria-labelledby="global-auto-update-label"
-              />
-            </div>
-          </SettingsRow>
-          {saveError && (
-            <div className="px-5 pb-4">
-              <Alert variant="destructive">
-                <AlertDescription>Not saved. {saveError}</AlertDescription>
-              </Alert>
-            </div>
-          )}
-          {!isAdmin && (
-            <p className="px-5 pb-4 text-sm text-muted-foreground">
-              Only admins can change this default.
-            </p>
-          )}
-        </>
+    <>
+      {autoUpdate.error && (
+        <LoadProblem
+          title={
+            autoUpdate.data
+              ? "Couldn’t re-check automatic updates, so this may be out of date"
+              : "Couldn’t load automatic updates"
+          }
+          detail={autoUpdate.data ? null : autoUpdate.error}
+          loading={autoUpdate.loading}
+          onRetry={autoUpdate.onReload}
+        />
       )}
-    </section>
+      {enabled === null ? null : (
+        <SettingsRow
+          layout="switch"
+          htmlFor="global-auto-update"
+          label="Update Windows agents automatically"
+          help="A device can override this in its own settings."
+        >
+          <div className="flex items-center gap-3">
+            {saving && <Spinner />}
+            <Switch
+              id="global-auto-update"
+              checked={enabled}
+              disabled={!isAdmin || saving}
+              onCheckedChange={(checked) => void change(checked)}
+              aria-label="Update Windows agents automatically"
+            />
+          </div>
+        </SettingsRow>
+      )}
+      {saveError && (
+        <SettingsCardBody>
+          <Alert variant="destructive">
+            <AlertDescription>Not saved. {saveError}</AlertDescription>
+          </Alert>
+        </SettingsCardBody>
+      )}
+    </>
   );
 }

@@ -11,9 +11,7 @@ import {
 } from "@vantyr/ui/components/dialog";
 import { CopyTextButton } from "@/components/common/CopyTextButton";
 import { HelpTip } from "@/components/common/HelpTip";
-import { KeyValueCard, KeyValueGrid } from "@/components/common/resource-detail/KeyValueCard";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { fmtDateTime } from "@/lib/utils";
 
 /** What the one-time response held, plus what was asked for. Lives in memory only. */
 export interface IssuedToken {
@@ -52,37 +50,25 @@ export function IssuedTokenDialog({
           <>
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
-                Worker token for {issued.gatewayLabel}
-                <HelpTip label="About worker tokens">
-                  This token lets the gateway worker call Vantyr. It is not a person’s proxy sign-in
-                  credential and not a dashboard session. Only its hash is stored.
-                  {issued.gatewayKind === "dns" ? (
-                    <>
-                      {" "}
-                      Put it in a private (mode 0600) file. Managing DNS from here needs the worker
-                      started with --dns-management; its query log needs --dns-events FILE.
-                    </>
-                  ) : null}
-                </HelpTip>
+                Token for {issued.gatewayLabel}
+                {issued.gatewayKind === "dns" ? (
+                  <HelpTip label="Where the token goes">
+                    Save it in a file only the gateway can read (mode 0600). To manage DNS from
+                    here, start the gateway with --dns-management; its query log needs --dns-events
+                    FILE.
+                  </HelpTip>
+                ) : null}
               </DialogTitle>
               <DialogDescription className="text-warning">
-                Copy it now. It won’t be shown again.
+                Copy it now, it won’t be shown again. It expires <TimeAgo iso={issued.expiresAt} />.
               </DialogDescription>
             </DialogHeader>
             <div
               data-testid="issued-token"
-              className="rounded-xl border border-border/70 bg-card/10 p-3 tabular-nums text-xs break-all select-all"
+              className="rounded-xl border border-border/70 bg-card/40 p-3 tabular-nums text-xs break-all select-all"
             >
               {issued.token}
             </div>
-            <KeyValueGrid className="sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-2">
-              <KeyValueCard label="Expires" format="text" title={fmtDateTime(issued.expiresAt)}>
-                <TimeAgo iso={issued.expiresAt} />
-              </KeyValueCard>
-              <KeyValueCard label="Allowed commands" format="text">
-                {issued.commands.join(", ")}
-              </KeyValueCard>
-            </KeyValueGrid>
             <div className="flex flex-wrap gap-2">
               <CopyTextButton text={issued.token} label="Copy token" />
               <Button

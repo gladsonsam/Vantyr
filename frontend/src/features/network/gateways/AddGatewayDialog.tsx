@@ -25,9 +25,8 @@ import {
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { CredentialRequestFields } from "./CredentialRequestFields";
 import { DEFAULT_CREDENTIAL_REQUEST, toCredentialBody } from "./credentialRequest";
+import { GATEWAY_KIND_LABEL } from "./gatewayStatusLib";
 import type { IssuedToken } from "./IssuedTokenDialog";
-
-const KIND_LABEL: Record<NetworkGatewayKind, string> = { dns: "DNS", proxy: "Proxy" };
 
 /**
  * Admin flow: kind and label create the gateway, then a first worker token is issued and handed
@@ -109,7 +108,7 @@ export function AddGatewayDialog({
           </DialogHeader>
           <div className="grid gap-4 sm:grid-cols-[10rem_minmax(0,1fr)]">
             <div className="space-y-2">
-              <Label htmlFor="gateway-kind">Kind</Label>
+              <Label htmlFor="gateway-kind">Type</Label>
               <Select value={kind} onValueChange={(v) => setKind(v as NetworkGatewayKind)}>
                 <SelectTrigger id="gateway-kind" className="w-full">
                   <SelectValue />
@@ -117,14 +116,14 @@ export function AddGatewayDialog({
                 <SelectContent>
                   {NETWORK_GATEWAY_KINDS.map((k) => (
                     <SelectItem key={k} value={k}>
-                      {KIND_LABEL[k]}
+                      {GATEWAY_KIND_LABEL[k]}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-2">
-              <Label htmlFor="gateway-label">Label</Label>
+              <Label htmlFor="gateway-label">Name</Label>
               <Input
                 id="gateway-label"
                 value={label}
@@ -149,7 +148,7 @@ export function AddGatewayDialog({
           <DialogFooter>
             <Button type="submit" disabled={!label.trim() || busy}>
               {busy ? <Spinner /> : null}
-              Create and issue token
+              Add gateway
             </Button>
           </DialogFooter>
         </form>

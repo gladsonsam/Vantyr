@@ -1,19 +1,18 @@
 import { useState, type ReactNode } from "react";
+import { RotateCcw } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
+import { DropdownMenuItem } from "@vantyr/ui/components/dropdown-menu";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
-import { cn } from "@/lib/utils";
+import { RowMenu } from "@/features/network/components/RowMenu";
 
-/**
- * The save controls for one settings card, laid out like Arcane's settings pages: an "unsaved changes"
- * note on the left, then Discard (outline) and a wider Save on the right. It sticks to the bottom of the
- * card while you scroll, and a stale-version warning sits above it.
- */
+export const DRAFT_STALE = "This was changed elsewhere. Discard your changes and try again.";
+export const DRAFT_OVERWRITES = "This was changed elsewhere. Saving replaces those changes.";
+
+/** Discard and Save for one card. It only exists while there is something to save. */
 export function SettingsActionBar({
   dirty,
-  note,
   warning,
-  secondary,
   onDiscard,
   onSave,
   saveLabel = "Save",
@@ -21,57 +20,48 @@ export function SettingsActionBar({
   busy,
 }: {
   dirty: boolean;
-  /** Shown when nothing is unsaved: what saving does, or what is already saved. */
-  note?: ReactNode;
+  /** What saving would do that the person may not expect. */
   warning?: ReactNode;
-  /** An extra action on the right, such as a confirmed reset. */
-  secondary?: ReactNode;
   onDiscard: () => void;
   onSave: () => void;
   saveLabel?: string;
   saveDisabled?: boolean;
   busy?: boolean;
 }) {
+  if (!dirty && saveDisabled) return null;
   return (
-    <div className="sticky bottom-0 z-10 space-y-2 border-t border-border/60 bg-card/95 px-5 py-3 backdrop-blur">
-      {warning ? (
-        <p role="status" className="text-sm text-warning">
-          {warning}
-        </p>
-      ) : null}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <span
-          className={cn("text-[0.8125rem]", dirty ? "text-warning" : "text-muted-foreground")}
-          role="status"
-        >
-          {dirty ? "Unsaved changes" : note}
-        </span>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {secondary}
-          {dirty ? (
-            <Button variant="outline" size="sm" disabled={busy} onClick={onDiscard}>
-              Discard
-            </Button>
-          ) : null}
-          <Button size="sm" className="min-w-20" disabled={saveDisabled || busy} onClick={onSave}>
-            {busy ? <Spinner /> : null}
-            {saveLabel}
+    <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-2 bg-card/95 px-5 py-3">
+      <p role="status" className="mr-auto text-sm text-warning">
+        {warning}
+      </p>
+      <div className="flex items-center gap-2">
+        {dirty ? (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onDiscard}>
+            Discard
           </Button>
-        </div>
+        ) : null}
+        <Button size="sm" className="min-w-20" disabled={saveDisabled || busy} onClick={onSave}>
+          {busy ? <Spinner /> : null}
+          {saveLabel}
+        </Button>
       </div>
     </div>
   );
 }
 
-/** A plain button that asks first, for a reset that overwrites saved settings. */
-export function ConfirmButton({
+/** A card's "…" menu, whose last item gives its settings up after asking first. */
+export function ResetMenu({
+  name,
   label,
   title,
   body,
   confirmLabel,
   disabled,
   onConfirm,
+  children,
 }: {
+  /** What the menu is about, for screen readers. */
+  name: string;
   label: string;
   title: string;
   /** One short sentence, only when the title doesn't say it all. */
@@ -79,14 +69,19 @@ export function ConfirmButton({
   confirmLabel: string;
   disabled?: boolean;
   onConfirm: () => void | Promise<unknown>;
+  /** Other menu items, above the reset. */
+  children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   return (
     <>
-      <Button variant="outline" size="sm" disabled={disabled} onClick={() => setOpen(true)}>
-        {label}
-      </Button>
+      <RowMenu name={name}>
+        {children}
+        <DropdownMenuItem disabled={disabled} onClick={() => setOpen(true)}>
+          <RotateCcw /> {label}
+        </DropdownMenuItem>
+      </RowMenu>
       <ConfirmDeleteDialog
         open={open}
         pending={pending}

@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 import {
   SidebarGroup,
@@ -8,6 +8,8 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@vantyr/ui/components/sidebar";
+import { onPlainClick } from "@/app/shell/sharedNavigation";
+import { closeDevice } from "@/features/devices/lib/deviceTransition";
 import type { DeviceRow } from "@/features/devices/lib/deviceModel";
 import { deviceNav, useOpenItem } from "@/features/devices/lib/deviceNav";
 
@@ -17,6 +19,7 @@ import { deviceNav, useOpenItem } from "@/features/devices/lib/deviceNav";
  */
 export function DeviceSidebarNav({ row }: { row: DeviceRow }) {
   const open = useOpenItem(row);
+  const navigate = useNavigate();
   return (
     <>
       <SidebarGroup className="pb-0">
@@ -25,7 +28,9 @@ export function DeviceSidebarNav({ row }: { row: DeviceRow }) {
             <SidebarMenuButton
               tooltip="All devices"
               className="text-sidebar-foreground/70"
-              render={<Link to="/" />}
+              render={
+                <Link to="/" onClick={onPlainClick(() => closeDevice(row, () => navigate("/")))} />
+              }
             >
               <ArrowLeft />
               <span>All devices</span>

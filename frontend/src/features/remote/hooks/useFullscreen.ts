@@ -9,10 +9,7 @@ import {
  * otherwise (touch / iOS) a CSS fixed overlay ("pseudo fullscreen") that locks page scroll and
  * exits on Escape. Leaves either mode when the live view turns off.
  */
-export function useFullscreen(
-  containerRef: RefObject<HTMLDivElement | null>,
-  streamEnabled: boolean,
-) {
+export function useFullscreen(containerRef: RefObject<HTMLElement | null>, streamEnabled: boolean) {
   const [fullscreen, setFullscreen] = useState(false);
   /** CSS-overlay "maximize" for touch/iOS where the Fullscreen API can't target a <div>. */
   const [pseudoFs, setPseudoFs] = useState(false);

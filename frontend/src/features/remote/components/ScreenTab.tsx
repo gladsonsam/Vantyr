@@ -3,6 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
   type Dispatch,
   type SetStateAction,
@@ -10,8 +11,6 @@ import {
 import { onSessionExpired } from "@/api/sessionExpiry";
 import type { AgentInfo, DashboardRole } from "@/api/types";
 import { useWsEvent } from "@/app/providers/useWsEvent";
-import { StreamStatus } from "@/components/common/StatusIndicator";
-import { Card, CardContent, CardHeader, CardTitle } from "@vantyr/ui/components/card";
 import {
   capabilityAvailable,
   capabilityFullySupported,
@@ -26,6 +25,7 @@ import { useRemoteControlLease } from "@/features/remote/hooks/useRemoteControlL
 import { useRemoteKeyboardCapture } from "@/features/remote/hooks/useKeyboardLock";
 import { useRemoteInput } from "@/features/remote/hooks/useRemoteInput";
 import { useScreenStream } from "@/features/remote/hooks/useScreenStream";
+import { useWaitTimeout } from "@/features/remote/hooks/useWaitTimeout";
 import {
   useFullscreenControlPreference,
   useSoundPreference,
@@ -33,28 +33,29 @@ import {
 import type { StreamPreset } from "@/features/remote/lib/streamPresets";
 import { NotificationDialog } from "./NotificationDialog";
 import type { RemoteKeyboardHandle } from "./RemoteSoftwareKeyboard";
+import type { DevicePicture } from "@/features/devices/lib/devicePicture";
 import { ScreenViewport } from "./ScreenViewport";
 import { StreamToolbar } from "./StreamToolbar";
 import { StreamToolsSheet } from "./StreamToolsSheet";
 import "./screen-remote.css";
 
+/** A stream that has shown nothing by now is not going to. */
+const FIRST_PICTURE_MS = 12_000;
 const LIVE_SCREEN_OFF =
   "Live screen is off on this device. Turn it on in the Vantyr app there (Settings → Modules).";
 
 interface ScreenTabProps {
   agentId: string;
   sendWsMessage: (msg: unknown) => void;
-  dashboardRole?: DashboardRole | null;
+  dashboardRole: DashboardRole | null;
   /** When false, the MJPEG request is not started (tab hidden / navigated away). */
-  streamActive?: boolean;
-  /** Compact, chrome-light panel for the combined agent view (reference LiveScreen look). */
-  embedded?: boolean;
-  /** Drives the LIVE/OFFLINE badge + placeholder when embedded. */
-  online?: boolean;
-  /** Placeholder lines shown before the first frame (embedded mode). */
-  placeholderTitle?: string;
-  placeholderSub?: string;
+  streamActive: boolean;
+  online: boolean;
   agentInfo?: AgentInfo | null;
+  /** A still of this screen to show until the live picture arrives. */
+  still?: { picture: DevicePicture; name: string };
+  /** What is on the screen, shown beside the controls when they have nothing to say. */
+  inFront?: ReactNode;
 }
 
 /**
@@ -65,13 +66,12 @@ interface ScreenTabProps {
 export function ScreenTab({
   agentId,
   sendWsMessage,
-  dashboardRole = null,
-  streamActive = true,
-  embedded = false,
-  online = true,
-  placeholderTitle,
-  placeholderSub,
+  dashboardRole,
+  streamActive,
+  online,
   agentInfo,
+  still,
+  inFront,
 }: ScreenTabProps) {
   const beforeDisplayRef = useRef<(frame: DisplayedRemoteFrame | null) => void>(() => {});
   const onBeforeDisplay = useCallback(
@@ -84,16 +84,9 @@ export function ScreenTab({
   const toolsTrigger = useRef<HTMLButtonElement>(null);
   const clipboardTrigger = useRef<HTMLButtonElement>(null);
 
-  const canOperate = isOperator(dashboardRole);
-  // Viewers may watch; control, keyboard and desktop audio stay operator-only.
-  const blockedByRole = !canOperate && dashboardRole !== "viewer";
-  const screenAvailable = capabilityAvailable(agentInfo, "screen_capture");
-  const audioAvailable = capabilityAvailable(agentInfo, "audio_capture");
-  const grants = useDeviceModuleGrants(agentId, canOperate && online);
-  // The server refuses a stream the device hasn't granted, so don't start one that can only fail.
-  const liveScreenOff = grants.granted("live_screen") === false;
-  const remoteInputAvailable = remoteInputAllowed(agentInfo, grants.granted("remote_input"));
-  const streamEnabled = streamActive && screenAvailable && !liveScreenOff;
+  const access = useScreenAccess({ agentId, agentInfo, dashboardRole, online, streamActive });
+  const { canOperate, blockedByRole, screenAvailable, audioAvailable, liveScreenOff } = access;
+  const { remoteInputAvailable, streamEnabled } = access;
 
   const stream = useScreenStream({
     agentId,
@@ -167,10 +160,26 @@ export function ScreenTab({
     online,
     enabled: [source.audio, canOperate, audioAvailable, streamActive].every(Boolean),
   });
+  const maximized = fullscreen || pseudoFs;
   const sound = useSoundPreference(
     audio,
-    [source.audio, canOperate, audioAvailable, streamActive, online, verifiedFrame].every(Boolean),
+    // Looking at a device must not play its sound; being at its screen may.
+    [
+      source.audio,
+      canOperate,
+      audioAvailable,
+      streamActive,
+      online,
+      verifiedFrame,
+      inputEnabled || maximized,
+    ].every(Boolean),
   );
+  const neverArrived = useNeverArrived(
+    agentId,
+    stream,
+    [streamEnabled, online, !blockedByRole].every(Boolean),
+  );
+  const failed = frames.failed || neverArrived;
   const [fullscreenControl, setFullscreenControl] = useFullscreenControlPreference();
 
   const { abort: abortStream, changePreset, changeMonitor } = stream;
@@ -203,7 +212,6 @@ export function ScreenTab({
   useReleaseOnSessionExpiry(disableInput, releaseLease, setClipboardOpen);
   useViewportHeight(containerRef);
 
-  const maximized = fullscreen || pseudoFs;
   const sendNotification = (title: string, message: string) => {
     if (!input.enabledNow()) return false;
     ctrl({ type: "Notify", title, message });
@@ -216,6 +224,7 @@ export function ScreenTab({
     screenAvailable,
     liveScreenOff,
     streamEnabled,
+    neverArrived,
     frames,
     isStalled,
     canOperate,
@@ -226,7 +235,7 @@ export function ScreenTab({
   const errorText = controlError || audio.error;
 
   const canReconnect = [
-    [frames.failed, isStalled, controlError].some(Boolean),
+    [failed, isStalled, controlError].some(Boolean),
     online,
     streamEnabled,
     !blockedByRole,
@@ -275,21 +284,21 @@ export function ScreenTab({
       canReconnect={canReconnect}
       connectionNote={connectionNote}
       errorText={errorText}
-      placeholderSub={placeholderSub}
       applyStreamPreset={applyStreamPreset}
       applyMonitor={applyMonitor}
       reconnectStream={reconnectStream}
+      controllable={canOperate && remoteInputAvailable}
+      inFront={inFront}
     />
   );
 
-  const viewport = (layout: "embedded" | "card") => (
+  return (
     <ScreenViewport
-      layout={layout}
       containerRef={containerRef}
       onFocusLeave={releaseHeldInput}
       frames={frames}
       streamEnabled={streamEnabled}
-      frameVisible={visibleRemoteFrame(layout, streamEnabled, streaming, stream.error)}
+      frameVisible={[streamEnabled, streaming, !stream.error].every(Boolean)}
       online={online}
       aspectRatio={stream.aspectRatio}
       fullscreen={fullscreen}
@@ -299,11 +308,12 @@ export function ScreenTab({
         online,
         screenAvailable,
         liveScreenOff,
-        streamError: stream.error,
+        streamError: stream.error || neverArrived,
         streamEnabled,
         screenStatus: capabilityStatus(agentInfo, "screen_capture"),
-        placeholderTitle,
       })}
+      still={still}
+      failed={failed}
       input={{
         show: showInputOverlay(streamEnabled, inputEnabled, touchAction),
         overlayRef,
@@ -323,29 +333,51 @@ export function ScreenTab({
       />
     </ScreenViewport>
   );
+}
 
-  if (embedded) return viewport("embedded");
+/** The stream claims to be running but has shown nothing for too long. */
+function useNeverArrived(
+  agentId: string,
+  { session, streaming, frames }: ReturnType<typeof useScreenStream>,
+  expected: boolean,
+): boolean {
+  const hasPicture = streaming || frames.selfLive || frames.failed;
+  return useWaitTimeout(`${agentId}:${session}`, expected && !hasPicture, FIRST_PICTURE_MS);
+}
 
-  return (
-    <div className="vantyr-screen-tab">
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
-          <CardTitle>Screen</CardTitle>
-          <StreamStatus
-            state={remoteBadgeState({
-              blockedByRole,
-              streaming,
-              isStalled,
-              streamEnabled,
-              streamError: stream.error,
-              everLoaded: stream.everLoaded,
-            })}
-          />
-        </CardHeader>
-        <CardContent>{viewport("card")}</CardContent>
-      </Card>
-    </div>
-  );
+/** What this person and this device allow. */
+function useScreenAccess({
+  agentId,
+  agentInfo,
+  dashboardRole,
+  online,
+  streamActive,
+}: {
+  agentId: string;
+  agentInfo: AgentInfo | null | undefined;
+  dashboardRole: DashboardRole | null;
+  online: boolean;
+  streamActive: boolean;
+}) {
+  const canOperate = isOperator(dashboardRole);
+  // Viewers may watch; control, keyboard and desktop audio stay operator-only.
+  const blockedByRole = !canOperate && dashboardRole !== "viewer";
+  const screenAvailable = capabilityAvailable(agentInfo, "screen_capture");
+  const audioAvailable = capabilityAvailable(agentInfo, "audio_capture");
+  const grants = useDeviceModuleGrants(agentId, canOperate && online);
+  // The server refuses a stream the device hasn't granted, so don't start one that can only fail.
+  const liveScreenOff = grants.granted("live_screen") === false;
+  const remoteInputAvailable = remoteInputAllowed(agentInfo, grants.granted("remote_input"));
+  const streamEnabled = streamActive && screenAvailable && !liveScreenOff;
+  return {
+    canOperate,
+    blockedByRole,
+    screenAvailable,
+    audioAvailable,
+    liveScreenOff,
+    remoteInputAvailable,
+    streamEnabled,
+  };
 }
 
 function remoteConnectionNote({
@@ -354,6 +386,7 @@ function remoteConnectionNote({
   screenAvailable,
   liveScreenOff,
   streamEnabled,
+  neverArrived,
   frames,
   isStalled,
   canOperate,
@@ -365,6 +398,7 @@ function remoteConnectionNote({
   screenAvailable: boolean;
   liveScreenOff: boolean;
   streamEnabled: boolean;
+  neverArrived: boolean;
   frames: { failed: boolean; failureReason?: string; connecting: boolean };
   isStalled: boolean;
   canOperate: boolean;
@@ -374,7 +408,7 @@ function remoteConnectionNote({
   return blockedByRole
     ? "Sign-in access required."
     : !online
-      ? "Agent offline."
+      ? "Device offline."
       : !screenAvailable
         ? "Live desktop unavailable."
         : liveScreenOff
@@ -384,18 +418,20 @@ function remoteConnectionNote({
             : frames.failed
               ? frames.failureReason
                 ? `Live view stopped. ${frames.failureReason.replace(/\.?$/, ".")}`
-                : "Live view disconnected. Use Reconnect to try again."
-              : frames.connecting
-                ? "Connecting to live view…"
-                : isStalled
-                  ? "Live view stalled. Use Reconnect to try again."
-                  : !canOperate
-                    ? "View only. Operator access needed."
-                    : !verifiedFrame
-                      ? "View only. Display not verified."
-                      : !remoteInputAvailable
-                        ? "View only. Authorize remote input on the device."
-                        : "";
+                : "Live view disconnected."
+              : neverArrived
+                ? "" // The picture itself says so.
+                : frames.connecting
+                  ? "Connecting…"
+                  : isStalled
+                    ? "The picture has frozen."
+                    : !canOperate
+                      ? "" // A viewer has no control button to explain.
+                      : !verifiedFrame
+                        ? "View only: this picture can’t be controlled."
+                        : !remoteInputAvailable
+                          ? "View only: turn on remote control on the device."
+                          : "";
 }
 
 function isOperator(role: DashboardRole | null): boolean {
@@ -420,14 +456,6 @@ function toggleDesktopAudio(audio: {
   if (audio.active || audio.connecting) audio.stop();
   else void audio.start();
 }
-function visibleRemoteFrame(
-  layout: string,
-  enabled: boolean,
-  streaming: boolean,
-  error: boolean,
-): boolean {
-  return layout === "embedded" ? enabled && streaming && !error : streaming && !error;
-}
 function remoteInputLabel(enabled: boolean, pointer: boolean): string {
   if (!enabled) return "Pan local screen view";
   return pointer
@@ -441,7 +469,6 @@ function remotePlaceholder({
   streamError,
   streamEnabled,
   screenStatus,
-  placeholderTitle,
 }: {
   online: boolean;
   screenAvailable: boolean;
@@ -449,7 +476,6 @@ function remotePlaceholder({
   streamError: boolean;
   streamEnabled: boolean;
   screenStatus: string | null | undefined;
-  placeholderTitle?: string;
 }) {
   const title = online
     ? !screenAvailable
@@ -457,48 +483,18 @@ function remotePlaceholder({
       : liveScreenOff
         ? "Live screen is off on this device"
         : streamError
-          ? "Stream unavailable"
+          ? "Couldn’t reach the screen"
           : streamEnabled
             ? "Connecting…"
             : "Live view paused"
-    : "Agent offline";
+    : "Device offline";
   const detail = !screenAvailable
-    ? `Screen capture ${screenStatus ?? "unsupported"}.`
+    ? `Screen capture is ${(screenStatus ?? "unsupported").replace(/_/g, " ")}.`
     : liveScreenOff && online
       ? "Turn it on in the Vantyr app there (Settings → Modules)."
       : undefined;
-  return { title, detail, window: placeholderTitle };
+  return { title, detail };
 }
-function remoteBadgeState({
-  blockedByRole,
-  streaming,
-  isStalled,
-  streamEnabled,
-  streamError,
-  everLoaded,
-}: {
-  blockedByRole: boolean;
-  streaming: boolean;
-  isStalled: boolean;
-  streamEnabled: boolean;
-  streamError: boolean;
-  everLoaded: boolean;
-}) {
-  return blockedByRole
-    ? "blocked"
-    : streaming
-      ? isStalled
-        ? "stalled"
-        : "streaming"
-      : streamEnabled
-        ? streamError
-          ? "stalled"
-          : everLoaded
-            ? "waiting"
-            : "starting"
-        : "waiting";
-}
-
 interface ScreenToolsProps {
   agentId: string;
   agentInfo?: AgentInfo | null;
@@ -541,10 +537,12 @@ interface ScreenToolsProps {
   canReconnect: boolean;
   connectionNote: string;
   errorText: string;
-  placeholderSub?: string;
   applyStreamPreset: (preset: StreamPreset) => void;
   applyMonitor: (index: number) => void;
   reconnectStream: () => void;
+  /** This person and this device allow control at all. */
+  controllable: boolean;
+  inFront: ReactNode;
 }
 function ScreenTools({
   agentId,
@@ -575,10 +573,11 @@ function ScreenTools({
   canReconnect,
   connectionNote,
   errorText,
-  placeholderSub,
   applyStreamPreset,
   applyMonitor,
   reconnectStream,
+  controllable,
+  inFront,
 }: ScreenToolsProps) {
   const {
     showNotificationModal,
@@ -636,11 +635,15 @@ function ScreenTools({
     online,
     sound.awaitingGesture,
   );
+  // Without a stream every one of these would be a disabled button; the picture says why.
+  if (!maximized && !(online && streamEnabled)) return null;
   return (
     <>
       <StreamToolbar
         hint={shortcutHint}
+        inFront={inFront}
         control={{
+          possible: controllable,
           active: inputEnabled,
           acquiring: lease.acquiring,
           allowed: remoteControlAllowed,
@@ -651,6 +654,7 @@ function ScreenTools({
           },
           onFullscreen: controlInFullscreen,
           fullscreenActive: maximized,
+          fullscreenTakesControl: fullscreenControl.enabled,
         }}
         keyboard={{
           open: keyboardOpen,
@@ -705,7 +709,7 @@ function ScreenTools({
           triggerRef={clipboardTriggerUsed ? clipboardTrigger : toolsTrigger}
           onClose={closeTools}
           message={{
-            text: errorText || connectionNote,
+            text: errorText,
             alert: Boolean(errorText),
           }}
           control={{
@@ -731,7 +735,6 @@ function ScreenTools({
           clipboard={{
             open: clipboardOpen,
             supported: capabilityStatus(agentInfo, "clipboard")?.toLowerCase() === "supported",
-            onToggle: () => setClipboardOpen((open) => !open),
           }}
           onKey={(key) => ctrl({ type: "KeyPress", key })}
           onClipboardShortcut={(key) => {
@@ -778,10 +781,7 @@ function ScreenTools({
                 }
               : null,
           }}
-          audio={{
-            ...audioControls,
-            onToggle: toggleAudio,
-          }}
+          audioNote={audioControls.note}
           fullscreenControl={fullscreenControl}
           onNotify={
             inputEnabled
@@ -792,7 +792,6 @@ function ScreenTools({
                 }
               : null
           }
-          activeApp={placeholderSub}
         />
       )}
     </>

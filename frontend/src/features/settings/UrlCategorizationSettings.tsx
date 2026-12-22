@@ -1,13 +1,16 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, CircleDashed } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { Switch } from "@/components/common/SettingsSwitch";
+import { notify } from "@/app/providers/notifications";
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { RefreshButton } from "@/components/common/RefreshButton";
-import { SettingsCardBody, SettingsRow, SettingsSection } from "./components/SettingsLayout";
+import { Switch } from "@/components/common/SettingsSwitch";
+import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { CategoryManagerModal } from "./CategoryManagerModal";
+import { DisclosureRow } from "./components/DisclosureRow";
+import { SettingsCardBody, SettingsRow, SettingsSection } from "./components/SettingsLayout";
 import { UrlCategorizationJob } from "./components/UrlCategorizationJob";
 import { UrlOverridesDialog } from "./components/UrlOverridesDialog";
 import { UrlSourceForm } from "./components/UrlSourceForm";
@@ -17,36 +20,21 @@ import {
   type UrlCategorizationStatus,
 } from "./hooks/useUrlCategorization";
 
-interface UrlCatSettingsProps {
-  isAdmin: boolean;
-  urlCat: UrlCategorization;
-}
+const TITLE = "Website categories";
 
-const TITLE = "URL categorization";
-const WHAT_IT_DOES =
-  "Sorts the websites devices visit into categories such as Social or Games, using the UT1 lists, so URL history and analytics can group and filter them.";
-
-export function UrlCategorizationSettings({ isAdmin, urlCat }: UrlCatSettingsProps) {
+/** Admin only: the server refuses everyone else, so the page leaves this card out for them. */
+export function UrlCategorizationSettings({ urlCat }: { urlCat: UrlCategorization }) {
   const { status, initialLoading, loadError } = urlCat;
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [categoriesOpen, setCategoriesOpen] = useState(false);
-
-  if (!isAdmin) {
-    return (
-      <SettingsSection title={TITLE} description={WHAT_IT_DOES}>
-        <SettingsCardBody className="text-sm text-muted-foreground">
-          Only admins can view or change these settings.
-        </SettingsCardBody>
-      </SettingsSection>
-    );
-  }
 
   // No form until the settings are known: switches that default to "off" would read as the real state,
   // and saving them would overwrite what the server holds.
   if (!status && loadError) {
     return (
       <LoadFailedCard
-        message={`Couldn't load URL categorization settings. ${loadError}`}
+        message="Couldn’t load website categories"
+        detail={loadError}
         onRetry={() => void urlCat.refresh()}
       />
     );
@@ -54,13 +42,25 @@ export function UrlCategorizationSettings({ isAdmin, urlCat }: UrlCatSettingsPro
 
   return (
     <>
-      <SettingsSection title={TITLE} description={WHAT_IT_DOES}>
+      <SettingsSection
+        title={TITLE}
+        action={
+          <RefreshButton
+            label="Refresh status"
+            onClick={() => void urlCat.refresh()}
+            loading={urlCat.refreshing}
+          />
+        }
+      >
         {!status || initialLoading ? (
-          <p className="flex items-center gap-2 px-5 py-4 text-sm text-muted-foreground">
+          <p
+            role="status"
+            className="flex items-center gap-2 px-5 py-4 text-sm text-muted-foreground"
+          >
             <Spinner /> Loading…
           </p>
         ) : (
-          <CategorizationBody
+          <CategorizationRows
             urlCat={urlCat}
             status={status}
             onOpenOverrides={() => setOverridesOpen(true)}
@@ -70,16 +70,12 @@ export function UrlCategorizationSettings({ isAdmin, urlCat }: UrlCatSettingsPro
       </SettingsSection>
 
       <CategoryManagerModal visible={categoriesOpen} onDismiss={() => setCategoriesOpen(false)} />
-      <UrlOverridesDialog
-        open={overridesOpen}
-        isAdmin={isAdmin}
-        onClose={() => setOverridesOpen(false)}
-      />
+      <UrlOverridesDialog open={overridesOpen} isAdmin onClose={() => setOverridesOpen(false)} />
     </>
   );
 }
 
-function CategorizationBody({
+function CategorizationRows({
   urlCat,
   status,
   onOpenOverrides,
@@ -90,104 +86,76 @@ function CategorizationBody({
   onOpenOverrides: () => void;
   onOpenCategories: () => void;
 }) {
-  const { saving, updatingNow, refreshing, actionError, loadError } = urlCat;
-  const [downloadStarted, setDownloadStarted] = useState(false);
-  const enabled = status.settings.enabled;
-  const jobRunning = urlCatJobRunning(status);
-
-  const startDownload = async () => {
-    setDownloadStarted(await urlCat.updateNow());
-  };
+  const { saving, actionError, loadError } = urlCat;
+  const { enabled, auto_update: autoUpdate } = status.settings;
 
   return (
     <>
       {actionError && (
-        <div className="px-5 py-4">
+        <SettingsCardBody>
           <Alert variant="destructive">
             <AlertDescription>Not changed. {actionError}</AlertDescription>
           </Alert>
-        </div>
+        </SettingsCardBody>
       )}
       {loadError && (
-        <div className="px-5 py-4">
-          <Alert variant="destructive">
-            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-              <span>Couldn't refresh the status. What's shown may be out of date. {loadError}</span>
-              <Button variant="outline" size="sm" onClick={() => void urlCat.refresh()}>
-                Try again
-              </Button>
-            </AlertDescription>
-          </Alert>
-        </div>
+        <SettingsCardBody>
+          <ActionNotice
+            title="Couldn’t refresh, so this may be out of date"
+            action={<RetryButton onClick={() => void urlCat.refresh()} />}
+          >
+            {loadError}
+          </ActionNotice>
+        </SettingsCardBody>
       )}
 
       <SwitchRow
         id="urlcat-enabled"
-        label="Categorize website visits"
-        hint="Gives each new URL visit a category from the lists."
+        label="Categorize websites"
         checked={enabled}
         disabled={saving}
         onChange={(checked) => void urlCat.save({ enabled: checked })}
       />
       <SwitchRow
         id="urlcat-auto-update"
-        label="Keep the lists up to date"
-        hint={enabled ? "Downloads fresh lists automatically." : "Turn on categorization first."}
-        checked={status.settings.auto_update}
+        label="Update the lists automatically"
+        checked={autoUpdate}
         disabled={saving || !enabled}
         onChange={(checked) => void urlCat.save({ auto_update: checked })}
       />
-
-      <div className="px-5 py-4">
-        <UrlSourceForm
-          status={status}
-          version={urlCat.version}
-          saving={saving}
-          onSave={(sourceUrl) => urlCat.save({ source_url: sourceUrl })}
-        />
-      </div>
-
-      <div className="flex flex-col gap-3 px-5 py-4">
-        <ListStatus status={status} />
-        {jobRunning && <UrlCategorizationJob status={status} />}
-      </div>
-
-      <div className="flex flex-col gap-2 px-5 py-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            disabled={!enabled || jobRunning || updatingNow}
-            onClick={() => void startDownload()}
-          >
-            {updatingNow && <Spinner />} Download lists now
-          </Button>
-          <Button variant="outline" size="sm" disabled={!enabled} onClick={onOpenOverrides}>
-            Manage overrides
-          </Button>
-          <Button variant="outline" size="sm" onClick={onOpenCategories}>
-            Manage categories
-          </Button>
-          <RefreshButton
-            label="Refresh status"
-            onClick={() => void urlCat.refresh()}
-            loading={refreshing}
+      <ListsRow urlCat={urlCat} status={status} />
+      <SettingsRow label="Categories" layout="switch">
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label="Manage categories"
+          onClick={onOpenCategories}
+        >
+          Manage
+        </Button>
+      </SettingsRow>
+      <SettingsRow label="Overrides" layout="switch">
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label="Manage overrides"
+          disabled={!enabled}
+          onClick={onOpenOverrides}
+        >
+          Manage
+        </Button>
+      </SettingsRow>
+      <DisclosureRow label="List source">
+        <SettingsCardBody className="space-y-3">
+          <UrlSourceForm
+            status={status}
+            version={urlCat.version}
+            saving={saving}
+            onSave={(sourceUrl) => urlCat.save({ source_url: sourceUrl })}
           />
-        </div>
-        {downloadStarted && !jobRunning ? (
-          <p role="status" className="text-sm text-muted-foreground">
-            Download requested. Progress shows here while it runs.
-          </p>
-        ) : null}
-        <p className="text-xs text-muted-foreground">
-          {enabled
-            ? "Overrides pin a domain or URL prefix to a category. Categories lets you rename, hide or group the list categories."
-            : "Turn on categorization to download lists and manage overrides."}
-        </p>
-      </div>
-
-      <p className="px-5 py-3 text-xs text-muted-foreground">
-        Category lists: UT1 (<code className="font-sans">olbat/ut1-blacklists</code>), CC BY-SA 4.0.
-      </p>
+          <ListCredits checksum={status.active_release.sha256} />
+        </SettingsCardBody>
+      </DisclosureRow>
     </>
   );
 }
@@ -195,84 +163,100 @@ function CategorizationBody({
 function SwitchRow({
   id,
   label,
-  hint,
   checked,
   disabled,
   onChange,
 }: {
   id: string;
   label: string;
-  hint: string;
   checked: boolean;
   disabled: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <SettingsRow
-      layout="switch"
-      htmlFor={id}
-      label={<span id={`${id}-label`}>{label}</span>}
-      description={hint}
-    >
+    <SettingsRow layout="switch" htmlFor={id} label={label}>
       <Switch
         id={id}
         checked={checked}
         onCheckedChange={onChange}
         disabled={disabled}
-        aria-labelledby={`${id}-label`}
+        aria-label={label}
       />
     </SettingsRow>
   );
 }
 
-/** What the downloaded lists are right now: failed, missing or ready, with when and how much. */
-function ListStatus({ status }: { status: UrlCategorizationStatus }) {
-  const { settings, active_release: release, counts, job } = status;
+/** How old and how large the downloaded lists are, and the button that fetches them again. */
+function ListsRow({
+  urlCat,
+  status,
+}: {
+  urlCat: UrlCategorization;
+  status: UrlCategorizationStatus;
+}) {
+  const { settings, job } = status;
+  const running = urlCatJobRunning(status);
   const failure = settings.last_update_error || (job?.state === "error" ? job.message : null);
-  const hasLists = !!release.sha256 || !!settings.last_update_at;
-  const updated = settings.last_update_at
-    ? new Date(settings.last_update_at).toLocaleString()
-    : null;
 
-  let tone = "text-muted-foreground";
-  let Icon = CircleDashed;
-  let headline = "No lists downloaded yet.";
-  if (failure) {
-    tone = "text-destructive";
-    Icon = AlertTriangle;
-    headline = "The last list update failed.";
-  } else if (hasLists) {
-    tone = "text-success";
-    Icon = CheckCircle2;
-    headline = updated ? `Lists updated ${updated}.` : "Lists are in place.";
-  }
+  const download = async () => {
+    if (await urlCat.updateNow()) notify.success("List download started");
+  };
 
   return (
-    <div className="flex flex-col gap-2 rounded-xl border border-border/70 px-4 py-3">
-      <p className={`flex items-start gap-2 text-sm font-medium ${tone}`}>
-        <Icon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-        <span>{headline}</span>
-      </p>
-      {failure ? (
-        <p className="text-sm text-destructive break-words">
-          {failure}
-          {updated ? (
-            <span className="text-muted-foreground"> Last successful update: {updated}.</span>
-          ) : null}
-        </p>
+    <>
+      <SettingsRow
+        label="Lists"
+        layout="switch"
+        description={
+          failure && !running ? (
+            <span role="alert" className="break-words text-destructive">
+              Last update failed: {failure}
+            </span>
+          ) : undefined
+        }
+      >
+        <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-2 text-sm text-muted-foreground tabular-nums">
+          <ListFacts status={status} />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!settings.enabled || running || urlCat.updatingNow}
+            onClick={() => void download()}
+          >
+            {urlCat.updatingNow && <Spinner />} Download now
+          </Button>
+        </div>
+      </SettingsRow>
+      {running && <UrlCategorizationJob status={status} />}
+    </>
+  );
+}
+
+function ListFacts({ status }: { status: UrlCategorizationStatus }) {
+  const { settings, active_release: release, counts } = status;
+  if (!release.sha256 && !settings.last_update_at) return <span>Not downloaded yet</span>;
+  return (
+    <>
+      <span
+        title={`${counts.domains.toLocaleString()} domains, ${counts.urls.toLocaleString()} URLs`}
+      >
+        {counts.categories.toLocaleString()} categories
+      </span>
+      {settings.last_update_at ? (
+        <span>
+          Updated <TimeAgo iso={settings.last_update_at} />
+        </span>
       ) : null}
-      {hasLists ? (
-        <p className="text-sm text-muted-foreground">
-          {counts.categories.toLocaleString()} categories / {counts.domains.toLocaleString()}{" "}
-          domains / {counts.urls.toLocaleString()} URLs
-        </p>
-      ) : null}
-      {release.sha256 ? (
-        <details className="text-xs text-muted-foreground">
-          <summary className="cursor-pointer">Release checksum</summary>
-          <code className="mt-1 block font-sans break-all">{release.sha256}</code>
-        </details>
-      ) : null}
+    </>
+  );
+}
+
+/** The licence asks for attribution; the checksum is for checking a pinned archive. */
+function ListCredits({ checksum }: { checksum: string | null | undefined }) {
+  return (
+    <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+      <p>UT1 blacklists by olbat, CC BY-SA 4.0</p>
+      {checksum ? <p className="break-all select-all">SHA-256 {checksum}</p> : null}
     </div>
   );
 }

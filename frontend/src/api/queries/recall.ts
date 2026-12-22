@@ -10,6 +10,8 @@ export const recallKeys = {
   agentSettings: (agentId: string) => [...agentKeys.agent(agentId), "recall-settings"] as const,
   /** Agents that have any retained Recall history. */
   devices: () => [...recallKeys.all, "devices"] as const,
+  /** The newest picture of one agent's screen. */
+  latestFrame: (agentId: string) => [...agentKeys.agent(agentId), "latest-frame"] as const,
   /** Per-day frame coverage for one agent, cached per verified viewer scope. */
   days: (agentId: string, viewerScope: string | null | undefined) =>
     [...agentKeys.agent(agentId), "history-days", viewerScope ?? null] as const,
@@ -25,6 +27,12 @@ export const recallQueries = {
     queryOptions({
       queryKey: recallKeys.devices(),
       queryFn: () => api.historyDevices(),
+    }),
+  latestFrame: (agentId: string) =>
+    queryOptions({
+      queryKey: recallKeys.latestFrame(agentId),
+      queryFn: () => api.historyFrameAt(agentId),
+      staleTime: 30_000,
     }),
   /**
    * Passing the abort signal lets TanStack cancel the request once nothing shows this agent's

@@ -73,7 +73,7 @@ export function FamilyDevices({ csrf }: { csrf: string }) {
         throw new Error("unexpected setup address");
       window.location.assign(url.href);
     } catch {
-      setError("Couldn’t start device setup. Refresh and try again.");
+      setError("Couldn’t start the setup. Refresh and try again.");
       setStarting(null);
     }
   }
@@ -140,7 +140,7 @@ function FamilyDeviceList({
             {starting === device.device_id ? (
               <Spinner />
             ) : device.existing_setup ? (
-              "Replace setup"
+              "Set up again"
             ) : (
               "Set up"
             )}
@@ -167,21 +167,21 @@ function FamilyDevicesContent({
   return (
     <>
       {!devices.setup_available ? (
-        <p className="text-sm text-muted-foreground">Device setup needs a parent’s attention.</p>
+        <p className="text-sm text-muted-foreground">
+          Ask a parent to finish turning on device setup.
+        </p>
       ) : null}
       {devices.devices.length ? (
         <FamilyDeviceList devices={devices} starting={starting} begin={begin} />
       ) : (
-        <p className="text-sm text-muted-foreground">Ask a parent to assign your phone.</p>
+        <p className="text-sm text-muted-foreground">Ask a parent to add your phone.</p>
       )}
       {devices.devices.some((d) => d.existing_setup) ? (
-        <p className="text-xs text-muted-foreground">
-          Replacing a setup disconnects its previous connection.
-        </p>
+        <p className="text-xs text-muted-foreground">Setting up again disconnects the old setup.</p>
       ) : null}
       {devices.truncated ? (
         <p className="text-sm text-muted-foreground">
-          More devices are available. Ask a parent to review your assignments.
+          Not every device is shown. Ask a parent if yours is missing.
         </p>
       ) : null}
     </>

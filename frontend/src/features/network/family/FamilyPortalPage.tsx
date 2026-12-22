@@ -146,7 +146,7 @@ export function FamilyPortalPage() {
           />
         ) : home ? (
           <>
-            <p className="text-sm text-muted-foreground">Use your family’s existing login.</p>
+            <p className="text-sm text-muted-foreground">Use your family login.</p>
             <Button
               className="w-full"
               onClick={() =>
@@ -159,7 +159,7 @@ export function FamilyPortalPage() {
           </>
         ) : (
           <p className="text-sm text-muted-foreground">
-            Open the family sign-in link shared by a parent.
+            Ask a parent for your family sign-in link.
           </p>
         )}
         {error ? (
@@ -207,8 +207,8 @@ function FamilyMemberStatus({
       <h2 className="break-words text-lg font-medium">{session.member.display_name}</h2>
       <p className="text-sm text-muted-foreground">
         {session.member.state === "approved"
-          ? "Family access approved"
-          : "Waiting for a parent’s approval"}
+          ? "A parent approved you"
+          : "Waiting for a parent to approve you"}
       </p>
       {session.member.state === "approved" ? (
         <>
@@ -217,10 +217,13 @@ function FamilyMemberStatus({
         </>
       ) : null}
       <div className="flex flex-wrap justify-center gap-2">
-        <Button variant="outline" onClick={reload}>
-          <RefreshCw className="size-4" aria-hidden="true" />
-          Refresh
-        </Button>
+        {/* Once approved, the device list has its own refresh. */}
+        {session.member.state === "approved" ? null : (
+          <Button variant="outline" onClick={reload}>
+            <RefreshCw className="size-4" aria-hidden="true" />
+            Refresh
+          </Button>
+        )}
         <Button variant="ghost" onClick={() => void signOut()}>
           <LogOut className="size-4" aria-hidden="true" />
           Sign out

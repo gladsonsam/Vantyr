@@ -1,6 +1,6 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useState } from "react";
 import { Search, Trash2, X } from "lucide-react";
-import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import { Button } from "@vantyr/ui/components/button";
 import {
   InputGroup,
@@ -9,6 +9,8 @@ import {
   InputGroupInput,
 } from "@vantyr/ui/components/input-group";
 import { Spinner } from "@vantyr/ui/components/spinner";
+import { fmtDateTime } from "@/lib/utils";
+import { humanize } from "../lib/categoryDraft";
 
 export type UrlOverrideRow = {
   id: number;
@@ -26,7 +28,7 @@ export const OVERRIDE_LIMIT = 500;
 const KIND_LABEL = { domain: "Domain", url: "URL prefix" } as const;
 const rowKey = (row: UrlOverrideRow) => `${row.kind}-${row.id}`;
 
-/** The saved overrides: search, count, and one row each with an in-row delete confirmation. */
+/** The saved overrides: search and one row each with an in-row delete confirmation. */
 export function UrlOverrideList({
   rows,
   search,
@@ -59,7 +61,7 @@ export function UrlOverrideList({
   return (
     <section aria-labelledby="override-list-heading" className="flex flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
-        <h3 id="override-list-heading" className="font-heading text-base font-medium">
+        <h3 id="override-list-heading" className="font-medium">
           Saved overrides
         </h3>
         {loading && !firstLoad ? <Spinner aria-label="Updating" /> : null}
@@ -84,14 +86,10 @@ export function UrlOverrideList({
       </InputGroup>
 
       {loadError && hasRows ? (
-        <Alert variant="destructive">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>Couldn't refresh. These are the overrides from the last load.</span>
-            <Button variant="outline" size="sm" onClick={onRetry}>
-              Try again
-            </Button>
-          </AlertDescription>
-        </Alert>
+        <ActionNotice
+          title="Couldn’t refresh, so this list may be out of date"
+          action={<RetryButton onClick={onRetry} />}
+        />
       ) : null}
 
       <ListBody
@@ -140,22 +138,19 @@ function ListBody({
           <Spinner /> Loading overrides…
         </p>
       ) : failedEmpty ? (
-        <Alert variant="destructive">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>Couldn't load the overrides. {loadError}</span>
-            <Button variant="outline" size="sm" onClick={onRetry}>
-              Try again
-            </Button>
-          </AlertDescription>
-        </Alert>
+        <ActionNotice
+          title="Couldn’t load the overrides"
+          action={<RetryButton onClick={onRetry} />}
+        >
+          {loadError}
+        </ActionNotice>
       ) : rows.length === 0 ? (
         <p className="py-4 text-sm text-muted-foreground">
-          {search ? `No overrides match “${search}”.` : "No overrides yet. Add one above."}
+          {search ? `No overrides match “${search}”` : "No overrides yet"}
         </p>
       ) : (
         <OverrideRows
           rows={rows}
-          search={search}
           confirming={confirming}
           setConfirming={setConfirming}
           onDelete={onDelete}
@@ -166,23 +161,14 @@ function ListBody({
   );
 }
 
-function overrideCount(count: number, search: string): string {
-  if (count >= OVERRIDE_LIMIT)
-    return `Showing the first ${OVERRIDE_LIMIT}. Search to narrow the list.`;
-  const noun = count === 1 ? "override" : "overrides";
-  return search ? `${count} ${noun} match “${search}”` : `${count} ${noun}`;
-}
-
 function OverrideRows({
   rows,
-  search,
   confirming,
   setConfirming,
   onDelete,
   deleting,
 }: {
   rows: UrlOverrideRow[];
-  search: string;
   confirming: string | null;
   setConfirming: (key: string | null) => void;
   onDelete: (row: UrlOverrideRow) => Promise<void>;
@@ -190,7 +176,11 @@ function OverrideRows({
 }) {
   return (
     <>
-      <p className="text-xs text-muted-foreground">{overrideCount(rows.length, search)}</p>
+      {rows.length >= OVERRIDE_LIMIT ? (
+        <p className="text-xs text-muted-foreground">
+          Showing the first {OVERRIDE_LIMIT}. Search to narrow the list.
+        </p>
+      ) : null}
       <ul className="flex flex-col divide-y divide-border/50">
         {rows.map((row) => (
           <OverrideRow
@@ -226,47 +216,49 @@ function OverrideRow({
   onKeep: () => void;
   onRemove: () => Promise<void>;
 }) {
-  return (
-    <li className="flex flex-wrap items-start gap-x-3 gap-y-2 py-3">
-      <div className="min-w-0 flex-1 basis-56">
-        <div className="text-sm font-medium break-all">{row.value}</div>
-        <div className="text-xs text-muted-foreground">
-          {KIND_LABEL[row.kind]} → {row.category_label || row.category_key}
-          {row.note ? ` / ${row.note}` : ""}
-        </div>
-        <div className="text-xs text-muted-foreground">
-          Added {new Date(row.created_at).toLocaleString()}
-        </div>
-      </div>
-      {confirming ? (
-        <div className="flex w-full flex-col gap-2 rounded-lg bg-muted/50 p-3 sm:w-auto sm:max-w-xs">
-          <p className="text-sm">
-            Remove this override? Pages that match it go back to the category from the lists.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => void onRemove()}
-            >
-              {deleting && <Spinner />} Remove override
-            </Button>
-            <Button size="sm" variant="outline" disabled={deleting} onClick={onKeep}>
-              Keep
-            </Button>
-          </div>
-        </div>
-      ) : (
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label={`Remove override for ${row.value}`}
-          onClick={onAsk}
-        >
-          <Trash2 /> Remove
+  if (confirming) {
+    return (
+      <li className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5">
+        <p className="min-w-0 flex-1 basis-56 text-sm">
+          Remove <span className="font-medium break-all">{row.value}</span>?
+        </p>
+        <Button size="sm" variant="ghost" disabled={deleting} onClick={onKeep}>
+          Keep
         </Button>
-      )}
+        <Button size="sm" variant="destructive" disabled={deleting} onClick={() => void onRemove()}>
+          {deleting && <Spinner />} Remove
+        </Button>
+      </li>
+    );
+  }
+  const note = row.note.trim();
+  return (
+    <li
+      title={`Added ${fmtDateTime(row.created_at)}`}
+      className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 py-1.5 text-sm sm:grid-cols-[minmax(0,1fr)_9rem_9rem_auto]"
+    >
+      <span className="truncate font-medium" title={`${KIND_LABEL[row.kind]}: ${row.value}`}>
+        {row.value}
+      </span>
+      <span className="col-start-1 truncate text-muted-foreground sm:col-start-2">
+        {row.category_label || humanize(row.category_key)}
+      </span>
+      <span
+        className="col-start-1 truncate text-muted-foreground sm:col-start-3"
+        title={note || undefined}
+      >
+        {note}
+      </span>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        className="col-start-2 row-start-1 text-muted-foreground sm:col-start-4"
+        aria-label={`Remove override for ${row.value}`}
+        title="Remove"
+        onClick={onAsk}
+      >
+        <Trash2 />
+      </Button>
     </li>
   );
 }

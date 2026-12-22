@@ -53,27 +53,11 @@ export function statusFor(
   return { status: "connected", label: "Online" };
 }
 
-/** Status is carried by the hue of the status word alone: no pill, no dot. */
-export function statusHue(status: AgentStatus): string {
-  if (status === "afk") return "text-warning";
-  if (status === "offline") return "text-muted-foreground";
-  return "text-success";
-}
-
 /** Uptime as of now: the reported figure plus the time since the report. */
 export function liveUptimeSecs(info: AgentInfo | null, nowMs: number): number | null {
   if (info?.uptime_secs == null) return null;
   if (typeof info.ts !== "number" || !Number.isFinite(info.ts)) return info.uptime_secs;
   return info.uptime_secs + Math.max(0, Math.floor((nowMs - info.ts * 1000) / 1000));
-}
-
-/** Uptime in its largest useful unit, for a line of facts ("Up 3 days"). */
-export function uptimePhrase(secs: number): string {
-  const days = Math.floor(secs / 86400);
-  const hours = Math.floor(secs / 3600);
-  const mins = Math.floor(secs / 60);
-  const [n, unit] = days > 0 ? [days, "day"] : hours > 0 ? [hours, "hour"] : [mins, "minute"];
-  return `Up ${n} ${unit}${n === 1 ? "" : "s"}`;
 }
 
 /** Prefer the current info report, then inventory's recorded version. */

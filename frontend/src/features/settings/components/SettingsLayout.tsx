@@ -1,7 +1,9 @@
-import type { ComponentType, ReactNode } from "react";
+import { useEffect, useRef, type ComponentType, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Label } from "@vantyr/ui/components/label";
 import { HelpTip } from "@/components/common/HelpTip";
+import { SectionCard } from "@/components/common/SectionCard";
+import { scrollSelectedIntoView } from "@/lib/scrollSelectedIntoView";
 import { cn } from "@/lib/utils";
 
 /**
@@ -17,13 +19,6 @@ export interface SettingsNavItem {
 }
 
 import { NAV_ITEM } from "./settingsNav";
-
-/** The class names for the tab list when it is used as the section nav. */
-export const SETTINGS_TAB_LIST_CLASS =
-  "group-data-horizontal/tabs:h-auto h-auto w-full justify-start gap-1 rounded-none bg-transparent p-0 lg:sticky lg:top-4 lg:w-56 lg:shrink-0 lg:flex-col lg:self-start lg:overflow-visible";
-
-/** The class names for the tabs root so the nav sits left of the content on wide screens. */
-export const SETTINGS_TABS_ROOT_CLASS = "gap-6 lg:data-horizontal:flex-row lg:gap-10";
 
 /** Wide screens: nav left, content right. Narrow: nav on top, scrolling sideways. */
 export function SettingsArea({
@@ -43,7 +38,7 @@ export function SettingsArea({
   );
 }
 
-/** Section nav built from links; the current page carries `aria-current`. */
+/** Section nav built from links: a side list when wide, an underlined row when narrow. */
 export function SettingsNavLinks({
   items,
   label,
@@ -64,10 +59,13 @@ export function SettingsNavLinks({
           ? isActive(item, pathname)
           : pathname === item.to || pathname.startsWith(`${item.to}/`),
       )?.id ?? items[0]?.id;
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => scrollSelectedIntoView(ref.current), [active]);
   return (
     <nav
+      ref={ref}
       aria-label={label}
-      className="flex gap-1 overflow-x-auto [scrollbar-width:none] lg:flex-col lg:overflow-visible [&::-webkit-scrollbar]:hidden"
+      className="flex min-w-0 gap-1 overflow-x-auto [scrollbar-width:none] lg:flex-col lg:overflow-visible [&::-webkit-scrollbar]:hidden"
     >
       {items.map((item) => {
         const Icon = item.icon;
@@ -79,8 +77,9 @@ export function SettingsNavLinks({
             aria-current={current ? "page" : undefined}
             className={cn(
               NAV_ITEM,
-              "w-auto lg:w-full",
-              current && "bg-muted/60 text-foreground [&_svg]:text-primary",
+              "w-auto max-lg:rounded-none max-lg:border-b-2 max-lg:border-transparent max-lg:hover:bg-transparent max-lg:[&_svg]:hidden lg:w-full",
+              current &&
+                "max-lg:border-primary text-primary lg:bg-muted/60 lg:text-foreground [&_svg]:text-primary",
             )}
           >
             {Icon ? <Icon className="size-4 shrink-0" aria-hidden="true" /> : null}
@@ -92,7 +91,7 @@ export function SettingsNavLinks({
   );
 }
 
-/** Title, description and actions at the top of a settings page (Arcane's settings-page-layout). */
+/** Title and actions at the top of a settings page. `description` is for facts, not explanations. */
 export function SettingsPageHeader({
   title,
   description,
@@ -115,71 +114,37 @@ export function SettingsPageHeader({
   );
 }
 
-/**
- * A section: title and description above, then the rows in one outlined card divided by hairlines.
- * `variant="plain"` leaves the body unframed for content that draws its own cards.
- */
+/** A section of settings: the shared card, with its rows divided by hairlines. */
 export function SettingsSection({
   title,
-  description,
-  icon,
   help,
   action,
   children,
   className,
   bodyClassName,
-  variant = "list",
   id,
 }: {
   title?: ReactNode;
-  description?: ReactNode;
-  /** A glyph shown before the title; pass the icon element. */
-  icon?: ReactNode;
-  /** Longer explanation shown on demand next to the title. */
+  /** Only for what someone would otherwise get wrong. */
   help?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
   className?: string;
   bodyClassName?: string;
-  variant?: "list" | "plain";
   id?: string;
 }) {
   return (
-    <section id={id} className={cn("flex flex-col gap-3", className)}>
-      {title || action ? (
-        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2">
-          <div className="min-w-0">
-            {title ? (
-              <h3 className="flex items-center gap-2 text-base font-semibold">
-                {icon ? (
-                  <span className="text-muted-foreground [&_svg]:size-4" aria-hidden="true">
-                    {icon}
-                  </span>
-                ) : null}
-                {title}
-                {help ? <HelpTip>{help}</HelpTip> : null}
-              </h3>
-            ) : null}
-            {description ? (
-              <p className="text-[0.8125rem] leading-5 text-muted-foreground">{description}</p>
-            ) : null}
-          </div>
-          {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
-        </div>
-      ) : null}
-      {variant === "list" ? (
-        <div
-          className={cn(
-            "divide-y divide-border/50 overflow-hidden rounded-xl border border-border/70 bg-card/10",
-            bodyClassName,
-          )}
-        >
-          {children}
-        </div>
-      ) : (
-        children
-      )}
-    </section>
+    <SectionCard
+      rows
+      id={id}
+      title={title}
+      help={help}
+      action={action}
+      className={className}
+      bodyClassName={bodyClassName}
+    >
+      {children}
+    </SectionCard>
   );
 }
 
@@ -270,43 +235,6 @@ export function SettingsRow({
           {error}
         </p>
       ) : null}
-    </div>
-  );
-}
-
-/** A stacked label/input pair with Arcane's field spacing, for forms that are not a row list. */
-export function SettingsField({
-  label,
-  description,
-  htmlFor,
-  error,
-  helpText,
-  children,
-  className,
-}: {
-  label: ReactNode;
-  description?: ReactNode;
-  htmlFor?: string;
-  error?: ReactNode;
-  helpText?: ReactNode;
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={cn("space-y-2.5", className)}>
-      <div>
-        <Label htmlFor={htmlFor} className="text-sm font-medium">
-          {label}
-        </Label>
-        {description ? <p className="mt-0.5 text-xs text-muted-foreground">{description}</p> : null}
-      </div>
-      {children}
-      {error ? (
-        <p role="alert" className="text-xs font-medium text-destructive">
-          {error}
-        </p>
-      ) : null}
-      {helpText ? <p className="text-xs text-muted-foreground">{helpText}</p> : null}
     </div>
   );
 }

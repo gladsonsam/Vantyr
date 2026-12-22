@@ -28,6 +28,11 @@ export function hasValue(value: string | null | undefined): value is string {
   return Boolean(trimmed) && trimmed !== "-" && trimmed !== "—";
 }
 
+/** Windows reports "PC-NAME\\Sam"; only the person's part is worth reading. */
+export function shortUserName(user: string | null | undefined): string {
+  return (user ?? "").split("\\").pop()?.trim() ?? "";
+}
+
 /** Tooltip for a value the device reported earlier instead of over the live feed. */
 export function lastReportedTooltip(reportedAt: string | null | undefined) {
   if (!reportedAt) return undefined;

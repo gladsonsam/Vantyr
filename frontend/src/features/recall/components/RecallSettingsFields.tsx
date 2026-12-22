@@ -1,10 +1,8 @@
-import { useState, type ReactNode } from "react";
-import { ChevronDown } from "lucide-react";
-import { Checkbox } from "@vantyr/ui/components/checkbox";
-import { Field, FieldContent, FieldDescription, FieldGroup } from "@vantyr/ui/components/field";
-import { Input } from "@vantyr/ui/components/input";
-import { Label } from "@vantyr/ui/components/label";
-import { cn } from "@/lib/utils";
+import { useState } from "react";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@vantyr/ui/components/input-group";
+import { Switch } from "@/components/common/SettingsSwitch";
+import { DisclosureRow } from "@/features/settings/components/DisclosureRow";
+import { SettingsRow } from "@/features/settings/components/SettingsLayout";
 import type { RecallSettings } from "@/api/types";
 
 /** Bounds mirroring the CHECK constraints, so the form can't submit a 400. */
@@ -44,7 +42,7 @@ function parseTyped(
   return value >= range[0] && value <= range[1] ? value : null;
 }
 
-interface NumberFieldProps {
+interface NumberRowProps {
   id: string;
   label: string;
   /** Stored value, in the stored unit. */
@@ -55,14 +53,16 @@ interface NumberFieldProps {
   /** Extra allowed values outside the range (0 = no downscale). */
   extra?: readonly number[];
   rangeText: string;
+  suffix: string;
   onCommit: (value: number) => void;
   disabled: boolean;
-  description?: string;
+  /** The format, where the box alone cannot say it. */
+  hint?: string;
   /** The inherited value when it differs from `value`, already formatted. */
   differsFrom?: string;
 }
 
-function NumberField({
+function NumberRow({
   id,
   label,
   value,
@@ -70,11 +70,12 @@ function NumberField({
   range,
   extra = [],
   rangeText,
+  suffix,
   onCommit,
   disabled,
-  description,
+  hint,
   differsFrom,
-}: NumberFieldProps) {
+}: NumberRowProps) {
   const shown = units(value, perUnit);
   const [text, setText] = useState(shown);
   const [seen, setSeen] = useState(shown);
@@ -85,38 +86,45 @@ function NumberField({
   }
   const invalid = parseTyped(text, perUnit, range, extra) === null;
   const hintId = `${id}-hint`;
+  const note = differsFrom ? `Default: ${differsFrom}` : hint;
   return (
-    <Field>
-      <Label htmlFor={id}>{label}</Label>
-      <Input
-        id={id}
-        type="number"
-        inputMode={perUnit === 1 ? "numeric" : "decimal"}
-        step={perUnit === 1 ? 1 : "any"}
-        disabled={disabled}
-        value={text}
-        aria-invalid={invalid}
-        aria-describedby={hintId}
-        onChange={(event) => {
-          setText(event.target.value);
-          const next = parseTyped(event.target.value, perUnit, range, extra);
-          if (next !== null) onCommit(next);
-        }}
-        onBlur={() => setText(shown)}
-        className="h-9"
-      />
-      <FieldDescription id={hintId} className={cn(invalid && "text-destructive")}>
-        {invalid ? `Enter ${rangeText}. Leaving the box restores ${shown}.` : description}
-        {!invalid && differsFrom && <span className="block">Fleet default: {differsFrom}</span>}
-      </FieldDescription>
-    </Field>
+    <SettingsRow
+      htmlFor={id}
+      label={label}
+      description={
+        invalid || note ? (
+          <span id={hintId} className={invalid ? "text-destructive" : undefined}>
+            {invalid ? `Enter ${rangeText}` : note}
+          </span>
+        ) : undefined
+      }
+    >
+      <InputGroup className="w-full md:w-40">
+        <InputGroupInput
+          id={id}
+          type="number"
+          inputMode={perUnit === 1 ? "numeric" : "decimal"}
+          step={perUnit === 1 ? 1 : "any"}
+          disabled={disabled}
+          value={text}
+          aria-invalid={invalid}
+          aria-describedby={invalid || note ? hintId : undefined}
+          onChange={(event) => {
+            setText(event.target.value);
+            const next = parseTyped(event.target.value, perUnit, range, extra);
+            if (next !== null) onCommit(next);
+          }}
+          onBlur={() => setText(shown)}
+        />
+        <InputGroupAddon align="inline-end">{suffix}</InputGroupAddon>
+      </InputGroup>
+    </SettingsRow>
   );
 }
 
-function CheckField({
+function SwitchRow({
   id,
   label,
-  description,
   checked,
   onChange,
   disabled,
@@ -124,67 +132,26 @@ function CheckField({
 }: {
   id: string;
   label: string;
-  description?: ReactNode;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled: boolean;
   differsFrom?: string;
 }) {
   return (
-    <Field orientation="horizontal">
-      <Checkbox
+    <SettingsRow
+      layout="switch"
+      htmlFor={id}
+      label={label}
+      description={differsFrom ? `Default: ${differsFrom}` : undefined}
+    >
+      <Switch
         id={id}
         checked={checked}
-        onCheckedChange={(next) => onChange(next === true)}
+        onCheckedChange={onChange}
         disabled={disabled}
         aria-label={label}
       />
-      <FieldContent>
-        {/* A real label, so the text is part of the tap target and not just the 16px box. */}
-        <Label htmlFor={id} className="w-fit">
-          {label}
-        </Label>
-        {description && <FieldDescription>{description}</FieldDescription>}
-        {differsFrom && <FieldDescription>Fleet default: {differsFrom}</FieldDescription>}
-      </FieldContent>
-    </Field>
-  );
-}
-
-function AdvancedOptions({ summary, children }: { summary: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <section className="rounded-lg border border-foreground/[0.08]">
-      <h4>
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls="recall-advanced"
-          onClick={() => setOpen((was) => !was)}
-          className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium outline-none transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
-        >
-          <ChevronDown
-            aria-hidden="true"
-            className={cn(
-              "size-4 shrink-0 text-muted-foreground transition-transform",
-              !open && "-rotate-90",
-            )}
-          />
-          <span>More options</span>
-          <span className="min-w-0 flex-1 truncate text-right text-xs font-normal text-muted-foreground">
-            {summary}
-          </span>
-        </button>
-      </h4>
-      {open && (
-        <div
-          id="recall-advanced"
-          className="grid grid-cols-1 gap-4 border-t border-foreground/[0.06] p-3 sm:grid-cols-2"
-        >
-          {children}
-        </div>
-      )}
-    </section>
+    </SettingsRow>
   );
 }
 
@@ -192,136 +159,132 @@ interface RecallSettingsFieldsProps {
   value: RecallSettings;
   onChange: (patch: Partial<RecallSettings>) => void;
   disabled?: boolean;
-  /** Replaces the default note under "Record screen" (the per-device form says it in its status line instead). */
-  recordNote?: ReactNode;
   /** The inherited values: a field that differs from them says what the default is. */
   defaults?: RecallSettings;
 }
 
+const onOff = (enabled: boolean) => (enabled ? "on" : "off");
+
 /**
- * The Recall capture tunables, as a form.
+ * The Recall capture tunables, as rows of a settings card.
  *
  * Shared by the fleet-default panel and the per-agent override so the two can't
  * drift in labelling, bounds or units. Every bound here matches the column's CHECK
  * constraint, so an out-of-range value is impossible to submit rather than being
- * rejected with a 400 after the fact. What is needed day to day (on/off, timing,
- * quality, text search) is always visible; the tuning knobs sit under "More options".
+ * rejected with a 400 after the fact. With recording off nothing else applies, so only the
+ * switch shows; the tuning knobs sit under "More options".
  */
 export function RecallSettingsFields({
   value,
   onChange,
-  disabled,
-  recordNote = "Also needs the device’s Recall module.",
+  disabled = false,
   defaults,
 }: RecallSettingsFieldsProps) {
-  const locked = Boolean(disabled) || !value.enabled;
-  const secondsDiffer = (key: "interval_ms" | "hot_interval_ms") =>
-    defaults && defaults[key] !== value[key] ? `${units(defaults[key], 1000)} s` : undefined;
   const differs = <K extends keyof RecallSettings>(
     key: K,
     format: (v: RecallSettings[K]) => string,
   ) => (defaults && defaults[key] !== value[key] ? format(defaults[key]) : undefined);
-  const onOff = (enabled: boolean) => (enabled ? "on" : "off");
+  const seconds = (ms: number) => `${units(ms, 1000)} sec`;
 
   return (
-    <FieldGroup>
-      <CheckField
+    <>
+      <SwitchRow
         id="recall-enabled"
-        label="Record screen"
-        description={recordNote}
+        label="Record screens"
         checked={value.enabled}
         onChange={(enabled) => onChange({ enabled })}
-        disabled={Boolean(disabled)}
+        disabled={disabled}
         differsFrom={differs("enabled", onOff)}
       />
-
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <NumberField
-          id="recall-interval"
-          label="Interval (seconds)"
-          value={value.interval_ms}
-          perUnit={1000}
-          range={LIMITS.interval_ms}
-          rangeText="1 to 3600 seconds"
-          onCommit={(interval_ms) => onChange({ interval_ms })}
-          disabled={locked}
-          differsFrom={secondsDiffer("interval_ms")}
-        />
-        <NumberField
-          id="recall-hot-interval"
-          label="Active interval (seconds)"
-          value={value.hot_interval_ms}
-          perUnit={1000}
-          range={LIMITS.hot_interval_ms}
-          rangeText="1 to 3600 seconds"
-          onCommit={(hot_interval_ms) => onChange({ hot_interval_ms })}
-          disabled={locked}
-          description="While typing or clicking."
-          differsFrom={secondsDiffer("hot_interval_ms")}
-        />
-        <NumberField
-          id="recall-quality"
-          label="JPEG quality (1–100)"
-          value={value.jpeg_quality}
-          perUnit={1}
-          range={LIMITS.jpeg_quality}
-          rangeText="a whole number from 1 to 100"
-          onCommit={(jpeg_quality) => onChange({ jpeg_quality })}
-          disabled={locked}
-          differsFrom={differs("jpeg_quality", String)}
-        />
-        <NumberField
-          id="recall-max-dim"
-          label="Max dimension (px)"
-          value={value.max_dim}
-          perUnit={1}
-          range={MAX_DIM_RANGE}
-          extra={[0]}
-          rangeText="0 for full resolution, or 320 to 7680"
-          onCommit={(max_dim) => onChange({ max_dim })}
-          disabled={locked}
-          description="Longest edge. 0 = full resolution."
-          differsFrom={differs("max_dim", String)}
-        />
-      </div>
-
-      <CheckField
-        id="recall-ocr"
-        label="Text recognition (OCR)"
-        description="Makes screens searchable."
-        checked={value.ocr}
-        onChange={(ocr) => onChange({ ocr })}
-        disabled={locked}
-        differsFrom={differs("ocr", onOff)}
-      />
-
-      <AdvancedOptions
-        summary={`Duplicates ${value.dedup_hamming} / keyframe every ${units(value.keyframe_max_gap_ms, 60_000)} min`}
-      >
-        <NumberField
-          id="recall-dedup"
-          label="Duplicate threshold (0–64)"
-          value={value.dedup_hamming}
-          perUnit={1}
-          range={LIMITS.dedup_hamming}
-          rangeText="a whole number from 0 to 64"
-          onCommit={(dedup_hamming) => onChange({ dedup_hamming })}
-          disabled={locked}
-          description="Higher skips more; 0 skips only identical."
-          differsFrom={differs("dedup_hamming", String)}
-        />
-        <NumberField
-          id="recall-keyframe-gap"
-          label="Keyframe every (minutes)"
-          value={value.keyframe_max_gap_ms}
-          perUnit={60_000}
-          range={LIMITS.keyframe_max_gap_ms}
-          rangeText="0.17 to 1440 minutes"
-          onCommit={(keyframe_max_gap_ms) => onChange({ keyframe_max_gap_ms })}
-          disabled={locked}
-          differsFrom={differs("keyframe_max_gap_ms", (ms) => `${units(ms, 60_000)} min`)}
-        />
-      </AdvancedOptions>
-    </FieldGroup>
+      {value.enabled && (
+        <>
+          <NumberRow
+            id="recall-interval"
+            label="Capture every"
+            value={value.interval_ms}
+            perUnit={1000}
+            range={LIMITS.interval_ms}
+            rangeText="1 to 3600 seconds"
+            suffix="sec"
+            onCommit={(interval_ms) => onChange({ interval_ms })}
+            disabled={disabled}
+            differsFrom={differs("interval_ms", seconds)}
+          />
+          <NumberRow
+            id="recall-hot-interval"
+            label="While typing or clicking, every"
+            value={value.hot_interval_ms}
+            perUnit={1000}
+            range={LIMITS.hot_interval_ms}
+            rangeText="1 to 3600 seconds"
+            suffix="sec"
+            onCommit={(hot_interval_ms) => onChange({ hot_interval_ms })}
+            disabled={disabled}
+            differsFrom={differs("hot_interval_ms", seconds)}
+          />
+          <SwitchRow
+            id="recall-ocr"
+            label="Make text in screens searchable"
+            checked={value.ocr}
+            onChange={(ocr) => onChange({ ocr })}
+            disabled={disabled}
+            differsFrom={differs("ocr", onOff)}
+          />
+          <DisclosureRow label="More options">
+            <NumberRow
+              id="recall-quality"
+              label="Image quality"
+              value={value.jpeg_quality}
+              perUnit={1}
+              range={LIMITS.jpeg_quality}
+              rangeText="a whole number from 1 to 100"
+              suffix="of 100"
+              onCommit={(jpeg_quality) => onChange({ jpeg_quality })}
+              disabled={disabled}
+              differsFrom={differs("jpeg_quality", String)}
+            />
+            <NumberRow
+              id="recall-max-dim"
+              label="Longest side"
+              value={value.max_dim}
+              perUnit={1}
+              range={MAX_DIM_RANGE}
+              extra={[0]}
+              rangeText="0 for full size, or 320 to 7680"
+              suffix="px"
+              onCommit={(max_dim) => onChange({ max_dim })}
+              disabled={disabled}
+              hint="0 for full size"
+              differsFrom={differs("max_dim", (px) => (px === 0 ? "full size" : `${px} px`))}
+            />
+            <NumberRow
+              id="recall-dedup"
+              label="Skip similar screens"
+              value={value.dedup_hamming}
+              perUnit={1}
+              range={LIMITS.dedup_hamming}
+              rangeText="a whole number from 0 to 64"
+              suffix="of 64"
+              onCommit={(dedup_hamming) => onChange({ dedup_hamming })}
+              disabled={disabled}
+              hint="Higher skips more, 0 only identical ones"
+              differsFrom={differs("dedup_hamming", String)}
+            />
+            <NumberRow
+              id="recall-keyframe-gap"
+              label="Always keep one every"
+              value={value.keyframe_max_gap_ms}
+              perUnit={60_000}
+              range={LIMITS.keyframe_max_gap_ms}
+              rangeText="0.17 to 1440 minutes"
+              suffix="min"
+              onCommit={(keyframe_max_gap_ms) => onChange({ keyframe_max_gap_ms })}
+              disabled={disabled}
+              differsFrom={differs("keyframe_max_gap_ms", (ms) => `${units(ms, 60_000)} min`)}
+            />
+          </DisclosureRow>
+        </>
+      )}
+    </>
   );
 }

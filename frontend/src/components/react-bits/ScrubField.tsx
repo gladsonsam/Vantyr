@@ -54,7 +54,7 @@ interface DragState {
 
 type Modifiers = { shiftKey: boolean; altKey: boolean };
 
-const SPRING_UI = { type: "spring" as const, duration: 0.3, bounce: 0 };
+const SPRING_UI = { type: "spring" as const, duration: 0.18, bounce: 0 };
 const LEAN = 4;
 const SIZES: Record<
   ScrubFieldSize,

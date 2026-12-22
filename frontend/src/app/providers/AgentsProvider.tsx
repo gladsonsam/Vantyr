@@ -11,7 +11,7 @@ import { disconnectedAgent } from "@/features/fleet/lib/agentLifecycle";
 import { api } from "@/api";
 import type { Agent, AgentLiveStatus, WsEvent } from "@/api/types";
 import { AgentsContext, type AgentsContextValue } from "./useAgents";
-import { useNotifications } from "./useNotifications";
+import { notify } from "./notifications";
 import { useSession } from "./useSession";
 import { WsBusContext } from "./useWsEvent";
 
@@ -51,7 +51,6 @@ async function withConcurrency<T>(
  */
 export function AgentsProvider({ children }: { children: ReactNode }) {
   const { authenticated, refresh: refreshSession } = useSession();
-  const { warning } = useNotifications();
   const location = useLocation();
   const navigate = useNavigate();
   const [wsInitReceived, setWsInitReceived] = useState(false);
@@ -251,8 +250,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           const aid = event.agent_id;
           const agentLabel = (aid && agents[aid]?.name) || event.agent_name || aid || "Agent";
           const ruleLabel = event.rule_name || `Rule #${event.rule_id ?? "?"}`;
-          const snippet = event.snippet ? ` — ${event.snippet}` : "";
-          warning("Alert rule matched", `${ruleLabel} / ${agentLabel}${snippet}`);
+          notify.warning(
+            `${ruleLabel} on ${agentLabel}`,
+            event.snippet || "This alert rule was matched.",
+          );
           break;
         }
       }
@@ -265,7 +266,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       updateAgent,
       updateAgentInfo,
       updateAgentLiveStatus,
-      warning,
       wsBus,
     ],
   );

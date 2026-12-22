@@ -5,7 +5,6 @@ import { Input } from "@vantyr/ui/components/input";
 import { FormSelect } from "@/components/common/form/FormSelect";
 import { emptyScheduleRow, type ScheduleFormRow } from "../lib/scheduleRows";
 import { DAY_OPTIONS, timeToMinute } from "../rulesUtils";
-import { SCHEDULE_TIME_NOTE } from "./RuleScheduleSection";
 
 /** The day a window that runs past midnight ends on, or null when it stays within its day or can't be read. */
 function overnightEnd(row: ScheduleFormRow): string | null {
@@ -32,7 +31,6 @@ export function ScheduleRowsEditor({
   const rowKeys = useRowKeys(rows);
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-xs text-muted-foreground">{SCHEDULE_TIME_NOTE}</p>
       {rows.map((r, i) => {
         const next = overnightEnd(r);
         return (
@@ -80,7 +78,7 @@ export function ScheduleRowsEditor({
             </div>
             {next && (
               <p className="text-xs text-muted-foreground">
-                Runs overnight, until {next} {r.end}.
+                Until {next} {r.end}
               </p>
             )}
           </div>

@@ -1,54 +1,44 @@
-import { useEffect, useRef, useState } from "react";
-import { Terminal as XTerm } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import "@xterm/xterm/css/xterm.css";
-import { Info, RefreshCw, SquareTerminal, TriangleAlert } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Info,
+  Maximize2,
+  Minimize2,
+  RotateCw,
+  SquareTerminal,
+  WifiOff,
+} from "lucide-react";
 import { Alert, AlertTitle } from "@vantyr/ui/components/alert";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
-import { buildWsUrl } from "@/api/serverSettings";
 import type { AgentInfo, DashboardRole } from "@/api/types";
-import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
+import { EmptyState } from "@/components/common/EmptyState";
 import { CapabilityNotice } from "@/features/agent-detail/components/CapabilityNotice";
+import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import { cn } from "@/lib/utils";
-import { useRemoteEnvironment } from "@/features/remote/hooks/useRemoteEnvironment";
-import {
-  terminalStatus,
-  type TerminalConnection,
-  type TerminalPhase,
-  type TerminalStatus,
-} from "@/features/remote/lib/terminalStatus";
+import { useFullscreen } from "../hooks/useFullscreen";
+import { useTerminalSession } from "../hooks/useTerminalSession";
+import { TERMINAL_BACKGROUND } from "../lib/terminalScreen";
+import { canRestart, TERMINAL_NOTICE, type TerminalPhase } from "../lib/terminalStatus";
 
 interface Props {
   agentId: string;
-  agentOnline?: boolean;
+  agentOnline: boolean;
   agentInfo?: AgentInfo | null;
   dashboardRole?: DashboardRole | null;
 }
 
-// Use the same bundled UI face as the rest of the application.
-const TERM_FONT =
-  'ui-monospace, SFMono-Regular, "Cascadia Code", Menlo, Monaco, Consolas, monospace';
-const TERM_FONT_SIZE = 13;
-
-type Connection = TerminalConnection;
-const TERM_BG = "#0c0d10";
-
 /**
- * Interactive remote terminal (xterm.js ↔ /ws/terminal ↔ agent ConPTY).
- * Server-gated: operator role + ALLOW_REMOTE_SCRIPT_EXECUTION. Not available when the
- * remote environment says so (the demo build has no live agent).
+ * A shell on the device, started by opening this page. The server only allows it for operators and
+ * while ALLOW_REMOTE_SCRIPT_EXECUTION is on.
  */
-export function TerminalTab({
-  agentId,
-  agentOnline = true,
-  agentInfo,
-  dashboardRole = null,
-}: Props) {
-  const terminalAvailable = capabilityAvailable(agentInfo, "terminal");
-  const blockedByRole = dashboardRole === "viewer";
-  const { terminalUnavailable } = useRemoteEnvironment();
-  if (blockedByRole) {
+export function TerminalTab({ agentId, agentOnline, agentInfo, dashboardRole = null }: Props) {
+  // Once open, it stays: a device that drops off shows a lost connection, not an empty page.
+  const [opened, setOpened] = useState(agentOnline);
+  if (agentOnline && !opened) setOpened(true);
+
+  if (dashboardRole === "viewer") {
     return (
       <Alert>
         <Info />
@@ -56,227 +46,113 @@ export function TerminalTab({
       </Alert>
     );
   }
-
-  if (terminalUnavailable) return <Unavailable>{terminalUnavailable}</Unavailable>;
-  if (agentOnline === false)
-    return <Unavailable>The device is offline. The terminal needs it online.</Unavailable>;
-  if (!terminalAvailable) {
+  if (!opened) return <EmptyState title="Offline" icon={<WifiOff />} iconVariant="icon" />;
+  if (!capabilityAvailable(agentInfo, "terminal")) {
     return <CapabilityNotice info={agentInfo} capability="terminal" title="Terminal unavailable" />;
   }
-
-  // Losing availability unmounts the session; returning never starts a new shell.
-  return <TerminalSession key={agentId} agentId={agentId} />;
+  return <TerminalWindow key={agentId} agentId={agentId} />;
 }
 
-function TerminalSession({ agentId }: { agentId: string }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [connection, setConnection] = useState<Connection>("connecting");
-  const [attempt, setAttempt] = useState(0);
-
-  // attempt 0 = not started: opening the tab must not start a shell on the device by itself.
-  useEffect(() => {
-    if (attempt === 0) return;
-    const el = containerRef.current;
-    if (!el) return;
-
-    let disposed = false;
-    setConnection("connecting");
-    let cleanup: (() => void) | null = null;
-
-    void startTerminalConnection(el, agentId, setConnection, () => !disposed)
-      .then((nextCleanup) => {
-        if (disposed) nextCleanup?.();
-        else cleanup = nextCleanup ?? null;
-      })
-      .catch(() => {
-        if (!disposed) setConnection("refused");
-      });
-
-    return () => {
-      disposed = true;
-      if (cleanup) cleanup();
-    };
-  }, [agentId, attempt]);
-
-  const phase: TerminalPhase = attempt === 0 ? "idle" : connection;
-  const status = terminalStatus(phase);
+function TerminalWindow({ agentId }: { agentId: string }) {
+  const frame = useRef<HTMLElement>(null);
+  const element = useRef<HTMLDivElement>(null);
+  const { phase, restart, press } = useTerminalSession(element, agentId);
+  const { fullscreen, pseudoFs, toggle } = useFullscreen(frame, true);
+  const maximized = fullscreen || pseudoFs;
+  const sizeLabel = maximized ? "Leave full screen" : "Full screen";
 
   return (
-    <div className="flex flex-col gap-2">
-      <TerminalStatusBar
-        status={status}
-        connecting={phase === "connecting"}
-        onStart={() => setAttempt((n) => n + 1)}
-        onStop={() => setAttempt(0)}
-      />
-      <div
-        className="h-[clamp(16rem,calc(100dvh-18rem),42rem)] overflow-hidden rounded-xl p-2"
-        style={{ background: TERM_BG }}
-      >
-        {attempt === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center">
-            <SquareTerminal className="size-6 text-white/50" aria-hidden="true" />
-            <p className="max-w-xs text-sm text-white/70">
-              Opens a shell on this device. It closes when you leave this tab.
-            </p>
-            <Button onClick={() => setAttempt(1)}>Start terminal</Button>
-          </div>
-        ) : (
-          <div
-            ref={containerRef}
-            aria-label="Remote terminal"
-            role="group"
-            className="h-full w-full overflow-hidden"
-          />
-        )}
-      </div>
-    </div>
-  );
-}
-
-function Unavailable({ children }: { children: string }) {
-  return (
-    <div className="rounded-xl border border-border/70 bg-card/10 p-6 text-sm text-muted-foreground">
-      {children}
-    </div>
-  );
-}
-
-/** Connection state on the left, the one thing you can do about it on the right. */
-function TerminalStatusBar({
-  status,
-  connecting,
-  onStart,
-  onStop,
-}: {
-  status: TerminalStatus;
-  connecting: boolean;
-  onStart: () => void;
-  onStop: () => void;
-}) {
-  const { action } = status;
-  return (
-    <div className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-2">
-      <p
-        role="status"
-        className={cn(
-          "flex min-w-0 flex-1 items-start gap-2 text-sm",
-          status.tone === "warn"
-            ? "text-warning"
-            : status.tone === "ok"
-              ? "text-success"
-              : "text-muted-foreground",
-        )}
-      >
-        {connecting ? (
-          <Spinner className="mt-0.5 shrink-0" />
-        ) : status.tone === "warn" ? (
-          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-        ) : null}
-        <span className="min-w-0 break-words">{status.text}</span>
-      </p>
-      {action && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="pointer-coarse:h-9"
-          onClick={action.kind === "start" ? onStart : onStop}
-        >
-          {action.kind === "start" && <RefreshCw />} {action.label}
-        </Button>
+    <section
+      ref={frame}
+      aria-label="Terminal"
+      className={cn(
+        "flex flex-col overflow-hidden",
+        pseudoFs && "fixed inset-0 z-50",
+        !maximized &&
+          "h-[max(20rem,calc(100dvh-16rem))] rounded-xl border border-border/70 max-md:h-[max(20rem,calc(100dvh-24rem))]",
       )}
-    </div>
+      style={{ background: TERMINAL_BACKGROUND }}
+    >
+      <div className="flex min-h-11 items-center gap-2 border-b border-border/50 bg-card py-1 pr-1.5 pl-4">
+        <TerminalNotice phase={phase} />
+        {canRestart(phase) ? (
+          <Button variant="outline" size="sm" className="pointer-coarse:h-9" onClick={restart}>
+            <RotateCw /> {phase === "ended" ? "New session" : "Reconnect"}
+          </Button>
+        ) : null}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          className="pointer-coarse:size-9"
+          aria-label={sizeLabel}
+          title={sizeLabel}
+          onClick={() => toggle(() => undefined)}
+        >
+          {maximized ? <Minimize2 /> : <Maximize2 />}
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1 p-3">
+        <div
+          ref={element}
+          role="group"
+          aria-label="Remote terminal"
+          className={cn("size-full overflow-hidden", canRestart(phase) && "opacity-60")}
+        />
+      </div>
+      <TouchKeys onPress={press} />
+    </section>
   );
 }
 
-async function startTerminalConnection(
-  element: HTMLDivElement,
-  agentId: string,
-  setConnection: (connection: Connection) => void,
-  isCurrent: () => boolean,
-): Promise<(() => void) | undefined> {
-  if (!isCurrent()) return;
+function TerminalNotice({ phase }: { phase: TerminalPhase }) {
+  const notice = TERMINAL_NOTICE[phase];
+  return (
+    <p role="status" className="flex min-w-0 flex-1 items-center gap-2.5 text-sm">
+      {phase === "starting" ? (
+        <Spinner className="size-4 shrink-0" />
+      ) : (
+        <SquareTerminal
+          aria-hidden="true"
+          className={cn(
+            "size-4 shrink-0",
+            phase === "live"
+              ? "text-success"
+              : phase === "ended"
+                ? "text-muted-foreground"
+                : "text-warning",
+          )}
+        />
+      )}
+      <span className={cn("min-w-0 truncate", !notice && "sr-only")} title={notice}>
+        {notice ?? (phase === "live" ? "Connected" : "Starting")}
+      </span>
+    </p>
+  );
+}
 
-  const term = new XTerm({
-    cursorBlink: true,
-    fontFamily: TERM_FONT,
-    fontSize: TERM_FONT_SIZE,
-    lineHeight: 1.15,
-    letterSpacing: 0,
-    scrollback: 5000,
-    theme: { background: TERM_BG, foreground: "#e6e6e6", cursor: "#20dd8f" },
-  });
-  const fit = new FitAddon();
-  term.loadAddon(fit);
-  term.open(element);
-  const safeFit = () => {
-    try {
-      fit.fit();
-    } catch {
-      /* container not laid out yet */
-    }
-  };
-  safeFit();
+const TOUCH_KEYS = [
+  { label: "Esc", keys: "\x1b" },
+  { label: "Tab", keys: "\t" },
+  { label: "Ctrl C", keys: "\x03" },
+  { label: "Previous command", keys: "\x1b[A", icon: ArrowUp },
+  { label: "Next command", keys: "\x1b[B", icon: ArrowDown },
+];
 
-  const url =
-    buildWsUrl("/ws/terminal") +
-    `?agent_id=${encodeURIComponent(agentId)}&cols=${term.cols}&rows=${term.rows}`;
-  const ws = new WebSocket(url);
-
-  let opened = false;
-  let exited = false;
-  ws.onopen = () => {
-    if (!isCurrent()) return;
-    opened = true;
-    term.focus();
-    setConnection("live");
-    term.writeln("\x1b[2mConnected. Starting shell…\x1b[0m");
-  };
-  ws.onmessage = (ev) => {
-    if (!isCurrent()) return;
-    try {
-      const msg = JSON.parse(ev.data as string);
-      if (msg.type === "terminal_output" && typeof msg.data_b64 === "string") {
-        const bin = atob(msg.data_b64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        term.write(bytes);
-      } else if (msg.type === "terminal_exit") {
-        exited = true;
-        term.writeln("\r\n\x1b[2m[shell exited]\x1b[0m");
-      } else if (msg.type === "terminal_error") {
-        term.writeln(`\r\n\x1b[31m${msg.message ?? "terminal error"}\x1b[0m`);
-      }
-    } catch {
-      /* ignore non-JSON frames */
-    }
-  };
-  ws.onclose = () => {
-    if (!isCurrent()) return;
-    // Browsers hide the handshake status: closing before ever opening means the server refused the upgrade (e.g. 403).
-    setConnection(!opened ? "refused" : exited ? "ended" : "dropped");
-    if (opened) term.writeln("\r\n\x1b[2m[disconnected]\x1b[0m");
-  };
-
-  const dataDisp = term.onData((data) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input", data }));
-  });
-  const resizeDisp = term.onResize(({ cols, rows }) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols, rows }));
-  });
-  // The frame follows the viewport height, so refit whenever its own size changes.
-  const resizeWatcher = new ResizeObserver(safeFit);
-  resizeWatcher.observe(element);
-
-  return () => {
-    resizeWatcher.disconnect();
-    dataDisp.dispose();
-    resizeDisp.dispose();
-    try {
-      ws.close();
-    } catch {
-      /* ignore */
-    }
-    term.dispose();
-  };
+/** The keys an on-screen keyboard does not have. */
+function TouchKeys({ onPress }: { onPress: (keys: string) => void }) {
+  return (
+    <div className="hidden gap-1.5 border-t border-border/50 bg-card p-1.5 pointer-coarse:flex">
+      {TOUCH_KEYS.map(({ label, keys, icon: Icon }) => (
+        <Button
+          key={label}
+          variant="outline"
+          className="h-10 flex-1 px-0"
+          aria-label={label}
+          onClick={() => onPress(keys)}
+        >
+          {Icon ? <Icon /> : label}
+        </Button>
+      ))}
+    </div>
+  );
 }

@@ -1,9 +1,6 @@
 import type { ReactNode } from "react";
 import { Field, FieldLabel } from "@vantyr/ui/components/field";
-
-/** Said wherever hours are chosen: the clock the times follow, and that overnight windows work. */
-export const SCHEDULE_TIME_NOTE =
-  "Times follow each device’s own clock. A window can run overnight, such as 22:00 to 06:00.";
+import { HelpTip } from "@/components/common/HelpTip";
 
 /** Shared schedule layout; each rule form owns its typed fields and validation. */
 export function RuleScheduleSection({
@@ -15,7 +12,10 @@ export function RuleScheduleSection({
 }) {
   return (
     <Field>
-      <FieldLabel>Schedule</FieldLabel>
+      <div className="flex items-center gap-1.5">
+        <FieldLabel>Schedule</FieldLabel>
+        <HelpTip>Times follow each device’s own clock.</HelpTip>
+      </div>
       <div className="flex flex-col gap-3">
         {toggle}
         {children}

@@ -3,7 +3,6 @@ import {
   FileCode,
   FolderOpen,
   Lock,
-  MonitorPlay,
   Package,
   Power,
   RotateCcw,
@@ -34,11 +33,10 @@ export const AGENT_POWER_ACTION_META: Record<AgentPowerActionKey, AgentActionMet
 /** The tools a device row can jump straight into. */
 export type AgentQuickToolKey = Extract<
   TabKey,
-  "live" | "activity" | "terminal" | "files" | "control" | "scripts" | "software" | "settings"
+  "activity" | "terminal" | "files" | "control" | "scripts" | "software" | "settings"
 >;
 
 export const AGENT_QUICK_TOOL_META: Record<AgentQuickToolKey, AgentActionMeta> = {
-  live: { label: "Screen", icon: MonitorPlay },
   activity: { label: "Activity", icon: Activity },
   terminal: { label: "Terminal", icon: SquareTerminal },
   files: { label: "Files", icon: FolderOpen },

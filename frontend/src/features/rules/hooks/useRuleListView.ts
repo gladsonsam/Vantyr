@@ -1,8 +1,6 @@
 import { useMemo, useState } from "react";
 
 const PAGE_SIZE = 50;
-/** The search box appears once there are enough rows for it to help. */
-const SEARCH_FROM = 6;
 
 /** Search and paging over a rule list; `haystack` returns the texts one row can be found by. */
 export function useRuleListView<T>(items: T[], haystack: (item: T) => string[]) {
@@ -27,8 +25,6 @@ export function useRuleListView<T>(items: T[], haystack: (item: T) => string[]) 
       setQueryState(value);
       setPage(1);
     },
-    showSearch: items.length >= SEARCH_FROM || query !== "",
-    filteredCount: filtered.length,
     displayed,
     page: activePage,
     pages,

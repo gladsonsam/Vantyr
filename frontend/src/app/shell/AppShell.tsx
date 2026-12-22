@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, matchPath, useLocation, useNavigate } from "react-router-dom";
 import {
@@ -16,7 +16,6 @@ import {
   ShieldCheck,
   UserCog,
   Users,
-  X,
   type LucideIcon,
 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
@@ -55,12 +54,11 @@ import {
   TooltipTrigger,
 } from "@vantyr/ui/components/tooltip";
 import { cn } from "@/lib/utils";
+import { useGlidingHighlight } from "@/lib/motion";
 import { VI } from "@/components/common/Icons";
-import { HelpTip } from "@/components/common/HelpTip";
 import { DashboardUserAvatar } from "@/features/users/DashboardUserAvatar";
 import { useServerVersionPayload } from "@/api/serverVersionStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
-import type { NotificationItem } from "@/app/providers/useNotificationStore";
 import type { Agent, DashboardNavUser } from "@/api/types";
 import { AGENT_TAB_META, searchAgentTabs } from "@/features/agent-detail/lib/agentTabNav";
 import { DeviceSidebarNav } from "@/features/devices/components/DeviceSidebarNav";
@@ -72,7 +70,6 @@ const COLLAPSE_KEY = "sidebar-collapsed";
 
 interface AppShellProps {
   title: string;
-  description?: ReactNode;
   children: ReactNode;
   currentUser?: DashboardNavUser | null;
   onLogout: () => void;
@@ -82,8 +79,6 @@ interface AppShellProps {
   showNetwork?: boolean;
   onOpenActivityLog?: () => void;
   onOpenNotifications?: () => void;
-  notifications: NotificationItem[];
-  onDismissNotification: (id: string) => void;
   /** Devices offered by the ⌘K palette and counted on the nav item. */
   agents?: Agent[];
   /** Devices online across every kind (agent, DNS, proxy). Falls back to online agents when unknown. */
@@ -93,17 +88,10 @@ interface AppShellProps {
   onSelectAgent?: (agentId: string) => void;
   /**
    * Hide the breadcrumb bar and the page title block (the agent detail page
-   * renders its own header). Sidebar, notifications and children stay.
+   * renders its own header). Sidebar and children stay.
    */
   hideTopBar?: boolean;
 }
-
-const NOTIFICATION_HUE: Record<string, string> = {
-  success: "text-success",
-  error: "text-destructive",
-  warning: "text-warning",
-  info: "text-foreground",
-};
 
 interface NavSection {
   label: string;
@@ -234,43 +222,6 @@ function SidebarBrand() {
   );
 }
 
-function ShellNotifications({
-  notifications,
-  onDismissNotification,
-}: Pick<AppShellProps, "notifications" | "onDismissNotification">) {
-  return (
-    <>
-      {notifications.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {notifications.map((n) => (
-            <div
-              key={n.id}
-              className="flex flex-wrap items-center gap-3 rounded-lg bg-card px-3 py-2 text-sm"
-            >
-              <div className="min-w-0 flex-1">
-                <span className={cn("font-medium", NOTIFICATION_HUE[n.type ?? "info"])}>
-                  {n.header}
-                </span>
-                {n.content && <span className="ml-2 text-muted-foreground">{n.content}</span>}
-              </div>
-              {n.action}
-              {n.dismissible !== false && (
-                <Button variant="ghost" size="xs" onClick={() => onDismissNotification(n.id)}>
-                  {n.dismissLabel || (
-                    <>
-                      <X /> Dismiss
-                    </>
-                  )}
-                </Button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </>
-  );
-}
-
 function navigationSections(
   currentUser: AppShellProps["currentUser"],
   onOpenNotifications: AppShellProps["onOpenNotifications"],
@@ -391,6 +342,7 @@ function DeviceCommandMenu({
   const tools = hasAgentTools(row)
     ? {
         heading: `Tools / ${row.label || title || "this device"}`,
+        onOverview: () => navigate(`/devices/${row.key}`),
         items: searchAgentTabs("").map((tab) => ({
           id: tab,
           ...AGENT_TAB_META[tab],
@@ -403,7 +355,6 @@ function DeviceCommandMenu({
 
 export function AppShell({
   title,
-  description,
   children,
   currentUser = null,
   onLogout,
@@ -412,15 +363,15 @@ export function AppShell({
   showNetwork = false,
   onOpenActivityLog,
   onOpenNotifications,
-  notifications,
-  onDismissNotification,
   agents = EMPTY_AGENTS,
   onlineDevices,
   totalDevices,
   onSelectAgent,
   hideTopBar = false,
 }: AppShellProps) {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const menuRef = useRef<HTMLDivElement>(null);
+  useGlidingHighlight(menuRef, pathname + search);
   // Inside a device the sidebar and the palette both list that device's tools.
   const openDeviceKey = matchPath("/devices/:deviceKey/*", pathname)?.params.deviceKey;
   const navigate = useNavigate();
@@ -494,7 +445,10 @@ export function AppShell({
             <SidebarSearch onOpen={() => setCommandOpen(true)} />
           </SidebarHeader>
 
-          <SidebarContent className="gap-2 px-1 group-data-[collapsible=icon]:px-0">
+          <SidebarContent
+            ref={menuRef}
+            className="relative gap-2 px-1 group-data-[collapsible=icon]:px-0"
+          >
             {openDeviceKey ? (
               <DeviceNav deviceKey={openDeviceKey} sections={sections} />
             ) : (
@@ -535,26 +489,18 @@ export function AppShell({
             </header>
           )}
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div data-page-scroll className="min-h-0 flex-1 overflow-y-auto">
             <div
               className={cn(
                 "flex w-full flex-col gap-8",
                 !hideTopBar && "px-5 pt-6 pb-24 md:px-10 md:py-10",
               )}
             >
-              <ShellNotifications
-                notifications={notifications}
-                onDismissNotification={onDismissNotification}
-              />
-
               {!hideTopBar && (
                 <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <h1 className="font-heading text-2xl font-semibold tracking-tight md:text-3xl">
-                      {title}
-                    </h1>
-                    {description && <HelpTip label={`About ${title}`}>{description}</HelpTip>}
-                  </div>
+                  <h1 className="min-w-0 font-heading text-2xl font-semibold tracking-tight md:text-3xl">
+                    {title}
+                  </h1>
                   <div
                     ref={setActionsSlot}
                     className="flex max-w-full flex-wrap items-center gap-2 empty:hidden"

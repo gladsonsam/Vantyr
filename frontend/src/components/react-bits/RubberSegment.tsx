@@ -58,8 +58,8 @@ type Drag = {
 };
 
 const EASE_OUT: [number, number, number, number] = [0.23, 1, 0.32, 1];
-const SPRING_UI = { type: "spring" as const, duration: 0.3, bounce: 0 };
-const SPRING_MOMENTUM = { type: "spring" as const, duration: 0.4, bounce: 0.2 };
+const SPRING_UI = { type: "spring" as const, duration: 0.18, bounce: 0 };
+const SPRING_MOMENTUM = { type: "spring" as const, duration: 0.22, bounce: 0.1 };
 const SPRING_RELAX = { type: "spring" as const, duration: 0.16, bounce: 0 };
 const DILATE = 0.19;
 const HANDOFF = 0.15;

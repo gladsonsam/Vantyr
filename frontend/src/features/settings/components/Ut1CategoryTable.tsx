@@ -30,7 +30,7 @@ import {
 const ROW_GRID =
   "grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 md:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)_10rem_5.5rem] md:items-center";
 
-/** The "List categories" section: search plus one editable row per category. */
+/** The "Categories" section: search plus one editable row per category. */
 export function Ut1CategoryTable({
   draft,
   loading,
@@ -48,23 +48,14 @@ export function Ut1CategoryTable({
   const filtered = useMemo(() => filterCategories(draft, filterText), [draft, filterText]);
 
   return (
-    <section
-      aria-labelledby="list-categories-heading"
-      className="rounded-lg bg-muted/50 px-3.5 py-3"
-    >
-      <h3 id="list-categories-heading" className="font-heading text-base font-medium">
-        List categories{" "}
-        <span className="font-sans text-sm font-normal text-muted-foreground tabular-nums">
-          ({ut1Cats.length})
-        </span>
+    <section aria-labelledby="list-categories-heading">
+      <h3 id="list-categories-heading" className="mb-2 font-medium">
+        Categories{" "}
+        <span className="font-normal text-muted-foreground tabular-nums">{ut1Cats.length}</span>
       </h3>
-      <p className="mt-0.5 mb-3 text-sm text-muted-foreground">
-        Change the name or description shown for a category, put it in a group, or hide it. A hidden
-        category disappears from analytics and URL history.
-      </p>
       <div className="flex flex-col gap-3">
         <div className="flex flex-col gap-1">
-          <InputGroup className="h-9 bg-background/60">
+          <InputGroup className="h-9">
             <InputGroupAddon>
               <Search />
             </InputGroupAddon>
@@ -87,7 +78,7 @@ export function Ut1CategoryTable({
             )}
           </InputGroup>
           {filterText && (
-            <span role="status" className="text-xs text-muted-foreground">
+            <span role="status" className="sr-only">
               {filtered.length} of {ut1Cats.length} shown
             </span>
           )}
@@ -99,8 +90,8 @@ export function Ut1CategoryTable({
         ) : filtered.length === 0 ? (
           <p className="py-6 text-sm text-muted-foreground">
             {filterText
-              ? `No categories match “${filterText}”.`
-              : "No categories yet. Download the lists first (Data → URL categorization)."}
+              ? `No categories match “${filterText}”`
+              : "No categories yet. Download the lists first."}
           </p>
         ) : (
           <div>
@@ -111,11 +102,11 @@ export function Ut1CategoryTable({
                 "hidden border-b border-border/50 pb-2 text-xs text-muted-foreground md:grid",
               )}
             >
-              <span>Key</span>
-              <span>Name</span>
+              <span>Category</span>
+              <span>Shown as</span>
               <span>Description</span>
               <span>Group</span>
-              <span>In analytics</span>
+              <span>Analytics</span>
             </div>
             <ul className="divide-y divide-border/50">
               {filtered.map((r) => (
@@ -148,9 +139,11 @@ function CategoryRow({
 }) {
   const id = `cat-${r.key}`;
   return (
-    <li className={`${ROW_GRID} py-3`}>
+    <li className={`${ROW_GRID} py-2`}>
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-        <span className="font-sans text-xs break-all">{r.key}</span>
+        <span className="text-sm break-words" title={r.key}>
+          {humanize(r.key)}
+        </span>
         {r.dirty ? <span className="text-xs text-primary">Edited</span> : null}
       </div>
       <div className="flex items-center gap-2 md:order-last">
@@ -161,13 +154,13 @@ function CategoryRow({
         />
         <span className="w-12 text-xs text-muted-foreground">{r.enabled ? "Shown" : "Hidden"}</span>
       </div>
-      <RowField id={`${id}-label`} caption="Name">
+      <RowField id={`${id}-label`} caption="Shown as">
         <Input
           id={`${id}-label`}
           value={r.label}
           onChange={(event) => onPatch(r.key, { label: event.target.value })}
           placeholder={humanize(r.key)}
-          className="h-9 bg-background/60"
+          className="h-9"
         />
       </RowField>
       <RowField id={`${id}-description`} caption="Description">
@@ -175,8 +168,7 @@ function CategoryRow({
           id={`${id}-description`}
           value={r.description}
           onChange={(event) => onPatch(r.key, { description: event.target.value })}
-          placeholder="Optional"
-          className="h-9 bg-background/60"
+          className="h-9"
         />
       </RowField>
       <RowField id={`${id}-group`} caption="Group">
@@ -184,7 +176,7 @@ function CategoryRow({
           value={groupSelectValue(r, groupOptions)}
           onValueChange={(value) => onAssignGroup(r.key, value)}
         >
-          <SelectTrigger id={`${id}-group`} className="h-9 w-full bg-background/60">
+          <SelectTrigger id={`${id}-group`} className="h-9 w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>

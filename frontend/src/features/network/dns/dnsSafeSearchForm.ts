@@ -1,6 +1,5 @@
 import type { DnsSafeSearchSettings, DnsSafeSearchYouTube } from "@/api/types";
 
-/** Shared look for the provider switches in both the global and per-device editors. */
 /**
  * Editable draft state only. It is built from a saved policy or an explicit opt-in, and becomes the
  * wire DTO only on Save. It never pretends to be a reading of an unmanaged gateway's local setting.

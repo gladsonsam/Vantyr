@@ -59,7 +59,7 @@ export function FamilyWifi({ csrf, expected }: { csrf: string; expected: boolean
   const error =
     actionError ||
     (expected && query.isError
-      ? "Reconnect to Home Wi-Fi, or ask a parent to check your phone’s assignment."
+      ? "Connect to Home Wi-Fi again, or ask a parent to check that your phone is added."
       : "");
   async function connect() {
     if (!entry || connecting || finished) return;
@@ -110,8 +110,8 @@ export function FamilyWifi({ csrf, expected }: { csrf: string; expected: boolean
     } catch {
       setError(
         sent
-          ? "Couldn’t confirm Wi-Fi access. Ask a parent to check this attempt before trying again."
-          : "Ask a parent to finish Home Wi-Fi setup, then try again.",
+          ? "Couldn’t confirm Wi-Fi access. Ask a parent to check before you try again."
+          : "Ask a parent to finish setting up Home Wi-Fi, then try again.",
       );
       setFinished(sent);
     } finally {
@@ -169,7 +169,7 @@ function WifiConnectionDetails({
       {entry.guest_access_authorized ? (
         <p role="status" className="flex items-center gap-2 text-sm">
           <Check className="size-4 text-primary" aria-hidden="true" />
-          Wi-Fi access allowed
+          Wi-Fi is allowed
         </p>
       ) : (
         <Button className="w-full" disabled={connecting || finished} onClick={() => void connect()}>

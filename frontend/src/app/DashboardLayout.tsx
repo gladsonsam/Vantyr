@@ -1,17 +1,27 @@
-import { useEffect, useMemo, useState } from "react";
-import { Outlet, matchPath, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { matchPath, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { preloadPages } from "@/app/lazyPage";
 import { AppShell } from "@/app/shell/AppShell";
+import { PageOutlet } from "@/app/shell/PageOutlet";
+import { pageCommitted } from "@/app/shell/sharedNavigation";
 import { agentTabFromParam } from "@/features/agent-detail/lib/agentTabNav";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
 import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
 import { deviceHrefForAgent } from "@/features/devices/lib/agentHref";
 import { connectedCount } from "@/features/devices/lib/deviceModel";
 import { useAgents } from "@/app/providers/useAgents";
-import { useNotifications } from "@/app/providers/useNotifications";
 import { useSession } from "@/app/providers/useSession";
 import { PageHeaderContext, type PageHeader } from "@/app/shell/usePageHeader";
 
-export type ReturnToState = { from?: string } | null;
+/**
+ * The part of an address that names a whole page here. Inside a device or a network section, the
+ * nested layout keeps its header still and eases in only what changed.
+ */
+function pageOf(pathname: string): string {
+  const [area = "", section] = pathname.split("/").filter(Boolean);
+  if (area === "devices" || section === "dns") return `${area}/${section}`;
+  return area;
+}
 
 /**
  * Layout route for every signed-in page: mounts the shell once so the sidebar
@@ -20,7 +30,6 @@ export type ReturnToState = { from?: string } | null;
 export function DashboardLayout() {
   const { navUser, logout } = useSession();
   const { agents } = useAgents();
-  const { notifications, removeNotification } = useNotifications();
   const network = useNetworkAccess();
   // Same rows the Devices page lists, so the badge counts every kind of device, once each.
   const { rows: deviceRows, loading: devicesLoading } = useDeviceRows();
@@ -33,38 +42,38 @@ export function DashboardLayout() {
   const [header, setHeader] = useState<PageHeader>({ title: "" });
   const agentList = useMemo(() => Object.values(agents), [agents]);
 
-  const returnTo: ReturnToState = { from: location.pathname + location.search };
+  useLayoutEffect(pageCommitted, [location]);
+  useEffect(preloadPages, []);
+
   const onAgentPage = matchPath("/devices/:deviceKey/agent", location.pathname) !== null;
 
   // Browser tabs and history name the page. A page that draws its own header (a device) names itself.
   const pageTitle = header.hideTopBar ? "" : header.title;
   useEffect(() => {
-    if (!pageTitle) return;
-    const previous = document.title;
-    document.title = `${pageTitle} / Vantyr`;
-    return () => {
-      document.title = previous;
-    };
+    if (pageTitle) document.title = `${pageTitle} - Vantyr`;
   }, [pageTitle]);
+  useEffect(
+    () => () => {
+      document.title = "Vantyr";
+    },
+    [],
+  );
 
   return (
     <PageHeaderContext.Provider value={setHeader}>
       <AppShell
         title={header.title}
-        description={header.description}
         hideTopBar={header.hideTopBar}
         currentUser={navUser}
         onLogout={() => void logout()}
         // Header user-menu action → per-user Account settings. Server settings is a
         // separate destination reached from the sidebar (/settings).
-        onShowPreferences={() => navigate("/account", { state: returnTo })}
+        onShowPreferences={() => navigate("/account")}
         onOpenUsers={() => navigate("/users")}
         // Network access is its own scope, so the item appears only once the server confirms it.
         showNetwork={network.state === "ready" || network.state === "setup"}
-        onOpenActivityLog={() => navigate("/logs", { state: returnTo })}
+        onOpenActivityLog={() => navigate("/logs")}
         onOpenNotifications={navUser?.role === "admin" ? () => navigate("/rules") : undefined}
-        notifications={notifications}
-        onDismissNotification={removeNotification}
         agents={agentList}
         onlineDevices={onlineDevices}
         totalDevices={devicesLoading ? undefined : deviceRows.length}
@@ -75,7 +84,7 @@ export function DashboardLayout() {
           if (href) navigate(href);
         }}
       >
-        <Outlet />
+        <PageOutlet page={pageOf(location.pathname)} className="flex flex-col gap-8" />
       </AppShell>
     </PageHeaderContext.Provider>
   );

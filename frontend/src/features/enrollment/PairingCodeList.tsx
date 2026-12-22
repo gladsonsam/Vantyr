@@ -1,5 +1,6 @@
+import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { useRef, useState } from "react";
-import { CircleCheck, CircleSlash, Clock } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
 import {
   AlertDialog,
@@ -14,7 +15,9 @@ import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { errorText } from "@/api/client";
-import { fmtFromNow } from "@/lib/utils";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { TimeAgo } from "@/features/network/components/TimeAgo";
+import { cn, fmtDateTime, fmtFromNow } from "@/lib/utils";
 
 export interface EnrollmentToken {
   id: string;
@@ -32,38 +35,29 @@ const codeName = (t: EnrollmentToken) => t.note?.trim() || "Pairing code";
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** Where a code stands: usable, past its expiry, or out of uses (used up or revoked). */
-function codeStatus(
-  t: EnrollmentToken,
-  now: number,
-): { label: string; Icon: typeof CircleCheck; tone: string } {
+function codeStatus(t: EnrollmentToken, now: number): { label: string; tone: string } {
   const left = t.uses_remaining ?? 0;
   const expired = !!t.expires_at && new Date(t.expires_at).getTime() <= now;
   if (left <= 0) {
     return {
-      label: (t.used_count ?? 0) > 0 ? "Used up" : "Revoked or used up",
-      Icon: CircleSlash,
+      label: (t.used_count ?? 0) > 0 ? "Used up" : "No longer valid",
       tone: "text-muted-foreground",
     };
   }
-  if (expired) return { label: "Expired", Icon: Clock, tone: "text-warning" };
-  return { label: `${plural(left, "use", "uses")} left`, Icon: CircleCheck, tone: "text-success" };
+  if (expired) return { label: "Expired", tone: "text-muted-foreground" };
+  return { label: `${plural(left, "use", "uses")} left`, tone: "text-success" };
 }
 
-function codeDetails(t: EnrollmentToken, now: number): string {
-  const used = t.used_count ?? 0;
-  const left = t.uses_remaining ?? 0;
-  const expires = t.expires_at ? new Date(t.expires_at) : null;
-  return [
-    expires && left > 0 && expires.getTime() > now ? `expires ${fmtFromNow(expires, now)}` : null,
-    !expires && left > 0 ? "no expiry" : null,
-    used > 0
-      ? `used ${used}×${t.last_used_at ? `, last ${fmtFromNow(new Date(t.last_used_at), now)}` : ""}`
-      : null,
-    `created ${fmtFromNow(new Date(t.created_at), now)}`,
-  ]
-    .filter(Boolean)
-    .join(" / ");
+/** When a usable code stops working; nothing for one that no longer works. */
+function codeExpiry(t: EnrollmentToken, now: number): string {
+  if ((t.uses_remaining ?? 0) <= 0) return "";
+  if (!t.expires_at) return "Never";
+  const expires = new Date(t.expires_at);
+  return expires.getTime() > now ? fmtFromNow(expires, now) : "";
 }
+
+const ROW_GRID =
+  "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-5 sm:grid-cols-[minmax(0,1fr)_7rem_6rem_7rem_9rem]";
 
 /** The pairing codes already made: status, uses, and revoke for one or all. */
 export function PairingCodeList({
@@ -94,7 +88,7 @@ export function PairingCodeList({
   const [revokeAllOpen, setRevokeAllOpen] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
-  const headingRef = useRef<HTMLHeadingElement>(null);
+  const headingRef = useRef<HTMLSpanElement>(null);
   const revokedRef = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
 
@@ -158,71 +152,75 @@ export function PairingCodeList({
   };
 
   return (
-    <section
-      aria-labelledby="pairing-codes-heading"
-      className="rounded-xl border border-border/70 bg-card/10 px-4 py-3"
-    >
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3
-          id="pairing-codes-heading"
-          ref={headingRef}
-          tabIndex={-1}
-          className="font-heading text-base font-medium outline-none"
-        >
-          Pairing codes
-        </h3>
-        <div className="flex flex-wrap items-center gap-2">
-          {revocable.length > 0 ? (
-            <Button variant="outline" size="sm" disabled={loading} onClick={() => openRevoke(null)}>
-              Revoke all
-            </Button>
-          ) : null}
-          <RefreshButton
-            onClick={() => void onRefresh()}
-            loading={loading}
-            label="Refresh pairing codes"
-          />
-        </div>
-      </div>
-      <div className="flex flex-col gap-3">
-        {error ? (
-          <Alert variant="destructive">
-            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-              <span>{error}</span>
-              <Button variant="outline" size="sm" onClick={() => void onRefresh()}>
-                Try again
+    <>
+      <SectionCard
+        rows
+        title={
+          <span ref={headingRef} tabIndex={-1} className="outline-none">
+            Pairing codes
+          </span>
+        }
+        action={
+          <>
+            {revocable.length > 0 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loading}
+                onClick={() => openRevoke(null)}
+              >
+                Revoke all
               </Button>
-            </AlertDescription>
-          </Alert>
+            ) : null}
+            <RefreshButton
+              onClick={() => void onRefresh()}
+              loading={loading}
+              label="Refresh pairing codes"
+            />
+          </>
+        }
+      >
+        {error ? (
+          <div className="px-5 py-4">
+            <ActionNotice title={error} action={<RetryButton onClick={() => void onRefresh()} />} />
+          </div>
         ) : null}
-        {loading && tokens.length === 0 ? (
-          <p className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-            <Spinner /> Loading…
-          </p>
-        ) : tokens.length === 0 ? (
-          // A failed load already said so above; an empty list is only reported when the load worked.
-          error ? null : (
-            <p className="py-4 text-sm text-muted-foreground">
-              No pairing codes yet. Generate one above to enroll a device.
-            </p>
-          )
-        ) : (
-          <ul className="flex flex-col divide-y divide-border/50">
-            {tokens.map((t) => (
-              <CodeRow
-                key={t.id}
-                token={t}
-                now={listedAt}
-                uses={uses[t.id]}
-                usesOpen={openUses.has(t.id)}
-                onToggleUses={() => toggleUses(t.id)}
-                onRetryUses={() => loadUses(t.id)}
-                onRevoke={() => openRevoke(t.id)}
-              />
-            ))}
-          </ul>
-        )}
-      </div>
+        {/* A failed load already said so above; an empty list is only reported when the load worked. */}
+        {tokens.length === 0 && !error ? (
+          <SectionEmpty>{loading ? "Loading…" : "No pairing codes yet"}</SectionEmpty>
+        ) : null}
+        {tokens.length > 0 ? (
+          <>
+            <div
+              aria-hidden="true"
+              className={cn(
+                ROW_GRID,
+                "hidden py-2 text-xs font-medium text-muted-foreground sm:grid",
+              )}
+            >
+              <span>Name</span>
+              <span>Status</span>
+              <span>Expires</span>
+              <span>Last used</span>
+              <span />
+            </div>
+            <ul className="divide-y divide-border/50">
+              {tokens.map((t) => (
+                <CodeRow
+                  key={t.id}
+                  token={t}
+                  now={listedAt}
+                  uses={uses[t.id]}
+                  usesOpen={openUses.has(t.id)}
+                  onToggleUses={() => toggleUses(t.id)}
+                  onRetryUses={() => loadUses(t.id)}
+                  onRevoke={() => openRevoke(t.id)}
+                />
+              ))}
+            </ul>
+          </>
+        ) : null}
+      </SectionCard>
 
       <AlertDialog open={revokeId !== null} onOpenChange={(open) => !open && closeDialogs()}>
         <AlertDialogContent finalFocus={finalFocus}>
@@ -273,7 +271,7 @@ export function PairingCodeList({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </section>
+    </>
   );
 }
 
@@ -299,19 +297,20 @@ function CodeRow({
   const used = t.used_count ?? 0;
   const panelId = `code-uses-${t.id}`;
   return (
-    <li className="py-3">
-      <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-        <div className="min-w-0 flex-1 basis-56">
-          <div className="text-sm font-medium break-words">{name}</div>
-          <p className="text-xs text-muted-foreground">
-            <span className={`inline-flex items-center gap-1 font-medium ${status.tone}`}>
-              <status.Icon className="size-3.5" aria-hidden="true" /> {status.label}
-            </span>
-            {" / "}
-            {codeDetails(t, now)}
-          </p>
-        </div>
-        <div className="flex items-center gap-1">
+    <li title={`Created ${fmtDateTime(t.created_at)}`}>
+      <div className={cn(ROW_GRID, "min-h-11 py-1.5 text-sm hover:bg-muted/40")}>
+        <span className="truncate font-medium">{name}</span>
+        <span className={cn("col-start-1 sm:col-start-2", status.tone)}>{status.label}</span>
+        <span
+          className="hidden text-muted-foreground sm:block"
+          title={t.expires_at ? fmtDateTime(t.expires_at) : undefined}
+        >
+          {codeExpiry(t, now)}
+        </span>
+        <span className="hidden text-muted-foreground sm:block">
+          {t.last_used_at ? <TimeAgo iso={t.last_used_at} /> : null}
+        </span>
+        <span className="col-start-2 row-span-2 row-start-1 flex justify-end gap-1 sm:col-start-5 sm:row-span-1">
           {used > 0 && (
             <Button
               variant="ghost"
@@ -321,7 +320,8 @@ function CodeRow({
               aria-label={`${usesOpen ? "Hide" : "Show"} devices that used ${name}`}
               onClick={onToggleUses}
             >
-              {usesOpen ? "Hide uses" : "Uses"}
+              {plural(used, "use", "uses")}
+              <ChevronDown className={cn("transition-transform", usesOpen && "rotate-180")} />
             </Button>
           )}
           {(t.uses_remaining ?? 0) > 0 && (
@@ -329,49 +329,44 @@ function CodeRow({
               Revoke
             </Button>
           )}
-        </div>
+        </span>
       </div>
       {usesOpen && (
-        <div id={panelId} className="mt-2 rounded-lg bg-background/50 px-3.5 py-3">
-          {uses?.loading || !uses ? (
-            <p className="flex items-center gap-2 text-sm text-muted-foreground">
-              <Spinner /> Loading…
-            </p>
-          ) : uses.error ? (
-            <Alert variant="destructive">
-              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                <span>Couldn't load the uses. {uses.error}</span>
-                <Button variant="outline" size="sm" onClick={onRetryUses}>
-                  Try again
-                </Button>
-              </AlertDescription>
-            </Alert>
-          ) : uses.rows.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No uses recorded.</p>
-          ) : (
-            <ul className="flex flex-col divide-y divide-border/50">
-              {uses.rows.map((r) => (
-                <li
-                  key={`${r.agent_id ?? r.agent_name}-${r.used_at}`}
-                  className="flex flex-col gap-0.5 py-2 first:pt-0 last:pb-0"
-                >
-                  <span className="text-sm break-words">
-                    {r.agent_name}{" "}
-                    <span className="text-xs text-muted-foreground">
-                      / {new Date(r.used_at).toLocaleString()}
-                    </span>
-                  </span>
-                  {r.agent_id ? (
-                    <span className="font-sans text-xs break-all text-muted-foreground">
-                      {r.agent_id}
-                    </span>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          )}
+        <div id={panelId} className="px-5 pb-3 pl-9 text-sm">
+          <CodeUses uses={uses} onRetry={onRetryUses} />
         </div>
       )}
     </li>
+  );
+}
+
+/** The devices that joined with a code, and when. */
+function CodeUses({ uses, onRetry }: { uses: UsesState | undefined; onRetry: () => void }) {
+  if (!uses || uses.loading) {
+    return (
+      <p role="status" className="flex items-center gap-2 text-muted-foreground">
+        <Spinner /> Loading…
+      </p>
+    );
+  }
+  if (uses.error) {
+    return (
+      <ActionNotice title="Couldn’t load the uses" action={<RetryButton onClick={onRetry} />}>
+        {uses.error}
+      </ActionNotice>
+    );
+  }
+  if (uses.rows.length === 0) return <p className="text-muted-foreground">No uses recorded</p>;
+  return (
+    <ul className="flex flex-col gap-1.5">
+      {uses.rows.map((r) => (
+        <li key={`${r.agent_id ?? r.agent_name}-${r.used_at}`} className="flex gap-4">
+          <span className="min-w-0 truncate">{r.agent_name}</span>
+          <span className="shrink-0 text-muted-foreground">
+            <TimeAgo iso={r.used_at} />
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }

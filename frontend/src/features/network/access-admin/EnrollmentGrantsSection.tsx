@@ -1,22 +1,27 @@
-import { KeyRound } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { errorText } from "@/api";
 import { networkQueries, useGrantMutations } from "@/api/queries/network";
 import { userQueries } from "@/api/queries/users";
 import type { NetworkGrantName } from "@/api/types";
-import { Button } from "@vantyr/ui/components/button";
-import { Spinner } from "@vantyr/ui/components/spinner";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@vantyr/ui/components/table";
+import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { Switch } from "@/components/common/SettingsSwitch";
 import { PageLoading } from "@/features/network/components/PageLoading";
 import { QueryError } from "@/features/network/components/QueryError";
-import { SettingsSection } from "@/features/settings/components/SettingsLayout";
 
-const GRANT_LABEL: Record<NetworkGrantName, string> = {
-  network_admin: "Administrator",
-  network_events: "Events",
-  network_enroll: "Enrollment",
-};
+function accessText(grants: Set<NetworkGrantName>): string {
+  if (grants.has("network_admin")) return "Administrator";
+  return grants.has("network_events") ? "Can see activity" : "";
+}
 
-/** Who holds which Network grant, with grant and revoke for the enrollment grant. */
+/** Who can use Network, with a switch for letting someone set up their own devices. */
 export function EnrollmentGrantsSection({ household }: { household: string }) {
   const grants = useQuery(networkQueries.grants(household));
   const users = useQuery({ ...userQueries.list(), retry: false });
@@ -26,7 +31,7 @@ export function EnrollmentGrantsSection({ household }: { household: string }) {
   if (grants.isError)
     return (
       <QueryError
-        title="Network grants"
+        title="Who has access"
         error={grants.error}
         scope="network_admin"
         onRetry={() => void grants.refetch()}
@@ -44,57 +49,56 @@ export function EnrollmentGrantsSection({ household }: { household: string }) {
     const u = users.data?.users.find((x) => x.id === id);
     return u ? u.display_name || u.username : id;
   };
+  const isBusy = (userId: string) =>
+    (grant.isPending && grant.variables?.user_id === userId) ||
+    (revoke.isPending && revoke.variables?.userId === userId);
+  const setEnroll = (userId: string, on: boolean) => {
+    if (on) grant.mutate({ user_id: userId, grant: "network_enroll" });
+    else revoke.mutate({ userId, grant: "network_enroll" });
+  };
   const error = grant.error ?? revoke.error;
 
   return (
-    <SettingsSection
-      title="Network grants"
-      icon={<KeyRound />}
-      description="Network access is separate from dashboard roles."
-      help={
-        <>
-          Administrator manages everything in this household. Events lets someone read network
-          events. Enrollment only lets a person enroll their own devices and issue setup grants for
-          them: it gives no access to events, inventory or policy.
-        </>
-      }
-    >
-      {[...held.entries()].map(([userId, set]) => {
-        const enrolled = set.has("network_enroll");
-        const busy =
-          (grant.isPending && grant.variables?.user_id === userId) ||
-          (revoke.isPending && revoke.variables?.userId === userId);
-        return (
-          <div key={userId} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-            <div className="min-w-0">
-              <div className="text-sm font-semibold">{name(userId)}</div>
-              <div className="text-[0.8125rem] text-muted-foreground">
-                {set.size === 0
-                  ? "No network grants"
-                  : [...set].map((g) => GRANT_LABEL[g]).join(" / ")}
-              </div>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={() =>
-                enrolled
-                  ? revoke.mutate({ userId, grant: "network_enroll" })
-                  : grant.mutate({ user_id: userId, grant: "network_enroll" })
-              }
-            >
-              {busy ? <Spinner /> : null}
-              {enrolled ? "Revoke enrollment" : "Grant enrollment"}
-            </Button>
-          </div>
-        );
-      })}
+    <SectionCard rows title="Who has access">
       {error ? (
         <p role="alert" className="px-5 py-3 text-sm text-destructive">
           {errorText(error)}
         </p>
       ) : null}
-    </SettingsSection>
+      {held.size === 0 ? (
+        <SectionEmpty>No one has access yet</SectionEmpty>
+      ) : (
+        <Table className="[&_td]:px-5 [&_th]:px-5">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-full">Name</TableHead>
+              <TableHead>Access</TableHead>
+              <TableHead className="text-right">Sets up own devices</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {[...held.entries()].map(([userId, set]) => (
+              <TableRow key={userId}>
+                <TableCell className="max-w-0 truncate font-medium" title={name(userId)}>
+                  {name(userId)}
+                </TableCell>
+                <TableCell className="whitespace-nowrap text-muted-foreground">
+                  {accessText(set)}
+                </TableCell>
+                <TableCell>
+                  <Switch
+                    className="ml-auto"
+                    aria-label={`${name(userId)} can set up their own devices`}
+                    checked={set.has("network_enroll")}
+                    disabled={isBusy(userId)}
+                    onCheckedChange={(on) => setEnroll(userId, on)}
+                  />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </SectionCard>
   );
 }

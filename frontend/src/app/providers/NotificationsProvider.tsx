@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
-import { useNotificationStore } from "./useNotificationStore";
-import { NotificationsContext } from "./useNotifications";
+import { Toaster } from "@vantyr/ui/components/toast";
+import { toastManager } from "./notifications";
 
 export function NotificationsProvider({ children }: { children: ReactNode }) {
-  const notifications = useNotificationStore();
   return (
-    <NotificationsContext.Provider value={notifications}>{children}</NotificationsContext.Provider>
+    <Toaster toastManager={toastManager} limit={4}>
+      {children}
+    </Toaster>
   );
 }

@@ -1,5 +1,5 @@
 import type { AuditRecord } from "@/api/types";
-import { formatAuditAction, isPageView } from "./auditDetail";
+import { formatAuditAction, isPageView } from "./auditActions";
 
 export type AuditScope = "all" | "auth" | "operator";
 

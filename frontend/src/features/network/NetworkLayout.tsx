@@ -1,11 +1,14 @@
-import { useContext, useMemo, type ReactNode } from "react";
-import { Link, Outlet, useLocation } from "react-router-dom";
+import { PageOutlet } from "@/app/shell/PageOutlet";
+import { useContext, useMemo, useState, type ReactNode } from "react";
+import { Link, useLocation } from "react-router-dom";
 import {
   Activity,
   Bell,
-  Home,
+  ChevronDown,
+  Globe,
   KeyRound,
   LayoutDashboard,
+  MonitorSmartphone,
   Network,
   ScrollText,
   Server,
@@ -13,6 +16,7 @@ import {
   ShieldOff,
   Unplug,
   Router,
+  Users,
 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
@@ -22,58 +26,75 @@ import { usePageHeader } from "@/app/shell/usePageHeader";
 import { EmptyState } from "@/components/common/EmptyState";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { SettingsArea, SettingsNavLinks } from "@/features/settings/components/SettingsLayout";
+import { NAV_ITEM } from "@/features/settings/components/settingsNav";
+import { cn } from "@/lib/utils";
 import { NetworkScopeContext, useNetworkHousehold } from "./access/networkScope";
 import { useNetworkAdmin } from "./access/useNetworkAdmin";
 import { useNetworkAccess } from "./access/useNetworkAccess";
+import { PageLoading } from "./components/PageLoading";
 import { createHttpRuntime } from "./runtime/httpRuntime";
 import { NetworkRuntimeContext, unavailableRuntime } from "./runtime/NetworkRuntimeSource";
 
-const SECTIONS = [
-  { id: "overview", to: "/network", label: "Overview", icon: LayoutDashboard },
-  { id: "policies", to: "/network/policies", label: "Policies", icon: ShieldCheck },
-  { id: "gateways", to: "/network/gateways", label: "Gateways", icon: Server },
-  { id: "requests", to: "/network/web-requests", label: "Web requests", icon: Activity },
-  { id: "household", to: "/network/household", label: "People & devices", icon: Home },
-  { id: "audit", to: "/network/audit", label: "Audit", icon: ScrollText },
-] as const;
+const GATEWAYS = { id: "gateways", to: "/network/gateways", label: "Gateways", icon: Server };
 
-/** Administrators only: who may enroll their own devices (BYOD). */
-const ACCESS_SECTION = {
-  id: "access",
-  to: "/network/access",
-  label: "Access",
-  icon: KeyRound,
-} as const;
+/** What is used day to day first. The overview sits at "/network", so it only wins when nothing else does. */
+function primaryItems(isAdmin: boolean) {
+  return [
+    { id: "overview", to: "/network", label: "Overview", icon: LayoutDashboard },
+    ...(isAdmin
+      ? [
+          { id: "router", to: "/network/router", label: "Router", icon: Router },
+          { id: "clients", to: "/network/clients", label: "Devices", icon: MonitorSmartphone },
+        ]
+      : []),
+    { id: "household", to: "/network/household", label: "People", icon: Users },
+    { id: "requests", to: "/network/web-requests", label: "Web requests", icon: Activity },
+    ...(isAdmin
+      ? [
+          { id: "alerts", to: "/network/alerts", label: "Alerts", icon: Bell },
+          { id: "proxy", to: "/network/proxy", label: "Web protection", icon: Globe },
+        ]
+      : []),
+  ];
+}
 
-/** The longest matching path wins, so "/network" is only active on the overview itself. */
+function advancedItems(isAdmin: boolean) {
+  if (!isAdmin) return [GATEWAYS];
+  return [
+    GATEWAYS,
+    { id: "policies", to: "/network/policies", label: "Policies", icon: ShieldCheck },
+    { id: "audit", to: "/network/audit", label: "Audit", icon: ScrollText },
+    { id: "access", to: "/network/access", label: "Access", icon: KeyRound },
+  ];
+}
+
+/** One list, so exactly one item is ever current; "Advanced" adds the rarely used pages to it. */
 function SectionNav() {
   const household = useNetworkHousehold();
   const isAdmin = useNetworkAdmin(household.id);
   const { pathname } = useLocation();
-  const primary = [
-    SECTIONS[0],
-    ...(isAdmin ? [{ id: "router", to: "/network/router", label: "Router", icon: Router }] : []),
-    ...(isAdmin ? [{ id: "clients", to: "/network/clients", label: "Devices", icon: Home }] : []),
-    { ...SECTIONS[4], label: "People" },
-    SECTIONS[3],
-    ...(isAdmin ? [{ id: "alerts", to: "/network/alerts", label: "Alerts", icon: Bell }] : []),
-  ];
-  const advanced = [
-    { ...SECTIONS[2], label: "Connections" },
-    ...(isAdmin ? [SECTIONS[1], SECTIONS[5], ACCESS_SECTION] : []),
-  ];
-  const advancedPage = advanced.some((item) => pathname.startsWith(item.to));
+  const [expanded, setExpanded] = useState(false);
+  const advanced = advancedItems(isAdmin);
+  const onAdvancedPage = advanced.some((item) => pathname.startsWith(item.to));
+  const open = expanded || onAdvancedPage;
+  const primary = primaryItems(isAdmin);
   return (
-    <div className="space-y-4">
-      <SettingsNavLinks items={primary} label="Network sections" />
-      <details open={advancedPage || undefined} className="px-2">
-        <summary className="cursor-pointer py-2 text-sm text-muted-foreground hover:text-foreground">
-          Advanced
-        </summary>
-        <div className="mt-2">
-          <SettingsNavLinks items={advanced} label="Advanced network settings" />
-        </div>
-      </details>
+    <div className="flex items-center gap-1 max-lg:border-b lg:flex-col lg:items-stretch">
+      <SettingsNavLinks items={open ? [...primary, ...advanced] : primary} label="Network" />
+      {onAdvancedPage ? null : (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setExpanded(!expanded)}
+          className={cn(NAV_ITEM, "w-auto shrink-0 outline-none focus-visible:ring-2 lg:w-full")}
+        >
+          <ChevronDown
+            className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")}
+            aria-hidden="true"
+          />
+          {open ? "Less" : "Advanced"}
+        </button>
+      )}
     </div>
   );
 }
@@ -82,24 +103,23 @@ function SectionNav() {
 function SetupCard() {
   const bootstrap = useBootstrapNetworkMutation();
   return (
-    <div className="mx-auto w-full max-w-lg rounded-xl border border-border/70 bg-card/10">
-      <div className="space-y-5 p-6">
-        <div className="flex items-center gap-3">
-          <Network className="size-5 text-primary" aria-hidden="true" />
-          <h2 className="text-lg font-medium">Set up Vantyr Network</h2>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          Set up your home so you can choose what to block and add your family’s devices.
+    <div className="space-y-3">
+      <EmptyState
+        title="Set up your home network"
+        description="Block websites and add your family’s devices."
+        icon={<Network />}
+        iconVariant="icon"
+        action={
+          <Button disabled={bootstrap.isPending} onClick={() => bootstrap.mutate("Home")}>
+            {bootstrap.isPending ? <Spinner /> : null}Set up my home
+          </Button>
+        }
+      />
+      {bootstrap.isError ? (
+        <p role="alert" className="text-center text-sm text-destructive">
+          {errorText(bootstrap.error)}
         </p>
-        <Button disabled={bootstrap.isPending} onClick={() => bootstrap.mutate("Home")}>
-          {bootstrap.isPending ? <Spinner /> : null}Set up my home
-        </Button>
-        {bootstrap.isError ? (
-          <p role="alert" className="text-sm text-destructive">
-            {errorText(bootstrap.error)}
-          </p>
-        ) : null}
-      </div>
+      ) : null}
     </div>
   );
 }
@@ -114,7 +134,7 @@ function EnrollDeviceLink() {
         to="/network/enroll"
         className="font-medium text-primary underline-offset-4 hover:underline"
       >
-        Enroll a device
+        Add your device
       </Link>
     </p>
   );
@@ -136,13 +156,7 @@ function HouseholdRuntime({ householdId, children }: { householdId: string; chil
  * the screens at all, and scopes them to one household.
  */
 export function NetworkLayout() {
-  return (
-    <NetworkArea
-      title="Network"
-      description="Manage your family’s internet in one place."
-      nav={<SectionNav />}
-    />
-  );
+  return <NetworkArea title="Network" nav={<SectionNav />} />;
 }
 
 /**
@@ -151,34 +165,27 @@ export function NetworkLayout() {
  */
 export function NetworkArea({
   title,
-  description,
   nav,
   navPlacement = "side",
-  outlet = <Outlet />,
+  outlet = <PageOutlet />,
 }: {
   title: string;
-  description: string;
   nav: ReactNode;
   /** "top" for a few sections in one row of tabs above the page. */
   navPlacement?: "side" | "top";
   outlet?: ReactNode;
 }) {
-  usePageHeader({ title, description });
+  usePageHeader({ title });
   const access = useNetworkAccess();
 
   switch (access.state) {
     case "loading":
-      return (
-        <div className="flex items-center justify-center gap-2 rounded-xl bg-card py-12 text-sm text-muted-foreground">
-          <Spinner /> Loading…
-        </div>
-      );
+      return <PageLoading />;
     case "unavailable":
       return (
         <EmptyState
-          title="Vantyr Network isn’t available on this server"
-          description="This server was built without the Network feature, so there is nothing to manage here."
-          icon={<Unplug className="size-5" />}
+          title="This server doesn’t include Network"
+          icon={<Unplug />}
           iconVariant="icon"
         />
       );
@@ -186,9 +193,9 @@ export function NetworkArea({
       return (
         <>
           <EmptyState
-            title="You don’t have access to Vantyr Network"
-            description="Network access is granted separately from dashboard roles. Ask a network administrator to grant you access."
-            icon={<ShieldOff className="size-5" />}
+            title="You don’t have access to Network"
+            description="Ask a network administrator to add you."
+            icon={<ShieldOff />}
             iconVariant="icon"
           />
           <EnrollDeviceLink />
@@ -197,7 +204,8 @@ export function NetworkArea({
     case "error":
       return (
         <LoadFailedCard
-          message={`Couldn’t load Vantyr Network: ${access.message}`}
+          message="Couldn’t load Network"
+          detail={access.message}
           onRetry={access.retry}
         />
       );

@@ -36,8 +36,8 @@ export function LocalDnsSetup({
   }, [advanced, state, household, connectDns]);
   if (query.isError && !advanced && !(isApiError(query.error) && query.error.status === 404)) {
     return (
-      <Button variant="outline" onClick={() => void query.refetch()}>
-        Retry DNS setup check
+      <Button variant="outline" size="sm" onClick={() => void query.refetch()}>
+        Check DNS setup again
       </Button>
     );
   }
@@ -46,16 +46,21 @@ export function LocalDnsSetup({
   const reconnect = state === "ready" || state === "needs_repair";
   const Icon = reconnect ? RotateCw : PlugZap;
   return (
-    <div className="space-y-2">
-      <Button variant="outline" disabled={connect.isPending} onClick={() => connect.mutate()}>
-        {connect.isPending ? <Spinner /> : <Icon className="size-4" aria-hidden="true" />}
-        {connect.isPending ? "Connecting…" : reconnect ? "Reconnect DNS" : "Finish DNS setup"}
-      </Button>
+    <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
       {connect.isError ? (
         <p role="alert" className="text-sm text-destructive">
           {errorText(connect.error)}
         </p>
       ) : null}
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={connect.isPending}
+        onClick={() => connect.mutate()}
+      >
+        {connect.isPending ? <Spinner /> : <Icon className="size-4" aria-hidden="true" />}
+        {connect.isPending ? "Connecting…" : reconnect ? "Reconnect DNS" : "Finish DNS setup"}
+      </Button>
     </div>
   );
 }

@@ -1,15 +1,15 @@
 import { useState } from "react";
 import { usePrefetchQuery } from "@tanstack/react-query";
-import { Archive, Download, ShieldCheck, SlidersHorizontal, Users, Video } from "lucide-react";
-import { Alert, AlertDescription } from "@vantyr/ui/components/alert";
+import type { OsKind } from "@/components/common/OsBadge";
 import { Button } from "@vantyr/ui/components/button";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@vantyr/ui/components/tabs";
+import { Tabs, TabsContent } from "@vantyr/ui/components/tabs";
+import { SectionTabs } from "@/components/common/SectionTabs";
+import { SectionCard } from "@/components/common/SectionCard";
+import { SettingsRow } from "@/features/settings/components/SettingsLayout";
 import { agentQueries } from "@/api/queries/agents";
 import { settingsQueries } from "@/api/queries/settings";
 import type { DashboardRole } from "@/api/types";
 import { AgentRecallSettings } from "@/features/recall/components/AgentRecallSettings";
-import { useMediaQuery } from "@/hooks/useMediaQuery";
-import { cn } from "@/lib/utils";
 import { AgentGroupsCard } from "./AgentGroupsCard";
 import { AgentIconCard } from "./AgentIconCard";
 import { AgentModuleSettings } from "./AgentModuleSettings";
@@ -22,6 +22,7 @@ interface Props {
   agentName: string;
   agentOnline: boolean;
   agentVersion: string | null;
+  os: OsKind;
   isAdmin?: boolean;
   dashboardRole?: DashboardRole | null;
   onOpenAgentGroups?: () => void;
@@ -39,66 +40,37 @@ export function AgentSettingsTab({
   agentName,
   agentOnline,
   agentVersion,
+  os,
   isAdmin = false,
   dashboardRole = null,
   onOpenAgentGroups,
   onDeleteAgent,
 }: Props) {
-  // Backend: icon PUT = operator+; retention / auto-update /
-  // update-now overrides = admin-only.
+  // Backend: icon PUT and update-now = operator+; retention and the auto-update override = admin-only.
   const canOperate = dashboardRole !== "viewer";
   // Warm the cards' settings so switching sections shows them without a spinner.
   usePrefetchQuery(agentQueries.icon(agentId));
   usePrefetchQuery(settingsQueries.agentRetention(agentId));
   usePrefetchQuery(settingsQueries.agentAutoUpdate(agentId));
 
+  // What is changed most comes first; the icon and deleting the device are rare, so they are last.
   const sections = [
-    ...(canOperate ? [{ id: "modules", label: "Modules", Icon: ShieldCheck }] : []),
-    { id: "general", label: "General", Icon: SlidersHorizontal },
-    ...(isAdmin ? [{ id: "groups", label: "Groups", Icon: Users }] : []),
-    { id: "retention", label: "Retention", Icon: Archive },
-    { id: "recall", label: "Recall", Icon: Video },
-    { id: "updates", label: "Updates", Icon: Download },
+    ...(canOperate ? [{ id: "modules", label: "Modules" }] : []),
+    { id: "recall", label: "Recall" },
+    { id: "retention", label: "Retention" },
+    { id: "updates", label: "Updates" },
+    ...(isAdmin ? [{ id: "groups", label: "Groups" }] : []),
+    { id: "general", label: "General" },
   ];
-  // Wide screens get a side list (it reads as "inside Settings", apart from the tool tabs above); narrow
-  // ones a grid, so no section is hidden behind a sideways scroll.
-  const sideList = useMediaQuery("(min-width: 1024px)");
   // Controlled, so a role change that removes the open section (Modules for a viewer) falls back to the first one.
   const [chosen, setChosen] = useState<string | null>(null);
-  const section = sections.some((candidate) => candidate.id === chosen) ? chosen : sections[0]?.id;
+  const section = (sections.find((candidate) => candidate.id === chosen) ?? sections[0]).id;
 
   return (
-    <Tabs
-      value={section}
-      onValueChange={(next) => setChosen(String(next))}
-      orientation={sideList ? "vertical" : "horizontal"}
-      className={cn(sideList && "flex-row items-start gap-8")}
-    >
-      <TabsList
-        aria-label="Agent settings sections"
-        className={cn(
-          sideList
-            ? "w-44 shrink-0 gap-1 overflow-visible bg-transparent p-0"
-            : "grid h-auto! w-full grid-cols-3 gap-1 overflow-visible md:grid-flow-col md:auto-cols-fr md:grid-cols-none",
-        )}
-      >
-        {sections.map(({ id, label, Icon }) => (
-          <TabsTrigger
-            key={id}
-            value={id}
-            className={cn(
-              sideList
-                ? "h-9 flex-none justify-start px-3 data-active:bg-muted dark:data-active:bg-muted"
-                : "h-10 flex-none px-2",
-            )}
-          >
-            <Icon aria-hidden="true" />
-            <span>{label}</span>
-          </TabsTrigger>
-        ))}
-      </TabsList>
+    <Tabs value={section} onValueChange={(next) => setChosen(String(next))} className="gap-5">
+      <SectionTabs label="Agent settings sections" items={sections} active={section} />
 
-      <div className="min-w-0 max-w-3xl flex-1">
+      <div className="w-full min-w-0 max-w-5xl">
         {canOperate && (
           <TabsContent value="modules">
             <AgentModuleSettings agentId={agentId} canOperate={canOperate} />
@@ -106,7 +78,7 @@ export function AgentSettingsTab({
         )}
 
         <TabsContent value="general">
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-6">
             <AgentIconCard
               key={`icon-${agentId}`}
               agentId={agentId}
@@ -114,19 +86,16 @@ export function AgentSettingsTab({
               canOperate={canOperate}
             />
             {isAdmin && (
-              <AgentReplacementSettings key={agentId} agentId={agentId} agentName={agentName} />
-            )}
-            {isAdmin && onDeleteAgent && (
-              <Alert variant="destructive">
-                <AlertDescription className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-                  <span className="min-w-0 flex-1 basis-56">
-                    Permanently removes this device and its history. You will be asked to confirm.
-                  </span>
-                  <Button variant="destructive" onClick={onDeleteAgent}>
-                    Delete agent
-                  </Button>
-                </AlertDescription>
-              </Alert>
+              <SectionCard rows label="Move or delete">
+                <AgentReplacementSettings key={agentId} agentId={agentId} agentName={agentName} />
+                {onDeleteAgent && (
+                  <SettingsRow label="Delete this device and its history" layout="switch">
+                    <Button variant="destructive" size="sm" onClick={onDeleteAgent}>
+                      Delete
+                    </Button>
+                  </SettingsRow>
+                )}
+              </SectionCard>
             )}
           </div>
         </TabsContent>
@@ -156,7 +125,8 @@ export function AgentSettingsTab({
               agentId={agentId}
               agentOnline={agentOnline}
               agentVersion={agentVersion}
-              isAdmin={isAdmin}
+              os={os}
+              canOperate={canOperate}
             />
             <AgentAutoUpdateCard
               key={`auto-update-${agentId}`}

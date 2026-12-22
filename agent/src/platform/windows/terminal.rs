@@ -130,6 +130,7 @@ mod imp {
                             ClosePseudoConsole(hpcon);
                         }
                         warn!("terminal containment failed: {e}");
+                        let _ = out_tx.try_send(exit_frame(session_id));
                         return;
                     }
                 };
@@ -144,6 +145,7 @@ mod imp {
                         ClosePseudoConsole(hpcon);
                     }
                     warn!("terminal: failed to resume contained shell");
+                    let _ = out_tx.try_send(exit_frame(session_id));
                     return;
                 }
                 // Close the resumed thread handle.

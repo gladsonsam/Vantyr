@@ -1,5 +1,6 @@
 import type { FileAction } from "./FilesToolbar";
-import type { AgentFs, FileItem } from "./useAgentFs";
+import type { AgentFs } from "./useAgentFs";
+import type { FileItem } from "./useFolderListing";
 
 export type FileClipboard = { mode: "copy" | "move"; srcPaths: string[] };
 interface ActionContext {

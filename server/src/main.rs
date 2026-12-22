@@ -29,6 +29,7 @@ use std::io::{stderr, IsTerminal};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::serve::ListenerExt;
 use config::{LogConfig, ServerConfig};
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
@@ -292,6 +293,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(network::router_observations::start(Arc::downgrade(&state)))
     };
+    platform::version::refresh_in_background();
+    // Small live updates (terminal echo, input) go out at once instead of waiting to be batched.
+    let listener = listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "could not set TCP_NODELAY");
+        }
+    });
     let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

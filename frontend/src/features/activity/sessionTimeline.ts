@@ -6,8 +6,14 @@ import type { Session, SessionAlertEvent } from "./sessionAggregator";
 
 // ── Date/time helpers ─────────────────────────────────────────────────────────
 
+/** "6 PM" where the clock has AM and PM, "18:00" where it does not. */
+export function fmtHour(date: Date): string {
+  const hour = date.toLocaleTimeString([], { hour: "numeric" });
+  return /^\d+$/.test(hour) ? fmtTime(date) : hour;
+}
+
 export function fmtTime(date: Date): string {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 function fmtDate(date: Date): string {
@@ -80,9 +86,8 @@ export function groupSessionsByDay(sessions: Session[]): DayGroup[] {
 
 export function formatTimeRange(start: Date, end: Date): string {
   const opts: Intl.DateTimeFormatOptions = {
-    hour: "2-digit",
+    hour: "numeric",
     minute: "2-digit",
-    second: "2-digit",
   };
   const startStr = start.toLocaleTimeString([], opts);
   const endStr = end.toLocaleTimeString([], opts);
@@ -122,11 +127,8 @@ export function mergeAdjacentByApp(sessions: Session[]): Session[] {
         windowTitle: s.windowTitle || last.windowTitle,
         startTime: last.startTime < s.startTime ? last.startTime : s.startTime,
         endTime: last.endTime > s.endTime ? last.endTime : s.endTime,
-        duration: Math.round(
-          (Math.max(last.endTime.getTime(), s.endTime.getTime()) -
-            Math.min(last.startTime.getTime(), s.startTime.getTime())) /
-            1000,
-        ),
+        // Time spent, not time elapsed: whatever was folded out between the two does not count.
+        duration: last.duration + s.duration,
         urls: [...last.urls, ...s.urls],
         keystrokes: [...last.keystrokes, ...s.keystrokes],
         windows: [...last.windows, ...s.windows],

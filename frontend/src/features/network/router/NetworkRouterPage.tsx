@@ -5,12 +5,13 @@ import { useNetworkHousehold } from "../access/networkScope";
 import { useNetworkAdminQuery } from "../access/useNetworkAdmin";
 import { ConnectRouter } from "./ConnectRouter";
 import { RouterSettings } from "./RouterSettings";
-import { api } from "@/api";
-import { Button } from "@vantyr/ui/components/button";
-import { Spinner } from "@vantyr/ui/components/spinner";
+import { Router } from "lucide-react";
+import { api, errorText } from "@/api";
+import { EmptyState } from "@/components/common/EmptyState";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
+import { SegmentToggle } from "@/components/common/SegmentToggle";
+import { PageLoading } from "../components/PageLoading";
 
-const selectClass =
-  "h-10 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring";
 function HomeRouters({ home }: { home: string }) {
   const queryClient = useQueryClient();
   const [selected, setSelected] = useState("");
@@ -19,59 +20,55 @@ function HomeRouters({ home }: { home: string }) {
     queryFn: () => api.networkRouters(home),
     retry: false,
   });
-  if (query.isPending) return <Spinner />;
+  if (query.isPending) return <PageLoading />;
   if (query.isError)
     return (
-      <div role="alert" className="space-y-3">
-        <p className="text-sm">Router setup is unavailable.</p>
-        <Button variant="outline" onClick={() => void query.refetch()}>
-          Retry
-        </Button>
-      </div>
+      <LoadFailedCard
+        message="Couldn’t load the router"
+        detail={errorText(query.error)}
+        onRetry={() => void query.refetch()}
+      />
     );
   const routers = query.data.connections ?? [];
   const router = routers.find((item) => item.id === selected) ?? routers[0];
-  return router ? (
+  if (!router)
+    return (
+      <ConnectRouter
+        home={home}
+        connected={() => void queryClient.invalidateQueries({ queryKey: ["network", home] })}
+      />
+    );
+  return (
     <div className="space-y-6">
       {routers.length > 1 ? (
-        <select
-          aria-label="Router"
-          className={selectClass}
+        <SegmentToggle
+          label="Router"
+          className="w-fit"
           value={router.id}
-          onChange={(event) => setSelected(event.target.value)}
-        >
-          {routers.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.label}
-            </option>
-          ))}
-        </select>
+          onChange={setSelected}
+          options={routers.map((item) => ({ value: item.id, label: item.label }))}
+        />
       ) : null}
       <RouterSettings key={router.id} home={home} router={router} />
     </div>
-  ) : (
-    <ConnectRouter
-      home={home}
-      connected={() => void queryClient.invalidateQueries({ queryKey: ["network", home] })}
-    />
+  );
+}
+
+function RouterContent({ home }: { home: string }) {
+  const admin = useNetworkAdminQuery(home);
+  if (admin.isPending) return <PageLoading />;
+  if (admin.isSuccess) return <HomeRouters home={home} />;
+  return (
+    <EmptyState title="Ask a parent to set up the router" icon={<Router />} iconVariant="icon" />
   );
 }
 
 export function NetworkRouterPage() {
   const home = useNetworkHousehold();
-  const admin = useNetworkAdminQuery(home.id);
   return (
     <div className="space-y-6">
       <SettingsPageHeader title="Router" />
-      {admin.isPending ? (
-        <Spinner />
-      ) : admin.isSuccess ? (
-        <HomeRouters home={home.id} />
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          Router setup requires a parent with home access.
-        </p>
-      )}
+      <RouterContent home={home.id} />
     </div>
   );
 }

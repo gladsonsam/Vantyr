@@ -16,7 +16,6 @@ export function TwoFactorCodeForm({
   schema,
   id,
   label,
-  hint,
   submitLabel,
   submitVariant,
   busy,
@@ -28,8 +27,6 @@ export function TwoFactorCodeForm({
   schema: typeof enrollCodeSchema;
   id: string;
   label: string;
-  /** Instruction that stays visible under the box (not behind a help icon). */
-  hint?: string;
   submitLabel: string;
   submitVariant?: ComponentProps<typeof Button>["variant"];
   busy: boolean;
@@ -50,7 +47,6 @@ export function TwoFactorCodeForm({
     if (error && !busy) setFocus("code", { shouldSelect: true });
   }, [error, busy, setFocus]);
 
-  const hintId = `${id}-hint`;
   const errorId = `${id}-error`;
 
   return (
@@ -72,17 +68,10 @@ export function TwoFactorCodeForm({
         autoCapitalize="none"
         autoCorrect="off"
         spellCheck={false}
-        aria-describedby={
-          [hint ? hintId : null, error ? errorId : null].filter(Boolean).join(" ") || undefined
-        }
+        aria-describedby={error ? errorId : undefined}
         className="h-9 pointer-coarse:h-10"
         hideError
       />
-      {hint ? (
-        <p id={hintId} className="-mt-2 text-sm text-muted-foreground">
-          {hint}
-        </p>
-      ) : null}
       {error ? (
         <Alert variant="destructive" id={errorId}>
           <AlertDescription>{error}</AlertDescription>

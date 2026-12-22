@@ -19,6 +19,7 @@ import type { NetworkPolicyVersion } from "@/api/types/network";
 import { usePolicyDiff, usePolicyRevision } from "@/api/queries/network";
 import { PolicyBodyView, PolicyDiffView } from "./policyView";
 import { readError } from "./policyViewLib";
+import { useHouseholdNames } from "@/features/network/components/useHouseholdNames";
 
 const CONTENT = "max-h-[85vh] overflow-y-auto sm:max-w-2xl";
 
@@ -54,6 +55,7 @@ export function ViewRevisionDialog({
   onClose: () => void;
 }) {
   const query = usePolicyRevision(household, revision);
+  const names = useHouseholdNames(household);
   return (
     <Dialog open onOpenChange={(open) => (open ? null : onClose())}>
       <DialogContent className={CONTENT}>
@@ -65,7 +67,7 @@ export function ViewRevisionDialog({
         ) : query.isError ? (
           <ReadFailed message={readError(query.error)} onRetry={() => void query.refetch()} />
         ) : (
-          <PolicyBodyView view={query.data.policy} />
+          <PolicyBodyView view={query.data.policy} names={names} />
         )}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
@@ -77,7 +79,7 @@ export function ViewRevisionDialog({
   );
 }
 
-/** Semantic comparison of `revision` with another listed revision (default: the previous one). */
+/** What changed between `revision` and another listed one (the previous one to begin with). */
 export function CompareRevisionDialog({
   household,
   revision,
@@ -98,41 +100,35 @@ export function CompareRevisionDialog({
   const from = other === null ? null : Math.min(other, revision);
   const to = other === null ? null : Math.max(other, revision);
   const diff = usePolicyDiff(household, from, to);
+  const names = useHouseholdNames(household);
 
   return (
     <Dialog open onOpenChange={(open) => (open ? null : onClose())}>
       <DialogContent className={CONTENT}>
         <DialogHeader>
-          <DialogTitle>Compare r{revision}</DialogTitle>
+          <DialogTitle>Compare revision {revision}</DialogTitle>
         </DialogHeader>
         {others.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            There is no other listed revision to compare with.
-          </p>
+          <p className="text-sm text-muted-foreground">There is nothing to compare it with yet.</p>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm text-muted-foreground">Compare with</span>
+            <span className="text-sm text-muted-foreground">With</span>
             <Select
               value={other === null ? "" : String(other)}
               onValueChange={(v) => setOther(v ? Number(v) : null)}
             >
-              <SelectTrigger aria-label="Revision to compare with" className="w-40">
+              <SelectTrigger aria-label="Revision to compare with" className="w-48">
                 <SelectValue placeholder="Choose a revision" />
               </SelectTrigger>
               <SelectContent>
                 {others.map((r) => (
                   <SelectItem key={r} value={String(r)}>
-                    r{r}
-                    {r === latest ? " (current)" : ""}
+                    Revision {r}
+                    {r === latest ? " (latest)" : ""}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-            {latest !== undefined && latest !== revision && other !== latest ? (
-              <Button variant="outline" size="sm" onClick={() => setOther(latest)}>
-                Compare with current (r{latest})
-              </Button>
-            ) : null}
           </div>
         )}
         {other === null ? null : diff.isPending ? (
@@ -143,7 +139,7 @@ export function CompareRevisionDialog({
             onRetry={() => void diff.refetch()}
           />
         ) : (
-          <PolicyDiffView diff={diff.data.diff} />
+          <PolicyDiffView diff={diff.data.diff} names={names} />
         )}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>

@@ -29,20 +29,20 @@ export function proxyReasonText(code: string, sourceId?: string): string {
     if (sourceId === "hagezi-gambling-mini") return "Gambling list";
     if (sourceId === "hagezi-light") return "Ads & trackers list";
   }
-  return REASONS[code] ?? "A decision the gateway reported";
+  return REASONS[code] ?? "Another rule";
 }
 
 export const VISIBILITY_TEXT: Record<ProxyObservation["visibility"], string> = {
-  inspected_https: "Inspected HTTPS",
-  plain_http: "Plain HTTP",
-  connect: "Connection only",
+  inspected_https: "Secure page",
+  plain_http: "Unsecured page",
+  connect: "Website name only",
 };
 
 /** The history window choices. Under 30 days, because the server rejects a longer span. */
 export const HISTORY_RANGES = [
   // Omits both bounds: the server defaults the start to its actual retention window and the end to its
   // own "now", so the client clock and network delay can never push the span past 30 days.
-  { id: "all", label: "All retained", ms: null },
+  { id: "all", label: "Everything", ms: null },
   { id: "24h", label: "Last 24 hours", ms: (24 * 3_600_000) as number | null },
   { id: "7d", label: "Last 7 days", ms: 7 * 86_400_000 },
   { id: "14d", label: "Last 14 days", ms: 14 * 86_400_000 },
@@ -50,7 +50,7 @@ export const HISTORY_RANGES = [
 
 export type HistoryRangeId = (typeof HISTORY_RANGES)[number]["id"];
 
-/** The `from` for a range, or `undefined` for "All retained" (send neither `from` nor `to`). */
+/** The `from` for a range, or `undefined` for "Everything" (send neither `from` nor `to`). */
 export function rangeStart(id: HistoryRangeId, now: number = Date.now()): string | undefined {
   const range = HISTORY_RANGES.find((r) => r.id === id) ?? HISTORY_RANGES[2];
   return range.ms === null ? undefined : new Date(now - range.ms).toISOString();

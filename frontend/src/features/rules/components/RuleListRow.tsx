@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode } from "react";
-import { MoreHorizontal, Trash2, Zap } from "lucide-react";
+import { MoreHorizontal, Trash2 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   DropdownMenu,
@@ -8,97 +8,108 @@ import {
   DropdownMenuTrigger,
 } from "@vantyr/ui/components/dropdown-menu";
 import { Switch } from "@/components/common/SettingsSwitch";
+import { cn } from "@/lib/utils";
 
-/** The list of rule rows inside a card; each row is a `RuleRow`. */
-export function RuleList({ label, children }: { label: string; children: ReactNode }) {
-  return <ul aria-label={label}>{children}</ul>;
-}
+type Icon = ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
 
-/** The rounded icon tile at the start of a row; its hue is the rule's state (mint on, grey off). */
-export function RuleIconTile({
-  icon: Icon = Zap,
-  enabled,
-}: {
-  icon?: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
-  enabled: boolean;
-}) {
-  return (
-    <span
-      aria-hidden
-      className={`flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/30 ${enabled ? "text-primary" : "text-muted-foreground"}`}
-    >
-      <Icon className="size-5" aria-hidden />
-    </span>
-  );
-}
+/** The last column is a fixed width so every row's columns line up; a phone stacks the facts under the name. */
+const ROW_GRID = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-1 px-5";
+const COLUMN_GRID: Record<number, string> = {
+  1: "md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_7.5rem]",
+  2: "md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_7.5rem]",
+  3: "md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_7.5rem]",
+};
 
-/** One small fact about a rule: an icon, then text that may be long and wraps instead of being cut off. */
-export function RuleFact({
-  icon: Icon,
-  title,
+/** Column names over the rows of a rules card; `columns` excludes the switch and actions at the end. */
+export function RuleTable({
+  label,
+  columns,
   children,
 }: {
-  icon: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
-  title?: string;
+  label: string;
+  columns: readonly string[];
   children: ReactNode;
 }) {
   return (
-    <span className="inline-flex min-w-0 items-start gap-1.5" title={title}>
-      <Icon className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-      <span className="min-w-0 break-words">{children}</span>
-    </span>
+    <div>
+      <div
+        aria-hidden
+        className={cn(
+          ROW_GRID,
+          COLUMN_GRID[columns.length - 1],
+          "hidden border-b border-border/50 py-2 text-xs font-medium text-muted-foreground md:grid",
+        )}
+      >
+        {columns.map((column) => (
+          <span key={column} className="truncate">
+            {column}
+          </span>
+        ))}
+      </div>
+      <ul aria-label={label} className="divide-y divide-border/50">
+        {children}
+      </ul>
+    </div>
   );
 }
 
 /**
- * One rule: its on/off switch, a title, a line saying what it is, a line of facts (where it applies, when),
- * and its actions. The switch shows what the server last confirmed, never a hopeful guess.
+ * One rule on one line: name, its facts under the matching column, then the switch and actions. The
+ * switch shows what the server last confirmed, never a hopeful guess.
  */
 export function RuleRow({
   enabled,
-  icon,
+  icon: Icon,
   switchLabel,
   switchDisabled,
   onToggle,
   title,
-  lead,
-  state,
   facts,
   actions,
 }: {
   enabled: boolean;
-  icon?: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+  icon: Icon;
   switchLabel: string;
   switchDisabled: boolean;
   onToggle: () => void;
-  title: ReactNode;
-  /** The line under the title: what the rule matches or runs. */
-  lead?: ReactNode;
-  /** Said when the rule is off ("Off, not blocking"). */
-  state?: ReactNode;
-  facts: ReactNode;
+  title: string;
+  /** One per column after the name, in column order. */
+  facts: { column: string; text: string; content?: ReactNode }[];
   actions: ReactNode;
 }) {
   return (
-    <li className="flex flex-col gap-3 border-b border-border/60 p-4 last:border-b-0 sm:flex-row sm:items-center sm:gap-4 transition-colors hover:bg-muted/40">
-      <div className="flex min-w-0 flex-1 items-start gap-3.5">
-        <RuleIconTile icon={icon} enabled={enabled} />
-        <div className="min-w-0 flex-1">
-          <h3 className="break-words text-sm font-medium">{title}</h3>
-          {(lead || state) && (
-            <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm text-muted-foreground">
-              {lead}
-              {state && <span className="font-medium text-foreground">{state}</span>}
-            </p>
-          )}
-          <p className="mt-1.5 flex flex-wrap items-start gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            {facts}
-          </p>
-        </div>
+    <li
+      className={cn(
+        ROW_GRID,
+        COLUMN_GRID[facts.length],
+        "py-2.5 text-sm transition-colors hover:bg-muted/40",
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        <Icon
+          aria-hidden
+          className={cn("size-4 shrink-0", enabled ? "text-primary" : "text-muted-foreground")}
+        />
+        <h3
+          title={title}
+          className={cn("truncate font-medium", !enabled && "text-muted-foreground")}
+        >
+          {title}
+        </h3>
       </div>
-      <div className="flex shrink-0 flex-wrap items-center gap-2 pl-[3.5rem] sm:pl-0">
+      {facts.map((fact) => (
+        <div
+          key={fact.column}
+          title={fact.text}
+          className="order-last col-span-2 min-w-0 truncate pl-7 text-muted-foreground md:order-none md:col-span-1 md:pl-0"
+        >
+          <span className="sr-only">{fact.column}: </span>
+          {fact.content ?? fact.text}
+        </div>
+      ))}
+      <div className="flex shrink-0 items-center justify-end gap-1">
         <Switch
-          className="after:absolute after:-inset-1.5 after:content-['']"
+          className="mr-1.5 after:absolute after:-inset-1.5 after:content-['']"
           aria-label={switchLabel}
           checked={enabled}
           disabled={switchDisabled}
@@ -110,14 +121,45 @@ export function RuleRow({
   );
 }
 
-/** The "…" menu at the end of a row: the one action that deserves a second look, deleting. */
-export function RuleDeleteMenu({
+/** An icon-only action at the end of a row. */
+export function RuleAction({
+  icon: Icon,
+  label,
+  onClick,
+}: {
+  icon: Icon;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className="text-muted-foreground hover:text-foreground pointer-coarse:size-9"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+    >
+      <Icon />
+    </Button>
+  );
+}
+
+export interface RuleMenuItem {
+  icon: Icon;
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+}
+
+/** The "…" menu at the end of a row: the less common actions, then deleting. */
+export function RuleMenu({
   title,
-  deleteLabel,
+  items = [],
   onDelete,
 }: {
   title: string;
-  deleteLabel: string;
+  items?: RuleMenuItem[];
   onDelete: () => void;
 }) {
   return (
@@ -126,8 +168,8 @@ export function RuleDeleteMenu({
         render={
           <Button
             variant="ghost"
-            size="icon"
-            className="pointer-coarse:size-9"
+            size="icon-sm"
+            className="text-muted-foreground hover:text-foreground pointer-coarse:size-9"
             aria-label={`More actions for ${title}`}
           />
         }
@@ -135,8 +177,13 @@ export function RuleDeleteMenu({
         <MoreHorizontal />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
+        {items.map((item) => (
+          <DropdownMenuItem key={item.label} disabled={item.disabled} onClick={item.onClick}>
+            <item.icon /> {item.label}
+          </DropdownMenuItem>
+        ))}
         <DropdownMenuItem variant="destructive" onClick={onDelete}>
-          <Trash2 /> {deleteLabel}
+          <Trash2 /> Delete…
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

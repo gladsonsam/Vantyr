@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useWsEvent } from "@/app/providers/useWsEvent";
 import { DRIVES_PATH, joinPath } from "./filePaths";
 import {
@@ -10,12 +10,7 @@ import {
   uploadChunkRange,
   uploadTimeoutMs,
 } from "./fileTransfer";
-
-export interface FileItem {
-  name: string;
-  is_dir: boolean;
-  size: number;
-}
+import { useFolderListing, type FileItem } from "./useFolderListing";
 
 export type FsOutcome = { ok: boolean; error?: string };
 export type FsMessage = { ok: boolean; text: string };
@@ -41,12 +36,12 @@ export function useAgentFs({
   /** When false nothing is requested from the agent (e.g. the viewer role). */
   enabled?: boolean;
 }) {
-  // Empty path means "agent default" (usually user's Documents).
-  const [currentPath, setCurrentPath] = useState("");
-  const [items, setItems] = useState<FileItem[]>([]);
-  const [selected, setSelected] = useState<FileItem[]>([]);
-  // Loading until the first reply lands (enabled mounts request one below).
-  const [loading, setLoading] = useState(enabled);
+  const folder = useFolderListing({ agentId, sendWsMessage, enabled });
+  const currentPath = folder.path;
+  const [chosen, setSelected] = useState<FileItem[]>([]);
+  // A refresh can take a chosen file away.
+  const present = new Set(folder.items.map((item) => item.name));
+  const selected = chosen.filter((item) => present.has(item.name));
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
   // Completed assembled download, handed to a post-commit effect to download/preview.
@@ -102,64 +97,8 @@ export function useAgentFs({
   const send = (cmd: Record<string, unknown>) =>
     sendWsMessage({ type: "control", agent_id: agentId, cmd });
 
-  const requestDirectory = useCallback(
-    (path: string) => {
-      if (!enabled) return;
-      sendWsMessage({
-        type: "control",
-        agent_id: agentId,
-        cmd: path ? { type: "ListDir", path } : { type: "ListDir" },
-      });
-    },
-    [agentId, sendWsMessage, enabled],
-  );
-
-  const loadDirectory = useCallback(
-    (path: string) => {
-      if (!enabled) return;
-      setLoading(true);
-      requestDirectory(path);
-    },
-    [enabled, requestDirectory],
-  );
-
-  useEffect(() => {
-    // This sends a ListDir command to the remote agent over the WebSocket;
-    // it does not copy hook state into a parent component.
-    // react-doctor-disable-next-line react-doctor/no-pass-data-to-parent, react-doctor/no-pass-live-state-to-parent
-    requestDirectory(currentPath);
-  }, [currentPath, requestDirectory]);
-
-  useWsEvent(["dir_list", "file_upload_result", "file_chunk", "fs_op_result"], (data) => {
+  useWsEvent(["file_upload_result", "file_chunk", "fs_op_result"], (data) => {
     if (data.agent_id !== agentId) return;
-
-    if (data.event === "dir_list") {
-      const payload = data.data;
-      if (!payload) return;
-      const path = typeof payload.path === "string" ? payload.path : "";
-      // When `currentPath` is empty we asked the agent to pick a sensible default
-      // (usually Documents). Accept the first reply and lock onto that path; the
-      // path change below re-requests the listing, which owns the loading flag
-      // until its reply lands.
-      if (!currentPath) {
-        if (path) {
-          setCurrentPath(path);
-          setLoading(true);
-        } else {
-          setLoading(false);
-        }
-        setItems(payload.items || []);
-        return;
-      }
-      if (path && path.toLowerCase() === currentPath.toLowerCase()) {
-        const freshItems = payload.items || [];
-        setItems(freshItems);
-        setLoading(false);
-        const names = new Set(freshItems.map((item) => item.name));
-        setSelected((previous) => previous.filter((item) => names.has(item.name)));
-      }
-      return;
-    }
 
     if (data.event === "file_upload_result") {
       const payload = data.data;
@@ -329,7 +268,7 @@ export function useAgentFs({
     setBusyOp(null);
     if (outcome.ok) {
       setFsMessage({ ok: true, text: `${label} completed.` });
-      loadDirectory(currentPath);
+      folder.reload();
     } else {
       setFsMessage({
         ok: false,
@@ -377,7 +316,7 @@ export function useAgentFs({
       uploadWaiterRef.current = null;
       if (outcome.ok) {
         setUploadMessage("Upload finished.");
-        loadDirectory(currentPath);
+        folder.reload();
       } else {
         setUploadMessage(outcome.error?.trim() || "Upload failed.");
       }
@@ -416,7 +355,7 @@ export function useAgentFs({
       });
       setUploadProgress(100);
       setUploadMessage("File created.");
-      loadDirectory(currentPath);
+      folder.reload();
     } catch {
       setUploadMessage("Create file failed.");
     } finally {
@@ -429,16 +368,15 @@ export function useAgentFs({
     selected,
     setSelected,
     currentPath,
-    // The path change below re-requests the listing, which owns the loading
-    // flag until its reply lands.
     navigateTo: (path: string) => {
       setSelected([]);
-      setCurrentPath(path);
-      if (enabled) setLoading(true);
+      folder.open(path);
     },
-    reload: () => loadDirectory(currentPath),
-    items,
-    loading,
+    prefetch: folder.prefetch,
+    reload: folder.reload,
+    items: folder.items,
+    loading: folder.loading,
+    listError: folder.error,
     canUpload,
     downloading,
     downloadProgress,
