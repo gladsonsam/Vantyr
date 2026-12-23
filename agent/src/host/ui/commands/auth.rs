@@ -26,10 +26,15 @@ pub fn has_ui_password(stored: State<StoredConfig>) -> bool {
     let h = cfg.ui_password_hash.as_str();
     !h.is_empty() && h.starts_with("$argon2")
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn verify_ui_password(password: String, stored: State<StoredConfig>) -> Result<(), String> {
-    let cfg = stored.0.lock().unwrap_or_else(|e| e.into_inner());
-    let expected = cfg.ui_password_hash.as_str();
+    // Copied, so that nobody waits for the config while the password is hashed.
+    let expected = stored
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ui_password_hash
+        .clone();
     if expected.is_empty() {
         // No lock configured.
         LAST_UI_AUTH_OK_AT
@@ -37,7 +42,7 @@ pub fn verify_ui_password(password: String, stored: State<StoredConfig>) -> Resu
             .store(crate::unix_timestamp_secs() as i64, Ordering::Relaxed);
         return Ok(());
     }
-    let Ok(parsed) = PasswordHash::new(expected) else {
+    let Ok(parsed) = PasswordHash::new(&expected) else {
         return Err("Invalid stored password hash".into());
     };
     Argon2::default()

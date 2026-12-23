@@ -4,7 +4,7 @@
 //! through the Session 0 service and fall back to `netsh` directly.
 
 use anyhow::Result;
-use tracing::{info, warn};
+use tracing::info;
 
 // Windows Firewall rule names.
 const RULE_SERVER: &str = "VantyrAllowServer";
@@ -148,28 +148,24 @@ pub(super) async fn apply_policy(
     hostname: String,
     port: u16,
     generation: Option<crate::permissions::Generation>,
-) {
-    match crate::host::service_client::set_network_policy_via_service(
+) -> Result<()> {
+    let Err(service_error) = crate::host::service_client::set_network_policy_via_service(
         blocked, &hostname, port, generation,
     )
     .await
-    {
-        Ok(()) => info!("Network policy applied via service (blocked={blocked})."),
-        Err(e) => {
-            // Service pipe unavailable (e.g. running standalone in dev) — try direct.
-            warn!("Service pipe unavailable, falling back to direct netsh: {e}");
-            let direct = if blocked && !generation.is_some_and(|g| g.valid_fresh()) {
-                return;
-            } else if blocked {
-                super::run_blocking(move || super::apply_block(&hostname, port)).await
-            } else {
-                super::run_blocking(super::remove_block).await
-            };
-            if let Err(e2) = direct {
-                warn!("Direct netsh also failed: {e2}");
-            } else {
-                info!("Network policy applied directly (blocked={blocked}).");
-            }
-        }
-    }
+    else {
+        info!("Network policy applied via service (blocked={blocked}).");
+        return Ok(());
+    };
+    // Service pipe unavailable (e.g. running standalone in dev) — try direct.
+    let direct = if blocked && !generation.is_some_and(|g| g.valid_fresh()) {
+        Err(anyhow::anyhow!("not locally authorized"))
+    } else if blocked {
+        super::run_blocking(move || super::apply_block(&hostname, port)).await
+    } else {
+        super::run_blocking(super::remove_block).await
+    };
+    direct.map_err(|e| anyhow::anyhow!("service: {service_error:#}; directly: {e:#}"))?;
+    info!("Network policy applied directly (blocked={blocked}).");
+    Ok(())
 }

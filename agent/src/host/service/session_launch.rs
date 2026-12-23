@@ -73,8 +73,16 @@ pub(super) struct ConsoleSessionProcesses {
 }
 
 impl ConsoleSessionProcesses {
+    /// Another session may be on screen, or a user signed in: start what it needs now
+    /// rather than after the pause that follows a failed attempt.
+    pub(super) fn session_changed(&mut self) {
+        self.companion_retry = None;
+        self.worker_retry = None;
+        self.ensure_running();
+    }
+
     /// Keep the user companion and the SYSTEM capture worker running in the
-    /// active console session. Called on every service loop tick.
+    /// active console session. Called every second.
     pub(super) fn ensure_running(&mut self) {
         let active = unsafe { WTSGetActiveConsoleSessionId() };
         // The worker must never outlive its session being on screen: two of them

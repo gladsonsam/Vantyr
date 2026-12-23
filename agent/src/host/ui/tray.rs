@@ -8,11 +8,12 @@ use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::TrayIconBuilder,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tracing::warn;
 
-use super::{SharedStatus, StoredConfig};
+use super::{settings_window, SharedStatus, StoredConfig};
 use crate::config::AgentStatus;
+use crate::connection::reconnect::{changed, status_changes};
 
 static TRAY_ICONS: OnceLock<TrayIcons> = OnceLock::new();
 static TRAY_TOGGLE_ITEM: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
@@ -60,52 +61,18 @@ fn build_tray_icons() -> Result<TrayIcons, String> {
         busy: Image::from_bytes(BUSY).map_err(|e| e.to_string())?,
     })
 }
-fn show_settings_window(handle: AppHandle) {
-    // Creating a window in an event handler can deadlock on Windows (WebView2).
-    // Keep the same safe pattern as the global shortcut handler.
-    std::thread::spawn(move || {
-        if let Some(w) = handle.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.set_focus();
-            return;
-        }
-
-        let cfg = handle
-            .config()
-            .app
-            .windows
-            .iter()
-            .find(|w| w.label == "main")
-            .or_else(|| handle.config().app.windows.first())
-            .cloned();
-        let Some(conf) = cfg else { return };
-        let _ = tauri::WebviewWindowBuilder::from_config(&handle, &conf)
-            .and_then(tauri::WebviewWindowBuilder::build);
-        if let Some(w) = handle.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
-    });
-}
-fn hide_settings_window(handle: &AppHandle) {
-    if let Some(win) = handle.get_webview_window("main") {
-        let _ = win.emit("lock_ui", ());
-        let _ = win.destroy();
+/// Name the menu item after what it does now. Told rather than looked up, because the
+/// window is still registered while it reports its own end.
+pub(super) fn show_window_state(open: bool) {
+    if let Some(item) = TRAY_TOGGLE_ITEM.get() {
+        let _ = item.set_text(toggle_label(open));
     }
 }
-fn settings_window_visible(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false)
-}
-fn set_toggle_label(app: &AppHandle) {
-    let label = if settings_window_visible(app) {
+fn toggle_label(window_open: bool) -> &'static str {
+    if window_open {
         "Hide Agent Settings"
     } else {
         "Show Agent Settings"
-    };
-    if let Some(item) = TRAY_TOGGLE_ITEM.get() {
-        let _ = item.set_text(label);
     }
 }
 fn install_tray(handle: AppHandle) -> Result<(), String> {
@@ -114,15 +81,10 @@ fn install_tray(handle: AppHandle) -> Result<(), String> {
         .cloned()
         .ok_or_else(|| "tray icons not initialised".to_string())?;
 
-    let initial_toggle_label = if settings_window_visible(&handle) {
-        "Hide Agent Settings"
-    } else {
-        "Show Agent Settings"
-    };
     let toggle_i = MenuItem::with_id(
         &handle,
         "toggle_settings",
-        initial_toggle_label,
+        toggle_label(settings_window::is_visible(&handle)),
         true,
         None::<&str>,
     )
@@ -141,12 +103,7 @@ fn install_tray(handle: AppHandle) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| {
             if event.id().as_ref() == "toggle_settings" {
-                if settings_window_visible(app) {
-                    hide_settings_window(app);
-                } else {
-                    show_settings_window(app.clone());
-                }
-                set_toggle_label(app);
+                settings_window::toggle(app);
             }
         })
         .build(&handle)
@@ -167,88 +124,42 @@ pub(super) fn ensure_tray_matches_config(app: &AppHandle) {
             if let Err(e) = install_tray(app.clone()) {
                 warn!("Failed to install tray icon: {e}");
             }
+            show_status(app);
         } else if let Some(tray) = app.tray_by_id(TRAY_ID) {
             let _ = tray.set_visible(true);
         }
-        set_toggle_label(app);
     } else if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_visible(false);
     }
 }
+/// Show the connection status in the icon and its tooltip.
+fn show_status(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let status = app
+        .state::<SharedStatus>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (tooltip, kind) = status_to_tray_payload(&status);
+    let _ = tray.set_tooltip(Some(tooltip));
+    if let Some(icons) = TRAY_ICONS.get() {
+        let icon = match kind {
+            "ok" => &icons.ok,
+            "busy" => &icons.busy,
+            _ => &icons.bad,
+        };
+        let _ = tray.set_icon(Some(icon.clone()));
+    }
+}
 fn start_tray_status_watcher(app: AppHandle) {
-    // Efficiency: poll at a low frequency and only update when status changes.
-    // Agent connection state changes relatively rarely, so this is effectively idle.
     tauri::async_runtime::spawn(async move {
-        use tokio::time::{sleep, Duration};
-
-        let mut last_status = AgentStatus::Disconnected;
-        let mut last_tooltip = String::new();
-        let mut last_kind = "";
-        let mut last_visible = settings_window_visible(&app);
-        let mut last_tray_enabled = app
-            .state::<StoredConfig>()
-            .0
-            .lock()
-            .map(|c| c.tray_icon_enabled)
-            .unwrap_or(true);
-
+        let mut changes = status_changes();
         loop {
-            let tray_enabled = app
-                .state::<StoredConfig>()
-                .0
-                .lock()
-                .map(|c| c.tray_icon_enabled)
-                .unwrap_or(true);
-
-            if tray_enabled != last_tray_enabled {
-                ensure_tray_matches_config(&app);
-                last_tray_enabled = tray_enabled;
-            }
-
-            let status = app
-                .state::<SharedStatus>()
-                .0
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or(AgentStatus::Error("status lock poisoned".into()));
-
-            let visible_now = settings_window_visible(&app);
-            if visible_now != last_visible {
-                set_toggle_label(&app);
-                last_visible = visible_now;
-            }
-
-            if status != last_status {
-                let (tooltip, kind) = status_to_tray_payload(&status);
-
-                // Update tooltip.
-                if tooltip != last_tooltip {
-                    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-                        let _ = tray.set_tooltip(Some(tooltip.clone()));
-                    }
-                    last_tooltip = tooltip;
-                }
-
-                // Update icon only when the "kind" changes.
-                if kind != last_kind {
-                    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-                        let icons = TRAY_ICONS.get().cloned();
-                        if let Some(icons) = icons {
-                            let icon = match kind {
-                                "ok" => icons.ok,
-                                "busy" => icons.busy,
-                                _ => icons.bad,
-                            };
-                            let _ = tray.set_icon(Some(icon));
-                        }
-                    }
-                    last_kind = kind;
-                }
-
-                last_status = status;
-            }
-
-            sleep(Duration::from_millis(900)).await;
+            show_status(&app);
+            changed(&mut changes).await;
         }
     });
 }

@@ -42,6 +42,10 @@ const TIMEOUT: Duration = Duration::from_secs(4);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
 /// How often a watch looks at the clipboard.
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+/// How often a request that is being carried out checks that it still may. Grants are
+/// not read more often than this either, and the reply is checked once more before
+/// it leaves.
+const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 type Requests = Mutex<HashMap<uuid::Uuid, watch::Sender<bool>>>;
 
@@ -327,7 +331,7 @@ pub fn spawn(value: Value, generation: Generation, tx: mpsc::Sender<Message>) {
             _ = cancel_rx.changed() => None,
             answer = operation => answer.ok().and_then(Result::ok),
             () = async { loop {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(RECHECK_INTERVAL).await;
                 if current(&value, generation).is_err() || tx.is_closed() { break; }
             }} => None,
         };

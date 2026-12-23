@@ -14,11 +14,11 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::watch;
-use tokio::sync::{broadcast, mpsc as tokio_mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 mod companion;
@@ -36,6 +36,16 @@ use pipe_server::{
 };
 use session_launch::{enable_privileges, ConsoleSessionProcesses};
 
+/// Keeps a pipe that cannot be listened on from being retried in a tight loop.
+const PIPE_RETRY_PAUSE: Duration = Duration::from_millis(250);
+
+/// What the Service Control Manager tells the service.
+enum ServiceEvent {
+    Stop,
+    /// Somebody signed in or out, locked, unlocked or switched user.
+    SessionChanged,
+}
+
 fn run_service() -> windows_service::Result<()> {
     // Needed on some machines for CreateProcessAsUserW. `SeTcbPrivilege` is
     // additionally required to retarget a duplicated token at the console session
@@ -48,8 +58,8 @@ fn run_service() -> windows_service::Result<()> {
         warn!("Failed enabling service privileges: {e:#}");
     }
 
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let status_handle = scm::register_control_handler(stop_tx)?;
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let status_handle = scm::register_control_handler(event_tx)?;
     scm::report_running(status_handle)?;
 
     info!("Service started; waiting for user sessions and update requests.");
@@ -60,7 +70,7 @@ fn run_service() -> windows_service::Result<()> {
         .build()
         .map_err(windows_service::Error::Winapi)?;
 
-    rt.block_on(serve(stop_rx));
+    rt.block_on(serve(events));
 
     scm::report_stopped(status_handle)?;
 
@@ -70,7 +80,7 @@ fn run_service() -> windows_service::Result<()> {
 
 /// The service main loop: owns the WebSocket, keeps the console-session
 /// processes running and accepts both pipes until the SCM asks us to stop.
-async fn serve(stop_rx: mpsc::Receiver<()>) {
+async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
     // WebSocket owner (Session 0): accepts frames from user-session companion via IPC
     // and forwards to the server, while also staying online at lock screen.
     let ws_status: Arc<Mutex<crate::config::AgentStatus>> =
@@ -78,8 +88,8 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
     let shared_cfg = Arc::new(Mutex::new(crate::config::load_config()));
     let (ws_stop_tx, ws_stop_rx) = watch::channel(false);
     let (config_changed_tx, config_changed_rx) = watch::channel(0_u64);
-    let (to_ws_tx, to_ws_rx) =
-        tokio_mpsc::channel::<crate::connection::ws_client::OutboundFrame>(1024);
+    // Each companion connection limits what it has waiting here; see `companion`.
+    let (to_ws_tx, to_ws_rx) = mpsc::channel::<crate::connection::ws_client::OutboundFrame>(1024);
     let (from_ws_tx, _from_ws_rx_unused) = broadcast::channel::<String>(256);
     let clipboard_routes = Arc::new(Mutex::new(
         crate::input::clipboard::session::Routes::default(),
@@ -110,24 +120,27 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
     let mut updater_server = ensure_vantyr_service_pipe_server();
     let mut agent_ipc_server = ensure_agent_ipc_pipe_server();
 
+    // Replaces a process that ended. Session changes are announced.
+    let mut process_check = tokio::time::interval(Duration::from_secs(1));
+    process_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
     loop {
-        // Stop requested?
-        match stop_rx.try_recv() {
-            Ok(()) => {
-                let _ = ws_stop_tx.send(true);
-                break;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {}
-        }
-
-        session_processes.ensure_running();
-
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            Some(event) = events.recv() => match event {
+                ServiceEvent::Stop => {
+                    let _ = ws_stop_tx.send(true);
+                    break;
+                }
+                ServiceEvent::SessionChanged => {
+                    session_processes.session_changed();
+                    console_companions.recheck();
+                }
+            },
+            _ = process_check.tick() => session_processes.ensure_running(),
             res = updater_server.connect() => {
                 if let Err(e) = res {
                     warn!("Named pipe connect failed: {e}");
+                    tokio::time::sleep(PIPE_RETRY_PAUSE).await;
                     updater_server = ensure_vantyr_service_pipe_server();
                 } else {
                     let pipe = updater_server;
@@ -143,6 +156,7 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
             res = agent_ipc_server.connect() => {
                 if let Err(e) = res {
                     warn!("Agent IPC pipe connect failed: {e}");
+                    tokio::time::sleep(PIPE_RETRY_PAUSE).await;
                     agent_ipc_server = ensure_agent_ipc_pipe_server();
                 } else {
                     let pipe = agent_ipc_server;
@@ -162,8 +176,6 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
                 }
             }
         }
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     session_launch::stop_user_agents();

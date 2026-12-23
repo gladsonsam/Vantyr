@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::SessionChannels;
+use super::{next_outbound, LiveFrame, SessionChannels};
 use crate::config::{AgentStatus, Config};
-use crate::connection::agent_loop::OUTBOUND_CHANNEL_CAP;
+use crate::connection::agent_loop::{FRAME_CHANNEL_CAP, OUTBOUND_CHANNEL_CAP};
 
 /// Connect to the service's companion IPC pipe. Server commands and the
 /// service-owned WebSocket status arrive on it; outbound messages are written
@@ -44,10 +44,12 @@ pub(super) async fn connect(
 
     let (in_tx, in_rx) = mpsc::channel::<Message>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_CHANNEL_CAP);
+    let (live_tx, mut live_rx) = mpsc::channel::<LiveFrame>(FRAME_CHANNEL_CAP);
 
     // Writer: translate tungstenite Messages to IPC lines.
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        // `_place` is given back once the frame is written.
+        while let Some((msg, _place)) = next_outbound(&mut out_rx, &mut live_rx).await {
             if !crate::permissions::message_allowed(&msg) {
                 continue;
             }
@@ -104,5 +106,10 @@ pub(super) async fn connect(
         }
     });
 
-    Ok((in_rx, out_tx, writer))
+    Ok(SessionChannels {
+        in_rx,
+        out_tx,
+        live_tx,
+        writer,
+    })
 }

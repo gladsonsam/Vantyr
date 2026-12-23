@@ -12,7 +12,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::now_epoch_ms;
-use crate::capture::recall_context::ContextExt;
+use crate::capture::history::{spool::Spool, OcrWord};
+use crate::capture::recall_context::{Context, ContextExt};
 
 /// How often the session sweeps the keyframe spool for backlog and ack timeouts.
 pub(super) const HISTORY_PUMP_INTERVAL_SECS: u64 = 5;
@@ -27,8 +28,30 @@ use vantyr_protocol::frames::HISTORY_FRAME_MAGIC;
 /// A spooled keyframe handed to the server, awaiting its ack.
 #[derive(Debug, Clone)]
 pub(super) struct InFlightFrame {
+    spool: Spool,
     path: PathBuf,
     sent_at: std::time::Instant,
+}
+
+/// The JSON header of a keyframe on the wire. Coordinates are written as `f32`: through
+/// a `serde_json::Value` each one would carry about ten digits that mean nothing.
+#[derive(serde::Serialize)]
+struct WireHeader<'a> {
+    /// Echoed back in the ack, and the server's dedup key so a retry after a lost ack
+    /// cannot insert the same keyframe twice.
+    uid: &'a str,
+    captured_at: &'a str,
+    capture_duration_ms: Option<u32>,
+    context: Option<&'a Context>,
+    monitor: usize,
+    w: u32,
+    h: u32,
+    /// u64 as string: JSON numbers lose precision past 2^53.
+    phash: &'a str,
+    ocr_text: Option<&'a str>,
+    /// Per-word boxes: what lets the dashboard overlay selectable text on a replayed
+    /// frame. Null when there are none, to keep the header small.
+    ocr_words: Option<&'a [OcrWord]>,
 }
 
 /// Ship spooled keyframes to the server, up to [`HISTORY_MAX_IN_FLIGHT`] unacked.
@@ -38,7 +61,7 @@ pub(super) struct InFlightFrame {
 /// on the wire. Unparseable spool files (truncated by a crash, or written by an older
 /// agent) are dropped here rather than blocking the queue forever.
 pub(super) async fn pump_history_spool(
-    spool: &crate::capture::history::spool::Spool,
+    spool: &Spool,
     out_tx: &mpsc::Sender<Message>,
     in_flight: &mut HashMap<String, InFlightFrame>,
 ) -> Result<()> {
@@ -62,11 +85,19 @@ pub(super) async fn pump_history_spool(
         if busy.contains(&path) {
             continue;
         }
-        let mut frame = match crate::capture::history::spool::Spool::load(&path) {
+        let mut frame = match Spool::load(&path) {
             Ok(f) => f,
+            // Another program may hold the file for a moment; it is still a good frame.
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) =>
+            {
+                warn!("Screen history: spool frame unavailable, retrying later: {e:#}");
+                continue;
+            }
             Err(e) => {
                 warn!("Screen history: dropping unreadable spool frame: {e:#}");
-                crate::capture::history::spool::Spool::remove(&path);
+                spool.remove(&path);
                 continue;
             }
         };
@@ -75,32 +106,25 @@ pub(super) async fn pump_history_spool(
         }
         let h = &frame.header;
         if !h.generation.is_some_and(|g| g.valid_fresh()) {
-            crate::capture::history::spool::Spool::remove(&path);
+            spool.remove(&path);
             continue;
         }
         // Binary, not base64-in-JSON: base64 inflated every keyframe by ~33% on a
         // socket shared with live telemetry, and the encode/parse cost was paid on
         // both ends for bytes that were already binary. Wire format is
         // `HST\0` + u32 LE header length + header JSON + raw JPEG.
-        let header = serde_json::json!({
-            // Echoed back in the ack, and the server's dedup key so a retry after a
-            // lost ack cannot insert the same keyframe twice.
-            "uid"        : h.uid,
-            "captured_at": h.captured_at,
-            "capture_duration_ms": h.capture_duration_ms,
-            "context": h.context,
-            "monitor"    : h.monitor,
-            "w"          : h.w,
-            "h"          : h.h,
-            // u64 as string: JSON numbers lose precision past 2^53.
-            "phash"      : h.phash,
-            "ocr_text"   : h.ocr_text,
-            // Per-word boxes: what lets the dashboard overlay selectable text on a
-            // replayed frame. Omitted entirely when empty to keep the header small.
-            "ocr_words"  : if h.ocr_words.is_empty() { serde_json::Value::Null }
-                           else { serde_json::to_value(&h.ocr_words)? },
-        });
-        let header_bytes = serde_json::to_vec(&header)?;
+        let header_bytes = serde_json::to_vec(&WireHeader {
+            uid: &h.uid,
+            captured_at: &h.captured_at,
+            capture_duration_ms: h.capture_duration_ms,
+            context: h.context.as_ref(),
+            monitor: h.monitor,
+            w: h.w,
+            h: h.h,
+            phash: &h.phash,
+            ocr_text: h.ocr_text.as_deref(),
+            ocr_words: (!h.ocr_words.is_empty()).then_some(h.ocr_words.as_slice()),
+        })?;
         let mut payload = Vec::with_capacity(
             HISTORY_FRAME_MAGIC.len() + 4 + header_bytes.len() + frame.jpeg.len(),
         );
@@ -125,6 +149,7 @@ pub(super) async fn pump_history_spool(
         in_flight.insert(
             h.uid.clone(),
             InFlightFrame {
+                spool: spool.clone(),
                 path,
                 sent_at: std::time::Instant::now(),
             },
@@ -153,7 +178,7 @@ pub(super) fn handle_history_ack(
         return true;
     };
     if let Some(f) = in_flight.remove(uid) {
-        crate::capture::history::spool::Spool::remove(&f.path);
+        f.spool.remove(&f.path);
         if val["rejected"].as_bool().unwrap_or(false) {
             warn!(
                 "Screen history: server rejected keyframe {uid} ({}); dropped from spool.",
@@ -168,7 +193,7 @@ pub(super) fn handle_history_ack(
 #[derive(Clone)]
 pub(super) struct RecallPipeline {
     /// Durable keyframe spool the session ships from; `None` when Recall is off.
-    pub(super) spool: Option<Arc<crate::capture::history::spool::Spool>>,
+    pub(super) spool: Option<Arc<Spool>>,
     /// Woken by the spool writer when a new keyframe lands.
     pub(super) notify: Arc<tokio::sync::Notify>,
     /// Capture runs only while the user is not AFK.
@@ -222,7 +247,7 @@ pub(super) fn start_recall_capture(shared_cfg: &Mutex<crate::config::Config>) ->
     // rather than waiting for the session's next poll tick.
     let history_notify = Arc::new(tokio::sync::Notify::new());
     let history_spool = if history_enabled {
-        match crate::capture::history::spool::Spool::new(
+        match Spool::new(
             crate::config::screen_spool_dir(),
             crate::capture::history::spool::DEFAULT_MAX_BYTES,
         ) {
@@ -289,5 +314,80 @@ pub(super) fn start_recall_capture(shared_cfg: &Mutex<crate::config::Config>) ->
         active: history_active,
         last_input: history_last_input,
         settings: history_settings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_keeps_its_fields_and_short_coordinates() {
+        let words = [OcrWord {
+            t: "hello".into(),
+            x: 0.1,
+            y: 0.2,
+            w: 0.3,
+            h: 0.05,
+        }];
+        let mut header = WireHeader {
+            uid: "u",
+            captured_at: "2026-10-04T04:12:30.123Z",
+            capture_duration_ms: Some(24),
+            context: None,
+            monitor: 1,
+            w: 1600,
+            h: 900,
+            phash: "18446744073709551615",
+            ocr_text: Some("hello"),
+            ocr_words: Some(&words),
+        };
+        let text = serde_json::to_string(&header).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({
+                "uid": "u",
+                "captured_at": "2026-10-04T04:12:30.123Z",
+                "capture_duration_ms": 24,
+                "context": null,
+                "monitor": 1,
+                "w": 1600,
+                "h": 900,
+                "phash": "18446744073709551615",
+                "ocr_text": "hello",
+                "ocr_words": [{"t": "hello", "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.05}],
+            })
+        );
+        header.ocr_words = None;
+        assert!(serde_json::to_value(&header).unwrap()["ocr_words"].is_null());
+    }
+
+    #[test]
+    fn an_ack_removes_exactly_the_acked_frame_from_the_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["0000000000001-a.vrf", "0000000000002-b.vrf"] {
+            std::fs::write(dir.path().join(name), b"frame").unwrap();
+        }
+        let spool = Spool::new(dir.path().to_owned(), u64::MAX).unwrap();
+        let mut in_flight: HashMap<_, _> = ["a", "b"]
+            .into_iter()
+            .zip(spool.pending(2))
+            .map(|(uid, path)| {
+                let frame = InFlightFrame {
+                    spool: spool.clone(),
+                    path,
+                    sent_at: std::time::Instant::now(),
+                };
+                (uid.to_string(), frame)
+            })
+            .collect();
+        let kept = in_flight["b"].path.clone();
+
+        let ack = r#"{"type":"history_frame_ack","uid":"a"}"#;
+        assert!(handle_history_ack(ack, &mut in_flight));
+        assert!(handle_history_ack(ack, &mut in_flight), "a repeat is fine");
+        assert_eq!(spool.pending(9), [kept]);
+        assert_eq!(in_flight.len(), 1);
+        assert!(!handle_history_ack(r#"{"type":"Notify"}"#, &mut in_flight));
     }
 }

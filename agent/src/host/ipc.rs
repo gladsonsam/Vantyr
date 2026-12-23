@@ -4,9 +4,9 @@
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::AgentStatus;
-use crate::connection::ws_client::OutboundFrame;
 
 pub const AGENT_IPC_PIPE_NAME: &str = r"\\.\pipe\VantyrAgentIpc";
 
@@ -22,6 +22,9 @@ pub enum IpcLine {
     WsText { text: String },
     /// Forward this base64 payload as a WebSocket `Binary` frame to the server.
     WsBinaryB64 { data_b64: String },
+    /// A `WsBinaryB64` line already decoded by [`IpcLine::from_slice`].
+    #[serde(skip)]
+    WsBinary(Vec<u8>),
     /// Best-effort hint from the companion: config on disk was updated.
     ConfigChanged,
     /// Ask the Session 0 service to persist the machine-wide config on the
@@ -46,17 +49,22 @@ impl IpcLine {
     }
 
     pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if let Some(message) = super::binary_line::decode(bytes) {
+            return Some(Self::WsBinary(message));
+        }
         serde_json::from_slice(bytes).ok()
     }
 
-    pub fn into_outbound(self) -> Option<OutboundFrame> {
+    /// The server message this line carries, if it is one.
+    pub fn into_message(self) -> Option<Message> {
         match self {
-            Self::WsText { text } => Some(OutboundFrame::Text(text)),
+            Self::WsText { text } => Some(Message::text(text)),
+            Self::WsBinary(bytes) => Some(Message::binary(bytes)),
             Self::WsBinaryB64 { data_b64 } => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(data_b64)
                     .ok()?;
-                Some(OutboundFrame::Binary(decoded))
+                Some(Message::binary(decoded))
             }
             Self::ConfigChanged | Self::PersistConfig { .. } | Self::WsStatus { .. } => None,
         }
@@ -97,8 +105,7 @@ impl IpcLine {
 }
 
 pub fn outbound_binary_line(bytes: &[u8]) -> String {
-    let data_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    IpcLine::WsBinaryB64 { data_b64 }.to_line()
+    super::binary_line::encode(bytes)
 }
 
 /// Tell the Session 0 service to reload `%ProgramData%\Vantyr\config.dat`.

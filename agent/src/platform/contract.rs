@@ -48,7 +48,7 @@ fn _assert_platform_contract() {
     let _: fn(Sender<InputEvent>) -> anyhow::Result<()> = keyboard_monitor::start;
 
     // ── url_provider ────────────────────────────────────────────────────────
-    let _: fn() -> Option<ActiveUrl> = url_provider::active_url;
+    let _: fn(tokio::sync::oneshot::Sender<Option<ActiveUrl>>) = url_provider::lookup_active_url;
 
     // ── process_tree ────────────────────────────────────────────────────────
     let _: fn(u32) -> std::io::Result<process_tree::ProcessTree> =

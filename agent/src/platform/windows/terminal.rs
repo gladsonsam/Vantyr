@@ -56,7 +56,9 @@ pub fn close(session_id: Uuid) {
 mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use base64::Engine;
     use tokio::sync::mpsc;
@@ -66,6 +68,7 @@ mod imp {
     use vantyr_protocol::agent_message::{TerminalExit, TerminalOutput};
     use vantyr_protocol::AgentMessage;
 
+    use crate::commands::terminal::send_waiting;
     use crate::platform::windows::process_tree::ProcessTree;
 
     use windows::core::{PCWSTR, PWSTR};
@@ -86,7 +89,10 @@ mod imp {
     /// threads, so we assert `Send` (the windows newtypes hold raw pointers).
     struct Session {
         hpcon: HPCON,
-        input_write: HANDLE,
+        /// Keystrokes for the writer thread, which owns the input pipe: a write to a
+        /// full pipe blocks, and the caller carries everything else the agent does.
+        keys: std::sync::mpsc::Sender<String>,
+        closed: Arc<AtomicBool>,
         proc: HANDLE,
         generation: crate::permissions::Generation,
         tree: ProcessTree,
@@ -152,19 +158,29 @@ mod imp {
                 unsafe {
                     let _ = CloseHandle(thread);
                 }
+                let (keys, typed) = std::sync::mpsc::channel::<String>();
+                let closed = Arc::new(AtomicBool::new(false));
                 registry().lock().unwrap_or_else(|e| e.into_inner()).insert(
                     session_id,
                     Session {
                         hpcon,
-                        input_write,
+                        keys,
+                        closed: closed.clone(),
                         proc,
                         generation,
                         tree,
                         _lease: crate::permissions::WorkerLease::new(generation),
                     },
                 );
+                let write_handle = SendHandle(input_write);
+                let writer_lease = crate::permissions::WorkerLease::new(generation);
+                std::thread::spawn(move || {
+                    let _lease = writer_lease;
+                    let write_handle = write_handle;
+                    writer_loop(write_handle.0, typed, generation);
+                });
                 std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(100));
                     if !generation.valid() {
                         close_generation(session_id, generation);
                         break;
@@ -181,7 +197,7 @@ mod imp {
                     // Rebind so the closure captures the whole `SendHandle` (Send),
                     // not just the inner non-Send `HANDLE` field.
                     let read_handle = read_handle;
-                    reader_loop(session_id, read_handle.0, out_tx, generation);
+                    reader_loop(session_id, read_handle.0, out_tx, generation, &closed);
                 });
             }
             Err(e) => {
@@ -192,18 +208,28 @@ mod imp {
     }
 
     pub(super) fn input(session_id: Uuid, data: &str) {
-        let bytes = data.as_bytes();
-        let handle = {
-            let map = registry().lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&session_id)
-                .filter(|s| s.generation.valid())
-                .map(|s| SendHandle(s.input_write))
-        };
-        if let Some(h) = handle {
-            let mut written = 0u32;
-            unsafe {
-                let _ = WriteFile(h.0, Some(bytes), Some(&mut written), None);
+        let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get(&session_id).filter(|s| s.generation.valid()) {
+            let _ = s.keys.send(data.to_string());
+        }
+    }
+
+    /// Writes keystrokes until the session is dropped, then closes the input pipe.
+    fn writer_loop(
+        input_write: HANDLE,
+        typed: std::sync::mpsc::Receiver<String>,
+        generation: crate::permissions::Generation,
+    ) {
+        for data in typed {
+            if generation.valid() {
+                let mut written = 0u32;
+                unsafe {
+                    let _ = WriteFile(input_write, Some(data.as_bytes()), Some(&mut written), None);
+                }
             }
+        }
+        unsafe {
+            let _ = CloseHandle(input_write);
         }
     }
 
@@ -243,11 +269,13 @@ mod imp {
         let removed = map.remove(&session_id);
         drop(map);
         if let Some(s) = removed {
+            // First, so a reader waiting for room in the queue lets go of the output
+            // pipe: closing the console can wait for that pipe to be drained or closed.
+            s.closed.store(true, Ordering::Relaxed);
             drop(s.tree);
             unsafe {
                 let _ = TerminateProcess(s.proc, 0);
                 ClosePseudoConsole(s.hpcon);
-                let _ = CloseHandle(s.input_write);
                 let _ = CloseHandle(s.proc);
             }
         }
@@ -263,7 +291,9 @@ mod imp {
         output_read: HANDLE,
         out_tx: mpsc::Sender<Message>,
         generation: crate::permissions::Generation,
+        closed: &AtomicBool,
     ) {
+        let open = || !closed.load(Ordering::Relaxed) && generation.valid();
         let mut buf = [0u8; 8192];
         loop {
             let mut read = 0u32;
@@ -272,26 +302,25 @@ mod imp {
                 break;
             }
             let data_b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..read as usize]);
-            let frame = AgentMessage::TerminalOutput(TerminalOutput::new(session_id, data_b64))
-                .to_value()
-                .to_string();
-            // A full/closed queue ends this session; never wedge lifecycle teardown.
-            if out_tx
-                .try_send(crate::permissions::tag_message(
-                    Message::text(frame),
-                    Some(generation),
-                ))
-                .is_err()
-            {
+            let frame = crate::permissions::stamp(
+                AgentMessage::TerminalOutput(TerminalOutput::new(session_id, data_b64)).to_value(),
+                Some(generation),
+            );
+            if !send_waiting(&out_tx, Message::text(frame.to_string()), open) {
                 break;
             }
         }
-        let _ = out_tx.try_send(exit_frame(session_id));
-        // Drop the session if it's still registered (shell exited on its own).
-        close_generation(session_id, generation);
+        // Before the console: nobody reads the pipe any more, and closing the console
+        // can wait for its last output to be read.
         unsafe {
             let _ = CloseHandle(output_read);
         }
+        // Drop the session if it's still registered (shell exited on its own).
+        close_generation(session_id, generation);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        send_waiting(&out_tx, exit_frame(session_id), || {
+            Instant::now() < deadline
+        });
     }
 
     /// Create the pipes, pseudo-console and child shell. Returns

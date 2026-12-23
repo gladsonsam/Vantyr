@@ -1,9 +1,12 @@
-use sysinfo::{Disks, System};
+use sysinfo::{CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
 
 use crate::outbound::agent_info::{
     AgentInfo, AgentInfoMinimal, AgentInfoRestricted, ClipboardCapability, Drive,
 };
+use crate::permissions::{Generation, Module};
 
+#[cfg(any(windows, test))]
+mod cim;
 #[cfg(not(windows))]
 mod linux;
 #[cfg(windows)]
@@ -13,8 +16,11 @@ use self::linux as imp;
 #[cfg(windows)]
 use self::windows as imp;
 
-/// SMBIOS identity of the machine; `None` where the OS does not expose a field.
+/// Hostname and SMBIOS identity of the machine; `None` where the OS does not expose a field.
+#[derive(Debug, Clone, Default)]
 struct HardwareIdentity {
+    /// With its real casing (Windows NetBIOS env vars are often ALL CAPS).
+    hostname: Option<String>,
     system_model: Option<String>,
     system_manufacturer: Option<String>,
     system_serial: Option<String>,
@@ -22,7 +28,7 @@ struct HardwareIdentity {
     motherboard_manufacturer: Option<String>,
 }
 
-/// Best-effort active console user (Windows: `Win32_ComputerSystem.UserName`).
+/// Best-effort active console user (Windows: whoever is signed in at the console session).
 ///
 /// Returns values like `DOMAIN\\Username` or `COMPUTER\\Username` when available.
 pub fn active_username() -> Option<String> {
@@ -60,23 +66,42 @@ pub fn env_username_fallback() -> Option<String> {
         .filter(|s| !s.is_empty() && !is_machine_account(s))
 }
 
-/// Lightweight periodic resource sample (CPU / memory / system disk) for the
-/// health-history feature. Reuses a persistent [`System`] so CPU% is averaged
-/// over the interval since the previous call (sysinfo needs two refreshes to
-/// produce a meaningful percentage). Cheap (no PowerShell) — safe to call on the
-/// async loop. Prime once with `sys.refresh_cpu_all()` at session start.
-///
-/// `None` when the metrics grant is off, so nothing is sent.
-pub fn collect_resource_metrics(sys: &mut System) -> Option<serde_json::Value> {
-    if !crate::permissions::allowed(crate::permissions::Module::ResourceMetrics) {
-        return None;
-    }
-    let generation =
-        crate::permissions::Generation::capture(crate::permissions::Module::ResourceMetrics)?;
-    let _lease = crate::permissions::WorkerLease::new(generation);
-    sys.refresh_cpu_all();
-    sys.refresh_memory();
+/// The volumes with their sizes. Leaves out their kind and I/O counters, which nothing
+/// here uses and which open every drive.
+fn disks() -> Option<Disks> {
+    Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage()).ok()
+}
 
+/// Periodic resource samples (CPU / memory / system disk) for the health history. Keeps
+/// the previous CPU counters, so CPU% is the average since the previous sample.
+#[derive(Default)]
+pub struct MetricsSampler {
+    baseline: Option<(Generation, System)>,
+}
+
+impl MetricsSampler {
+    /// `None` when the metrics grant is off, and for the first sample under a grant, which
+    /// has nothing to compare with yet.
+    pub fn sample(&mut self) -> Option<serde_json::Value> {
+        let Some(generation) = Generation::capture(Module::ResourceMetrics) else {
+            self.baseline = None;
+            return None;
+        };
+        let _lease = crate::permissions::WorkerLease::new(generation);
+        let known = self.baseline.as_mut().filter(|(g, _)| *g == generation);
+        let Some((_, sys)) = known else {
+            let mut sys = System::new().ok()?;
+            sys.refresh_cpu_usage();
+            self.baseline = Some((generation, sys));
+            return None;
+        };
+        sys.refresh_cpu_usage();
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        Some(resource_metrics(sys, generation))
+    }
+}
+
+fn resource_metrics(sys: &System, generation: Generation) -> serde_json::Value {
     let cpus = sys.cpus();
     let cpu_pct = if cpus.is_empty() {
         0.0
@@ -96,7 +121,7 @@ pub fn collect_resource_metrics(sys: &mut System) -> Option<serde_json::Value> {
     };
 
     // "System" disk = the largest-capacity fixed drive (usually C:).
-    let disks = Disks::new_with_refreshed_list().ok();
+    let disks = disks();
     let (disk_pct, disk_used_gb, disk_total_gb) = disks
         .as_deref()
         .unwrap_or_default()
@@ -114,7 +139,7 @@ pub fn collect_resource_metrics(sys: &mut System) -> Option<serde_json::Value> {
         })
         .unwrap_or((0.0, 0.0, 0.0));
 
-    Some(crate::outbound::stamped(
+    crate::outbound::stamped(
         &crate::outbound::telemetry::Metrics {
             cpu_pct,
             mem_used_mb,
@@ -127,7 +152,7 @@ pub fn collect_resource_metrics(sys: &mut System) -> Option<serde_json::Value> {
             ts: crate::unix_timestamp_secs(),
         },
         Some(generation),
-    ))
+    )
 }
 
 /// Bytes as gigabytes, rounded to two decimals.
@@ -146,9 +171,9 @@ fn clipboard_capability() -> ClipboardCapability {
     }
 }
 
-/// [`collect_agent_info`] on the blocking pool. On Windows it runs several PowerShell/CIM
-/// queries that take seconds, so async code must not call it directly. `None` if the
-/// collection task panicked.
+/// [`collect_agent_info`] on the blocking pool. On Windows the first call runs a
+/// PowerShell/CIM query that takes seconds, so async code must not call it directly.
+/// `None` if the collection task panicked.
 pub async fn collect_agent_info_async() -> Option<serde_json::Value> {
     tokio::task::spawn_blocking(collect_agent_info).await.ok()
 }
@@ -170,13 +195,23 @@ pub fn collect_agent_info() -> serde_json::Value {
         });
     };
     let _lease = crate::permissions::WorkerLease::new(generation);
-    let mut sys = System::new_all().ok();
-    if let Some(sys) = sys.as_mut() {
-        sys.refresh_all();
-    }
+    // Only the processor list and RAM: a full refresh walks every running process.
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing())
+            .with_memory(MemoryRefreshKind::nothing().with_ram()),
+    )
+    .ok();
 
-    // Prefer a WMI/CIM hostname so casing matches Windows (NetBIOS env vars are often ALL CAPS).
-    let hostname = imp::wmi_hostname()
+    let HardwareIdentity {
+        hostname,
+        system_model,
+        system_manufacturer,
+        system_serial,
+        motherboard_model,
+        motherboard_manufacturer,
+    } = imp::hardware_identity();
+    let hostname = hostname
         .or_else(|| System::host_name().ok())
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .or_else(|| std::env::var("HOSTNAME").ok())
@@ -184,13 +219,6 @@ pub fn collect_agent_info() -> serde_json::Value {
     let os_name = System::name().unwrap_or_else(|_| imp::OS_NAME.into());
     let os_version = System::os_version().ok();
     let os_long_version = System::long_os_version().ok();
-    let HardwareIdentity {
-        system_model,
-        system_manufacturer,
-        system_serial,
-        motherboard_model,
-        motherboard_manufacturer,
-    } = imp::hardware_identity();
 
     let cpu_brand = sys
         .as_ref()
@@ -204,7 +232,7 @@ pub fn collect_agent_info() -> serde_json::Value {
     let used_mem_mb = sys.as_ref().map_or(0, |sys| sys.used_memory()) / 1024 / 1024;
     let uptime_secs = System::uptime().unwrap_or_default();
 
-    let disks = Disks::new_with_refreshed_list().ok();
+    let disks = disks();
     let drives: Vec<Drive> = disks
         .as_deref()
         .unwrap_or_default()

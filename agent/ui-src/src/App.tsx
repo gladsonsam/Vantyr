@@ -1,21 +1,43 @@
 import { useCallback, useEffect, useState } from "react";
 import { PasswordGate } from "./components/PasswordGate";
 import { SettingsPanel } from "./components/SettingsPanel";
-import { Spinner } from "./components/AgentUi";
 import { useNativeChromeTheme } from "./hooks/useNativeChromeTheme";
 import { invoke, listen } from "./lib/tauri";
-import type { AppScreen } from "./types";
+import type { AgentConfig, AppScreen, InitialSettings, StatusResponse } from "./types";
+
+const EMPTY_CONFIG: AgentConfig = {
+  server_url: "",
+  agent_name: "",
+  agent_token: "",
+  install_id: "",
+  ui_password_hash: "",
+  auto_update_enabled: false,
+  tray_icon_enabled: true,
+};
+
+async function loadSettings(): Promise<InitialSettings> {
+  const [config, status, appVersion] = await Promise.all([
+    invoke<AgentConfig>("get_config").catch(() => EMPTY_CONFIG),
+    invoke<StatusResponse>("get_status").catch(
+      (): StatusResponse => ({ status: "Error", message: "IPC unavailable" }),
+    ),
+    invoke<string>("get_app_version").catch(() => ""),
+  ]);
+  return { config, status, appVersion };
+}
 
 export default function App() {
   useNativeChromeTheme();
 
   const [screen, setScreen] = useState<AppScreen>("loading");
 
+  const openSettings = useCallback(() => loadSettings().then(setScreen), []);
+
   const checkLock = useCallback(() => {
     invoke<boolean>("has_ui_password")
-      .then((has) => setScreen(has ? "password" : "settings"))
-      .catch(() => setScreen("settings"));
-  }, []);
+      .catch(() => false)
+      .then((has) => (has ? setScreen("password") : openSettings()));
+  }, [openSettings]);
 
   const forceRelock = useCallback(() => {
     setScreen("password");
@@ -34,17 +56,12 @@ export default function App() {
     };
   }, [checkLock, forceRelock]);
 
-  if (screen === "loading") {
-    return (
-      <main className="grid h-full place-items-center text-muted-foreground">
-        <Spinner className="size-6" />
-      </main>
-    );
-  }
+  // Over before a spinner could be more than a flicker.
+  if (screen === "loading") return null;
 
   if (screen === "password") {
-    return <PasswordGate onUnlock={() => setScreen("settings")} />;
+    return <PasswordGate onUnlock={openSettings} />;
   }
 
-  return <SettingsPanel />;
+  return <SettingsPanel initial={screen} />;
 }

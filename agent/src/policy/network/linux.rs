@@ -6,7 +6,7 @@
 //! `network_blocking: "needs_privilege"`.
 
 use anyhow::Result;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Block all outbound internet traffic while keeping the Vantyr server reachable.
 ///
@@ -33,13 +33,11 @@ pub(super) async fn apply_policy(
     hostname: String,
     port: u16,
     _generation: Option<crate::permissions::Generation>,
-) {
+) -> Result<()> {
     if blocked {
-        if let Err(e) = super::run_blocking(move || super::apply_block(&hostname, port)).await {
-            warn!("Failed to apply network block: {e}");
-        }
-    } else if let Err(e) = super::run_blocking(super::remove_block).await {
-        warn!("Failed to remove network block: {e}");
+        super::run_blocking(move || super::apply_block(&hostname, port)).await
+    } else {
+        super::run_blocking(super::remove_block).await
     }
 }
 

@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::SessionChannels;
+use super::{next_outbound, LiveFrame, SessionChannels};
 use crate::config::{AgentStatus, Config};
-use crate::connection::agent_loop::OUTBOUND_CHANNEL_CAP;
+use crate::connection::agent_loop::{FRAME_CHANNEL_CAP, OUTBOUND_CHANNEL_CAP};
+use crate::connection::ws_client::OutboundFrame;
 
 /// The subset of [`Config`](crate::config::Config) that, when changed,
 /// requires tearing down and re-establishing the agent WebSocket. Everything
@@ -34,8 +35,8 @@ pub(super) async fn connect(
 ) -> anyhow::Result<SessionChannels> {
     let (in_tx, in_rx) = mpsc::channel::<Message>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_CHANNEL_CAP);
-    let (ws_out_tx, ws_out_rx) =
-        mpsc::channel::<crate::connection::ws_client::OutboundFrame>(OUTBOUND_CHANNEL_CAP);
+    let (live_tx, mut live_rx) = mpsc::channel::<LiveFrame>(FRAME_CHANNEL_CAP);
+    let (ws_out_tx, ws_out_rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_CHANNEL_CAP);
     let (inbound_text_tx, _) = tokio::sync::broadcast::channel::<String>(256);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (cfg_changed_tx, cfg_changed_rx) = tokio::sync::watch::channel(0u64);
@@ -103,17 +104,17 @@ pub(super) async fn connect(
     });
 
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        while let Some((msg, place)) = next_outbound(&mut out_rx, &mut live_rx).await {
             if !crate::permissions::message_allowed(&msg) {
                 continue;
             }
             let frame = match msg {
-                Message::Text(text) => {
-                    crate::connection::ws_client::OutboundFrame::Text(text.to_string())
-                }
-                Message::Binary(bytes) => {
-                    crate::connection::ws_client::OutboundFrame::Binary(bytes.to_vec())
-                }
+                Message::Text(text) => OutboundFrame::Text(text.to_string()),
+                // `into` takes the buffer over instead of copying it.
+                Message::Binary(bytes) => match place {
+                    Some(place) => OutboundFrame::Paced(bytes.into(), place),
+                    None => OutboundFrame::Binary(bytes.into()),
+                },
                 Message::Close(_) => break,
                 Message::Ping(_) | Message::Pong(_) => continue,
                 _ => continue,
@@ -125,5 +126,10 @@ pub(super) async fn connect(
         let _ = stop_tx.send(true);
     });
 
-    Ok((in_rx, out_tx, writer))
+    Ok(SessionChannels {
+        in_rx,
+        out_tx,
+        live_tx,
+        writer,
+    })
 }

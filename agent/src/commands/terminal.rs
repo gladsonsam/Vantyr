@@ -1,6 +1,9 @@
 //! Interactive terminal (ConPTY on Windows, PTY on Linux); gated server-side.
 
+use std::time::Duration;
+
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::protocol::{TerminalInput, TerminalSession, TerminalSize};
@@ -40,5 +43,47 @@ pub(super) fn resize(cmd: TerminalSize) {
 pub(super) fn close(cmd: TerminalSession) {
     if let Some(sid) = cmd.session_id {
         crate::platform::terminal::close(sid);
+    }
+}
+
+/// Queue a frame from a terminal's reader thread, waiting for room while `open` holds:
+/// a burst of output slows the shell down instead of ending the terminal. False when
+/// the frame could not be sent. Never blocks past `open`, so closing always gets through.
+pub(crate) fn send_waiting(
+    out: &mpsc::Sender<Message>,
+    mut frame: Message,
+    open: impl Fn() -> bool,
+) -> bool {
+    loop {
+        match out.try_send(frame) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(unsent)) if open() => frame = unsent,
+            Err(_) => return false,
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_waits_for_room_and_stops_when_the_terminal_closes() {
+        let (out, mut queue) = mpsc::channel(1);
+        assert!(send_waiting(&out, Message::text("1"), || false));
+        assert!(!send_waiting(&out, Message::text("lost"), || false));
+
+        let sender = out.clone();
+        let burst = std::thread::spawn(move || {
+            (2..20).all(|n| send_waiting(&sender, Message::text(n.to_string()), || true))
+        });
+        for n in 1..20 {
+            assert_eq!(queue.blocking_recv(), Some(Message::text(n.to_string())));
+        }
+        assert!(burst.join().unwrap());
+
+        drop(queue);
+        assert!(!send_waiting(&out, Message::text("x"), || true));
     }
 }

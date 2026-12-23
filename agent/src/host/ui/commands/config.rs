@@ -42,7 +42,7 @@ const fn default_tray_icon_enabled() -> bool {
 pub fn get_config(stored: State<StoredConfig>) -> Config {
     stored.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_config(
     config: SaveConfigPayload,
     stored: State<StoredConfig>,
@@ -114,13 +114,13 @@ pub fn save_config(
     info!("Config saved and hot-reloaded.");
     Ok(())
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_module_permissions() -> Result<serde_json::Value, String> {
     crate::permissions::load()
         .map(|s| s.wire())
         .map_err(|e| e.to_string())
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_module_permission(
     module: crate::permissions::Module,
     enabled: bool,

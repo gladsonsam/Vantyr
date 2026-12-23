@@ -6,14 +6,19 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+use windows::core::PCWSTR;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR,
+    MONITORINFOEXW,
+};
 
 use super::duplication::Duplication;
 use super::source::{Next, ScreenSource, XcapSource};
-use super::CaptureSettings;
+use super::{CaptureSettings, End};
 use crate::capture::geometry::DesktopRect;
 
 /// Enumerate the connected monitors for the dashboard's monitor picker.
@@ -37,16 +42,29 @@ pub(super) struct MonitorSource {
     duplication: Option<Duplication>,
     /// Openings and duplications that failed since the last good frame.
     failures: u32,
+    /// Keep to screenshots until then.
+    retry_at: Option<Instant>,
 }
 
-/// Failures in a row after which this pass keeps to screenshots.
+/// Failures in a row after which duplication is assumed to be unavailable here.
 const MAX_DUPLICATION_FAILURES: u32 = 5;
+
+/// How long to keep to screenshots after so many failures in a row. The first is an
+/// ordinary desktop or display mode change; a few more happen while that settles.
+const fn duplication_retry_delay(failures: u32) -> Duration {
+    match failures {
+        0..=1 => Duration::ZERO,
+        2..MAX_DUPLICATION_FAILURES => Duration::from_millis(250),
+        _ => Duration::from_secs(10),
+    }
+}
 
 pub(super) fn monitor_source(monitor: xcap::Monitor, index: usize) -> MonitorSource {
     MonitorSource {
         screenshots: XcapSource::new(monitor, index),
         duplication: None,
         failures: 0,
+        retry_at: None,
     }
 }
 
@@ -66,11 +84,14 @@ impl MonitorSource {
 
     fn duplication_failed(&mut self, error: &anyhow::Error) {
         self.duplication = None;
-        self.failures += 1;
-        if self.failures == MAX_DUPLICATION_FAILURES {
-            warn!("Desktop duplication keeps failing; using screenshots: {error:#}");
-        } else {
-            info!("Desktop duplication unavailable: {error:#}");
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(Instant::now() + duplication_retry_delay(self.failures));
+        match self.failures {
+            ..MAX_DUPLICATION_FAILURES => info!("Desktop duplication unavailable: {error:#}"),
+            MAX_DUPLICATION_FAILURES => {
+                warn!("Desktop duplication keeps failing; using screenshots: {error:#}");
+            }
+            _ => debug!("Desktop duplication still unavailable: {error:#}"),
         }
     }
 }
@@ -80,16 +101,18 @@ impl ScreenSource for MonitorSource {
         if let Some(duplication) = self.duplication.as_mut() {
             match duplication.wait_for_change(wait) {
                 Ok(false) => return Ok(Next::Unchanged),
-                Ok(true) => self.failures = 0,
+                Ok(true) => {
+                    self.failures = 0;
+                    // A later screenshot must not be compared with one from before this.
+                    self.screenshots.forget();
+                }
                 // Desktop or display mode changed: open again next time.
                 Err(e) => self.duplication_failed(&e),
             }
-            return Ok(match &self.duplication {
-                Some(duplication) => Next::Changed(duplication.picture()),
-                None => Next::Unchanged,
-            });
+            let picture = self.duplication.as_ref().and_then(Duplication::picture);
+            return Ok(picture.map_or(Next::Unchanged, Next::Changed));
         }
-        if self.failures < MAX_DUPLICATION_FAILURES {
+        if self.retry_at.is_none_or(|at| Instant::now() >= at) {
             match self.open_duplication() {
                 Ok(duplication) => {
                     self.duplication = Some(duplication);
@@ -128,7 +151,7 @@ pub(super) fn follow_input_desktop(
     stop: &Arc<AtomicBool>,
     generation: crate::permissions::Generation,
     geometry: &crate::capture::geometry::CaptureSession,
-    mut pass: impl FnMut(Option<&str>) + Send,
+    mut pass: impl FnMut(Option<&str>) -> End + Send,
 ) {
     loop {
         if stop.load(Ordering::Relaxed) || !generation.valid() || !geometry.current() {
@@ -137,42 +160,52 @@ pub(super) fn follow_input_desktop(
         }
         // Every pass owns a fresh OS thread. DXGI/COM or hidden windows created
         // by a previous capturer must not pin the next pass to the old desktop.
-        std::thread::scope(|scope| {
+        let end = std::thread::scope(|scope| {
             let pass = &mut pass;
             let worker = scope.spawn(move || {
                 match crate::capture::secure_desktop::attach_current_thread_to_input_desktop() {
                     Ok(attachment) => {
                         info!("Capture attached to input desktop '{}'.", attachment.name());
-                        pass(Some(attachment.name()));
+                        pass(Some(attachment.name()))
                     }
                     Err(e) => {
                         geometry.invalidate();
                         warn!("Capture: cannot attach to input desktop yet: {e:#}");
+                        End::SourceFailed
                     }
                 }
             });
-            if worker.join().is_err() {
+            worker.join().unwrap_or_else(|_| {
                 geometry.invalidate();
                 warn!("Capture desktop pass panicked; retrying.");
-            }
+                End::SourceFailed
+            })
         });
-        std::thread::sleep(Duration::from_millis(200));
+        // After a switch the next desktop is already there. Anything else needs time
+        // to pass, unless nobody is watching any more.
+        if end != End::DesktopChanged && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
+/// How often to look whether another desktop has the input. This bounds how long the
+/// picture stands still after a lock or an admin prompt appears.
+const DESKTOP_CHECK: Duration = Duration::from_millis(100);
+
 /// Notices when the input desktop switches away from the one a capture pass
-/// attached to. Polls the input-desktop name at most a few times a second, not
-/// every frame.
+/// attached to. Polls the input-desktop name every [`DESKTOP_CHECK`], not every
+/// frame.
 pub(super) struct DesktopWatch<'a> {
     expected: Option<&'a str>,
-    last_check: std::time::Instant,
+    last_check: Instant,
 }
 
 impl<'a> DesktopWatch<'a> {
     pub(super) fn new(expected: Option<&'a str>) -> Self {
         Self {
             expected,
-            last_check: std::time::Instant::now(),
+            last_check: Instant::now(),
         }
     }
 
@@ -180,8 +213,8 @@ impl<'a> DesktopWatch<'a> {
         let Some(expected) = self.expected else {
             return false;
         };
-        if self.last_check.elapsed() >= Duration::from_millis(400) {
-            self.last_check = std::time::Instant::now();
+        if self.last_check.elapsed() >= DESKTOP_CHECK {
+            self.last_check = Instant::now();
             if let Some(current) = crate::capture::secure_desktop::input_desktop_name() {
                 if current != expected {
                     info!(
@@ -195,15 +228,36 @@ impl<'a> DesktopWatch<'a> {
     }
 }
 
+/// Where the monitor sits, in physical pixels. The same source as `xcap`'s getters,
+/// which ask Windows anew for each of the four numbers; this runs twice a frame.
 pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<DesktopRect> {
-    // xcap's Windows API uses EnumDisplaySettingsW DEVMODE dmPosition/dmPels*.
-    let r = DesktopRect {
-        x: m.x().ok()?,
-        y: m.y().ok()?,
-        physical_width: m.width().ok()?,
-        physical_height: m.height().ok()?,
+    // `xcap` reports the handle cut to 32 bits, all that Windows uses of it.
+    let handle = HMONITOR(m.id().ok()? as i32 as isize as *mut std::ffi::c_void);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
     };
-    r.valid().then_some(r)
+    // SAFETY: both structures are live locals that state their size, and the device
+    // name is NUL-terminated within one of them. Display modes fill `Anonymous2`.
+    let position = unsafe {
+        if !GetMonitorInfoW(handle, (&raw mut info).cast()).as_bool() {
+            return None;
+        }
+        let device = PCWSTR(info.szDevice.as_ptr());
+        if !EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &raw mut mode).as_bool() {
+            return None;
+        }
+        mode.Anonymous1.Anonymous2.dmPosition
+    };
+    let rect = DesktopRect {
+        x: position.x,
+        y: position.y,
+        physical_width: mode.dmPelsWidth,
+        physical_height: mode.dmPelsHeight,
+    };
+    rect.valid().then_some(rect)
 }
 
 #[cfg(test)]
@@ -223,16 +277,23 @@ mod tests {
         match source.next(Duration::from_millis(100)) {
             Ok(Next::Changed(picture)) => {
                 assert_eq!((picture.width, picture.height), size);
-                assert_eq!(picture.pixels.len(), (size.0 * size.1 * 4) as usize);
+                assert_eq!(picture.packed().len(), (size.0 * size.1 * 4) as usize);
             }
             Ok(_) => panic!("the first picture always counts as a change"),
             Err(e) => println!("no screenshot: {e:#}"),
         }
+        let place = source.place().1.expect("a place on the desktop");
+        assert_eq!((place.physical_width, place.physical_height), size);
+        assert_eq!(place.x, source.screenshots.monitor.x().unwrap());
+        assert_eq!(place.y, source.screenshots.monitor.y().unwrap());
         match source.duplication.as_mut() {
             Some(duplication) => {
                 let changed = duplication.wait_for_change(Duration::from_millis(500));
                 println!("duplicating {size:?}, change within 500 ms: {changed:?}");
                 assert_eq!(duplication.size(), size);
+                if let Some(picture) = duplication.picture() {
+                    assert_eq!(picture.packed().len(), (size.0 * size.1 * 4) as usize);
+                }
             }
             None => println!("no desktop duplication here; screenshots are used"),
         }

@@ -10,6 +10,8 @@ use tracing::{info, warn};
 
 mod command;
 
+#[cfg(windows)]
+pub use command::supersedes_move;
 use command::{special_key_to_enigo, ControlCommand, KeyTarget};
 
 // Cursor placement and desktop notifications are the OS-specific parts.
@@ -44,6 +46,9 @@ pub struct InputController {
 const MAX_TYPE_TEXT_CHARS: usize = 2_000;
 /// Clamp scroll delta to prevent runaway scrolling from a malformed payload.
 const MAX_SCROLL_NOTCHES: i32 = 20;
+/// Milliseconds X11 holds back each mouse button event, wheel notches included, while
+/// the session waits. Just enough to tell a press from its release by time.
+const X11_BUTTON_DELAY_MS: u32 = 1;
 
 /// Show a message from the dashboard on the device.
 pub fn notify(title: &str, message: &str) {
@@ -56,8 +61,11 @@ fn release_held<T: Copy, E>(held: &mut Vec<T>, mut release: impl FnMut(T) -> Res
 impl InputController {
     /// Initialise the Enigo input backend.
     pub fn new() -> Result<Self> {
-        let enigo = Enigo::new(&Settings::default())
-            .context("Failed to initialise Enigo input controller")?;
+        let settings = Settings {
+            linux_delay: X11_BUTTON_DELAY_MS,
+            ..Settings::default()
+        };
+        let enigo = Enigo::new(&settings).context("Failed to initialise Enigo input controller")?;
         Ok(Self {
             enigo,
             held_keys: Vec::new(),
@@ -86,11 +94,16 @@ impl InputController {
         }
     }
     /// Nothing is held or blocked on the device.
-    fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         self.held_keys.is_empty()
             && self.keyboard.is_idle()
             && self.held_buttons.is_empty()
             && !self.blocking
+    }
+    /// A mouse button is held, so every move on the way matters.
+    #[cfg(windows)]
+    pub fn is_dragging(&self) -> bool {
+        !self.held_buttons.is_empty()
     }
     pub fn cleanup_revoked(&mut self) {
         if self.generation.is_some_and(|g| !g.valid())
@@ -105,12 +118,16 @@ impl InputController {
     }
     /// Parse control JSON, validate permissions/geometry, then inject input.
     pub fn handle_command(&mut self, json: &str) -> Result<()> {
+        self.handle(serde_json::from_str(json)?)
+    }
+
+    /// [`Self::handle_command`] for a command that is already parsed.
+    pub fn handle(&mut self, mut val: serde_json::Value) -> Result<()> {
         anyhow::ensure!(
             crate::permissions::allowed(crate::permissions::Module::RemoteInput),
             "remote input not locally authorized"
         );
         self.cleanup_revoked();
-        let mut val: serde_json::Value = serde_json::from_str(json)?;
         let generation = if val["__module_generation"].is_null() {
             crate::permissions::Generation::capture(crate::permissions::Module::RemoteInput)
         } else {
@@ -294,6 +311,7 @@ impl InputController {
             ControlCommand::Notify { title, message } => notify(&title, &message),
         }
 
+        crate::capture::screen::note_remote_input();
         Ok(())
     }
 }

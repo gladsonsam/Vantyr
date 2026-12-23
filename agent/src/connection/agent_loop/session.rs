@@ -16,34 +16,41 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{interval, interval_at, Instant, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 
-use super::events::{flush_events, push_window_focus, send_session_hello, CLOSED_OUTBOUND};
+use super::events::{
+    flush_events, push_window_focus, send_app_icon_once, send_session_hello, CLOSED_OUTBOUND,
+};
 use super::history::{
     handle_history_ack, pump_history_spool, InFlightFrame, RecallPipeline,
     HISTORY_PUMP_INTERVAL_SECS,
 };
-use super::now_epoch_ms;
-use super::url_session::UrlTracker;
+use super::transport::LiveFrame;
+use super::url_session::{UrlSample, UrlTracker};
+use super::{now_epoch_ms, FRAME_CHANNEL_CAP};
 use crate::config::{AgentStatus, Config};
 use crate::input::remote::InputController;
+use crate::inventory::system_info::{self, MetricsSampler};
 use crate::outbound::{self, telemetry};
-use crate::permissions::{Generation, Module};
+use crate::permissions::{Generation, Module, State};
 use crate::platform::activity_tracker::WindowTracker;
 use crate::platform::keyboard_monitor::InputEvent;
 
-/// How often to poll the foreground window for title/app changes.
-const WINDOW_POLL_INTERVAL_MS: u64 = 200;
+/// The session's one short timer: grant changes, the foreground window and sending the
+/// queued telemetry share it, so that an idle machine is woken once and not three times.
+const TICK_INTERVAL_MS: u64 = 200;
+/// The same while the user is AFK and nothing live is running. Shorter than the first
+/// reconnect delay, so that [`Session::repeat_window_after_reconnect`] sees every drop.
+const TICK_AFK_INTERVAL_MS: u64 = 500;
 
 /// How often to sample the active browser URL (UIAutomation-backed).
 const URL_POLL_INTERVAL_SECS: u64 = 2;
 
-// Adaptive polling while AFK (saves laptop CPU/battery; resumes instantly on activity).
+/// The same while AFK (saves laptop CPU/battery; resumes instantly on activity).
 const URL_POLL_AFK_INTERVAL_SECS: u64 = 10;
-const WINDOW_POLL_AFK_INTERVAL_MS: u64 = 1_000;
 
 /// How often to sample CPU/memory/disk for the health-history feature.
 const METRICS_INTERVAL_SECS: u64 = 60;
@@ -52,6 +59,7 @@ const METRICS_INTERVAL_SECS: u64 = 60;
 /// handles its branches act through ([`SessionHandles`]).
 pub(super) struct RunSessionArgs<'a> {
     pub(super) in_rx: mpsc::Receiver<Message>,
+    pub(super) live_tx: mpsc::Sender<LiveFrame>,
     pub(super) frame_rx: &'a mut mpsc::Receiver<Vec<u8>>,
     pub(super) key_rx: &'a mut mpsc::Receiver<InputEvent>,
     pub(super) kill_report_tx: crate::policy::app_block::KillReportTx,
@@ -85,22 +93,24 @@ struct Session<'a> {
     config_tx: tokio::sync::watch::Sender<Option<Config>>,
     shared_rules: crate::policy::app_block::SharedRules,
 
-    /// Telemetry waiting for the next flush tick.
+    /// Telemetry waiting for the next tick.
     pending_events: Vec<serde_json::Value>,
     /// The module-grant report last sent; a change is re-sent.
     permission_report: serde_json::Value,
+    /// The grants [`Self::permission_report`] was last compared with.
+    permissions_seen: Option<Arc<State>>,
     /// Remote input injection; `None` when the backend is unavailable.
     controller: Option<InputController>,
 
     win_tracker: WindowTracker,
     sent_app_icons: HashSet<String>,
+    icon_tx: mpsc::UnboundedSender<serde_json::Value>,
     url_tracker: UrlTracker,
     /// Cached so we don't query the OS for every event.
     active_user: Option<String>,
     is_afk: bool,
     idle_generation: Option<Generation>,
-    metrics_generation: Option<Generation>,
-    metrics_sys: Option<sysinfo::System>,
+    metrics: Arc<Mutex<MetricsSampler>>,
     last_software_fingerprint: Arc<tokio::sync::Mutex<Option<(u64, Generation)>>>,
     /// Screen-history keyframes handed to the server but not yet acked, keyed by the
     /// spool uid. Dropped wholesale when the session ends, so anything unacked is
@@ -109,12 +119,13 @@ struct Session<'a> {
 
     /// Pollers with a moving deadline: re-armed by their branch and by AFK changes.
     url_sleep: Pin<Box<Sleep>>,
-    window_sleep: Pin<Box<Sleep>>,
+    tick_sleep: Pin<Box<Sleep>>,
 }
 
 pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
     let RunSessionArgs {
         mut in_rx,
+        live_tx,
         frame_rx,
         key_rx,
         kill_report_tx,
@@ -128,11 +139,13 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
 
     // NOTE: `out_tx` writes to the Session 0 service over IPC; the service owns the real WebSocket.
     let permission_report = send_session_hello(&handles.out_tx).await;
-    let mut session = Session::new(handles, permission_report);
+    let (icon_tx, mut icon_rx) = mpsc::unbounded_channel();
+    let mut session = Session::new(handles, permission_report, icon_tx);
 
-    let mut flush_ticker = interval(Duration::from_millis(250));
-    flush_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let live_places = Arc::new(Semaphore::new(FRAME_CHANNEL_CAP));
+
     let mut user_ticker = interval(Duration::from_secs(10));
+    user_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // First software inventory ~1 minute after connect, then periodically (only if changed).
     let mut software_ticker = interval_at(
         Instant::now() + Duration::from_secs(60),
@@ -168,8 +181,8 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
                 Ok(ControlFlow::Continue(()))
             }
 
-            // Telemetry flush, plus the periodic grant housekeeping.
-            _ = flush_ticker.tick() => session.on_flush_tick().await.map(ControlFlow::Continue),
+            // Grant housekeeping, foreground window changes, telemetry flush.
+            () = &mut session.tick_sleep => session.on_tick().await.map(ControlFlow::Continue),
 
             // App block kill reports.
             ev = kill_ev_rx.recv() => {
@@ -180,7 +193,9 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
             }
 
             // Screen and audio frame delivery, in order.
-            frame = frame_rx.recv() => session.on_frame(frame).await.map(ControlFlow::Continue),
+            sent = forward_frame(frame_rx, &live_tx, &live_places) => {
+                sent.map(ControlFlow::Continue)
+            }
 
             // Ship spooled screen-history keyframes (Recall). Woken by the spool writer
             // on each new capture; the ticker below covers backlog drain on reconnect
@@ -193,20 +208,25 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
                 session.pump_history().await.map(ControlFlow::Continue)
             }
 
-            // Active browser URL.
+            // Active browser URL: ask, then take the answer whenever it comes.
             () = &mut session.url_sleep => {
                 session.on_url_poll();
+                Ok(ControlFlow::Continue(()))
+            }
+            sample = session.url_tracker.looked_up() => {
+                session.on_url_sample(sample);
+                Ok(ControlFlow::Continue(()))
+            }
+
+            // App icons, read off this loop. The session holds a sender, so this never closes.
+            Some(icon) = icon_rx.recv() => {
+                session.pending_events.push(icon);
+                session.tick_soon();
                 Ok(ControlFlow::Continue(()))
             }
 
             // Keystrokes / AFK.
             event = key_rx.recv() => Ok(session.on_input_event(event)),
-
-            // Foreground window changes.
-            () = &mut session.window_sleep => {
-                session.on_window_poll();
-                Ok(ControlFlow::Continue(()))
-            }
 
             // Installed-software inventory (only if changed).
             _ = software_ticker.tick() => {
@@ -215,7 +235,10 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
             }
 
             // Resource metrics (CPU/mem/disk) for health history.
-            _ = metrics_ticker.tick() => session.on_metrics_tick().await.map(ControlFlow::Continue),
+            _ = metrics_ticker.tick() => {
+                session.on_metrics_tick();
+                Ok(ControlFlow::Continue(()))
+            }
         };
         match step {
             Ok(ControlFlow::Continue(())) => {}
@@ -229,7 +252,11 @@ pub(super) async fn run_session(args: RunSessionArgs<'_>) -> Result<()> {
 }
 
 impl<'a> Session<'a> {
-    fn new(handles: SessionHandles<'a>, permission_report: serde_json::Value) -> Self {
+    fn new(
+        handles: SessionHandles<'a>,
+        permission_report: serde_json::Value,
+        icon_tx: mpsc::UnboundedSender<serde_json::Value>,
+    ) -> Self {
         let SessionHandles {
             out_tx,
             frame_tx,
@@ -253,15 +280,6 @@ impl<'a> Session<'a> {
             }
         };
 
-        // Resource metrics are sampled on a fixed cadence with a persistent `System`
-        // so CPU% is averaged over the interval; prime it now.
-        let mut metrics_sys = sysinfo::System::new().ok();
-        if crate::permissions::allowed(Module::ResourceMetrics) {
-            if let Some(sys) = metrics_sys.as_mut() {
-                sys.refresh_cpu_all();
-            }
-        }
-
         Self {
             out_tx,
             frame_tx,
@@ -275,29 +293,29 @@ impl<'a> Session<'a> {
             shared_rules,
             pending_events: Vec::new(),
             permission_report,
+            permissions_seen: None,
             controller,
             win_tracker: WindowTracker::new(),
             sent_app_icons: HashSet::new(),
+            icon_tx,
             url_tracker: UrlTracker::default(),
-            active_user: crate::inventory::system_info::active_username()
-                .or_else(crate::inventory::system_info::env_username_fallback),
+            active_user: current_user(),
             is_afk: false,
             idle_generation: Generation::capture(Module::IdleActivity),
-            metrics_generation: None,
-            metrics_sys,
+            metrics: Arc::default(),
             last_software_fingerprint: Arc::new(tokio::sync::Mutex::new(None)),
             history_in_flight: HashMap::new(),
             url_sleep: Box::pin(tokio::time::sleep(Duration::from_secs(
                 URL_POLL_INTERVAL_SECS,
             ))),
-            window_sleep: Box::pin(tokio::time::sleep(Duration::from_millis(
-                WINDOW_POLL_INTERVAL_MS,
-            ))),
+            tick_sleep: Box::pin(tokio::time::sleep(Duration::from_millis(TICK_INTERVAL_MS))),
         }
     }
 
     /// Hand a server command to the dispatcher, or consume a keyframe ack here.
     fn on_server_text(&mut self, text: &str) {
+        // A command may start live work or change a grant; look again soon.
+        self.tick_soon();
         // Keyframe acks are session bookkeeping, not a server command: consume them
         // here and nudge the pump so the next frame ships right away instead of
         // waiting for the tick.
@@ -322,24 +340,41 @@ impl<'a> Session<'a> {
     }
 
     async fn refresh_active_user(&mut self) {
-        // Running PowerShell can block; do it off-thread.
-        let next = tokio::task::spawn_blocking(|| {
-            crate::inventory::system_info::active_username()
-                .or_else(crate::inventory::system_info::env_username_fallback)
-        })
-        .await
-        .ok()
-        .flatten();
-        if next != self.active_user {
-            self.active_user = next;
+        // The OS answers from another process, so ask off this loop's thread.
+        self.active_user = tokio::task::spawn_blocking(current_user)
+            .await
+            .ok()
+            .flatten();
+    }
+
+    /// The short tick: notice grant changes, stop work whose module was revoked, look at
+    /// the foreground window and send the queued telemetry.
+    async fn on_tick(&mut self) -> Result<()> {
+        self.repeat_window_after_reconnect();
+        self.on_grants().await;
+        self.poll_window();
+        // Time-based flush keeps the UI reasonably fresh without spamming frames.
+        flush_events(&self.out_tx, &mut self.pending_events).await?;
+        let live = self.capture_stop.is_some()
+            || self.audio_stop.is_some()
+            || self.controller.as_ref().is_some_and(|c| !c.is_idle());
+        self.tick_sleep
+            .as_mut()
+            .reset(Instant::now() + tick_interval(self.is_afk, live));
+        Ok(())
+    }
+
+    /// Make sure the next tick is no further away than when the user is active.
+    fn tick_soon(&mut self) {
+        let soon = Instant::now() + Duration::from_millis(TICK_INTERVAL_MS);
+        if self.tick_sleep.deadline() > soon {
+            self.tick_sleep.as_mut().reset(soon);
         }
     }
 
-    /// The 250 ms tick: notice grant changes, stop work whose module was revoked and
-    /// send the queued telemetry.
-    async fn on_flush_tick(&mut self) -> Result<()> {
-        self.repeat_window_after_reconnect();
-        let next_idle = Generation::capture(Module::IdleActivity);
+    async fn on_grants(&mut self) {
+        let state = crate::permissions::load_shared().unwrap_or_default();
+        let next_idle = Generation::from_state(&state, Module::IdleActivity);
         if next_idle != self.idle_generation {
             self.idle_generation = next_idle;
             self.is_afk = false;
@@ -349,7 +384,30 @@ impl<'a> Session<'a> {
         if let Some(c) = self.controller.as_mut() {
             c.cleanup_revoked();
         }
-        let next = crate::permissions::load().unwrap_or_default().wire();
+        if !state.enabled(Module::BrowserUrls) {
+            self.url_tracker.reset();
+        }
+        if !state.enabled(Module::LiveScreen) {
+            if let Some(s) = self.capture_stop.take() {
+                s.store(true, Ordering::Relaxed);
+            }
+        }
+        if !state.enabled(Module::LiveAudio) {
+            if let Some(s) = self.audio_stop.take() {
+                s.store(true, Ordering::Relaxed);
+            }
+        }
+        // An unchanged store comes back as the same allocation, which saves building the
+        // report just to find that it says the same.
+        if self
+            .permissions_seen
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, &state))
+        {
+            return;
+        }
+        let next = state.wire();
+        self.permissions_seen = Some(state);
         if next != self.permission_report {
             self.permission_report = next;
             let _ = self
@@ -357,21 +415,6 @@ impl<'a> Session<'a> {
                 .send(Message::text(self.permission_report.to_string()))
                 .await;
         }
-        if !crate::permissions::allowed(Module::BrowserUrls) {
-            self.url_tracker.reset();
-        }
-        if !crate::permissions::allowed(Module::LiveScreen) {
-            if let Some(s) = self.capture_stop.take() {
-                s.store(true, Ordering::Relaxed);
-            }
-        }
-        if !crate::permissions::allowed(Module::LiveAudio) {
-            if let Some(s) = self.audio_stop.take() {
-                s.store(true, Ordering::Relaxed);
-            }
-        }
-        // Time-based flush keeps the UI reasonably fresh without spamming frames.
-        flush_events(&self.out_tx, &mut self.pending_events).await
     }
 
     /// This session outlives the server connection, and the server only trusts a window
@@ -398,20 +441,7 @@ impl<'a> Session<'a> {
             },
             Some(kill.generation),
         ));
-    }
-
-    /// Forward one screen or audio frame. Nothing is dropped here: video frames
-    /// build on each other, and capture already waits while the queue is full.
-    async fn on_frame(&mut self, frame: Option<Vec<u8>>) -> Result<()> {
-        // A closed frame channel means capture stopped; the session stays alive.
-        let Some(frame) = frame else {
-            return Ok(());
-        };
-        let msg = Message::binary(frame);
-        if crate::permissions::message_allowed(&msg) && self.out_tx.send(msg).await.is_err() {
-            anyhow::bail!(CLOSED_OUTBOUND);
-        }
-        Ok(())
+        self.tick_soon();
     }
 
     async fn pump_history(&mut self) -> Result<()> {
@@ -430,8 +460,15 @@ impl<'a> Session<'a> {
         self.url_sleep
             .as_mut()
             .reset(Instant::now() + Duration::from_secs(secs));
-        self.url_tracker
-            .poll(&self.active_user, &mut self.pending_events);
+        self.url_tracker.start_lookup();
+    }
+
+    fn on_url_sample(&mut self, sample: UrlSample) {
+        self.url_tracker.on_lookup(
+            sample,
+            self.active_user.as_deref(),
+            &mut self.pending_events,
+        );
     }
 
     /// Queue a keystroke / AFK / active event. `Break` when the monitor has gone away.
@@ -502,6 +539,7 @@ impl<'a> Session<'a> {
             }
         };
         self.pending_events.push(payload);
+        self.tick_soon();
         ControlFlow::Continue(())
     }
 
@@ -517,9 +555,6 @@ impl<'a> Session<'a> {
         self.url_sleep
             .as_mut()
             .reset(Instant::now() + Duration::from_secs(URL_POLL_AFK_INTERVAL_SECS));
-        self.window_sleep
-            .as_mut()
-            .reset(Instant::now() + Duration::from_millis(WINDOW_POLL_AFK_INTERVAL_MS));
     }
 
     fn leave_afk(&mut self) {
@@ -535,34 +570,24 @@ impl<'a> Session<'a> {
         self.url_sleep
             .as_mut()
             .reset(Instant::now() + Duration::from_secs(URL_POLL_INTERVAL_SECS));
-        self.window_sleep
-            .as_mut()
-            .reset(Instant::now() + Duration::from_millis(WINDOW_POLL_INTERVAL_MS));
     }
 
-    fn on_window_poll(&mut self) {
-        let ms = if self.is_afk {
-            WINDOW_POLL_AFK_INTERVAL_MS
-        } else {
-            WINDOW_POLL_INTERVAL_MS
-        };
-        self.window_sleep
-            .as_mut()
-            .reset(Instant::now() + Duration::from_millis(ms));
-        if !crate::permissions::allowed(Module::WindowActivity) {
+    fn poll_window(&mut self) {
+        // Taken before looking at the window: a grant given in between must not cover it.
+        let generation = Generation::capture_cached(Module::WindowActivity);
+        if generation.is_none() {
             return;
         }
-        let generation = Generation::capture(Module::WindowActivity);
         if let Some(event) = self.win_tracker.poll() {
             // Switching windows is active interaction — speed up screen-history capture.
             self.recall
                 .last_input
                 .store(now_epoch_ms(), Ordering::Relaxed);
+            send_app_icon_once(&event, generation, &mut self.sent_app_icons, &self.icon_tx);
             push_window_focus(
-                event,
+                &event,
                 generation,
-                &self.active_user,
-                &mut self.sent_app_icons,
+                self.active_user.as_deref(),
                 &mut self.pending_events,
             );
         }
@@ -579,28 +604,19 @@ impl<'a> Session<'a> {
         });
     }
 
-    async fn on_metrics_tick(&mut self) -> Result<()> {
+    /// Sample off this loop: asking every volume for its free space can wait on a slow disk.
+    fn on_metrics_tick(&self) {
         if !crate::permissions::allowed(Module::ResourceMetrics) {
-            return Ok(());
+            return;
         }
-        let next_generation = Generation::capture(Module::ResourceMetrics);
-        if self.metrics_generation != next_generation || self.metrics_sys.is_none() {
-            // A new grant: start a fresh baseline instead of reporting across the gap.
-            self.metrics_generation = next_generation;
-            self.metrics_sys = sysinfo::System::new().ok();
-            if let Some(sys) = self.metrics_sys.as_mut() {
-                sys.refresh_cpu_all();
+        let out = self.out_tx.clone();
+        let metrics = self.metrics.clone();
+        tokio::task::spawn_blocking(move || {
+            let sample = metrics.lock().unwrap_or_else(|e| e.into_inner()).sample();
+            if let Some(m) = sample {
+                let _ = out.blocking_send(Message::text(m.to_string()));
             }
-            return Ok(());
-        }
-        if let Some(m) = self
-            .metrics_sys
-            .as_mut()
-            .and_then(crate::inventory::system_info::collect_resource_metrics)
-        {
-            let _ = self.out_tx.send(Message::text(m.to_string())).await;
-        }
-        Ok(())
+        });
     }
 
     /// Release held input, close the open URL session and make a final best-effort
@@ -611,5 +627,87 @@ impl<'a> Session<'a> {
         }
         self.url_tracker.end_session(&mut self.pending_events);
         let _ = flush_events(&self.out_tx, &mut self.pending_events).await;
+    }
+}
+
+/// Forward one screen or audio frame. Nothing is dropped here: video frames build on each
+/// other, and capture already waits while there is no room. Waits for a place before
+/// taking a frame, so a slow connection never holds up the rest of the session.
+///
+/// Cancel-safe: a frame is sent on in the same step that takes it.
+async fn forward_frame(
+    frame_rx: &mut mpsc::Receiver<Vec<u8>>,
+    live_tx: &mpsc::Sender<LiveFrame>,
+    places: &Arc<Semaphore>,
+) -> Result<()> {
+    let place = places.clone().acquire_owned().await?;
+    let Some(frame) = frame_rx.recv().await else {
+        // Capture is gone for good; the session stays alive.
+        return std::future::pending().await;
+    };
+    // There is room: the queue is as long as there are places.
+    live_tx
+        .try_send((frame, place))
+        .map_err(|_| anyhow::anyhow!(CLOSED_OUTBOUND))
+}
+
+/// The signed-in user, as the server's events name them.
+fn current_user() -> Option<String> {
+    system_info::active_username().or_else(system_info::env_username_fallback)
+}
+
+/// How long until the next tick. `live` work (screen, audio, held remote input) keeps the
+/// short one even while the user is away: an admin is looking.
+fn tick_interval(afk: bool, live: bool) -> Duration {
+    Duration::from_millis(if afk && !live {
+        TICK_AFK_INTERVAL_MS
+    } else {
+        TICK_INTERVAL_MS
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_live_frame_waits_until_the_one_before_is_written() {
+        let (frame_tx, mut frame_rx) = mpsc::channel(2);
+        let (live_tx, mut live_rx) = mpsc::channel(1);
+        let places = Arc::new(Semaphore::new(1));
+        frame_tx.try_send(vec![1]).unwrap();
+        frame_tx.try_send(vec![2]).unwrap();
+
+        forward_frame(&mut frame_rx, &live_tx, &places)
+            .await
+            .unwrap();
+        let (first, place) = live_rx.recv().await.unwrap();
+        assert_eq!(first, [1]);
+        tokio::select! {
+            biased;
+            _ = forward_frame(&mut frame_rx, &live_tx, &places) => panic!("must wait"),
+            () = std::future::ready(()) => {}
+        }
+        drop(place);
+        forward_frame(&mut frame_rx, &live_tx, &places)
+            .await
+            .unwrap();
+        assert_eq!(live_rx.recv().await.unwrap().0, [2]);
+
+        drop(live_rx);
+        frame_tx.try_send(vec![3]).unwrap();
+        assert!(forward_frame(&mut frame_rx, &live_tx, &places)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn the_tick_slows_down_only_when_away_and_unwatched() {
+        assert!(tick_interval(true, false) > tick_interval(false, false));
+        assert_eq!(tick_interval(true, true), tick_interval(false, false));
+        // A disconnect and reconnect must never fit between two ticks.
+        assert!(
+            tick_interval(true, false) < crate::connection::reconnect::reconnect_backoff_delay(1)
+        );
     }
 }

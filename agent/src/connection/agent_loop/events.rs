@@ -9,7 +9,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::outbound::{self, telemetry};
-use crate::permissions::{Generation, Module};
+use crate::permissions::Generation;
+use crate::platform::types::WindowEvent;
 
 /// The error when the writer task behind `out_tx` has gone.
 pub(super) const CLOSED_OUTBOUND: &str =
@@ -21,16 +22,7 @@ pub(super) async fn flush_events(
     out_tx: &mpsc::Sender<Message>,
     pending: &mut Vec<serde_json::Value>,
 ) -> Result<()> {
-    pending.retain(|v| {
-        crate::permissions::outbound_allowed(v)
-            && match v["type"].as_str().unwrap_or("") {
-                "keys" => crate::permissions::allowed(Module::KeyboardText),
-                "afk" | "active" => crate::permissions::allowed(Module::IdleActivity),
-                "window_focus" | "app_icon" => crate::permissions::allowed(Module::WindowActivity),
-                "url" | "url_session" => crate::permissions::allowed(Module::BrowserUrls),
-                _ => true,
-            }
-    });
+    crate::permissions::retain_outbound_allowed(pending);
     if pending.is_empty() {
         return Ok(());
     }
@@ -77,38 +69,13 @@ pub(super) async fn send_session_hello(out_tx: &mpsc::Sender<Message>) -> serde_
     permission_report
 }
 
-/// Queue a `window_focus` event, plus the app's icon the first time this
-/// session sees its executable.
+/// Queue a `window_focus` event.
 pub(super) fn push_window_focus(
-    event: crate::platform::types::WindowEvent,
+    event: &WindowEvent,
     generation: Option<Generation>,
-    active_user: &Option<String>,
-    sent_app_icons: &mut HashSet<String>,
+    active_user: Option<&str>,
     pending_events: &mut Vec<serde_json::Value>,
 ) {
-    // Opportunistically upload an app icon once per exe name per session.
-    // This keeps the dashboard snappy without requiring extra round trips.
-    let exe_key = event.app.trim().to_lowercase();
-    if !exe_key.is_empty()
-        && !sent_app_icons.contains(&exe_key)
-        && !event.app_path.trim().is_empty()
-    {
-        // `ExtractIconExW` often fails for our own EXE even with a valid installer icon.
-        // Fall back to the bundled `icons/icon.ico` so Activity shows a tile on the server.
-        let png = crate::platform::activity_tracker::app_icon_png_for_path(&event.app_path, 64);
-        if let Ok(png) = png {
-            pending_events.push(outbound::stamped(
-                &telemetry::AppIcon {
-                    exe_name: &exe_key,
-                    png_base64: &base64::engine::general_purpose::STANDARD.encode(png),
-                    ts: crate::unix_timestamp_secs(),
-                },
-                generation,
-            ));
-        }
-        // Avoid retrying constantly for executables that can't produce icons.
-        sent_app_icons.insert(exe_key);
-    }
     pending_events.push(outbound::stamped(
         &telemetry::WindowFocus {
             title: &event.title,
@@ -117,8 +84,72 @@ pub(super) fn push_window_focus(
             app_path: &event.app_path,
             hwnd: event.hwnd,
             ts: crate::unix_timestamp_secs(),
-            user: active_user.as_deref(),
+            user: active_user,
         },
         generation,
     ));
+}
+
+/// Send an app's icon to `icon_tx` the first time this session sees its executable.
+/// Reading it means loading the executable, so it happens off the session loop.
+pub(super) fn send_app_icon_once(
+    event: &WindowEvent,
+    generation: Option<Generation>,
+    sent_app_icons: &mut HashSet<String>,
+    icon_tx: &mpsc::UnboundedSender<serde_json::Value>,
+) {
+    let Some(exe_name) = new_app(event, sent_app_icons) else {
+        return;
+    };
+    let path = event.app_path.clone();
+    let icon_tx = icon_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(png) = crate::platform::activity_tracker::app_icon_png_for_path(&path, 64) {
+            let _ = icon_tx.send(outbound::stamped(
+                &telemetry::AppIcon {
+                    exe_name: &exe_name,
+                    png_base64: &base64::engine::general_purpose::STANDARD.encode(png),
+                    ts: crate::unix_timestamp_secs(),
+                },
+                generation,
+            ));
+        }
+    });
+}
+
+/// The event's executable name, when it was not in `seen` yet. It is added even if no
+/// icon can be read later, so such an executable is not tried again and again.
+fn new_app(event: &WindowEvent, seen: &mut HashSet<String>) -> Option<String> {
+    let exe_name = event.app.trim().to_lowercase();
+    if exe_name.is_empty() || event.app_path.trim().is_empty() || !seen.insert(exe_name.clone()) {
+        return None;
+    }
+    Some(exe_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_app_is_new_once_and_only_with_a_path() {
+        let window = |app: &str, app_path: &str| WindowEvent {
+            title: String::new(),
+            app: app.into(),
+            app_display: String::new(),
+            app_path: app_path.into(),
+            hwnd: 1,
+        };
+        let mut seen = HashSet::new();
+        assert_eq!(new_app(&window("", ""), &mut seen), None);
+        assert_eq!(new_app(&window("Editor.exe", ""), &mut seen), None);
+        assert_eq!(
+            new_app(&window("Editor.exe", "C:\\Editor.exe"), &mut seen).as_deref(),
+            Some("editor.exe")
+        );
+        assert_eq!(
+            new_app(&window("EDITOR.EXE", "C:\\Editor.exe"), &mut seen),
+            None
+        );
+    }
 }

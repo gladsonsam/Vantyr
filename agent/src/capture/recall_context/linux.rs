@@ -37,11 +37,12 @@ fn bounded_output(command: &mut Command, budget: Duration) -> Result<Vec<u8>, Re
     if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return Err(Reason::ReadFailed);
     }
-    let start = Instant::now();
+    let deadline = Instant::now() + budget;
     let mut out = Vec::new();
     let mut chunk = [0; 4096];
     loop {
-        if start.elapsed() >= budget {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err(Reason::SampleTimeout);
         }
         match stdout.read(&mut chunk) {
@@ -53,6 +54,8 @@ fn bounded_output(command: &mut Command, budget: Duration) -> Result<Vec<u8>, Re
                         Err(Reason::ReadFailed)
                     };
                 }
+                // Output closed, exit imminent: there is no descriptor to wait on.
+                std::thread::sleep(Duration::from_millis(1));
             }
             Ok(n) => {
                 if out.len() + n > 32 * 1024 {
@@ -60,10 +63,18 @@ fn bounded_output(command: &mut Command, budget: Duration) -> Result<Vec<u8>, Re
                 }
                 out.extend_from_slice(&chunk[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut ready = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // Rounded up, so the last fraction of a millisecond is not a spin.
+                // SAFETY: one valid descriptor, owned by `stdout` for the whole call.
+                unsafe { libc::poll(&mut ready, 1, left.as_millis() as i32 + 1) };
+            }
             Err(_) => return Err(Reason::ReadFailed),
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 fn parse(bytes: &[u8], session: &str) -> Result<Snapshot, Reason> {

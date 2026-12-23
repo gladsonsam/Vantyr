@@ -2,22 +2,62 @@
 
 use tracing::{info, warn};
 
+use super::image_paths::ImagePaths;
 use super::{BlockRule, KillEvent};
 
-pub(super) fn scan_and_kill_matching_processes(
+#[derive(Default)]
+pub(super) struct Scanner {
+    paths: ImagePaths,
+}
+
+impl Scanner {
+    pub(super) fn scan_and_kill(
+        &mut self,
+        rules: &[BlockRule],
+        generation: crate::permissions::Generation,
+    ) -> Vec<KillEvent> {
+        self.paths.start_scan();
+        scan_and_kill_matching_processes(rules, generation, &mut self.paths)
+    }
+}
+
+/// Full image path of a process, when it may be opened.
+fn image_path(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut size,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    result
+        .ok()
+        .map(|()| String::from_utf16_lossy(&buf[..size as usize]))
+}
+
+fn scan_and_kill_matching_processes(
     rules: &[BlockRule],
     generation: crate::permissions::Generation,
+    paths: &mut ImagePaths,
 ) -> Vec<KillEvent> {
-    use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
 
     let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
         Ok(h) => h,
@@ -50,24 +90,9 @@ pub(super) fn scan_and_kill_matching_processes(
         let pid = entry.th32ProcessID;
 
         if pid != self_pid && pid != 0 && pid != 4 {
-            let image_path = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-                .ok()
-                .and_then(|h| {
-                    let mut buf = [0u16; 1024];
-                    let mut size = buf.len() as u32;
-                    let r = unsafe {
-                        QueryFullProcessImageNameW(
-                            h,
-                            PROCESS_NAME_FORMAT(0),
-                            PWSTR(buf.as_mut_ptr()),
-                            &raw mut size,
-                        )
-                    };
-                    let _ = unsafe { CloseHandle(h) };
-                    r.ok()
-                        .map(|()| String::from_utf16_lossy(&buf[..size as usize]))
-                });
-            let candidate = image_path.clone().unwrap_or_else(|| exe.clone());
+            let candidate = paths
+                .path(pid, entry.th32ParentProcessID, &exe, image_path)
+                .unwrap_or(exe);
             if let Some(rule) = rules.iter().find(|r| r.matches(&candidate)) {
                 if let Some(kill) = kill_pid(pid, rule, &candidate, generation) {
                     killed.push(kill);

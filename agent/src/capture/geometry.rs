@@ -213,15 +213,17 @@ impl CaptureSession {
         timing: VideoTiming,
         payload: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        let mut state = selection();
-        let geometry = state.publish(&self.id, monitor, rect, w, h)?;
+        // The lock is not kept while the frame is put together: input waits for it.
+        let geometry = selection().publish(&self.id, monitor, rect, w, h)?;
         let metadata = serde_json::to_vec(&serde_json::json!({
             "type": "capture_geometry", "schema_version": 1, "geometry": geometry,
             "keyframe": timing.keyframe, "sequence": timing.sequence,
             "timestamp_us": timing.timestamp_us,
         }))
         .ok()?;
-        let mut frame = vantyr_protocol::frames::VIDEO_FRAME_MAGIC.to_vec();
+        let magic = vantyr_protocol::frames::VIDEO_FRAME_MAGIC;
+        let mut frame = Vec::with_capacity(magic.len() + 4 + metadata.len() + payload.len());
+        frame.extend(magic);
         frame.extend(u32::try_from(metadata.len()).ok()?.to_le_bytes());
         frame.extend(metadata);
         frame.extend(payload);
@@ -235,8 +237,7 @@ impl CaptureSession {
         h: u32,
         mut jpeg: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        let mut state = selection();
-        let f = state.publish(&self.id, monitor, rect, w, h)?;
+        let f = selection().publish(&self.id, monitor, rect, w, h)?;
         let mut data = b"VantyrGeometry\0".to_vec();
         data.extend(
             serde_json::to_vec(

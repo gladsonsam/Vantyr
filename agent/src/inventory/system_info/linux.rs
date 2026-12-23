@@ -129,16 +129,13 @@ pub(super) fn active_console_user() -> Option<String> {
     None
 }
 
-/// No WMI hostname on Linux; callers fall back to `sysinfo`.
-pub(super) fn wmi_hostname() -> Option<String> {
-    None
-}
-
 /// Linux identity comes from SMBIOS/DMI under /sys/class/dmi/id. Note
 /// `product_serial`/`board_serial` are usually root-only (0400), so they
 /// return None for an unprivileged agent — reported honestly as null.
 pub(super) fn hardware_identity() -> HardwareIdentity {
     HardwareIdentity {
+        // Callers fall back to `sysinfo`.
+        hostname: None,
         system_model: linux_dmi("product_name"),
         system_manufacturer: linux_dmi("sys_vendor"),
         system_serial: linux_dmi("product_serial"),

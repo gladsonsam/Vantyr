@@ -2,11 +2,11 @@
 
 use crate::host::log_sources::LogSourceDesc;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_log_sources() -> Vec<LogSourceDesc> {
     crate::host::log_sources::list_log_sources()
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_log_file_tail(kind: String, max_kb: Option<u32>) -> Result<String, String> {
     let max_bytes = (max_kb.unwrap_or(512).min(2048) as usize).saturating_mul(1024);
     let path = crate::host::log_sources::resolve_log_kind(kind.trim())?;
@@ -41,7 +41,7 @@ pub async fn clear_log_file(kind: String) -> Result<(), String> {
     }
 }
 /// Open Explorer on the log file (`explorer /select,<path>` highlights it).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_log_location(kind: String) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;

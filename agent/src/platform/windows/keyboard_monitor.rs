@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! ┌──────────────────────────────────────────────────────────────────┐
-//! │ OS thread: "keyboard-hook"                                      │
+//! │ OS thread: "keyboard-hook" (sleeps in GetMessageW)              │
 //! │   SetWindowsHookExW(WH_KEYBOARD_LL)                             │
 //! │   → decode keystroke (GetAsyncKeyState + ToUnicodeEx)           │
 //! │   → std::sync::mpsc sync_channel (cap 512)                      │
@@ -30,23 +30,35 @@
 //!
 //! Both the decoder thread and the AFK watcher share the same sender so
 //! the agent loop reads all key/idle events from a single receiver.
+//!
+//! Windows holds back every keystroke on the PC until the hook thread has answered, so that
+//! thread only decodes and forwards. A supervisor thread watches the local grant and stops it.
 
 use std::cell::Cell;
 use std::cell::RefCell;
 use tokio::sync::mpsc::Sender;
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
+use windows::core::{HSTRING, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    SetThreadPriority, WaitForSingleObject, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetLastInputInfo, ToUnicodeEx, LASTINPUTINFO, VK_CAPITAL,
     VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW,
+    GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
 };
 
 // ─── Public types ─────────────────────────────────────────────────────────────
@@ -78,7 +90,9 @@ thread_local! {
 // ─── Hook callback ────────────────────────────────────────────────────────────
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && crate::permissions::allowed(crate::permissions::Module::KeyboardText) {
+    // No grant check here: it can read the disk, which would delay the keystroke for the whole
+    // PC. The decoder drops whatever is no longer allowed.
+    if code >= 0 {
         let msg = wparam.0 as u32;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -173,48 +187,101 @@ pub fn start(out_tx: Sender<InputEvent>) -> anyhow::Result<()> {
     tokio::spawn(run_afk_watcher(out_tx.clone()));
     std::thread::Builder::new()
         .name("keyboard-supervisor".into())
-        .spawn(move || loop {
-            while !crate::permissions::allowed(crate::permissions::Module::KeyboardText) {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            let Some(generation) =
-                crate::permissions::Generation::capture(crate::permissions::Module::KeyboardText)
-            else {
-                continue;
-            };
-            let _lease = crate::permissions::WorkerLease::new(generation);
-            let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<String>(512);
-            let tx = out_tx.clone();
-            let decoder = std::thread::spawn(move || run_decoder(raw_rx, tx, generation));
-            unsafe {
-                HOOK_TX.with(|c| *c.borrow_mut() = Some(raw_tx));
-                if let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) {
-                    HOOK_TLS.with(|c| c.set(Some(hook)));
-                    let mut msg = MSG::default();
-                    while generation.valid() {
-                        while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                            &raw mut msg,
-                            None,
-                            0,
-                            0,
-                            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
-                        )
-                        .as_bool()
-                        {
-                            let _ = TranslateMessage(&raw const msg);
-                            DispatchMessageW(&raw const msg);
+        .spawn(move || {
+            let mut watch = GrantWatch::default();
+            loop {
+                let Some(generation) = crate::permissions::Generation::capture(
+                    crate::permissions::Module::KeyboardText,
+                ) else {
+                    watch.wait();
+                    continue;
+                };
+                let lease = crate::permissions::WorkerLease::new(generation);
+                let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<String>(512);
+                let (thread_id_tx, thread_id_rx) = std::sync::mpsc::channel();
+                let tx = out_tx.clone();
+                let decoder = std::thread::spawn(move || run_decoder(raw_rx, tx, generation));
+                let hook = std::thread::Builder::new()
+                    .name("keyboard-hook".into())
+                    .spawn(move || run_hook(raw_tx, &thread_id_tx));
+                if let Ok(hook) = hook {
+                    // The sender is dropped without a value when the hook could not be set.
+                    if let Ok(thread_id) = thread_id_rx.recv() {
+                        while generation.valid_fresh() && !hook.is_finished() {
+                            watch.wait();
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        let _ =
+                            unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
                     }
-                    let _ = UnhookWindowsHookEx(hook);
-                    HOOK_TLS.with(|c| c.set(None));
+                    let _ = hook.join();
                 }
-                HOOK_TX.with(|c| *c.borrow_mut() = None);
+                let _ = decoder.join();
+                drop(lease);
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            let _ = decoder.join();
-            std::thread::sleep(std::time::Duration::from_secs(1));
         })?;
     Ok(())
+}
+
+/// Hold the hook until `WM_QUIT`. The hook callback runs inside `GetMessageW`, so keys are
+/// answered at once and the thread does not wake otherwise.
+fn run_hook(
+    raw_tx: std::sync::mpsc::SyncSender<String>,
+    thread_id_tx: &std::sync::mpsc::Sender<u32>,
+) {
+    unsafe {
+        // Typing waits for this thread, also while something else keeps every core busy.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let mut msg = MSG::default();
+        // Creates the message queue, so a WM_QUIT posted right away is not lost.
+        let _ = PeekMessageW(&raw mut msg, None, 0, 0, PM_NOREMOVE);
+        HOOK_TX.with(|c| *c.borrow_mut() = Some(raw_tx));
+        if let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) {
+            HOOK_TLS.with(|c| c.set(Some(hook)));
+            if thread_id_tx.send(GetCurrentThreadId()).is_ok() {
+                // 0 is WM_QUIT, -1 an error.
+                while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_TLS.with(|c| c.set(None));
+        }
+        HOOK_TX.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Sleeps until the grant store may have changed. The store is replaced by a rename, which
+/// signals a change notification on its directory; the timeout covers anything else.
+#[derive(Default)]
+struct GrantWatch(Option<HANDLE>);
+
+impl GrantWatch {
+    fn wait(&mut self) {
+        const FALLBACK_MS: u32 = 1_000;
+        let Some(handle) = self.0 else {
+            let dir = HSTRING::from(crate::config::config_dir().as_os_str());
+            self.0 =
+                unsafe { FindFirstChangeNotificationW(&dir, false, FILE_NOTIFY_CHANGE_FILE_NAME) }
+                    .ok();
+            // Returns at once when opened: a change just before that is not signalled.
+            if self.0.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return;
+        };
+        let watching = match unsafe { WaitForSingleObject(handle, FALLBACK_MS) } {
+            WAIT_TIMEOUT => true,
+            WAIT_OBJECT_0 => unsafe { FindNextChangeNotification(handle) }.is_ok(),
+            _ => false,
+        };
+        if !watching {
+            let _ = unsafe { FindCloseChangeNotification(handle) };
+            self.0 = None;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 }
 
 // ─── Decoder thread ───────────────────────────────────────────────────────────
@@ -238,14 +305,22 @@ fn run_decoder(
         if !generation.valid() {
             break;
         }
-        match raw_rx.recv_timeout(timeout) {
+        // Nothing buffered means nothing to flush: sleep until a key arrives or the hook ends.
+        let next = if buf.is_empty() {
+            raw_rx
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            raw_rx.recv_timeout(timeout)
+        };
+        match next {
             Ok(ch) => {
                 if !crate::permissions::allowed(crate::permissions::Module::KeyboardText) {
                     buf.clear();
                     continue;
                 }
                 last_key = Instant::now();
-                let context_generation = crate::permissions::Generation::capture(
+                let context_generation = crate::permissions::Generation::capture_cached(
                     crate::permissions::Module::WindowActivity,
                 );
                 let (app, app_display, win) = foreground_window_info();
@@ -376,9 +451,9 @@ async fn run_afk_watcher(out_tx: Sender<InputEvent>) {
             continue;
         }
 
-        let Some(generation) =
-            crate::permissions::Generation::capture(crate::permissions::Module::IdleActivity)
-        else {
+        let Some(generation) = crate::permissions::Generation::capture_cached(
+            crate::permissions::Module::IdleActivity,
+        ) else {
             continue;
         };
         if previous_generation != Some(generation) {

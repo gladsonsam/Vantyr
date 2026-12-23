@@ -1,11 +1,18 @@
-//! Windows system facts: CIM queries through PowerShell, `ipconfig` adapters.
+//! Windows system facts: the signed-in user, machine identity from CIM through
+//! PowerShell, `ipconfig` adapters.
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use serde_json::json;
+use windows::core::PWSTR;
+use windows::Win32::System::RemoteDesktop::{
+    WTSDomainName, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
+    WTSUserName, WTS_INFO_CLASS,
+};
 
-use super::HardwareIdentity;
+use super::{cim, HardwareIdentity};
 
 pub(super) const OS_NAME: &str = "Windows";
 
@@ -21,55 +28,53 @@ fn format_mac(bytes: &[u8]) -> String {
         .join(":")
 }
 
-/// Windows-only: parses the `ConvertTo-Json` output of the CIM queries below.
-/// Linux reads the same facts straight out of `/sys/class/dmi/id`.
-fn parse_first_json_string(raw: &[u8], key: &str) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
-    let obj = if val.is_array() {
-        val.as_array()?.first()?.clone()
-    } else {
-        val
-    };
-    obj.get(key)?
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn powershell_cim_value(class_name: &str, property: &str) -> Option<String> {
-    let script = format!(
-        "Get-CimInstance {class_name} | Select-Object -First 1 {property} | ConvertTo-Json -Compress"
-    );
-    let out = Command::new("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+/// Who is signed in at the machine itself, as `DOMAIN\User`. Asked every few seconds.
+pub(super) fn active_console_user() -> Option<String> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    // No session is attached to the console right now.
+    if session == u32::MAX {
         return None;
     }
-    parse_first_json_string(&out.stdout, property)
+    let user = session_text(session, WTSUserName)?;
+    Some(match session_text(session, WTSDomainName) {
+        Some(domain) => format!("{domain}\\{user}"),
+        None => user,
+    })
 }
 
-/// Active console user from `Win32_ComputerSystem.UserName`.
-pub(super) fn active_console_user() -> Option<String> {
-    powershell_cim_value("Win32_ComputerSystem", "UserName")
-}
-
-/// Prefer a WMI/CIM hostname so casing matches Windows (NetBIOS env vars are often ALL CAPS).
-pub(super) fn wmi_hostname() -> Option<String> {
-    powershell_cim_value("Win32_ComputerSystem", "DNSHostName")
-        .or_else(|| powershell_cim_value("Win32_ComputerSystem", "Name"))
-}
-
-pub(super) fn hardware_identity() -> HardwareIdentity {
-    HardwareIdentity {
-        system_model: powershell_cim_value("Win32_ComputerSystem", "Model"),
-        system_manufacturer: powershell_cim_value("Win32_ComputerSystem", "Manufacturer"),
-        system_serial: powershell_cim_value("Win32_BIOS", "SerialNumber"),
-        motherboard_model: powershell_cim_value("Win32_BaseBoard", "Product"),
-        motherboard_manufacturer: powershell_cim_value("Win32_BaseBoard", "Manufacturer"),
+fn session_text(session: u32, info: WTS_INFO_CLASS) -> Option<String> {
+    let mut text = PWSTR::null();
+    let mut bytes = 0u32;
+    unsafe { WTSQuerySessionInformationW(None, session, info, &raw mut text, &raw mut bytes) }
+        .ok()?;
+    if text.is_null() {
+        return None;
     }
+    let value = unsafe { text.to_string() }.ok();
+    unsafe { WTSFreeMemory(text.0.cast()) };
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// SMBIOS identity and hostname. Neither changes without a restart, so one complete
+/// answer is kept.
+pub(super) fn hardware_identity() -> HardwareIdentity {
+    static KNOWN: OnceLock<HardwareIdentity> = OnceLock::new();
+    if let Some(known) = KNOWN.get() {
+        return known.clone();
+    }
+    let answer = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-Command", cim::SCRIPT])
+        .output()
+        .ok()
+        .and_then(|out| cim::parse(&out.stdout));
+    let Some((identity, complete)) = answer else {
+        return HardwareIdentity::default();
+    };
+    if complete {
+        return KNOWN.get_or_init(|| identity).clone();
+    }
+    identity
 }
 
 pub(super) fn network_adapters() -> Vec<serde_json::Value> {

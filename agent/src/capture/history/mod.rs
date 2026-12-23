@@ -21,9 +21,9 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(windows))]
-use self::linux::ocr_rgba;
+use self::linux::{ocr_rgba, Background};
 #[cfg(windows)]
-use self::windows::ocr_rgba;
+use self::windows::{ocr_rgba, Background};
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,7 +37,8 @@ use tracing::{debug, error, info, warn};
 use xcap::Monitor;
 
 use crate::capture::recall_context::ContextExt;
-use image_ops::{average_hash, downscale, encode_jpeg, hamming};
+use image::RgbaImage;
+use image_ops::{average_hash, downscale, encode_jpeg, fingerprint, hamming};
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -163,6 +164,59 @@ pub struct OcrOutput {
     pub words: Vec<OcrWord>,
 }
 
+// ── Encoding ─────────────────────────────────────────────────────────────────
+
+/// Everything the encoded form of a screenshot depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PictureKey {
+    pixels: u64,
+    jpeg_quality: u8,
+    max_dim: u32,
+    ocr: bool,
+}
+
+/// A screenshot ready to store. Kept per monitor: a window switch or the periodic
+/// keyframe stores every monitor again, and a still one is not worth a second OCR.
+struct Picture {
+    key: PictureKey,
+    width: u32,
+    height: u32,
+    jpeg: Vec<u8>,
+    ocr_text: Option<String>,
+    ocr_words: Vec<OcrWord>,
+    /// OCR broke rather than finding nothing, so the next frame tries again.
+    ocr_failed: bool,
+}
+
+impl Picture {
+    fn encode(screenshot: RgbaImage, key: PictureKey) -> anyhow::Result<Self> {
+        let small = downscale(screenshot, key.max_dim);
+        let mut picture = Self {
+            key,
+            width: small.width(),
+            height: small.height(),
+            jpeg: encode_jpeg(&small, key.jpeg_quality)?,
+            ocr_text: None,
+            ocr_words: Vec::new(),
+            ocr_failed: false,
+        };
+        if key.ocr {
+            match ocr_rgba(small) {
+                Ok(o) if !o.text.trim().is_empty() => {
+                    picture.ocr_text = Some(o.text);
+                    picture.ocr_words = o.words;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!("Screen history OCR failed (continuing without text): {e}");
+                    picture.ocr_failed = true;
+                }
+            }
+        }
+        Ok(picture)
+    }
+}
+
 // ── Capture loop ──────────────────────────────────────────────────────────────
 
 /// Current wall-clock in epoch milliseconds (matches the agent loop's activity stamp).
@@ -171,6 +225,22 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Milliseconds since a frame was last stored, after one capture attempt. A forced
+/// keyframe that could not be stored is retried one interval later, not every tick.
+fn since_stored_after(
+    since_ms: u64,
+    stored: bool,
+    forced: bool,
+    max_gap_ms: u64,
+    interval_ms: u64,
+) -> u64 {
+    match (stored, forced) {
+        (true, _) => 0,
+        (false, true) => since_ms.min(max_gap_ms.saturating_sub(interval_ms)),
+        (false, false) => since_ms,
+    }
 }
 
 /// Spawn the history-capture loop on a dedicated OS thread.
@@ -182,8 +252,8 @@ fn now_ms() -> u64 {
 ///   (`hot_interval_ms`) — "record more when using".
 /// * **Active + quiet**: normal cadence (`interval_ms`).
 ///
-/// Every surviving frame is downscaled, average-hashed (near-duplicates dropped unless
-/// `keyframe_max_gap_ms` forces a heartbeat), OCR'd, JPEG-encoded, and `try_send`s a
+/// Every frame is average-hashed (near-duplicates dropped unless `keyframe_max_gap_ms`
+/// forces a heartbeat), then downscaled, JPEG-encoded, OCR'd, and `try_send`s a
 /// [`HistoryFrame`] on `tx`. Because dedup drops unchanged frames, the resulting frame
 /// *density* tracks real interactivity — the dashboard uses it as an activity signal.
 ///
@@ -237,6 +307,7 @@ pub fn start_history_capture(
             let mut last_hash: Vec<Option<u64>> = vec![None; targets.len()];
             let mut last_context = vec![None; targets.len()];
             let mut last_context_generation = vec![None; targets.len()];
+            let mut last_picture: Vec<Option<Picture>> = targets.iter().map(|_| None).collect();
             // ms since a frame was last *stored*, to enforce keyframe_max_gap_ms.
             let mut since_stored_ms: u64 = initial.keyframe_max_gap_ms; // force first frame
             // ms accumulated toward the current (adaptive) desired interval.
@@ -244,7 +315,7 @@ pub fn start_history_capture(
 
             let mut generation = crate::permissions::Generation::capture(crate::permissions::Module::Recall);
             loop {
-                if generation.is_some_and(|g| !g.valid()) { generation = None; last_hash.fill(None); last_context.fill(None); waited_ms = 0; }
+                if generation.is_some_and(|g| !g.valid()) { generation = None; last_hash.fill(None); last_context.fill(None); last_picture.fill_with(|| None); waited_ms = 0; }
                 if generation.is_none() { generation = crate::permissions::Generation::capture(crate::permissions::Module::Recall); }
                 if stop.load(Ordering::Relaxed) {
                     info!("Screen history capture stopped.");
@@ -314,8 +385,9 @@ pub fn start_history_capture(
                     context.sanitize(context_generations);
                     let signature = context.signature();
                     let context_changed = signature.as_ref().is_some_and(|s| last_context[slot].as_ref() != Some(s));
-                    let small = downscale(rgba, cfg.max_dim);
-                    let hash = average_hash(&small);
+                    // Only the screenshot itself runs at normal priority.
+                    let _background = Background::enter();
+                    let hash = average_hash(&rgba);
 
                     if !force_keyframe {
                         if let Some(prev) = last_hash[slot] {
@@ -326,25 +398,21 @@ pub fn start_history_capture(
                         }
                     }
 
-                    let (ocr_text, ocr_words) = if cfg.ocr {
-                        match ocr_rgba(&small) {
-                            Ok(o) if !o.text.trim().is_empty() => (Some(o.text), o.words),
-                            Ok(_) => (None, Vec::new()),
-                            Err(e) => {
-                                debug!("Screen history OCR failed (continuing without text): {e}");
-                                (None, Vec::new())
-                            }
-                        }
-                    } else {
-                        (None, Vec::new())
+                    let key = PictureKey {
+                        pixels: fingerprint(&rgba),
+                        jpeg_quality: cfg.jpeg_quality.clamp(1, 100),
+                        max_dim: cfg.max_dim,
+                        ocr: cfg.ocr,
                     };
-
-                    let jpeg = match encode_jpeg(&small, cfg.jpeg_quality.clamp(1, 100)) {
-                        Ok(j) => j,
-                        Err(e) => {
-                            warn!("Screen history JPEG encode failed (skipping): {e}");
-                            continue;
-                        }
+                    let picture = match last_picture[slot].take_if(|p| p.key == key) {
+                        Some(picture) => picture,
+                        None => match Picture::encode(rgba, key) {
+                            Ok(picture) => picture,
+                            Err(e) => {
+                                warn!("Screen history JPEG encode failed (skipping): {e}");
+                                continue;
+                            }
+                        },
                     };
 
                     if !generation.is_some_and(|g| g.valid_fresh()) { continue; }
@@ -356,13 +424,14 @@ pub fn start_history_capture(
                         context: Some(context),
                         context_generations,
                         monitor: *idx,
-                        width: small.width(),
-                        height: small.height(),
-                        jpeg,
+                        width: picture.width,
+                        height: picture.height,
+                        jpeg: picture.jpeg.clone(),
                         phash: hash,
-                        ocr_text,
-                        ocr_words,
+                        ocr_text: picture.ocr_text.clone(),
+                        ocr_words: picture.ocr_words.clone(),
                     };
+                    last_picture[slot] = (!picture.ocr_failed).then_some(picture);
 
                     // Non-blocking send: the spool writer drains this promptly, so a
                     // full channel means something is badly wedged — drop rather than
@@ -387,9 +456,13 @@ pub fn start_history_capture(
                 if closed {
                     break;
                 }
-                if stored_any {
-                    since_stored_ms = 0;
-                }
+                since_stored_ms = since_stored_after(
+                    since_stored_ms,
+                    stored_any,
+                    force_keyframe,
+                    cfg.keyframe_max_gap_ms,
+                    desired_ms,
+                );
             }
         })
         .map_err(|e| anyhow::anyhow!("Failed to spawn screen-history thread: {e}"))?;
@@ -399,6 +472,37 @@ pub fn start_history_capture(
 
 #[cfg(test)]
 mod timing_tests {
+    use super::{since_stored_after, Picture, PictureKey};
+
+    #[test]
+    fn a_keyframe_that_could_not_be_stored_waits_an_interval() {
+        assert_eq!(since_stored_after(300_000, true, true, 300_000, 20_000), 0);
+        assert_eq!(
+            since_stored_after(400_000, false, true, 300_000, 20_000),
+            280_000
+        );
+        assert_eq!(
+            since_stored_after(9_000, false, false, 300_000, 20_000),
+            9_000
+        );
+        assert_eq!(since_stored_after(5_000, false, true, 1_000, 20_000), 0);
+    }
+
+    #[test]
+    fn a_picture_is_downscaled_and_remembers_what_it_was_made_from() {
+        let key = PictureKey {
+            pixels: 7,
+            jpeg_quality: 45,
+            max_dim: 100,
+            ocr: false,
+        };
+        let picture = Picture::encode(image::RgbaImage::new(400, 200), key).unwrap();
+        assert_eq!((picture.width, picture.height), (100, 50));
+        assert!(picture.jpeg.starts_with(&[0xff, 0xd8]));
+        assert!(picture.key == key && !picture.ocr_failed);
+        assert!(picture.key != PictureKey { ocr: true, ..key });
+    }
+
     #[test]
     fn screenshot_timestamp_precedes_ocr_and_duration_excludes_it() {
         let (during, captured_at, duration) =

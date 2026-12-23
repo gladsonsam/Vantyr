@@ -19,6 +19,7 @@ import {
 import type {
   AgentConfig,
   DiscoveredServer,
+  InitialSettings,
   LogSourceDesc,
   ManualApplyUpdateResponse,
   ManualUpdateCheckResponse,
@@ -26,7 +27,7 @@ import type {
   StatusResponse,
   UpdateDialogState,
 } from "../types";
-import { ConnectionStatus, Field, Notice, Spinner, TextInput, Toggle } from "./AgentUi";
+import { ConnectionStatus, Field, Notice, TextInput, Toggle } from "./AgentUi";
 import { ClearAllLogsModal, ExitModal, UpdateModal } from "./SettingsModals";
 import { invoke } from "../lib/tauri";
 import { cn, getErrorMessage } from "../lib/utils";
@@ -52,16 +53,24 @@ import { Textarea } from "@vantyr/ui/components/textarea";
 import { moduleLabel } from "@vantyr/ui/lib/moduleLabels";
 
 type ModuleState = { module: string; enabled: boolean; available: boolean; revision: number };
+type ModuleStates = { revision: number; modules: ModuleState[] };
 function ModulePermissions() {
-  const [modules, setModules] = useState<ModuleState[]>([]);
+  const [states, setStates] = useState<ModuleStates>({ revision: -1, modules: [] });
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  // Shown at once, until the change is saved or refused.
+  const [changing, setChanging] = useState<Record<string, boolean>>({});
+  // A reply read before the latest change would undo it on screen.
+  const show = useCallback(
+    (next: ModuleStates) =>
+      setStates((current) => (next.revision > current.revision ? next : current)),
+    [],
+  );
   useEffect(() => {
     let active = true;
     const refresh = () =>
-      invoke<{ modules: ModuleState[] }>("get_module_permissions")
-        .then((state) => {
-          if (active) setModules(state.modules);
+      invoke<ModuleStates>("get_module_permissions")
+        .then((next) => {
+          if (active) show(next);
         })
         .catch((e: unknown) => {
           if (active) setError(getErrorMessage(e));
@@ -72,20 +81,16 @@ function ModulePermissions() {
       active = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [show]);
   async function change(module: string, enabled: boolean) {
-    setBusy(true);
+    setChanging((current) => ({ ...current, [module]: enabled }));
     setError("");
     try {
-      const state = await invoke<{ modules: ModuleState[] }>("set_module_permission", {
-        module,
-        enabled,
-      });
-      setModules(state.modules);
+      show(await invoke<ModuleStates>("set_module_permission", { module, enabled }));
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
-      setBusy(false);
+      setChanging(({ [module]: _done, ...others }) => others);
     }
   }
   return (
@@ -99,11 +104,11 @@ function ModulePermissions() {
           {error}
         </p>
       )}
-      {modules.map((m) => (
+      {states.modules.map((m) => (
         <Label key={m.module} className="flex items-center gap-3 py-1 text-sm font-normal">
           <Checkbox
-            checked={m.enabled}
-            disabled={busy || !m.available}
+            checked={changing[m.module] ?? m.enabled}
+            disabled={m.module in changing || !m.available}
             onCheckedChange={(checked) => void change(m.module, checked)}
           />
           <span>
@@ -123,25 +128,12 @@ const NAV_ITEMS = [
   { id: "logs", label: "Logs", icon: Logs, description: "" },
 ] satisfies Array<{ id: NavId; label: string; icon: typeof Activity; description: string }>;
 
-function defaultConfig(): AgentConfig {
-  return {
-    server_url: "",
-    agent_name: "",
-    agent_token: "",
-    install_id: "",
-    ui_password_hash: "",
-    auto_update_enabled: false,
-    tray_icon_enabled: true,
-  };
-}
-
-export function SettingsPanel() {
+export function SettingsPanel({ initial }: { initial: InitialSettings }) {
   const {
     nav,
     setNav,
     config,
     setConfig,
-    loading,
     saving,
     saveMsg,
     status,
@@ -157,7 +149,6 @@ export function SettingsPanel() {
     adoptMsg,
     discovered,
     scanning,
-    appVersion,
     logSources,
     setLogSourceId,
     logText,
@@ -192,15 +183,7 @@ export function SettingsPanel() {
     adoptWithCode,
     handleExit,
     confirmExit,
-  } = useSettingsModel();
-
-  if (loading) {
-    return (
-      <main className="grid h-full place-items-center text-muted-foreground">
-        <Spinner className="size-6" />
-      </main>
-    );
-  }
+  } = useSettingsModel(initial);
 
   return (
     <main className="flex h-full min-w-0 flex-col bg-background text-foreground">
@@ -210,7 +193,7 @@ export function SettingsPanel() {
           <div className="min-w-0">
             <h1 className="text-base font-semibold tracking-tight">Vantyr Agent</h1>
             <p className="text-[13px] text-muted-foreground">
-              {appVersion ? `v${appVersion}` : "Local settings"}
+              {initial.appVersion ? `v${initial.appVersion}` : "Local settings"}
             </p>
           </div>
         </div>
@@ -380,13 +363,12 @@ export function SettingsPanel() {
 }
 
 /** State and IPC ownership for the local settings window. */
-function useSettingsModel() {
+function useSettingsModel(initial: InitialSettings) {
   const [nav, setNav] = useState<NavId>("dashboard");
-  const [config, setConfig] = useState<AgentConfig>(defaultConfig);
-  const [loading, setLoading] = useState(true);
+  const [config, setConfig] = useState<AgentConfig>(initial.config);
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<{ text: string; ok: boolean } | null>(null);
-  const [status, setStatus] = useState<StatusResponse>({ status: "Disconnected" });
+  const [status, setStatus] = useState<StatusResponse>(initial.status);
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
   const [updateDialog, setUpdateDialog] = useState<UpdateDialogState>(null);
@@ -395,7 +377,6 @@ function useSettingsModel() {
   const [adoptMsg, setAdoptMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [discovered, setDiscovered] = useState<DiscoveredServer[]>([]);
   const [scanning, setScanning] = useState(false);
-  const [appVersion, setAppVersion] = useState("");
   const [logSources, setLogSources] = useState<LogSourceDesc[]>([]);
   const [logSourceId, setLogSourceId] = useState("");
   const [logText, setLogText] = useState("");
@@ -414,6 +395,9 @@ function useSettingsModel() {
   const logViewportRef = useRef<HTMLTextAreaElement | null>(null);
   const logStickToBottomRef = useRef(true);
   const logInitialScrollDoneRef = useRef(false);
+  /** Log reads are numbered, so that a reply overtaken by a newer one is not shown. */
+  const logReadRef = useRef(0);
+  const logShownRef = useRef(0);
   const clearMenuRef = useRef<HTMLDivElement | null>(null);
 
   const activeNav = useMemo(() => NAV_ITEMS.find((item) => item.id === nav) ?? NAV_ITEMS[0], [nav]);
@@ -424,13 +408,6 @@ function useSettingsModel() {
   }, [logSources, logSourceId]);
 
   useEffect(() => {
-    invoke<AgentConfig>("get_config")
-      .then((cfg) => setConfig(cfg))
-      .catch(() => setConfig(defaultConfig()))
-      .finally(() => setLoading(false));
-  }, []);
-
-  useEffect(() => {
     if (nav !== "connection") return;
     const id = setTimeout(() => serverUrlInputRef.current?.focus(), 0);
     return () => clearTimeout(id);
@@ -438,21 +415,19 @@ function useSettingsModel() {
 
   useEffect(() => {
     const poll = async () => {
-      try {
-        setStatus(await invoke<StatusResponse>("get_status"));
-      } catch {
-        setStatus({ status: "Error", message: "IPC unavailable" });
-      }
+      const next = await invoke<StatusResponse>("get_status").catch(
+        (): StatusResponse => ({ status: "Error", message: "IPC unavailable" }),
+      );
+      // Keeping the same object spares the whole panel a render.
+      setStatus((current) =>
+        current.status === next.status && current.message === next.message ? current : next,
+      );
     };
-    poll();
     const id = setInterval(poll, 2000);
     return () => clearInterval(id);
   }, []);
 
   useEffect(() => {
-    invoke<string>("get_app_version")
-      .then(setAppVersion)
-      .catch(() => setAppVersion(""));
     void invoke<LogSourceDesc[]>("list_log_sources")
       .then(setLogSources)
       .catch(() => setLogSources([]));
@@ -461,15 +436,16 @@ function useSettingsModel() {
   const refreshLogs = useCallback(
     async (manual: boolean) => {
       if (manual) setLogsManualRefresh(true);
-      try {
-        setLogText(
-          await invoke<string>("read_log_file_tail", { kind: currentLogSourceId, maxKb: 512 }),
-        );
-      } catch (error: unknown) {
-        setLogText(`(Could not read log: ${getErrorMessage(error)})`);
-      } finally {
-        if (manual) setLogsManualRefresh(false);
+      const read = ++logReadRef.current;
+      const text = await invoke<string>("read_log_file_tail", {
+        kind: currentLogSourceId,
+        maxKb: 512,
+      }).catch((error: unknown) => `(Could not read log: ${getErrorMessage(error)})`);
+      if (read > logShownRef.current) {
+        logShownRef.current = read;
+        setLogText(text);
       }
+      if (manual) setLogsManualRefresh(false);
     },
     [currentLogSourceId],
   );
@@ -478,6 +454,8 @@ function useSettingsModel() {
     if (nav !== "logs") return;
     logStickToBottomRef.current = true;
     logInitialScrollDoneRef.current = false;
+    // Replies still on their way are about the previous log.
+    logShownRef.current = logReadRef.current;
     // Loading the log tail when the Logs pane opens is exactly what an effect is
     // for, and `refreshLogs` only touches state after awaiting the IPC read. The
     // rule flags any effect that transitively sets state, so it can't see that.
@@ -560,6 +538,7 @@ function useSettingsModel() {
     setLogClearMsg(null);
     try {
       await invoke("clear_log_file", { kind: currentLogSourceId });
+      logShownRef.current = logReadRef.current;
       setLogText("");
       setLogClearMsg("Cleared.");
     } catch (error: unknown) {
@@ -693,7 +672,6 @@ function useSettingsModel() {
     setNav,
     config,
     setConfig,
-    loading,
     saving,
     saveMsg,
     status,
@@ -709,7 +687,6 @@ function useSettingsModel() {
     adoptMsg,
     discovered,
     scanning,
-    appVersion,
     logSources,
     setLogSourceId,
     logText,

@@ -20,7 +20,7 @@ pub struct DiscoverMdnsOpts {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn discover_vantyr_mdns_servers(
     opts: DiscoverMdnsOpts,
 ) -> Vec<crate::connection::mdns::DiscoveredServer> {

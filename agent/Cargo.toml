@@ -120,6 +120,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Storage_FileSystem",
+    # Reconnect as soon as the network is back (connection/ws_client/windows.rs).
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Graphics_Gdi",
     # Live screen: desktop duplication (capture/screen/duplication.rs).
     "Win32_Graphics_Direct3D",

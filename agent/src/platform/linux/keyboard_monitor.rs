@@ -158,7 +158,14 @@ pub fn can_read_input_devices() -> bool {
     false
 }
 
-fn spawn_reader(mut file: std::fs::File, shared: Arc<Shared>) {
+/// How often a reader with no input checks whether it must stop.
+const READER_CHECK_MS: libc::c_int = 250;
+/// Pause after each burst of input: a moving mouse alone reports up to 1000 times a second,
+/// and the kernel queues events meanwhile.
+const READER_PAUSE: Duration = Duration::from_millis(50);
+
+/// Read every device on one thread that sleeps in `poll` until there is input.
+fn spawn_reader(mut devices: Vec<std::fs::File>, shared: Arc<Shared>) {
     let leases: Vec<_> = [shared.keyboard_generation, shared.idle_generation]
         .into_iter()
         .flatten()
@@ -166,67 +173,105 @@ fn spawn_reader(mut file: std::fs::File, shared: Arc<Shared>) {
         .collect();
     std::thread::spawn(move || {
         let _leases = leases;
-        let mut buf = [0u8; EVENT_SIZE];
-        loop {
-            if shared.stop.load(Ordering::Relaxed)
-                || !shared.keyboard_generation.is_some_and(|g| g.valid())
-                    && !shared.idle_generation.is_some_and(|g| g.valid())
-            {
-                break;
-            }
-            if let Err(e) = file.read_exact(&mut buf) {
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
+        while !devices.is_empty()
+            && !shared.stop.load(Ordering::Relaxed)
+            && (shared.keyboard_generation.is_some_and(|g| g.valid())
+                || shared.idle_generation.is_some_and(|g| g.valid()))
+        {
+            match wait_readable(&devices, READER_CHECK_MS) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => {
+                    warn!("Keyboard capture stopped: poll failed: {e}");
+                    break;
                 }
-                break;
             }
-            if !shared.keyboard_generation.is_some_and(|g| g.valid())
-                && !crate::permissions::allowed(crate::permissions::Module::IdleActivity)
-            {
-                continue;
+            devices.retain_mut(|device| drain_device(device, |event| on_event(&shared, event)));
+            std::thread::sleep(READER_PAUSE);
+        }
+    });
+}
+
+/// Wait until a device has input (or has gone away); `false` on timeout.
+fn wait_readable(devices: &[std::fs::File], timeout_ms: libc::c_int) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut fds: Vec<libc::pollfd> = devices
+        .iter()
+        .map(|device| libc::pollfd {
+            fd: device.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `fds` is a valid array of its own length for the duration of the call.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if ready >= 0 {
+        return Ok(ready > 0);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::Interrupted {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+
+/// Hand on every queued event of a non-blocking device; `false` once the device is gone.
+fn drain_device(device: &mut impl Read, mut on_event: impl FnMut(&[u8; EVENT_SIZE])) -> bool {
+    let mut event = [0u8; EVENT_SIZE];
+    loop {
+        match device.read_exact(&mut event) {
+            Ok(()) => on_event(&event),
+            Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
+fn on_event(shared: &Shared, buf: &[u8; EVENT_SIZE]) {
+    let etype = u16::from_ne_bytes([buf[16], buf[17]]);
+    let code = u16::from_ne_bytes([buf[18], buf[19]]);
+    let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+    if etype != EV_KEY {
+        return;
+    }
+    if !shared.keyboard_generation.is_some_and(|g| g.valid())
+        && !crate::permissions::allowed(crate::permissions::Module::IdleActivity)
+    {
+        return;
+    }
+    match code {
+        KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
+            shared.shift.store(value != 0, Ordering::Relaxed);
+        }
+        KEY_CAPSLOCK => {
+            if value == 1 {
+                shared.caps.fetch_xor(true, Ordering::Relaxed);
             }
-            let etype = u16::from_ne_bytes([buf[16], buf[17]]);
-            let code = u16::from_ne_bytes([buf[18], buf[19]]);
-            let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
-            if etype != EV_KEY {
-                continue;
-            }
-            match code {
-                KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
-                    shared.shift.store(value != 0, Ordering::Relaxed);
+        }
+        _ => {
+            // value: 0=release, 1=press, 2=autorepeat.
+            if value == 1 || value == 2 {
+                shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                if !shared.keyboard_generation.is_some_and(|g| g.valid()) {
+                    return;
                 }
-                KEY_CAPSLOCK => {
-                    if value == 1 {
-                        shared.caps.fetch_xor(true, Ordering::Relaxed);
+                let action = decode(
+                    code,
+                    shared.shift.load(Ordering::Relaxed),
+                    shared.caps.load(Ordering::Relaxed),
+                );
+                let mut b = shared.buffer.lock().unwrap_or_else(|e| e.into_inner());
+                match action {
+                    KeyAction::Text(c) => b.push(c),
+                    KeyAction::Newline => b.push('\n'),
+                    KeyAction::Backspace => {
+                        b.pop();
                     }
-                }
-                _ => {
-                    // value: 0=release, 1=press, 2=autorepeat.
-                    if value == 1 || value == 2 {
-                        shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
-                        if !shared.keyboard_generation.is_some_and(|g| g.valid()) {
-                            continue;
-                        }
-                        let action = decode(
-                            code,
-                            shared.shift.load(Ordering::Relaxed),
-                            shared.caps.load(Ordering::Relaxed),
-                        );
-                        let mut b = shared.buffer.lock().unwrap_or_else(|e| e.into_inner());
-                        match action {
-                            KeyAction::Text(c) => b.push(c),
-                            KeyAction::Newline => b.push('\n'),
-                            KeyAction::Backspace => {
-                                b.pop();
-                            }
-                            KeyAction::Ignore => {}
-                        }
-                    }
+                    KeyAction::Ignore => {}
                 }
             }
         }
-    });
+    }
 }
 
 fn flush_buffer(shared: &Shared, tx: &Sender<InputEvent>) {
@@ -246,7 +291,7 @@ fn flush_buffer(shared: &Shared, tx: &Sender<InputEvent>) {
         std::mem::take(&mut *b)
     };
     let context_generation =
-        crate::permissions::Generation::capture(crate::permissions::Module::WindowActivity);
+        crate::permissions::Generation::capture_cached(crate::permissions::Module::WindowActivity);
     let win = if crate::permissions::allowed(crate::permissions::Module::WindowActivity) {
         super::activity_tracker::current_window()
     } else {
@@ -272,10 +317,9 @@ fn flush_buffer(shared: &Shared, tx: &Sender<InputEvent>) {
 fn start_generation(out_tx: Sender<InputEvent>, shared: Arc<Shared>) -> anyhow::Result<()> {
     shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
 
-    // Open every readable evdev device and read it on its own thread. Non-keyboard
-    // devices only emit keycodes we don't map (mouse BTN_*, etc.), so they're
-    // harmless to read.
-    let mut opened = 0usize;
+    // Open every readable evdev device. Non-keyboard devices only emit keycodes we
+    // don't map (mouse BTN_*, etc.), so they're harmless to read.
+    let mut devices = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/dev/input") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -288,10 +332,7 @@ fn start_generation(out_tx: Sender<InputEvent>, shared: Arc<Shared>) -> anyhow::
                 .custom_flags(0x800)
                 .open(entry.path())
             {
-                Ok(file) => {
-                    spawn_reader(file, shared.clone());
-                    opened += 1;
-                }
+                Ok(file) => devices.push(file),
                 Err(e) => {
                     tracing::debug!("keyboard_monitor: cannot open {:?}: {e}", entry.path());
                 }
@@ -299,14 +340,18 @@ fn start_generation(out_tx: Sender<InputEvent>, shared: Arc<Shared>) -> anyhow::
         }
     }
 
-    if opened == 0 {
+    if devices.is_empty() {
         warn!(
             "Keyboard capture unavailable: no readable /dev/input/event* devices. \
              Add the agent user to the 'input' group or run elevated."
         );
         return Ok(());
     }
-    info!("Keyboard capture started (evdev): reading {opened} input device(s).");
+    info!(
+        "Keyboard capture started (evdev): reading {} input device(s).",
+        devices.len()
+    );
+    spawn_reader(devices, shared.clone());
 
     // Flusher: emit buffered keystrokes on size/silence thresholds.
     let flush_shared = shared.clone();
@@ -394,19 +439,21 @@ pub fn start(out_tx: Sender<InputEvent>) -> anyhow::Result<()> {
                 std::thread::sleep(Duration::from_millis(250));
             }
             let shared = Arc::new(Shared {
-                keyboard_generation: crate::permissions::Generation::capture(
+                keyboard_generation: crate::permissions::Generation::capture_cached(
                     crate::permissions::Module::KeyboardText,
                 ),
-                idle_generation: crate::permissions::Generation::capture(
+                idle_generation: crate::permissions::Generation::capture_cached(
                     crate::permissions::Module::IdleActivity,
                 ),
                 ..Shared::default()
             });
             let _ = start_generation(out_tx.clone(), shared.clone());
-            while crate::permissions::Generation::capture(crate::permissions::Module::KeyboardText)
-                == shared.keyboard_generation
-                && crate::permissions::Generation::capture(crate::permissions::Module::IdleActivity)
-                    == shared.idle_generation
+            while crate::permissions::Generation::capture_cached(
+                crate::permissions::Module::KeyboardText,
+            ) == shared.keyboard_generation
+                && crate::permissions::Generation::capture_cached(
+                    crate::permissions::Module::IdleActivity,
+                ) == shared.idle_generation
             {
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -418,4 +465,43 @@ pub fn start(out_tx: Sender<InputEvent>) -> anyhow::Result<()> {
                 .clear();
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    fn key_event(code: u16, value: i32) -> [u8; EVENT_SIZE] {
+        let mut event = [0u8; EVENT_SIZE];
+        event[16..18].copy_from_slice(&EV_KEY.to_ne_bytes());
+        event[18..20].copy_from_slice(&code.to_ne_bytes());
+        event[20..].copy_from_slice(&value.to_ne_bytes());
+        event
+    }
+
+    #[test]
+    fn a_device_is_drained_in_order_and_dropped_when_unplugged() {
+        use std::io::Write;
+        let (mut keyboard, device) = UnixStream::pair().unwrap();
+        device.set_nonblocking(true).unwrap();
+        let mut devices = vec![std::fs::File::from(OwnedFd::from(device))];
+        assert!(!wait_readable(&devices, 0).unwrap());
+
+        for code in [30, 48] {
+            keyboard.write_all(&key_event(code, 1)).unwrap();
+        }
+        assert!(wait_readable(&devices, 1_000).unwrap());
+        let mut codes = Vec::new();
+        let mut take = |event: &[u8; EVENT_SIZE]| {
+            codes.push(u16::from_ne_bytes([event[18], event[19]]));
+        };
+        assert!(drain_device(&mut devices[0], &mut take));
+        assert_eq!(codes, [30, 48]);
+
+        drop(keyboard);
+        assert!(wait_readable(&devices, 1_000).unwrap());
+        assert!(!drain_device(&mut devices[0], |_| {}));
+    }
 }

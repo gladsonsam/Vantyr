@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::modules::Module;
-use super::store::{load, remote_disable, with_cached, State};
+use super::store::{load_shared, remote_disable, with_cached, State};
 
 /// A lease belongs to exactly one locally authorized generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -14,8 +14,13 @@ pub struct Generation {
 }
 impl Generation {
     pub fn capture(module: Module) -> Option<Self> {
-        let s = load().ok()?;
+        let s = load_shared().ok()?;
         Self::from_state(&s, module)
+    }
+    /// [`Self::capture`] from the cache [`super::allowed`] reads (at most 100 ms old), for
+    /// pollers. Safe on anything sent: the final writer checks the fence against the store.
+    pub fn capture_cached(module: Module) -> Option<Self> {
+        with_cached(|s| Self::from_state(s, module))
     }
     pub fn from_state(s: &State, module: Module) -> Option<Self> {
         s.modules.get(&module).filter(|g| g.enabled).map(|g| Self {
@@ -27,7 +32,7 @@ impl Generation {
         Self::from_state(s, self.module) == Some(self)
     }
     pub fn valid_fresh(self) -> bool {
-        load().is_ok_and(|s| self.matches(&s))
+        load_shared().is_ok_and(|s| self.matches(&s))
     }
     pub fn valid(self) -> bool {
         with_cached(|s| self.matches(s))

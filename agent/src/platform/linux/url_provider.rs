@@ -7,6 +7,7 @@
 
 pub use crate::platform::types::ActiveUrl;
 
-pub fn active_url() -> Option<ActiveUrl> {
-    None
+/// Look up the active browser tab and answer on `reply`; a dropped `reply` means none.
+pub fn lookup_active_url(reply: tokio::sync::oneshot::Sender<Option<ActiveUrl>>) {
+    let _ = reply.send(None);
 }

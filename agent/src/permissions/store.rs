@@ -2,7 +2,13 @@
 //! short-lived in-process cache.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::OpenOptions, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
 
 use super::modules::{Module, MODULES};
 use crate::outbound::replies::{ModuleDisableAck, ModuleDisableFailed, ModuleState, ModuleStates};
@@ -126,7 +132,7 @@ fn path() -> PathBuf {
     }
     crate::config::config_path().with_file_name("module-permissions.json")
 }
-pub(super) fn read(p: &std::path::Path) -> anyhow::Result<State> {
+pub(super) fn read(p: &Path) -> anyhow::Result<State> {
     match std::fs::read(p) {
         Ok(b) => Ok(serde_json::from_slice(&b)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
@@ -135,7 +141,102 @@ pub(super) fn read(p: &std::path::Path) -> anyhow::Result<State> {
 }
 /// Reads use the same cross-process lock as writes (including on Windows rename).
 pub fn load() -> anyhow::Result<State> {
-    transaction(|_| Ok(()), false).map(|(s, _)| s)
+    load_shared().map(|s| State::clone(&s))
+}
+/// [`load`] without the copy. An unchanged store returns the same allocation, so
+/// `Arc::ptr_eq` is a cheap "nothing changed" (the reverse does not hold).
+pub fn load_shared() -> anyhow::Result<Arc<State>> {
+    load_shared_at(&SNAPSHOT, &path())
+}
+
+/// A file changed this recently is parsed again on every read: two writes within one
+/// timestamp tick would otherwise look like one.
+const SETTLED_AFTER: Duration = Duration::from_secs(2);
+/// The file is parsed at least this often even when its stamp never moves.
+const REPARSE_AFTER: Duration = Duration::from_secs(5);
+
+/// What identifies one written version of the store file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: u64,
+}
+impl Stamp {
+    /// `None` when the file is too fresh (or its time too odd) to be told apart by stamp.
+    fn settled(meta: &std::fs::Metadata, now: SystemTime) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        if now.duration_since(modified).ok()? < SETTLED_AFTER {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            inode: meta.ino(),
+        })
+    }
+}
+
+/// The last parsed store, plus the lock file handle reads keep open: background loops read
+/// the grants many times a second, and each open costs a filesystem (and antivirus) round trip.
+pub(super) struct Snapshot {
+    path: PathBuf,
+    lock: File,
+    stamp: Option<Stamp>,
+    parsed_at: Instant,
+    state: Arc<State>,
+}
+static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+
+pub(super) fn load_shared_at(
+    snapshot: &Mutex<Option<Snapshot>>,
+    p: &Path,
+) -> anyhow::Result<Arc<State>> {
+    let mut slot = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    // Taken out, so any error below forgets the handle and the state.
+    let (lock, known) = match slot.take().filter(|s| s.path == p) {
+        Some(s) => (s.lock, Some((s.stamp, s.parsed_at, s.state))),
+        None => (open_lock(p)?, None),
+    };
+    lock.lock()?;
+    // Stamped before reading: an edit in between only causes one more parse.
+    let stamp = std::fs::metadata(p)
+        .ok()
+        .and_then(|meta| Stamp::settled(&meta, SystemTime::now()));
+    let (parsed_at, state) = match known {
+        Some((old, parsed_at, state))
+            if stamp.is_some() && old == stamp && parsed_at.elapsed() < REPARSE_AFTER =>
+        {
+            (parsed_at, state)
+        }
+        _ => (Instant::now(), Arc::new(read(p)?)),
+    };
+    lock.unlock()?;
+    *slot = Some(Snapshot {
+        path: p.to_owned(),
+        lock,
+        stamp,
+        parsed_at,
+        state: state.clone(),
+    });
+    Ok(state)
+}
+/// Open the store's lock file, creating it and its directory as needed.
+fn open_lock(p: &Path) -> anyhow::Result<File> {
+    let parent = p
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+    std::fs::create_dir_all(parent)?;
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(p.with_extension("lock"))?)
 }
 pub(super) fn transaction<T>(
     f: impl FnOnce(&mut State) -> anyhow::Result<T>,
@@ -144,22 +245,16 @@ pub(super) fn transaction<T>(
     transaction_at(&path(), f, write)
 }
 pub(super) fn transaction_at<T>(
-    p: &std::path::Path,
+    p: &Path,
     f: impl FnOnce(&mut State) -> anyhow::Result<T>,
     write: bool,
 ) -> anyhow::Result<(State, T)> {
     let parent = p
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(p.with_extension("lock"))?;
+    let lock = open_lock(p)?;
     lock.lock()?;
-    let mut state = read(&p)?;
+    let mut state = read(p)?;
     let result = f(&mut state)?;
     if write {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -171,7 +266,7 @@ pub(super) fn transaction_at<T>(
         }
         serde_json::to_writer(&mut tmp, &state)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(&p).map_err(|e| e.error)?;
+        tmp.persist(p).map_err(|e| e.error)?;
         #[cfg(unix)]
         std::fs::File::open(parent)?.sync_all()?;
     }
@@ -180,7 +275,7 @@ pub(super) fn transaction_at<T>(
 /// Grants are cached briefly for source loops/input latency. Every process
 /// refreshes under the cross-process file lock at least every 100ms. Local
 /// mutations invalidate immediately. A read error replaces the cache with off.
-static CACHE: std::sync::Mutex<Option<(std::time::Instant, State)>> = std::sync::Mutex::new(None);
+static CACHE: Mutex<Option<(Instant, Arc<State>)>> = Mutex::new(None);
 fn invalidate_cache() {
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -191,9 +286,9 @@ pub(super) fn with_cached<T>(f: impl FnOnce(&State) -> T) -> T {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache
         .as_ref()
-        .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(100))
+        .is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(100))
     {
-        *cache = Some((std::time::Instant::now(), load().unwrap_or_default()));
+        *cache = Some((Instant::now(), load_shared().unwrap_or_default()));
     }
     f(&cache.as_ref().unwrap().1)
 }

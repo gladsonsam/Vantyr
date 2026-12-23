@@ -4,6 +4,8 @@
 //! privileged service pipe and the settings UI — plus the agent's own log files.
 
 mod agent;
+#[cfg(any(windows, test))]
+mod binary_line;
 #[cfg(windows)]
 pub mod ipc;
 mod launch;

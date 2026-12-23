@@ -5,7 +5,7 @@ import { invoke } from "../lib/tauri";
 import { Button } from "@vantyr/ui/components/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@vantyr/ui/components/card";
 
-export function PasswordGate({ onUnlock }: { onUnlock: () => void }) {
+export function PasswordGate({ onUnlock }: { onUnlock: () => Promise<void> }) {
   const [pw, setPw] = useState("");
   const [error, setError] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -17,7 +17,7 @@ export function PasswordGate({ onUnlock }: { onUnlock: () => void }) {
     try {
       await invoke("verify_ui_password", { password: pw });
       setError(false);
-      onUnlock();
+      await onUnlock();
     } catch {
       setError(true);
       setPw("");

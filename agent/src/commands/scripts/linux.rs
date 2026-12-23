@@ -38,26 +38,7 @@ pub(super) async fn run_shell(shell: &str, script: &str, timeout_dur: Duration) 
     }
 }
 
-async fn shell_available(shell: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {shell}")])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 async fn run_unix_shell(shell: &str, script: &str, timeout_dur: Duration) -> RunOutcome {
-    if shell == "bash" && !shell_available("bash").await {
-        return RunOutcome {
-            ok: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: Some("bash is not available on this host".into()),
-        };
-    }
-
     let mut cmd = Command::new(shell);
     protect_child_on_timeout(&mut cmd);
     cmd.arg("-c").arg(script);
@@ -75,7 +56,11 @@ async fn run_unix_shell(shell: &str, script: &str, timeout_dur: Duration) -> Run
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
-            error: Some(e.to_string()),
+            error: Some(if e.kind() == std::io::ErrorKind::NotFound {
+                format!("{shell} is not available on this host")
+            } else {
+                e.to_string()
+            }),
         },
         Err(_) => RunOutcome {
             ok: false,
@@ -90,6 +75,21 @@ async fn run_unix_shell(shell: &str, script: &str, timeout_dur: Duration) -> Run
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_script_reports_its_output_and_a_missing_shell_its_name() {
+        let limit = Duration::from_secs(10);
+        let r = run_unix_shell("sh", "echo out; echo err >&2; exit 3", limit).await;
+        assert_eq!((r.ok, r.exit_code), (false, Some(3)));
+        assert_eq!((r.stdout.as_str(), r.stderr.as_str()), ("out\n", "err\n"));
+
+        let r = run_unix_shell("vantyr-no-such-shell", "true", limit).await;
+        assert_eq!(
+            r.error.as_deref(),
+            Some("vantyr-no-such-shell is not available on this host")
+        );
+    }
+
     #[tokio::test]
     async fn cancellation_kills_shell_and_background_group() {
         let dir = tempfile::tempdir().unwrap();

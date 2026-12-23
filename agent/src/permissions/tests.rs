@@ -1,6 +1,7 @@
 use super::fence::{admit_command_in, command_allowed_in, outbound_allowed_in, prepare_binary_in};
-use super::store::{read, transaction, transaction_at};
+use super::store::{load_shared_at, read, transaction, transaction_at};
 use super::*;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 /// Temporary stores are thread-local, but worker counts are process-global.
 /// Reserve disjoint revision ranges so parallel fixtures cannot share a key.
 fn worker_test_state() -> State {
@@ -38,8 +39,8 @@ fn final_recall_writer_preserves_pixels_identity_and_closes_secondary_regrant_ra
     payload.extend_from_slice(&(h.len() as u32).to_le_bytes());
     payload.extend(h);
     payload.extend([7, 8, 9]);
-    let queued = tag_recall_binary(payload.clone(), recall, metadata);
-    let decode = |b: Vec<u8>| {
+    let queued = Bytes::from(tag_recall_binary(payload.clone(), recall, metadata));
+    let decode = |b: Bytes| {
         let n = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
         (
             serde_json::from_slice::<serde_json::Value>(&b[8..8 + n]).unwrap(),
@@ -56,12 +57,12 @@ fn final_recall_writer_preserves_pixels_identity_and_closes_secondary_regrant_ra
     assert_eq!(after["captured_at"], header["captured_at"]);
     assert_eq!(jpeg, vec![7, 8, 9]);
     // Missing secondary fence never grants metadata, even while module enabled.
-    let (old, _) = decode(prepare_binary_in(&tag_binary(payload, recall), &state).unwrap());
+    let (old, _) = decode(prepare_binary_in(&tag_binary(payload, recall).into(), &state).unwrap());
     assert!(old["context"]["window"]["app"].is_null());
     state.local_set(Module::Recall, false).unwrap();
     state.local_set(Module::Recall, true).unwrap();
     assert!(prepare_binary_in(&queued, &state).is_none());
-    assert!(prepare_binary_in(b"VGN1", &state).is_none());
+    assert!(prepare_binary_in(&Bytes::from_static(b"VGN1"), &state).is_none());
 }
 #[test]
 fn parallel_worker_fixtures_keep_exact_counts() {
@@ -290,6 +291,29 @@ fn binary_fence_preserves_existing_payload() {
     assert_eq!(&b[8 + n..], payload);
 }
 #[test]
+fn a_live_frame_leaves_without_its_fence_and_without_a_copy() {
+    let mut state = State::default();
+    state.local_set(Module::LiveScreen, true).unwrap();
+    let granted = Generation::from_state(&state, Module::LiveScreen);
+    let picture = vec![9u8; 64];
+    let queued = Bytes::from(tag_binary(picture.clone(), granted));
+    let sent = prepare_binary_in(&queued, &state).unwrap();
+    assert_eq!(sent, picture);
+    assert_eq!(sent.as_ptr(), queued[queued.len() - 64..].as_ptr());
+
+    with_test_store(&state, || {
+        assert_eq!(
+            prepare_message(Message::Binary(queued.clone())),
+            Some(Message::Binary(sent))
+        );
+        // Never without a fence.
+        assert_eq!(prepare_message(Message::binary(picture)), None);
+    });
+    state.local_set(Module::LiveScreen, false).unwrap();
+    state.local_set(Module::LiveScreen, true).unwrap();
+    assert_eq!(prepare_binary_in(&queued, &state), None);
+}
+#[test]
 fn typed_registry_and_input_commands() {
     assert!(serde_json::from_str::<Module>("\"unknown\"").is_err());
     for command in [
@@ -397,4 +421,68 @@ fn invalid_ids_and_overflow_fail_without_grant() {
     s.revision = u64::MAX;
     assert!(s.local_set(Module::Recall, true).is_err());
     assert!(!s.enabled(Module::Recall));
+}
+
+/// Pretend the store was last written `secs` ago.
+fn age_store(p: &std::path::Path, secs: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+#[test]
+fn unchanged_store_is_not_parsed_again_and_any_write_is_seen_at_once() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("permissions.json");
+    let slot = Mutex::new(None);
+    assert!(!load_shared_at(&slot, &p).unwrap().enabled(Module::Files));
+    transaction_at(&p, |s| s.local_set(Module::Files, true), true).unwrap();
+    age_store(&p, 60);
+    let first = load_shared_at(&slot, &p).unwrap();
+    assert!(first.enabled(Module::Files));
+    assert!(Arc::ptr_eq(&first, &load_shared_at(&slot, &p).unwrap()));
+    for enabled in [false, true, false] {
+        transaction_at(&p, |s| s.local_set(Module::Files, enabled), true).unwrap();
+        assert_eq!(
+            load_shared_at(&slot, &p).unwrap().enabled(Module::Files),
+            enabled
+        );
+    }
+}
+#[test]
+fn a_freshly_written_store_is_never_trusted_by_its_stamp() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("permissions.json");
+    let slot = Mutex::new(None);
+    transaction_at(&p, |s| s.local_set(Module::Files, true), true).unwrap();
+    let first = load_shared_at(&slot, &p).unwrap();
+    assert!(!Arc::ptr_eq(&first, &load_shared_at(&slot, &p).unwrap()));
+}
+#[test]
+fn a_store_that_becomes_unreadable_drops_the_remembered_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("permissions.json");
+    let slot = std::sync::Mutex::new(None);
+    transaction_at(&p, |s| s.local_set(Module::Files, true), true).unwrap();
+    age_store(&p, 60);
+    assert!(load_shared_at(&slot, &p).unwrap().enabled(Module::Files));
+    std::fs::write(&p, b"corrupt").unwrap();
+    assert!(load_shared_at(&slot, &p).is_err());
+    std::fs::remove_file(&p).unwrap();
+    assert!(!load_shared_at(&slot, &p).unwrap().enabled(Module::Files));
+}
+#[test]
+fn queued_events_are_filtered_against_the_current_grants() {
+    let mut s = State::default();
+    s.local_set(Module::Files, true).unwrap();
+    let good = stamp(
+        serde_json::json!({"type":"file_chunk"}),
+        Generation::from_state(&s, Module::Files),
+    );
+    with_test_store(&s, || {
+        let mut events = vec![good.clone(), serde_json::json!({"type":"keys"})];
+        retain_outbound_allowed(&mut events);
+        assert_eq!(events, vec![good]);
+    });
 }

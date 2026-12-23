@@ -14,14 +14,16 @@ use crate::config::{StoredBlockRule, StoredScheduleWindow};
 use crate::policy::schedule;
 
 // Process enumeration and termination are the only OS-specific parts.
+#[cfg(any(windows, test))]
+mod image_paths;
 #[cfg(not(windows))]
 mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(windows))]
-use self::linux::scan_and_kill_matching_processes;
+use self::linux::Scanner;
 #[cfg(windows)]
-use self::windows::scan_and_kill_matching_processes;
+use self::windows::Scanner;
 
 // ── Rule types ────────────────────────────────────────────────────────────────
 
@@ -113,9 +115,18 @@ pub fn new_kill_report_tx() -> KillReportTx {
 pub async fn run_enforcer(rules: SharedRules, kill_tx: KillReportTx) {
     let mut poll = tokio::time::interval(Duration::from_secs(2));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut scanner = Scanner::default();
     loop {
         poll.tick().await;
-        if !crate::permissions::allowed(crate::permissions::Module::AppPolicy) {
+        // Usually nothing is blocked right now: find that out without touching the grants.
+        let active: Vec<BlockRule> = rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|r| schedule::is_active_now_local(&r.schedules))
+            .cloned()
+            .collect();
+        if active.is_empty() {
             continue;
         }
         let Some(generation) =
@@ -123,21 +134,16 @@ pub async fn run_enforcer(rules: SharedRules, kill_tx: KillReportTx) {
         else {
             continue;
         };
-        let _lease = crate::permissions::WorkerLease::new(generation);
-        let active: Vec<BlockRule> = {
-            let lock = rules.lock().unwrap_or_else(|e| e.into_inner());
-            if lock.is_empty() {
-                continue;
-            }
-            lock.iter()
-                .filter(|r| schedule::is_active_now_local(&r.schedules))
-                .cloned()
-                .collect()
-        };
-        if active.is_empty() {
-            continue;
-        }
-        let kills = scan_and_kill_matching_processes(&active, generation);
+        let lease = crate::permissions::WorkerLease::new(generation);
+        // Off the async workers: a scan looks at every process on the machine.
+        let (scanner_back, kills) = tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            let kills = scanner.scan_and_kill(&active, generation);
+            (scanner, kills)
+        })
+        .await
+        .unwrap_or_default();
+        scanner = scanner_back;
         if !kills.is_empty() {
             if let Some(tx) = kill_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 for ev in kills {

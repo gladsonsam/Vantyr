@@ -12,11 +12,6 @@ import {
 } from "@vantyr/ui/components/dialog";
 import { Field as FieldPrimitive, FieldDescription, FieldLabel } from "@vantyr/ui/components/field";
 import { Input } from "@vantyr/ui/components/input";
-import { Spinner as SpinnerPrimitive } from "@vantyr/ui/components/spinner";
-
-export function Spinner({ className }: { className?: string }) {
-  return <SpinnerPrimitive className={className} />;
-}
 
 export function Field({
   label,

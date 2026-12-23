@@ -19,9 +19,12 @@
 //! frames are evicted first, degrading to "we kept the most recent N hours" rather
 //! than filling the user's disk.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -36,6 +39,8 @@ const MAGIC: &[u8; 4] = b"VRF1";
 const EXT: &str = "vrf";
 /// Default disk budget for spooled keyframes (bytes).
 pub const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// How long a listing of the spool directory is relied on.
+const RELIST_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Metadata header stored alongside the JPEG bytes in each spool file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,11 +84,39 @@ pub struct SpooledFrame {
     pub jpeg: Vec<u8>,
 }
 
+/// What is in the spool directory: file name to size. Names are zero-padded epoch-ms,
+/// so their order is chronological.
+#[derive(Debug)]
+struct Index {
+    files: BTreeMap<String, u64>,
+    bytes: u64,
+    listed_at: Instant,
+}
+
+impl Index {
+    fn add(&mut self, name: String, len: u64) {
+        self.bytes += len;
+        if let Some(replaced) = self.files.insert(name, len) {
+            self.bytes -= replaced;
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some(len) = self.files.remove(name) {
+            self.bytes -= len;
+        }
+    }
+}
+
 /// A bounded, durable FIFO of keyframes awaiting server acknowledgement.
+///
+/// Captures, uploads and acks work from a listing kept in memory, shared by clones. It
+/// is renewed now and then to adopt frames another user's agent left in the directory.
 #[derive(Debug, Clone)]
 pub struct Spool {
     dir: PathBuf,
     max_bytes: u64,
+    index: Arc<Mutex<Index>>,
 }
 
 impl Spool {
@@ -91,7 +124,16 @@ impl Spool {
     pub fn new(dir: PathBuf, max_bytes: u64) -> Result<Self> {
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating screen spool dir {}", dir.display()))?;
-        Ok(Self { dir, max_bytes })
+        let index = Arc::new(Mutex::new(list(&dir)?));
+        Ok(Self {
+            dir,
+            max_bytes,
+            index,
+        })
+    }
+
+    fn index(&self) -> MutexGuard<'_, Index> {
+        self.index.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Append a captured keyframe. Returns the assigned `uid`.
@@ -161,15 +203,30 @@ impl Spool {
             )
         })?;
 
+        let len = MAGIC.len() + 4 + header_bytes.len() + frame.jpeg.len();
+        self.index().add(name, len as u64);
         self.enforce_budget();
         Ok(uid)
     }
 
     /// Oldest-first paths of frames awaiting acknowledgement, capped at `limit`.
     pub fn pending(&self, limit: usize) -> Vec<PathBuf> {
-        let mut paths = self.entries();
-        paths.truncate(limit);
-        paths.into_iter().map(|(p, _)| p).collect()
+        let mut index = self.index();
+        if index.listed_at.elapsed() >= RELIST_AFTER {
+            match list(&self.dir) {
+                Ok(renewed) => *index = renewed,
+                Err(e) => {
+                    warn!("{e:#}");
+                    index.listed_at = Instant::now();
+                }
+            }
+        }
+        index
+            .files
+            .keys()
+            .take(limit)
+            .map(|name| self.dir.join(name))
+            .collect()
     }
 
     /// Number of frames currently spooled.
@@ -178,7 +235,7 @@ impl Spool {
     /// [`Self::pending`] — so this is test-only rather than dead in every build.
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.entries().len()
+        self.index().files.len()
     }
 
     /// Read one spool file back into a sendable frame.
@@ -203,7 +260,10 @@ impl Spool {
 
     /// Drop an acknowledged frame. Missing files are not an error — a duplicate
     /// ack (or a concurrent eviction) is a benign race, not a failure.
-    pub fn remove(path: &Path) {
+    pub fn remove(&self, path: &Path) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            self.index().remove(name);
+        }
         if let Err(e) = fs::remove_file(path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 warn!("Screen spool: failed to remove {}: {e}", path.display());
@@ -211,47 +271,49 @@ impl Spool {
         }
     }
 
-    /// Spool files (oldest first) with their sizes, skipping temp/foreign files.
-    fn entries(&self) -> Vec<(PathBuf, u64)> {
-        let Ok(rd) = fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(PathBuf, u64)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some(EXT) {
-                    return None;
-                }
-                let len = e.metadata().ok()?.len();
-                Some((path, len))
-            })
-            .collect();
-        // Filenames are zero-padded epoch-ms, so lexical order is chronological.
-        out.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
-        out
-    }
-
     /// Evict oldest frames until the spool fits its disk budget.
     fn enforce_budget(&self) {
-        let entries = self.entries();
-        let mut total: u64 = entries.iter().map(|(_, n)| *n).sum();
-        if total <= self.max_bytes {
-            return;
-        }
         let mut evicted = 0u32;
-        for (path, len) in entries {
-            if total <= self.max_bytes {
-                break;
-            }
-            Self::remove(&path);
-            total = total.saturating_sub(len);
+        loop {
+            let oldest = {
+                let index = self.index();
+                if index.bytes <= self.max_bytes {
+                    break;
+                }
+                index.files.keys().next().map(|name| self.dir.join(name))
+            };
+            let Some(oldest) = oldest else { break };
+            self.remove(&oldest);
             evicted += 1;
         }
         if evicted > 0 {
             debug!("Screen spool over budget: evicted {evicted} oldest keyframe(s).");
         }
     }
+}
+
+/// The spool files in `dir` with their sizes, skipping temp/foreign files.
+fn list(dir: &Path) -> Result<Index> {
+    let mut index = Index {
+        files: BTreeMap::new(),
+        bytes: 0,
+        listed_at: Instant::now(),
+    };
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("listing screen spool dir {}", dir.display()))?
+        .flatten()
+    {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if Path::new(&name).extension().and_then(|s| s.to_str()) != Some(EXT) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            index.add(name, meta.len());
+        }
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -393,7 +455,7 @@ mod tests {
         assert!((loaded.header.ocr_words[0].x - 0.1).abs() < 1e-6);
         assert_eq!(loaded.jpeg, vec![7u8; 128]);
 
-        Spool::remove(&pending[0]);
+        spool.remove(&pending[0]);
         assert_eq!(spool.len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -443,6 +505,43 @@ mod tests {
         assert_eq!(remaining, sorted);
         assert_eq!(*remaining.last().unwrap(), 1_700_000_005_000);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reopened_spool_knows_what_is_on_disk_and_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Spool::new(dir.path().to_owned(), DEFAULT_MAX_BYTES).unwrap();
+        let spool = open();
+        for ms in [3_000, 1_000, 2_000] {
+            spool.push(&frame(ms)).unwrap();
+        }
+        fs::write(dir.path().join("half.vrf.tmp"), b"x").unwrap();
+
+        let reopened = open();
+        assert_eq!(reopened.pending(10), spool.pending(10));
+        assert_eq!(reopened.pending(2).len(), 2);
+        assert_eq!(reopened.index().bytes, spool.index().bytes);
+
+        // A frame another process left behind turns up with the next listing.
+        let other = dir.path().join("0000000000500-other.vrf");
+        fs::copy(spool.pending(1).remove(0), &other).unwrap();
+        assert_eq!(spool.len(), 3);
+        if let Some(long_ago) = Instant::now().checked_sub(RELIST_AFTER) {
+            spool.index().listed_at = long_ago;
+            assert_eq!(spool.pending(1), std::slice::from_ref(&other));
+        }
+        spool.remove(&other);
+
+        // A clone removes from the same spool; an unknown or repeated file is harmless.
+        let first = spool.pending(1).remove(0);
+        spool.clone().remove(&first);
+        spool.remove(&first);
+        assert_eq!(spool.len(), 2);
+        assert!(!first.exists());
+        for path in spool.pending(10) {
+            spool.remove(&path);
+        }
+        assert_eq!(spool.index().bytes, 0);
     }
 
     #[test]

@@ -4,9 +4,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::modules::{command_module, Module};
-use super::store::{load, with_cached, State};
+use super::store::{load_shared, with_cached, State};
 use super::workers::{Generation, WorkerLease};
 use crate::capture::recall_context::ContextExt;
+use tokio_tungstenite::tungstenite::Bytes;
 use vantyr_protocol::frames::{AUDIO_FRAME_MAGIC, HISTORY_FRAME_MAGIC};
 use vantyr_protocol::{Gate, ServerCommand};
 
@@ -25,7 +26,7 @@ pub fn tag_message(
         Message::Text(t) => Message::text(
             stamp(serde_json::from_str(&t).unwrap_or_default(), generation).to_string(),
         ),
-        Message::Binary(b) => Message::binary(tag_binary(b.to_vec(), generation)),
+        Message::Binary(b) => Message::binary(tag_binary(b.into(), generation)),
         other => other,
     }
 }
@@ -36,10 +37,15 @@ pub fn tag_binary(b: Vec<u8>, generation: Option<Generation>) -> Vec<u8> {
     // Serializing a plain struct cannot fail; if it ever did, an empty header makes the
     // final writer drop the frame (fail closed) instead of sending it unfenced.
     let header = serde_json::to_vec(&g).unwrap_or_default();
-    let mut result = b"VGN1".to_vec();
+    fenced(&header, &b)
+}
+/// `VGN1`, the header's length, the header, the payload.
+fn fenced(header: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(8 + header.len() + payload.len());
+    result.extend_from_slice(b"VGN1");
     result.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    result.extend(header);
-    result.extend(b);
+    result.extend_from_slice(header);
+    result.extend_from_slice(payload);
     result
 }
 #[derive(Serialize, Deserialize)]
@@ -64,13 +70,10 @@ pub fn tag_recall_binary(
         context_generations,
     })
     .unwrap_or_default();
-    let mut result = b"VGN1".to_vec();
-    result.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    result.extend(header);
-    result.extend(b);
-    result
+    fenced(&header, &b)
 }
-pub(super) fn prepare_binary_in(b: &[u8], state: &State) -> Option<Vec<u8>> {
+/// The payload, once its fence holds. Live frames come back as a view of the same bytes.
+pub(super) fn prepare_binary_in(b: &Bytes, state: &State) -> Option<Bytes> {
     let n = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize;
     let start = 8usize.checked_add(n)?;
     let fence: BinaryFence = serde_json::from_slice(b.get(8..start)?).ok()?;
@@ -86,7 +89,7 @@ pub(super) fn prepare_binary_in(b: &[u8], state: &State) -> Option<Vec<u8>> {
         return None;
     }
     if module != Module::Recall {
-        return Some(payload.to_vec());
+        return Some(b.slice(start..));
     }
     let hlen = u32::from_le_bytes(payload.get(4..8)?.try_into().ok()?) as usize;
     if hlen > 1024 * 1024 {
@@ -105,23 +108,26 @@ pub(super) fn prepare_binary_in(b: &[u8], state: &State) -> Option<Vec<u8>> {
         }
     }
     let header_bytes = serde_json::to_vec(&header).ok()?;
-    let mut output = HISTORY_FRAME_MAGIC.to_vec();
+    let jpeg = payload.get(hend..)?;
+    let mut output =
+        Vec::with_capacity(HISTORY_FRAME_MAGIC.len() + 4 + header_bytes.len() + jpeg.len());
+    output.extend_from_slice(HISTORY_FRAME_MAGIC);
     output.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
     output.extend(header_bytes);
-    output.extend_from_slice(payload.get(hend..)?);
-    Some(output)
+    output.extend_from_slice(jpeg);
+    Some(output.into())
 }
 /// Only the final network writer strips internal fences; IPC preserves them.
 pub fn prepare_message(
     msg: tokio_tungstenite::tungstenite::Message,
 ) -> Option<tokio_tungstenite::tungstenite::Message> {
     use tokio_tungstenite::tungstenite::Message;
-    if !message_allowed(&msg) {
-        return None;
-    }
     match msg {
         Message::Text(t) => {
             let mut v: serde_json::Value = serde_json::from_str(&t).ok()?;
+            if !outbound_allowed(&v) {
+                return None;
+            }
             fn strip(v: &mut serde_json::Value) {
                 if v["type"] == "keys" {
                     let context_ok =
@@ -152,9 +158,11 @@ pub fn prepare_message(
         }
         Message::Binary(b) if b.starts_with(b"VGN1") => {
             // Fresh authoritative read at the last writer: pump/enqueue checks are not enough.
-            let state = load().ok()?;
-            prepare_binary_in(&b, &state).map(Message::binary)
+            let state = load_shared().ok()?;
+            prepare_binary_in(&b, &state).map(Message::Binary)
         }
+        // As in `message_allowed`: never send an unfenced frame.
+        Message::Binary(_) => None,
         other => Some(other),
     }
 }
@@ -195,7 +203,7 @@ pub(super) fn admit_command_in(s: &State, v: serde_json::Value) -> Option<serde_
     Some(stamp(v, generation))
 }
 pub fn admit_command(v: serde_json::Value) -> Option<serde_json::Value> {
-    admit_command_in(&load().unwrap_or_default(), v)
+    admit_command_in(&load_shared().unwrap_or_default(), v)
 }
 
 /// Final socket/IPC boundary: discard previously queued sensitive payloads.
@@ -240,7 +248,15 @@ pub(super) fn outbound_allowed_in(s: &State, v: &serde_json::Value) -> bool {
     event_module(v).is_none_or(|m| generation.is_some_and(|g| g.module == m))
 }
 pub fn outbound_allowed(v: &serde_json::Value) -> bool {
-    outbound_allowed_in(&load().unwrap_or_default(), v)
+    outbound_allowed_in(&load_shared().unwrap_or_default(), v)
+}
+/// Drop the queued events that may no longer leave, checked against one fresh read.
+pub fn retain_outbound_allowed(events: &mut Vec<serde_json::Value>) {
+    if events.is_empty() {
+        return;
+    }
+    let state = load_shared().unwrap_or_default();
+    events.retain(|v| outbound_allowed_in(&state, v));
 }
 pub fn message_allowed(msg: &tokio_tungstenite::tungstenite::Message) -> bool {
     use tokio_tungstenite::tungstenite::Message;

@@ -9,7 +9,6 @@ Fast, lightweight, and easy-to-use — get the URL from the currently focused br
 - ⚡ **Ultra Fast** — Uses native platform APIs (UI Automation on Windows) for sub-millisecond extraction
 - 🌐 **Multi-Browser** — Chrome, Firefox, Brave, Zen (more coming soon)
 - 🖥️ **Cross-Platform** — Windows (full support), macOS & Linux (planned)
-- 📦 **Simple API** — Two functions: `is_browser_active()` and `get_active_browser_url()`
 
 ## 📦 Installation
 
@@ -26,51 +25,15 @@ Or via the CLI:
 cargo add browser-url
 ```
 
-## 🚀 Quick Start
-
-```rust
-use browser_url::{get_active_browser_url, is_browser_active};
-
-fn main() {
-    if !is_browser_active() {
-        println!("No browser window is currently focused.");
-        return;
-    }
-
-    match get_active_browser_url() {
-        Ok(info) => {
-            println!("URL:        {}", info.url);
-            println!("Title:      {}", info.title);
-            println!("Browser:    {} ({:?})", info.browser_name, info.browser_type);
-            println!("Process ID: {}", info.process_id);
-            println!("Position:   ({}, {})", info.window_position.x, info.window_position.y);
-            println!("Size:       {}x{}", info.window_position.width, info.window_position.height);
-        }
-        Err(e) => eprintln!("Error: {e}"),
-    }
-}
-```
-
 ## 🔧 API
 
-### `is_browser_active() -> bool`
+Vantyr's copy keeps only what a background poller needs:
 
-Returns `true` if the currently focused window is a recognized browser.
-
-### `get_active_browser_url() -> Result<BrowserInfo, BrowserInfoError>`
-
-Extracts full browser information from the active window, including the URL, title, browser type, process ID, and window position/size.
-
-#### `BrowserInfo`
-
-| Field             | Type             | Description                             |
-| ----------------- | ---------------- | --------------------------------------- |
-| `url`             | `String`         | The URL from the browser address bar    |
-| `title`           | `String`         | The window title                        |
-| `browser_name`    | `String`         | Application name (e.g. "Google Chrome") |
-| `browser_type`    | `BrowserType`    | Enum variant (Chrome, Firefox, etc.)    |
-| `process_id`      | `u64`            | OS process ID                           |
-| `window_position` | `WindowPosition` | x, y, width, height                     |
+- `active_browser()` says which browser, if any, owns the focused window. Upstream's
+  `get_active_browser_url()` asked this twice per call and is gone.
+- `UrlReader::read()` (Windows) reads the address bar of one window. It starts at that window
+  instead of searching the whole desktop, and remembers the address bar it found, so the next
+  read is a single property query.
 
 ### Supported Browsers
 
@@ -86,14 +49,6 @@ Extracts full browser information from the active window, including the URL, tit
 | Vivaldi | 🔜      | ⏳    | ⏳    |
 
 ✅ Supported &nbsp; 🔜 Detected, extraction coming &nbsp; ⏳ Planned &nbsp; — N/A
-
-## 🔍 Examples
-
-Run the included example (switch to a browser window when prompted):
-
-```bash
-cargo run --example basic_usage
-```
 
 ## 🤝 Contributing
 

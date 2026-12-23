@@ -51,11 +51,10 @@ impl WindowTracker {
     /// Returns `Some(WindowEvent)` when the foreground window or its title
     /// has changed since the last call; `None` otherwise.
     pub fn poll(&mut self) -> Option<WindowEvent> {
-        let generation =
-            crate::permissions::Generation::capture(crate::permissions::Module::WindowActivity);
-        if generation.is_none() {
-            return None;
-        }
+        let generation = crate::permissions::Generation::capture_cached(
+            crate::permissions::Module::WindowActivity,
+        );
+        generation.as_ref()?;
         if generation != self.generation {
             self.generation = generation;
             self.last_hwnd = 0;

@@ -1,7 +1,9 @@
 //! Settings window chrome.
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tracing::warn;
+
+use crate::host::ui::settings_window;
 
 /// Match the native window chrome (the Windows title bar with the
 /// minimize/maximize/close buttons) to the theme the UI renders in. The window
@@ -22,10 +24,5 @@ pub fn set_window_theme(app: AppHandle, dark: bool) {
 }
 #[tauri::command]
 pub fn hide_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.emit("lock_ui", ());
-        // Fully destroy the webview to release WebView2 memory.
-        // We'll recreate it on demand via Ctrl+Shift+F12 (or first-run).
-        let _ = win.destroy();
-    }
+    settings_window::close(&app);
 }

@@ -15,6 +15,13 @@ export interface StatusResponse {
   message?: string;
 }
 
+/** What the settings screen shows at first; read before it opens, so that it opens filled in. */
+export interface InitialSettings {
+  config: AgentConfig;
+  status: StatusResponse;
+  appVersion: string;
+}
+
 export interface ManualUpdateCheckResponse {
   update_available: boolean;
   published_version?: string;
@@ -45,5 +52,5 @@ export type UpdateDialogState =
   | { phase: "installing" };
 
 export type NavId = "dashboard" | "connection" | "security" | "logs";
-export type AppScreen = "loading" | "password" | "settings";
+export type AppScreen = "loading" | "password" | InitialSettings;
 export type NoticeTone = "success" | "error" | "info";

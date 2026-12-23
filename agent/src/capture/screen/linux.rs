@@ -1,6 +1,7 @@
 //! Linux screen capture, session-aware.
 //!
-//! - **X11** → `xcap` screenshots (works well under X/XWayland).
+//! - **X11** → the monitor's pixels straight from the X server, with `xcap`
+//!   screenshots for displays in an unusual pixel format.
 //! - **Wayland (wlroots: Hyprland/sway)** → native **`wlr-screencopy`** via the
 //!   in-process `libwayshot` backend: one persistent Wayland connection, no
 //!   per-frame process, no portal flash. If that is unavailable at runtime it
@@ -21,7 +22,9 @@ use libwayshot_xcap::{output::OutputInfo, WayshotConnection};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::source::{Next, Polled, ScreenSource, XcapSource};
+use super::source::{
+    changed_rows, Next, Picture, PixelOrder, Polled, Rows, ScreenSource, XcapSource,
+};
 use super::{Capture, CaptureSettings, End};
 use crate::capture::geometry::DesktopRect;
 use crate::platform::linux::session::{self, SessionKind};
@@ -51,7 +54,6 @@ pub fn start_capture(
     let lease =
         crate::permissions::command_worker(generation, crate::permissions::Module::LiveScreen)?;
     match session::detect() {
-        // xcap handles X11 (and XWayland) cleanly — reuse the shared capturer.
         SessionKind::X11 => super::start_monitor_capture(tx, stop, settings, generation),
         SessionKind::Wayland => {
             if !session::is_wlroots() {
@@ -301,8 +303,154 @@ fn grim_capture_png(output: Option<&str>) -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-pub(super) fn monitor_source(monitor: xcap::Monitor, index: usize) -> XcapSource {
-    XcapSource::new(monitor, index)
+pub(super) fn monitor_source(monitor: xcap::Monitor, index: usize) -> X11Source {
+    X11Source {
+        server: XServer::connect(),
+        fallback: XcapSource::new(monitor, index),
+        last: None,
+        changed: None,
+    }
+}
+
+/// A connection to the X server, kept for as long as a capture runs.
+struct XServer {
+    connection: xcb::Connection,
+    root: xcb::x::Window,
+}
+
+impl XServer {
+    fn connect() -> Option<Self> {
+        let (connection, screen) = xcb::Connection::connect(None).ok()?;
+        let root = connection.get_setup().roots().nth(screen as usize)?.root();
+        Some(Self { connection, root })
+    }
+
+    /// Where the monitor with this RandR output sits, in raw pixels.
+    fn monitor_rect(&self, output: u32) -> Option<DesktopRect> {
+        use xcb::Xid;
+        let reply = self
+            .connection
+            .wait_for_reply(self.connection.send_request(&xcb::randr::GetMonitors {
+                window: self.root,
+                get_active: true,
+            }))
+            .ok()?;
+        let r = reply
+            .monitors()
+            .find(|r| r.outputs().iter().any(|o| o.resource_id() == output))?;
+        let rect = DesktopRect {
+            x: r.x().into(),
+            y: r.y().into(),
+            physical_width: r.width().into(),
+            physical_height: r.height().into(),
+        };
+        rect.valid().then_some(rect)
+    }
+
+    /// The pixels at `rect`; `None` when they are not in the usual format.
+    fn grab(&self, rect: DesktopRect) -> anyhow::Result<Option<Grab>> {
+        let (width, height) = (rect.physical_width, rect.physical_height);
+        let image = self
+            .connection
+            .wait_for_reply(self.connection.send_request(&xcb::x::GetImage {
+                format: xcb::x::ImageFormat::ZPixmap,
+                drawable: xcb::x::Drawable::Window(self.root),
+                x: rect.x as i16,
+                y: rect.y as i16,
+                width: width as u16,
+                height: height as u16,
+                plane_mask: u32::MAX,
+            }))
+            .map_err(|e| anyhow::anyhow!("read the screen: {e}"))?;
+        let setup = self.connection.get_setup();
+        let bgrx = matches!(image.depth(), 24 | 32)
+            && setup.image_byte_order() == xcb::x::ImageOrder::LsbFirst
+            && setup
+                .pixmap_formats()
+                .iter()
+                .any(|f| f.depth() == image.depth() && f.bits_per_pixel() == 32);
+        let bytes = width as usize * height as usize * 4;
+        let grab = Grab {
+            image,
+            width,
+            height,
+        };
+        Ok((bgrx && grab.image.data().len() >= bytes).then_some(grab))
+    }
+}
+
+/// One picture as the X server sent it: rows of 4-byte BGRX pixels without padding.
+struct Grab {
+    image: xcb::x::GetImageReply,
+    width: u32,
+    height: u32,
+}
+
+impl Grab {
+    fn pixels(&self) -> &[u8] {
+        &self.image.data()[..self.width as usize * self.height as usize * 4]
+    }
+}
+
+/// One monitor of an X11 desktop, over a single connection and without converting
+/// or copying the picture. `xcap` connects several times per screenshot and
+/// converts it pixel by pixel.
+pub(super) struct X11Source {
+    /// `None` when only `xcap` can read this display.
+    server: Option<XServer>,
+    fallback: XcapSource,
+    last: Option<Grab>,
+    changed: Option<Rows>,
+}
+
+impl ScreenSource for X11Source {
+    fn next(&mut self, wait: Duration) -> anyhow::Result<Next<'_>> {
+        let Some(server) = &self.server else {
+            return self.fallback.next(wait);
+        };
+        let rect = server
+            .monitor_rect(self.fallback.monitor.id()?)
+            .context("the display is gone")?;
+        let Some(grab) = server.grab(rect)? else {
+            info!("Screen capture: unusual X11 pixel format, using xcap.");
+            self.server = None;
+            return self.fallback.next(wait);
+        };
+        self.changed = None;
+        if let Some(last) = &self.last {
+            if (last.width, last.height) == (grab.width, grab.height) {
+                self.changed = changed_rows(last.pixels(), grab.pixels(), grab.width as usize * 4);
+                if self.changed.is_none() {
+                    return Ok(Next::Unchanged);
+                }
+            }
+        }
+        let grab = self.last.insert(grab);
+        Ok(Next::Changed(Picture {
+            pixels: grab.pixels(),
+            stride: grab.width as usize * 4,
+            width: grab.width,
+            height: grab.height,
+            order: PixelOrder::Bgra,
+            changed: self.changed.as_ref().map(std::slice::from_ref),
+        }))
+    }
+
+    fn place(&self) -> (Option<usize>, Option<DesktopRect>) {
+        let Some(server) = &self.server else {
+            return self.fallback.place();
+        };
+        let output = self.fallback.monitor.id().ok();
+        (
+            Some(self.fallback.index),
+            output.and_then(|output| server.monitor_rect(output)),
+        )
+    }
+
+    fn forget(&mut self) {
+        self.last = None;
+        self.fallback.forget();
+    }
 }
 
 /// The Linux agent never attaches to other desktops: run one plain pass.
@@ -310,7 +458,7 @@ pub(super) fn follow_input_desktop(
     _stop: &Arc<AtomicBool>,
     _generation: crate::permissions::Generation,
     _geometry: &crate::capture::geometry::CaptureSession,
-    mut pass: impl FnMut(Option<&str>),
+    mut pass: impl FnMut(Option<&str>) -> End,
 ) {
     pass(None);
 }
@@ -330,24 +478,5 @@ impl<'a> DesktopWatch<'a> {
 
 /// xcap on Linux exposes DPI-divided geometry; query raw RandR pixels by output ID.
 pub(super) fn monitor_rect(m: &xcap::Monitor) -> Option<DesktopRect> {
-    use xcb::Xid;
-    let id = m.id().ok()?;
-    let (conn, screen) = xcb::Connection::connect(None).ok()?;
-    let root = conn.get_setup().roots().nth(screen as usize)?.root();
-    let reply = conn
-        .wait_for_reply(conn.send_request(&xcb::randr::GetMonitors {
-            window: root,
-            get_active: true,
-        }))
-        .ok()?;
-    let r = reply
-        .monitors()
-        .find(|r| r.outputs().iter().any(|o| o.resource_id() == id))?;
-    let rect = DesktopRect {
-        x: r.x().into(),
-        y: r.y().into(),
-        physical_width: r.width().into(),
-        physical_height: r.height().into(),
-    };
-    rect.valid().then_some(rect)
+    XServer::connect()?.monitor_rect(m.id().ok()?)
 }

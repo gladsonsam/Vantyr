@@ -70,21 +70,15 @@ fn stable_install_id(cfg: &mut Config) -> String {
     cfg.install_id.clone()
 }
 
-async fn os_label() -> String {
-    // Reads the OS version from the same (grant-gated) host description the dashboard shows.
-    if let Some(serde_json::Value::Object(obj)) =
-        crate::inventory::system_info::collect_agent_info_async().await
-    {
-        if let Some(v) = obj
-            .get("os_version")
-            .or_else(|| obj.get("os"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            return v.to_string();
-        }
+/// The OS version the dashboard shows for this device, if it may know it.
+fn os_label() -> String {
+    if !crate::permissions::allowed(crate::permissions::Module::SystemInfo) {
+        return imp::OS_LABEL.to_string();
     }
-    imp::OS_LABEL.to_string()
+    sysinfo::System::os_version()
+        .ok()
+        .filter(|version| !version.trim().is_empty())
+        .unwrap_or_else(|| imp::OS_LABEL.to_string())
 }
 
 pub async fn adopt_with_enrollment(
@@ -126,7 +120,7 @@ async fn request_access_and_wait(
             "requested_name": requested_name,
             "hostname": hostname,
             "windows_username": imp::current_username(),
-            "os": os_label().await,
+            "os": os_label(),
             "agent_version": env!("CARGO_PKG_VERSION"),
             "install_id": install_id,
             "discovered_server": wss_url.trim(),

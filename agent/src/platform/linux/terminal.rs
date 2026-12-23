@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -17,9 +19,14 @@ use uuid::Uuid;
 use vantyr_protocol::agent_message::{TerminalExit, TerminalOutput};
 use vantyr_protocol::AgentMessage;
 
+use crate::commands::terminal::send_waiting;
+
 struct Session {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Keystrokes for the writer thread. A program that does not read its input makes
+    /// the pty write block, which must not stop the caller or hold the registry.
+    keys: std::sync::mpsc::Sender<String>,
+    closed: Arc<AtomicBool>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     generation: crate::permissions::Generation,
     tree: super::process_tree::ProcessTree,
@@ -96,7 +103,7 @@ pub fn start(
             return;
         }
     };
-    let writer = match pair.master.take_writer() {
+    let mut writer = match pair.master.take_writer() {
         Ok(writer) => writer,
         Err(e) => {
             tracing::warn!("terminal: take writer failed: {e}");
@@ -105,11 +112,14 @@ pub fn start(
         }
     };
 
+    let (keys, typed) = std::sync::mpsc::channel::<String>();
+    let closed = Arc::new(AtomicBool::new(false));
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(
         session_id,
         Session {
             master: pair.master,
-            writer,
+            keys,
+            closed: closed.clone(),
             child,
             generation,
             tree,
@@ -117,8 +127,20 @@ pub fn start(
         },
     );
 
+    let writer_lease = crate::permissions::WorkerLease::new(generation);
+    std::thread::spawn(move || {
+        let _lease = writer_lease;
+        // Runs until the session is dropped: dropping the writer presses Enter, which
+        // must never reach a shell that is still alive.
+        for data in typed {
+            if generation.valid() {
+                let _ = writer.write_all(data.as_bytes());
+                let _ = writer.flush();
+            }
+        }
+    });
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
         if !generation.valid() {
             close_generation(session_id, generation);
             break;
@@ -140,25 +162,24 @@ pub fn start(
                 Ok(0) => break,
                 Ok(n) => {
                     let data_b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                    let frame =
+                    let frame = crate::permissions::stamp(
                         AgentMessage::TerminalOutput(TerminalOutput::new(session_id, data_b64))
-                            .to_value()
-                            .to_string();
-                    if out_tx
-                        .try_send(crate::permissions::tag_message(
-                            Message::text(frame),
-                            Some(generation),
-                        ))
-                        .is_err()
-                    {
+                            .to_value(),
+                        Some(generation),
+                    );
+                    let open = || !closed.load(Ordering::Relaxed) && generation.valid();
+                    if !send_waiting(&out_tx, Message::text(frame.to_string()), open) {
                         break;
                     }
                 }
                 Err(_) => break,
             }
         }
-        let _ = out_tx.try_send(exit_frame(session_id));
         close_generation(session_id, generation);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        send_waiting(&out_tx, exit_frame(session_id), || {
+            Instant::now() < deadline
+        });
     });
 }
 
@@ -170,13 +191,11 @@ pub fn input(session_id: Uuid, data: &str) {
     if let Some(session) = registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&session_id)
+        .get(&session_id)
     {
-        if !session.generation.valid() {
-            return;
+        if session.generation.valid() {
+            let _ = session.keys.send(data.to_string());
         }
-        let _ = session.writer.write_all(data.as_bytes());
-        let _ = session.writer.flush();
     }
 }
 
@@ -212,6 +231,7 @@ fn close_matching(session_id: Uuid, generation: Option<crate::permissions::Gener
     let session = map.remove(&session_id);
     drop(map);
     if let Some(mut session) = session {
+        session.closed.store(true, Ordering::Relaxed);
         drop(session.tree);
         let _ = session.child.kill();
         let _ = session.child.wait();

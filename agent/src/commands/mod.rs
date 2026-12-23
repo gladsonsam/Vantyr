@@ -23,7 +23,7 @@ mod policy;
 mod power;
 pub mod protocol;
 mod scripts;
-mod terminal;
+pub(crate) mod terminal;
 mod update;
 
 // The few handler parts that differ per OS (audio, updates, drive roots).
@@ -48,18 +48,23 @@ use crate::host::log_sources::resolve_log_kind;
 
 pub use protocol::ServerCommand;
 
-/// Send a typed reply to a command on its out channel, tagged with the generation the
-/// command was admitted under so the outbound fence can drop it if the grant has gone.
-/// A closed channel (the session ended) is not an error for a reply.
+/// A typed reply to a command, tagged with the generation the command was admitted
+/// under so the outbound fence can drop it if the grant has gone.
+fn reply_message<T: serde::Serialize>(
+    generation: Option<crate::permissions::Generation>,
+    reply: &T,
+) -> Message {
+    Message::text(crate::outbound::stamped(reply, generation).to_string())
+}
+
+/// Send a reply on the command's out channel. A closed channel (the session ended) is
+/// not an error for a reply.
 async fn send_reply<T: serde::Serialize>(
     out: &mpsc::Sender<Message>,
     generation: Option<crate::permissions::Generation>,
     reply: &T,
 ) {
-    let msg = Message::text(crate::outbound::to_text(reply));
-    let _ = out
-        .send(crate::permissions::tag_message(msg, generation))
-        .await;
+    let _ = out.send(reply_message(generation, reply)).await;
 }
 
 pub struct ServerCommandArgs<'a> {

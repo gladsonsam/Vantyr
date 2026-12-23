@@ -4,7 +4,22 @@ use tracing::info;
 
 use super::{BlockRule, KillEvent};
 
-pub(super) fn scan_and_kill_matching_processes(
+/// Keeps nothing between scans: here a process can become another program without
+/// changing its id.
+#[derive(Default)]
+pub(super) struct Scanner;
+
+impl Scanner {
+    pub(super) fn scan_and_kill(
+        &mut self,
+        rules: &[BlockRule],
+        generation: crate::permissions::Generation,
+    ) -> Vec<KillEvent> {
+        scan_and_kill_matching_processes(rules, generation)
+    }
+}
+
+fn scan_and_kill_matching_processes(
     rules: &[BlockRule],
     generation: crate::permissions::Generation,
 ) -> Vec<KillEvent> {

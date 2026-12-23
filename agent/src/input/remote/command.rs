@@ -239,10 +239,40 @@ pub enum ControlCommand {
     Notify { title: String, message: String },
 }
 
+/// Whether `newer` makes the mouse move `older` pointless: both only move the
+/// pointer, over the same picture and under the same grant.
+#[cfg(any(windows, test))]
+pub fn supersedes_move(newer: &serde_json::Value, older: &serde_json::Value) -> bool {
+    newer["type"] == "MouseMove"
+        && [
+            "type",
+            "capture_id",
+            "geometry_revision",
+            "__module_generation",
+        ]
+        .iter()
+        .all(|field| newer[field] == older[field])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_move_over_the_same_picture_replaces_a_move() {
+        let command = |kind: &str, revision: u64, x: i32| json!({"type": kind, "x": x, "y": 0, "capture_id": "a", "geometry_revision": revision});
+        let older = command("MouseMove", 1, 10);
+        assert!(supersedes_move(&command("MouseMove", 1, 20), &older));
+        assert!(!supersedes_move(&command("MouseMove", 2, 20), &older));
+        assert!(!supersedes_move(&command("MouseDown", 1, 20), &older));
+        let click = command("MouseClick", 1, 10);
+        assert!(!supersedes_move(&command("MouseMove", 1, 20), &click));
+        assert!(!supersedes_move(&click, &click));
+        let mut regranted = command("MouseMove", 1, 20);
+        regranted["__module_generation"] = json!({"module": "remote_input", "revision": 2});
+        assert!(!supersedes_move(&regranted, &older));
+    }
 
     #[test]
     fn keys_are_named_or_physical() {

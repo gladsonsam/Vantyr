@@ -29,17 +29,19 @@
 //! | `clear_log_file`     | `()`                     | Truncate a log file to zero bytes          |
 //! | `open_log_location`  | `()`                     | Open the log file in Explorer (Windows)    |
 //!
-//! The handlers live in [`commands`], one file per area; the tray icon in [`tray`].
+//! The handlers live in [`commands`], one file per area; the window itself in
+//! [`settings_window`] and the tray icon in [`tray`].
 
 use std::sync::{Arc, Mutex};
 
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tracing::{error, info, warn};
 
 use crate::config::{AgentStatus, Config};
 
 mod commands;
+mod settings_window;
 mod tray;
 
 // ─── Shared state wrappers ─────────────────────────────────────────────────────
@@ -64,15 +66,14 @@ pub fn run_tauri(
     agent_status: Arc<Mutex<AgentStatus>>,
     show_on_startup: bool,
 ) {
+    let mut context = tauri::generate_context!();
+    settings_window::create_on_demand(&mut context);
     let app = tauri::Builder::default()
         // Ensure only one instance of the agent settings app runs.
         // If a second instance is launched, we focus/show the existing window
         // and the new instance exits automatically via the plugin.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            settings_window::open_in_background(app);
         }))
         // ── Plugins ─────────────────────────────────────────────────────────
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -139,65 +140,19 @@ pub fn run_tauri(
                 }
             });
 
-            let Some(win) = app.get_webview_window("main") else {
-                // Surface as a setup error instead of panicking on the UI thread (panic = "abort"
-                // would take down the whole agent process).
-                return Err("main window missing".into());
-            };
-
             // Show on first run or explicit flag
             let is_first_run = initial_config.server_url.is_empty();
             if is_first_run || show_on_startup {
-                let _ = win.show();
-                let _ = win.set_focus();
-            } else {
-                // Not needed right now: destroy the webview so WebView2 doesn't sit
-                // around consuming memory in the background.
-                let _ = win.destroy();
+                settings_window::open(app.handle());
             }
 
             // Register Ctrl+Shift+F12 global shortcut
-            let app_handle = app.handle().clone();
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::F12);
 
             app.global_shortcut()
-                .on_shortcut(shortcut, move |_app_handle, _shortcut, event| {
+                .on_shortcut(shortcut, |app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        // Creating a window in an event handler can deadlock on Windows (WebView2).
-                        // Spawn a thread (Tauri docs recommendation).
-                        let handle = app_handle.clone();
-                        std::thread::spawn(move || {
-                            if let Some(w) = handle.get_webview_window("main") {
-                                let visible = w.is_visible().unwrap_or(false);
-                                if visible {
-                                    let _ = w.emit("lock_ui", ());
-                                    let _ = w.destroy();
-                                } else {
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
-                                }
-                                return;
-                            }
-
-                            // Recreate from config template (keeps size/min size/decorations consistent).
-                            let cfg = handle
-                                .config()
-                                .app
-                                .windows
-                                .iter()
-                                .find(|w| w.label == "main")
-                                .or_else(|| handle.config().app.windows.first())
-                                .cloned();
-
-                            let Some(conf) = cfg else { return };
-                            let _ = tauri::WebviewWindowBuilder::from_config(&handle, &conf)
-                                .and_then(tauri::WebviewWindowBuilder::build);
-
-                            if let Some(w) = handle.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
-                        });
+                        settings_window::toggle(app);
                     }
                 })
                 .unwrap_or_else(|e| {
@@ -207,18 +162,16 @@ pub fn run_tauri(
             info!("Tauri settings window initialised (show_on_startup={show_on_startup}).");
             Ok(())
         })
-        // ── Window close → hide instead of quit ──────────────────────────────
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        // ── Window close → close the window, not the agent ───────────────────
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.emit("lock_ui", ());
-                // Destroy to reclaim WebView2 memory; recreate on demand.
-                if let Some(w) = window.app_handle().get_webview_window(window.label()) {
-                    let _ = w.destroy();
-                }
+                settings_window::close(window.app_handle());
             }
+            tauri::WindowEvent::Destroyed => tray::show_window_state(false),
+            _ => {}
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .unwrap_or_else(|e| {
             error!("Tauri runtime error: {e}");
             // Keep process alive so the agent background thread continues.

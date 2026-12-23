@@ -1,9 +1,10 @@
 //! Service Control Manager glue: dispatcher entry point, status reporting and
 //! the process exit used when an MSI update replaces the service.
 
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -12,6 +13,8 @@ use windows_service::service_control_handler::{
     self, ServiceControlHandlerResult, ServiceStatusHandle,
 };
 use windows_service::service_dispatcher;
+
+use super::ServiceEvent;
 
 /// `std::process::exit` does not run `Drop`; `tracing_appender::non_blocking` only flushes when its
 /// `WorkerGuard` is dropped. Register the guard from `--service` `main` so we can drop it before
@@ -66,15 +69,19 @@ fn service_main(_arguments: Vec<std::ffi::OsString>) {
     }
 }
 
-/// Register the SCM control handler; Stop/Shutdown are signalled on `stop_tx`.
+/// Register the SCM control handler, which passes what it is told on to `events`.
 pub(super) fn register_control_handler(
-    stop_tx: mpsc::Sender<()>,
+    events: mpsc::UnboundedSender<ServiceEvent>,
 ) -> windows_service::Result<ServiceStatusHandle> {
     let status_handle =
         service_control_handler::register(SERVICE_NAME, move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 info!("Service stop requested ({:?}).", control);
-                let _ = stop_tx.send(());
+                let _ = events.send(ServiceEvent::Stop);
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::SessionChange(_) => {
+                let _ = events.send(ServiceEvent::SessionChanged);
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -88,7 +95,9 @@ pub(super) fn report_running(status_handle: ServiceStatusHandle) -> windows_serv
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        controls_accepted: ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::SESSION_CHANGE,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::default(),

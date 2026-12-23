@@ -35,7 +35,14 @@ fn now_epoch_ms() -> u64 {
 // NOTE: The capture worker already runs at ~5fps (see `capture.rs`). We avoid a separate
 // fixed-rate "send" ticker so the agent doesn't wake up unnecessarily while streaming.
 
-/// Bounded capacity for the screen and audio frame channel.
+/// Live frames waiting for the session, and again on their way from it to the connection.
+/// Screen capture skips pictures while there is no room, so any more would only be older
+/// by the time they arrive.
+#[cfg(not(windows))]
+pub const FRAME_CHANNEL_CAP: usize = 1;
+/// Here it is only sound (the capture worker sends the screen), which is lost for good
+/// when there is no room, so a short hiccup needs some.
+#[cfg(windows)]
 pub const FRAME_CHANNEL_CAP: usize = 4;
 
 /// Bounded capacity for the outbound WebSocket message channel.
@@ -89,17 +96,25 @@ pub async fn run_agent_loop(
                 let connect_res = transport::connect(&shared_cfg, &status, &config_rx).await;
 
                 match connect_res {
-                    Ok((in_rx, out_tx, writer_handle)) => {
+                    Ok(channels) => {
+                        let transport::SessionChannels {
+                            in_rx,
+                            out_tx,
+                            live_tx,
+                            writer,
+                        } = channels;
                         // Local IPC is connected. The service owns the real server WebSocket,
                         // so wait for its forwarded status before showing Connected.
                         set_status(&status, AgentStatus::Connecting);
                         match run_session(RunSessionArgs {
                             in_rx,
+                            live_tx,
                             frame_rx: &mut frame_rx,
                             key_rx: &mut key_rx,
                             kill_report_tx: kill_report_tx.clone(),
                             handles: SessionHandles {
-                                out_tx: out_tx.clone(),
+                                // Moved: the writer below ends once every sender is gone.
+                                out_tx,
                                 frame_tx: &frame_tx,
                                 capture_stop: &mut capture_stop,
                                 audio_stop: &mut audio_stop,
@@ -115,7 +130,7 @@ pub async fn run_agent_loop(
                             Ok(()) => info!("Session closed gracefully."),
                             Err(e) => error!("Session error: {e:#}"),
                         }
-                        let _ = writer_handle.await;
+                        let _ = writer.await;
 
                         stop_session_workers(&mut capture_stop, &mut audio_stop, &kill_report_tx);
 

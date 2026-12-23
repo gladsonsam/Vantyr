@@ -16,7 +16,11 @@ pub struct DiscoveredServer {
     pub wss_url: String,
 }
 
-/// Resolve up to `timeout_ms` (cap 8000). Requires `mdns-sd` and LAN mDNS.
+/// Once a server answered, how much longer to wait for another one.
+const MORE_SERVERS_WAIT: Duration = Duration::from_millis(1500);
+
+/// Resolve for up to `timeout_ms` (cap 8000), less once servers were found and no new
+/// one answers. Requires `mdns-sd` and LAN mDNS.
 pub fn discover_vantyr_servers(timeout_ms: u64) -> Vec<DiscoveredServer> {
     let timeout_ms = timeout_ms.clamp(500, 8000);
     let daemon = match ServiceDaemon::new() {
@@ -34,7 +38,7 @@ pub fn discover_vantyr_servers(timeout_ms: u64) -> Vec<DiscoveredServer> {
         }
     };
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut out: Vec<DiscoveredServer> = Vec::new();
     let mut seen = std::collections::HashSet::<String>::new();
 
@@ -63,6 +67,7 @@ pub fn discover_vantyr_servers(timeout_ms: u64) -> Vec<DiscoveredServer> {
                         instance_name: name,
                         wss_url: wss.to_string(),
                     });
+                    deadline = deadline.min(Instant::now() + MORE_SERVERS_WAIT);
                 }
             }
             Ok(_) => {}

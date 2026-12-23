@@ -16,7 +16,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, Mutex, PoisonError,
 };
 use std::time::{Duration, Instant};
 
@@ -84,7 +84,7 @@ impl LiveTuning {
         self.owner.ptr_eq(&Arc::downgrade(stop)) && std::mem::take(&mut self.keyframe)
     }
 }
-static LIVE: std::sync::Mutex<Option<LiveTuning>> = std::sync::Mutex::new(None);
+static LIVE: Mutex<Option<LiveTuning>> = Mutex::new(None);
 
 pub fn tune(
     req: &StartCapture,
@@ -118,6 +118,38 @@ fn keyframe_requested(stop: &Arc<AtomicBool>) -> bool {
         .unwrap()
         .as_mut()
         .is_some_and(|live| live.take_keyframe(stop))
+}
+
+/// When the remote mouse or keyboard was last used. A capture that is looking at a
+/// still desktop now and then looks again as soon as somebody acts on it.
+struct RemoteInput {
+    last: Mutex<Option<Instant>>,
+    arrived: Condvar,
+}
+impl RemoteInput {
+    const fn new() -> Self {
+        Self {
+            last: Mutex::new(None),
+            arrived: Condvar::new(),
+        }
+    }
+    fn note(&self) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.arrived.notify_all();
+    }
+    /// Sleep until `deadline` or until input arrives; not at all if some just did.
+    fn wait_until(&self, deadline: Instant) {
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let quiet = |last: &mut Option<Instant>| last.is_none_or(|at| at.elapsed() >= STILL_AFTER);
+        drop(self.arrived.wait_timeout_while(last, left, quiet));
+    }
+}
+static REMOTE_INPUT: RemoteInput = RemoteInput::new();
+
+/// Remote input was just carried out on this desktop.
+pub fn note_remote_input() {
+    REMOTE_INPUT.note();
 }
 
 pub fn start_capture(
@@ -287,7 +319,7 @@ fn start_monitor_capture(
             // SYSTEM capture worker: follow the input desktop (Windows only; the
             // other backends run one plain pass).
             imp::follow_input_desktop(&stop, generation, &geometry, |desktop| {
-                capture.monitor_pass(desktop);
+                capture.monitor_pass(desktop)
             });
         })
         .map_err(|e| anyhow::anyhow!("Failed to spawn capture thread: {e}"))?;
@@ -312,9 +344,11 @@ const HEARTBEAT: Duration = Duration::from_secs(1);
 /// How long a source may wait for a change before the loop looks at its flags.
 const CHANGE_WAIT: Duration = Duration::from_millis(100);
 /// A desktop that has been still this long is looked at less often, unless its
-/// source signals changes.
+/// source signals changes or remote input is likely to change it.
 const STILL_AFTER: Duration = Duration::from_millis(300);
 const STILL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often to look for room in a full queue.
+const QUEUE_CHECK: Duration = Duration::from_millis(5);
 /// Failures in a row before giving up on a source.
 const MAX_SOURCE_ERRORS: u32 = 5;
 
@@ -378,19 +412,18 @@ impl Capture<'_> {
         let mut sequence = 0u64;
         let mut last_sent = started;
         let mut last_change = started;
+        let mut looked = started;
         let mut next_look = started;
 
         loop {
             std::thread::sleep(next_look.saturating_duration_since(Instant::now()));
+            if !source.signals_changes() && last_change.elapsed() >= STILL_AFTER {
+                REMOTE_INPUT.wait_until(looked + STILL_INTERVAL);
+            }
             let tuning = tuning(self.stop, self.settings);
             let interval = Duration::from_millis(tuning.interval_ms).max(source.min_interval());
-            let still = !source.signals_changes() && last_change.elapsed() >= STILL_AFTER;
-            next_look = Instant::now()
-                + if still {
-                    interval.max(STILL_INTERVAL)
-                } else {
-                    interval
-                };
+            looked = Instant::now();
+            next_look = looked + interval;
 
             if self.stop.load(Ordering::Relaxed)
                 || !self.generation.valid()
@@ -406,8 +439,17 @@ impl Capture<'_> {
                 return End::DesktopChanged;
             }
 
-            // An unsent frame is waiting for room in the queue, not for a change.
-            let wait = if unsent { Duration::ZERO } else { CHANGE_WAIT };
+            // The connection is busy. A picture taken now would be out of date by the
+            // time there is room for it, so leave the desktop alone until then.
+            if self.tx.capacity() == 0 {
+                next_look = looked + QUEUE_CHECK;
+                continue;
+            }
+
+            // A frame that is due already does not wait for the desktop to change.
+            keyframe |= keyframe_requested(self.stop);
+            let due = unsent || (loaded && keyframe);
+            let wait = if due { Duration::ZERO } else { CHANGE_WAIT };
             let place = source.place();
             match source.next(wait) {
                 Ok(Next::Changed(picture)) => {
@@ -507,6 +549,26 @@ impl Capture<'_> {
 #[cfg(test)]
 mod live_tuning_tests {
     use super::*;
+
+    #[test]
+    fn remote_input_ends_the_pause_of_a_still_desktop() {
+        const FAR: Duration = Duration::from_secs(30);
+        let input = RemoteInput::new();
+        let started = Instant::now();
+        input.wait_until(started + Duration::from_millis(20));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                input.note();
+            });
+            input.wait_until(started + FAR);
+        });
+        // The desktop is likely to change just after input, so no pause either.
+        input.wait_until(started + FAR);
+        assert!(started.elapsed() < FAR);
+    }
+
     #[test]
     fn owner_generation_and_revocation_guard_updates_and_reads() {
         let generation = crate::permissions::Generation {
