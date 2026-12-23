@@ -47,7 +47,11 @@ let picture: { jpeg: Buffer; at: number } | null = null;
 let capture: Json | null = null;
 let video = 0;
 let loudest = -1;
+let connections = 0;
+const recalled: { header: Json; jpeg: Buffer }[] = [];
 const messages: Json[] = [];
+/** A quality the agent would not pick itself, which shows that these arrived. */
+const recallSettings = { jpeg_quality: 44 };
 Bun.serve({
   port: 9443,
   tls: { cert: Bun.file(join(out, "cert.pem")), key: Bun.file(join(out, "key.pem")) },
@@ -58,6 +62,9 @@ Bun.serve({
     // Like the server, ask again for the picture when the agent comes back.
     open: (socket) => {
       agent = socket;
+      // Only once: the service has to keep it for the user's part of the agent, which
+      // starts later.
+      if (++connections === 1) send({ type: "set_recall_settings", settings: recallSettings });
       if (capture) send(capture);
     },
     close: (socket) => void (agent === socket && (agent = null)),
@@ -72,6 +79,11 @@ Bun.serve({
         loudest = Math.max(loudest, 0);
         for (let at = 10; at + 4 <= data.length; at += 4)
           loudest = Math.max(loudest, Math.abs(data.readFloatLE(at)));
+      } else if (magic === "HST\0") {
+        const end = 8 + data.readUInt32LE(4);
+        const header = JSON.parse(data.subarray(8, end).toString()) as Json;
+        recalled.push({ header, jpeg: Buffer.from(data.subarray(end)) });
+        send({ type: "history_frame_ack", uid: header.uid });
       } else if (data[0] === 0xff && data[1] === 0xd8)
         picture = { jpeg: Buffer.from(data), at: Date.now() };
     },
@@ -173,6 +185,8 @@ for (const module of [
   "clipboard",
   "files",
   "system_info",
+  "recall",
+  "window_activity",
 ])
   if (!run(exe, "--module-permission", module, "on").ok) console.log(`could not allow ${module}`);
 console.log(
@@ -268,6 +282,34 @@ await check("a file lands on the desktop", async () => {
   const file =
     powershell(`[Environment]::GetFolderPath('Desktop')`).text || join(homedir(), "Desktop");
   if (readFileSync(join(file, name), "utf8") !== "hello") throw new Error("the file differs");
+});
+await check("a large file comes back whole", async () => {
+  const data = randomBytes(5 * 1024 * 1024 + 123);
+  const path = join(out, "download.bin");
+  writeFileSync(path, data);
+  send({ type: "ReadFile", path });
+  const chunks = () => messages.filter((m) => m.type === "file_chunk" && m.path === path);
+  await until("the last piece", () => {
+    const [first] = chunks();
+    return first && chunks().length === first.total_chunks;
+  });
+  rmSync(path);
+  const parts = chunks().map((m) => Buffer.from(m.data as string, "base64"));
+  if (!Buffer.concat(parts).equals(data)) throw new Error("the file differs");
+});
+await check("settings sent before the user's part started still reach it", async () => {
+  const log = join(process.env.ProgramData!, "Vantyr", "user-agent.log");
+  await until("them in its log", () => readFileSync(log, "utf8").includes("q=44)."));
+});
+await check("Recall keeps pictures with their words", async () => {
+  const words = ({ header }: { header: Json }) => (header.ocr_words as Json[] | null)?.length ?? 0;
+  await until("a picture", () => recalled.length > 0, 30_000);
+  if (recalled.some(({ jpeg }) => jpeg[0] !== 0xff || jpeg[1] !== 0xd8))
+    throw new Error("not a picture");
+  if (new Set(recalled.map(({ header }) => header.uid)).size < recalled.length)
+    throw new Error("one was sent twice");
+  writeFileSync(join(out, "recall.jpg"), recalled.at(-1)!.jpeg);
+  return `${recalled.length} with ${recalled.map(words).join(", ")} words`;
 });
 await check("blocking the local input leaves the remote one working", async () => {
   await clear();

@@ -46,8 +46,8 @@ Bun.serve({
         onFrame?.();
         return;
       }
-      const uid = /"uid":"([^"]+)"/.exec(data.subarray(0, 4096).toString("latin1"))?.[1];
-      if (!uid) return;
+      if (data.subarray(0, 4).toString("latin1") !== "HST\0") return;
+      const { uid } = JSON.parse(data.subarray(8, 8 + data.readUInt32LE(4)).toString());
       recall += 1;
       socket.send(JSON.stringify({ type: "history_frame_ack", uid }));
     },
@@ -200,6 +200,7 @@ for (const build of builds) {
   await sleep(10_000);
   await step("after watching", () => measure(30_000));
   result["Recall pictures"] = recall;
+  console.log(`${name}, Recall pictures: ${recall}`);
   recall = 0;
   results[name] = result;
 
