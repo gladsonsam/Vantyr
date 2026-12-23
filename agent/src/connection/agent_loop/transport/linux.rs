@@ -2,13 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{next_outbound, LiveFrame, SessionChannels};
 use crate::config::{AgentStatus, Config};
 use crate::connection::agent_loop::{FRAME_CHANNEL_CAP, OUTBOUND_CHANNEL_CAP};
-use crate::connection::ws_client::OutboundFrame;
+use crate::connection::ws_client::{CommandFeed, OutboundFrame};
 
 /// The subset of [`Config`](crate::config::Config) that, when changed,
 /// requires tearing down and re-establishing the agent WebSocket. Everything
@@ -25,31 +25,40 @@ fn connection_signature(cfg: &Config) -> (String, String, String) {
     )
 }
 
+/// Stops the WebSocket client when the writer ends, also when it is aborted.
+struct StopOnDrop(watch::Sender<bool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// Start this process's own WebSocket client and bridge it to the session
 /// channels. Config changes reconnect only when [`connection_signature`]
 /// changes.
 pub(super) async fn connect(
     shared_cfg: &Arc<Mutex<Config>>,
     status: &Arc<Mutex<AgentStatus>>,
-    config_rx: &tokio::sync::watch::Receiver<Option<Config>>,
+    config_rx: &watch::Receiver<Option<Config>>,
 ) -> anyhow::Result<SessionChannels> {
     let (in_tx, in_rx) = mpsc::channel::<Message>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_CHANNEL_CAP);
     let (live_tx, mut live_rx) = mpsc::channel::<LiveFrame>(FRAME_CHANNEL_CAP);
     let (ws_out_tx, ws_out_rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_CHANNEL_CAP);
-    let (inbound_text_tx, _) = tokio::sync::broadcast::channel::<String>(256);
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let (cfg_changed_tx, cfg_changed_rx) = tokio::sync::watch::channel(0u64);
+    let commands = CommandFeed::default();
+    let (_, mut inbound_rx) = commands.subscribe();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (cfg_changed_tx, cfg_changed_rx) = watch::channel(0u64);
 
     let ws_cfg = shared_cfg.clone();
     let ws_status = status.clone();
-    let ws_inbound_text_tx = inbound_text_tx.clone();
     tokio::spawn(async move {
         crate::connection::ws_client::run_ws_client(
             ws_cfg,
             ws_status,
             ws_out_rx,
-            ws_inbound_text_tx,
+            commands,
             stop_rx,
             cfg_changed_rx,
             crate::connection::ws_client::WsClientOpts {
@@ -88,7 +97,6 @@ pub(super) async fn connect(
         }
     });
 
-    let mut inbound_rx = inbound_text_tx.subscribe();
     tokio::spawn(async move {
         loop {
             match inbound_rx.recv().await {
@@ -104,6 +112,7 @@ pub(super) async fn connect(
     });
 
     let writer = tokio::spawn(async move {
+        let _stop = StopOnDrop(stop_tx);
         while let Some((msg, place)) = next_outbound(&mut out_rx, &mut live_rx).await {
             if !crate::permissions::message_allowed(&msg) {
                 continue;
@@ -123,7 +132,6 @@ pub(super) async fn connect(
                 break;
             }
         }
-        let _ = stop_tx.send(true);
     });
 
     Ok(SessionChannels {

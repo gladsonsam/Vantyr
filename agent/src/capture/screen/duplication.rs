@@ -32,6 +32,7 @@ use super::source::{merge_rows, Picture, PixelOrder, Rows};
 const POINTER_PAUSE: Duration = Duration::from_millis(4);
 /// With more changed areas than this the whole desktop is copied in one go.
 const MAX_AREA_COPIES: usize = 32;
+const WHOLE_COPY_EVERY: Duration = Duration::from_secs(5);
 
 pub(super) struct Duplication {
     context: ID3D11DeviceContext,
@@ -44,6 +45,7 @@ pub(super) struct Duplication {
     mapped: Option<D3D11_MAPPED_SUBRESOURCE>,
     /// `staging` has held a whole desktop, so changes can be copied into it.
     complete: bool,
+    copied_whole_at: Instant,
     /// Rows the last frame changed; `None`: possibly all.
     changed: Option<Vec<Rows>>,
     moved: Vec<DXGI_OUTDUPL_MOVE_RECT>,
@@ -108,6 +110,7 @@ impl Duplication {
                 Some(&mut staging),
             )?;
             Ok(Self {
+                copied_whole_at: Instant::now(),
                 context,
                 duplication,
                 staging: staging.context("no staging texture")?,
@@ -178,7 +181,10 @@ impl Duplication {
 
     /// Copy what the acquired frame changed, or everything when that is unknown.
     fn copy(&mut self, desktop: &ID3D11Texture2D, metadata_bytes: u32) {
-        let areas = if self.complete {
+        // Some virtual and USB displays leave out changes; a whole copy now and then
+        // keeps a missed one from staying on screen.
+        let known = self.complete && self.copied_whole_at.elapsed() < WHOLE_COPY_EVERY;
+        let areas = if known {
             self.changed_areas(metadata_bytes)
         } else {
             None
@@ -203,6 +209,9 @@ impl Duplication {
                 }
                 _ => self.context.CopyResource(&self.staging, desktop),
             }
+        }
+        if !known {
+            self.copied_whole_at = Instant::now();
         }
         self.complete = true;
         self.changed = areas.map(|areas| {

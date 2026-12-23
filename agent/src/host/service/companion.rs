@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
-use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::commands::ServerCommand;
 use crate::config::{AgentStatus, Config};
-use crate::connection::reconnect::{changed, status_changes};
+use crate::connection::reconnect::{changed, status_and_connections, status_changes};
 use crate::connection::ws_client::OutboundFrame;
 use crate::host::ipc::IpcLine;
 use crate::input::clipboard::session;
@@ -82,6 +81,10 @@ impl ConsoleCompanions {
         result
     }
 
+    fn forget(&self, client: uuid::Uuid) {
+        self.update(|companions| companions.forget(client));
+    }
+
     /// Whether any user has a companion running that answers commands.
     pub fn any(&self) -> bool {
         let companions = self.lock();
@@ -118,9 +121,7 @@ struct ConsoleEntry<'a>(&'a CompanionLink);
 
 impl Drop for ConsoleEntry<'_> {
     fn drop(&mut self) {
-        self.0
-            .console_companions
-            .update(|companions| companions.forget(self.0.clipboard_client));
+        self.0.console_companions.forget(self.0.clipboard_client);
     }
 }
 
@@ -139,11 +140,22 @@ pub(super) struct CompanionLink {
     pub clipboard_trusted: bool,
 }
 
-/// Serve `pipe` until the companion disconnects. `cmd_rx` carries server
-/// commands from the WebSocket.
+/// Why nothing more is sent to a companion.
+enum SendEnd {
+    /// It is gone. Lines it wrote before that may still be waiting in the pipe: some
+    /// clients only hand one over and leave.
+    PipeBroken,
+    /// The connection must end now: a clipboard write was given up halfway, or the
+    /// service is stopping.
+    Close,
+}
+
+/// Serve `pipe` until the companion disconnects. `policies` are the server's settings in
+/// force, `cmd_rx` carries its commands since then.
 pub(super) async fn serve_companion(
     pipe: NamedPipeServer,
     link: CompanionLink,
+    policies: Vec<String>,
     cmd_rx: broadcast::Receiver<String>,
 ) {
     let _clipboard_connection = session::ConnectionGuard {
@@ -157,7 +169,16 @@ pub(super) async fn serve_companion(
     // through while frames wait for a slow server.
     tokio::select! {
         () = lines_from_companion(&pipe, &link, &muted) => {}
-        () = lines_to_companion(&pipe, &link, &muted, cmd_rx) => {}
+        () = async {
+            match lines_to_companion(&pipe, &link, &muted, policies, cmd_rx).await {
+                SendEnd::Close => {}
+                SendEnd::PipeBroken => {
+                    // Reading goes on, but nobody is there to answer for the device.
+                    link.console_companions.forget(link.clipboard_client);
+                    std::future::pending().await
+                }
+            }
+        } => {}
     }
 }
 
@@ -240,13 +261,15 @@ async fn lines_from_companion(pipe: &NamedPipeServer, link: &CompanionLink, mute
     }
 }
 
-/// Send the companion the server's commands and the connection status until writing fails.
+/// Send the companion the server's commands and the connection status for as long as
+/// that works.
 async fn lines_to_companion(
     pipe: &NamedPipeServer,
     link: &CompanionLink,
     muted: &AtomicBool,
+    mut policies: Vec<String>,
     mut cmd_rx: broadcast::Receiver<String>,
-) {
+) -> SendEnd {
     let mut status_changes = status_changes();
     let mut console_changes = link.console_companions.0.changes.subscribe();
     // Only in case Windows did not report a session change.
@@ -259,25 +282,30 @@ async fn lines_to_companion(
     let mut clipboard_until = 0;
 
     let mut last_status = None;
+    let mut last_connections = 0;
     // `None` until the first look, which also replays what is being watched.
     let mut off_screen: Option<bool> = None;
     loop {
-        let status = link
-            .ws_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (status, connections) = status_and_connections(&link.ws_status);
         if !matches!(status, AgentStatus::Connected) {
             link.live.clear();
         }
-        if last_status.as_ref() != Some(&status) {
-            let line = IpcLine::ws_status(&status).to_line();
-            if let Err(e) = write_all(pipe, line.as_bytes()).await {
+        let reconnected = connections != last_connections && status == AgentStatus::Connected;
+        if last_status.as_ref() != Some(&status) || reconnected {
+            let mut lines = String::new();
+            if last_status == Some(AgentStatus::Connected) && reconnected {
+                // The time in between was too short to see here, but the other side needs
+                // to know: what it told the old connection has to be repeated.
+                lines.push_str(&IpcLine::ws_status(&AgentStatus::Connecting).to_line());
+            }
+            lines.push_str(&IpcLine::ws_status(&status).to_line());
+            if let Err(e) = write_all(pipe, lines.as_bytes()).await {
                 warn!("Agent IPC status write failed: {e:#}");
-                return;
+                return SendEnd::PipeBroken;
             }
             last_status = Some(status);
         }
+        last_connections = connections;
 
         let now_off_screen = link
             .console_companions
@@ -285,20 +313,19 @@ async fn lines_to_companion(
         muted.store(now_off_screen, Ordering::Relaxed);
         let before = off_screen.replace(now_off_screen);
         if before != Some(now_off_screen) {
-            let replay = if now_off_screen {
-                vec![ServerCommand::StopAudio.to_value().to_string()]
+            // Once, and also to a companion off screen: it enforces them too.
+            let mut replay = std::mem::take(&mut policies);
+            if now_off_screen {
+                replay.push(ServerCommand::StopAudio.to_value().to_string());
             } else {
                 // A new worker needs the capture; a companion ignores it, and
                 // one that merely came back on screen has nothing to restart.
                 let capture = before.is_none().then(|| link.live.capture()).flatten();
-                capture.into_iter().chain(link.live.audio()).collect()
-            };
+                replay.extend(capture.into_iter().chain(link.live.audio()));
+            }
             for command in replay {
-                if forward_server_command(link, command, false, pipe)
-                    .await
-                    .is_break()
-                {
-                    return;
+                if let Err(end) = forward_server_command(link, command, false, pipe).await {
+                    return end;
                 }
             }
         }
@@ -306,20 +333,12 @@ async fn lines_to_companion(
         // Commands, until there is a reason to look at the status and the screen again.
         loop {
             tokio::select! {
-                command = cmd_rx.recv() => match command {
-                    Ok(text) => {
-                        match forward_server_command(link, text, now_off_screen, pipe).await {
-                            ControlFlow::Break(()) => return,
-                            ControlFlow::Continue(deadline) => {
-                                clipboard_until = clipboard_until.max(deadline);
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        warn!("Agent IPC: {missed} server commands were too many to keep.");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
+                // The status goes first: the capture worker stops at a lost connection, so
+                // hearing of it after the new connection's commands would undo them.
+                biased;
+                () = changed(&mut status_changes) => break,
+                () = changed(&mut console_changes) => break,
+                _ = recheck.tick() => break,
                 _ = clipboard_ticker.tick(), if clipboard_until > 0 => {
                     let now = session::now_ms();
                     link.clipboard_routes
@@ -330,9 +349,18 @@ async fn lines_to_companion(
                         clipboard_until = 0;
                     }
                 }
-                () = changed(&mut status_changes) => break,
-                () = changed(&mut console_changes) => break,
-                _ = recheck.tick() => break,
+                command = cmd_rx.recv() => match command {
+                    Ok(text) => {
+                        match forward_server_command(link, text, now_off_screen, pipe).await {
+                            Ok(deadline) => clipboard_until = clipboard_until.max(deadline),
+                            Err(end) => return end,
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!("Agent IPC: {missed} server commands were too many to keep.");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return SendEnd::Close,
+                },
             }
         }
     }
@@ -452,24 +480,23 @@ struct CommandKind<'a> {
 /// Write one server command down to the companion, after clipboard routing. An
 /// off-screen companion gets only what [`reaches_everyone`].
 ///
-/// Returns the deadline of a clipboard request, or 0. `Break` ends the connection (write
-/// failed or a clipboard write was abandoned).
+/// Returns the deadline of a clipboard request, or 0.
 async fn forward_server_command(
     link: &CompanionLink,
     mut text: String,
     off_screen: bool,
     pipe: &NamedPipeServer,
-) -> ControlFlow<(), u64> {
+) -> Result<u64, SendEnd> {
     // Reads past the other fields without building them.
     let Ok(CommandKind { kind }) = serde_json::from_str(&text) else {
-        return ControlFlow::Continue(0);
+        return Ok(0);
     };
     let clipboard = matches!(
         &*kind,
         "ClipboardRead" | "ClipboardWrite" | "ClipboardCancel"
     );
     if off_screen && !reaches_everyone(&kind) {
-        return ControlFlow::Continue(0);
+        return Ok(0);
     }
     if clipboard {
         return forward_clipboard_command(link, text, pipe).await;
@@ -477,16 +504,16 @@ async fn forward_server_command(
     text.push('\n');
     if let Err(e) = write_all(pipe, text.as_bytes()).await {
         warn!("Agent IPC pipe write failed: {e:#}");
-        return ControlFlow::Break(());
+        return Err(SendEnd::PipeBroken);
     }
-    ControlFlow::Continue(0)
+    Ok(0)
 }
 
 async fn forward_clipboard_command(
     link: &CompanionLink,
     mut text: String,
     pipe: &NamedPipeServer,
-) -> ControlFlow<(), u64> {
+) -> Result<u64, SendEnd> {
     let CompanionLink {
         clipboard_routes,
         clipboard_client,
@@ -494,7 +521,7 @@ async fn forward_clipboard_command(
         ..
     } = link;
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return ControlFlow::Continue(0);
+        return Ok(0);
     };
     let session = if *clipboard_trusted {
         session::pipe_user_session(pipe)
@@ -513,22 +540,22 @@ async fn forward_clipboard_command(
         );
     // Filter BEFORE any bytes (including write text) reach the pipe.
     if !allowed {
-        return ControlFlow::Continue(0);
+        return Ok(0);
     }
     text.push('\n');
     if value["type"] == "ClipboardCancel" {
         if let Err(e) = write_all(pipe, text.as_bytes()).await {
             warn!("Agent IPC pipe write failed: {e:#}");
-            return ControlFlow::Break(());
+            return Err(SendEnd::PipeBroken);
         }
-        return ControlFlow::Continue(0);
+        return Ok(0);
     }
     // `command_allowed` only admits clipboard commands with a valid request id.
     let Some(id) = value["request_id"]
         .as_str()
         .and_then(|id| id.parse::<uuid::Uuid>().ok())
     else {
-        return ControlFlow::Continue(0);
+        return Ok(0);
     };
     let deadline = value["__clipboard_deadline_ms"].as_u64().unwrap_or(0);
     let remaining = Duration::from_millis(deadline.saturating_sub(session::now_ms()));
@@ -550,15 +577,14 @@ async fn forward_clipboard_command(
             }
         }
     };
-    let written = tokio::select! {
+    tokio::select! {
         result = tokio::time::timeout(remaining, write_all(pipe, text.as_bytes())) => {
-            matches!(result, Ok(Ok(())))
+            match result {
+                Ok(Ok(())) => Ok(deadline),
+                Ok(Err(_)) => Err(SendEnd::PipeBroken),
+                Err(_) => Err(SendEnd::Close),
+            }
         }
-        () = abandoned => false,
-    };
-    if written {
-        ControlFlow::Continue(deadline)
-    } else {
-        ControlFlow::Break(())
+        () = abandoned => Err(SendEnd::Close),
     }
 }

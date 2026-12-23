@@ -4,8 +4,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 use crate::config::{AgentStatus, Config};
@@ -47,6 +49,9 @@ pub const FRAME_CHANNEL_CAP: usize = 4;
 
 /// Bounded capacity for the outbound WebSocket message channel.
 const OUTBOUND_CHANNEL_CAP: usize = 16;
+
+/// How long a session that ended may take to send its last messages.
+const WRITER_PATIENCE: Duration = Duration::from_secs(2);
 
 pub async fn run_agent_loop(
     mut config_rx: tokio::sync::watch::Receiver<Option<Config>>,
@@ -130,9 +135,8 @@ pub async fn run_agent_loop(
                             Ok(()) => info!("Session closed gracefully."),
                             Err(e) => error!("Session error: {e:#}"),
                         }
-                        let _ = writer.await;
-
                         stop_session_workers(&mut capture_stop, &mut audio_stop, &kill_report_tx);
+                        finish_writer(writer, WRITER_PATIENCE).await;
 
                         set_status(&status, AgentStatus::Disconnected);
                         // Any successful connect resets backoff.
@@ -157,6 +161,15 @@ pub async fn run_agent_loop(
                 }
             }
         }
+    }
+}
+
+/// Let the writer finish, but not for longer than `patience`: it goes on for as long as
+/// anything can still send, and an open terminal can for hours.
+async fn finish_writer(mut writer: JoinHandle<()>, patience: Duration) {
+    if tokio::time::timeout(patience, &mut writer).await.is_err() {
+        writer.abort();
+        let _ = writer.await;
     }
 }
 
@@ -242,4 +255,35 @@ fn stop_session_workers(
     // Detach the kill-report sink so the enforcer doesn't
     // accumulate events while disconnected.
     *kill_report_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_open_terminal_does_not_keep_the_writer_going() {
+        let (terminal, mut queue) = mpsc::channel::<u8>(4);
+        let writer = tokio::spawn(async move { while queue.recv().await.is_some() {} });
+        finish_writer(writer, Duration::from_millis(10)).await;
+        // So the terminal's next output ends it.
+        assert!(terminal.is_closed());
+    }
+
+    #[tokio::test]
+    async fn the_last_messages_are_still_written() {
+        let (last, mut queue) = mpsc::channel(4);
+        let (written_tx, mut written) = mpsc::channel(4);
+        last.try_send(1).unwrap();
+        last.try_send(2).unwrap();
+        drop(last);
+        let writer = tokio::spawn(async move {
+            while let Some(message) = queue.recv().await {
+                let _ = written_tx.send(message).await;
+            }
+        });
+        finish_writer(writer, Duration::from_secs(10)).await;
+        assert_eq!(written.recv().await, Some(1));
+        assert_eq!(written.recv().await, Some(2));
+    }
 }

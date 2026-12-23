@@ -18,9 +18,10 @@ const EMPTY_CONFIG: AgentConfig = {
 async function loadSettings(): Promise<InitialSettings> {
   const [config, status, appVersion] = await Promise.all([
     invoke<AgentConfig>("get_config").catch(() => EMPTY_CONFIG),
-    invoke<StatusResponse>("get_status").catch(
-      (): StatusResponse => ({ status: "Error", message: "IPC unavailable" }),
-    ),
+    invoke<StatusResponse>("get_status").catch((): StatusResponse => ({
+      status: "Error",
+      message: "IPC unavailable",
+    })),
     invoke<string>("get_app_version").catch(() => ""),
   ]);
   return { config, status, appVersion };

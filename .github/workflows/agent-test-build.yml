@@ -151,8 +151,7 @@ jobs:
           & "$dir\Install\helpers\devcon-x64.exe" install "$driver\Scream.inf" '*Scream'
           Start-Service audiosrv
 
-      - name: Try the agent on this desktop
-        timeout-minutes: 8
+      - name: Make a certificate for the stand-in server
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -164,6 +163,31 @@ jobs:
             -keyout "$out\key.pem" -out "$out\cert.pem"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Import-Certificate -FilePath "$out\cert.pem" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+
+      - name: Compare what it costs with the last release
+        # Numbers to read, not a check: runners differ too much for a limit.
+        continue-on-error: true
+        timeout-minutes: 14
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:RUNNER_TEMP 'released-agent'
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*.msi' --dir $old
+          $msi = (Get-ChildItem $old -Filter '*.msi').FullName
+          Start-Process msiexec -Wait -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$old\files`""
+          $released = (Get-ChildItem "$old\files" -Recurse -Filter 'Vantyr Agent.exe' | Select-Object -First 1).FullName
+          $built = (Get-ChildItem $env:ARTIFACT_DIR -Filter '*.exe' | Select-Object -First 1).FullName
+          npx bun tools/windows_agent_load.ts $env:SMOKE_DIR "released=$released" "this build=$built"
+          exit $LASTEXITCODE
+
+      - name: Try the agent on this desktop
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = $env:SMOKE_DIR
           $exe = (Get-ChildItem $env:ARTIFACT_DIR -Filter '*.exe' | Select-Object -First 1).FullName
           npx bun tools/windows_agent_smoke.ts $exe $out
           exit $LASTEXITCODE

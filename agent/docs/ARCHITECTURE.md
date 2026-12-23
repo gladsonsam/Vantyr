@@ -11,7 +11,7 @@ host/            process roles and startup: launch (arg parsing), agent (runtime
                  single_instance
 connection/      talking to the server: agent_loop/ (session = the select loop and its state,
                  events = telemetry queue/flush, history upload, URL polling, transport),
-                 ws_client/ (reconnect loop; connection = one live socket; url), reconnect,
+                 ws_client/ (reconnect loop; connection = one live socket; feed = commands and policies in force; backlog; url), reconnect,
                  enrollment/; Windows only: mdns
 commands/        server -> agent commands: protocol (re-exports the typed ServerCommand from the shared
                  protocol/ crate) + one handler per area (see server-commands.md); files/ is the

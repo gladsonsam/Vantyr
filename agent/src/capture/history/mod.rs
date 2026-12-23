@@ -385,34 +385,38 @@ pub fn start_history_capture(
                     context.sanitize(context_generations);
                     let signature = context.signature();
                     let context_changed = signature.as_ref().is_some_and(|s| last_context[slot].as_ref() != Some(s));
-                    // Only the screenshot itself runs at normal priority.
-                    let _background = Background::enter();
-                    let hash = average_hash(&rgba);
+                    // Background priority for the heavy part only: a starved thread must not
+                    // hold the permission lock that live control waits for.
+                    let (hash, picture) = {
+                        let _background = Background::enter();
+                        let hash = average_hash(&rgba);
 
-                    if !force_keyframe {
-                        if let Some(prev) = last_hash[slot] {
-                            if hamming(prev, hash) <= cfg.dedup_hamming && !context_changed {
-                                debug!("Screen history: unchanged frame dropped (monitor {idx}).");
-                                continue;
+                        if !force_keyframe {
+                            if let Some(prev) = last_hash[slot] {
+                                if hamming(prev, hash) <= cfg.dedup_hamming && !context_changed {
+                                    debug!("Screen history: unchanged frame dropped (monitor {idx}).");
+                                    continue;
+                                }
                             }
                         }
-                    }
 
-                    let key = PictureKey {
-                        pixels: fingerprint(&rgba),
-                        jpeg_quality: cfg.jpeg_quality.clamp(1, 100),
-                        max_dim: cfg.max_dim,
-                        ocr: cfg.ocr,
-                    };
-                    let picture = match last_picture[slot].take_if(|p| p.key == key) {
-                        Some(picture) => picture,
-                        None => match Picture::encode(rgba, key) {
-                            Ok(picture) => picture,
-                            Err(e) => {
-                                warn!("Screen history JPEG encode failed (skipping): {e}");
-                                continue;
-                            }
-                        },
+                        let key = PictureKey {
+                            pixels: fingerprint(&rgba),
+                            jpeg_quality: cfg.jpeg_quality.clamp(1, 100),
+                            max_dim: cfg.max_dim,
+                            ocr: cfg.ocr,
+                        };
+                        let picture = match last_picture[slot].take_if(|p| p.key == key) {
+                            Some(picture) => picture,
+                            None => match Picture::encode(rgba, key) {
+                                Ok(picture) => picture,
+                                Err(e) => {
+                                    warn!("Screen history JPEG encode failed (skipping): {e}");
+                                    continue;
+                                }
+                            },
+                        };
+                        (hash, picture)
                     };
 
                     if !generation.is_some_and(|g| g.valid_fresh()) { continue; }

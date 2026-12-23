@@ -32,6 +32,7 @@ use super::transport::LiveFrame;
 use super::url_session::{UrlSample, UrlTracker};
 use super::{now_epoch_ms, FRAME_CHANNEL_CAP};
 use crate::config::{AgentStatus, Config};
+use crate::connection::reconnect::status_and_connections;
 use crate::input::remote::InputController;
 use crate::inventory::system_info::{self, MetricsSampler};
 use crate::outbound::{self, telemetry};
@@ -42,8 +43,7 @@ use crate::platform::keyboard_monitor::InputEvent;
 /// The session's one short timer: grant changes, the foreground window and sending the
 /// queued telemetry share it, so that an idle machine is woken once and not three times.
 const TICK_INTERVAL_MS: u64 = 200;
-/// The same while the user is AFK and nothing live is running. Shorter than the first
-/// reconnect delay, so that [`Session::repeat_window_after_reconnect`] sees every drop.
+/// The same while the user is AFK and nothing live is running.
 const TICK_AFK_INTERVAL_MS: u64 = 500;
 
 /// How often to sample the active browser URL (UIAutomation-backed).
@@ -87,8 +87,8 @@ struct Session<'a> {
     audio_stop: &'a mut Option<Arc<AtomicBool>>,
     recall: RecallPipeline,
     status: Arc<Mutex<AgentStatus>>,
-    /// Whether the server connection is up; `None` until it first is.
-    online: Option<bool>,
+    /// The number of the server connection last seen up.
+    connection: Option<u64>,
     shared_cfg: Arc<Mutex<Config>>,
     config_tx: tokio::sync::watch::Sender<Option<Config>>,
     shared_rules: crate::policy::app_block::SharedRules,
@@ -287,7 +287,7 @@ impl<'a> Session<'a> {
             audio_stop,
             recall,
             status,
-            online: None,
+            connection: None,
             shared_cfg,
             config_tx,
             shared_rules,
@@ -420,15 +420,9 @@ impl<'a> Session<'a> {
     /// This session outlives the server connection, and the server only trusts a window
     /// reported since the device came back. Forget the last one so the next poll sends it.
     fn repeat_window_after_reconnect(&mut self) {
-        let connected = matches!(
-            *self.status.lock().unwrap_or_else(|e| e.into_inner()),
-            AgentStatus::Connected
-        );
-        if connected && self.online == Some(false) {
+        let (status, connections) = status_and_connections(&self.status);
+        if reconnected(&mut self.connection, &status, connections) {
             self.win_tracker = WindowTracker::new();
-        }
-        if connected || self.online.is_some() {
-            self.online = Some(connected);
         }
     }
 
@@ -656,6 +650,14 @@ fn current_user() -> Option<String> {
     system_info::active_username().or_else(system_info::env_username_fallback)
 }
 
+/// Whether the server connection is up and another one than `last`, which becomes this one.
+fn reconnected(last: &mut Option<u64>, status: &AgentStatus, connections: u64) -> bool {
+    *status == AgentStatus::Connected
+        && last
+            .replace(connections)
+            .is_some_and(|before| before != connections)
+}
+
 /// How long until the next tick. `live` work (screen, audio, held remote input) keeps the
 /// short one even while the user is away: an admin is looking.
 fn tick_interval(afk: bool, live: bool) -> Duration {
@@ -705,9 +707,25 @@ mod tests {
     fn the_tick_slows_down_only_when_away_and_unwatched() {
         assert!(tick_interval(true, false) > tick_interval(false, false));
         assert_eq!(tick_interval(true, true), tick_interval(false, false));
-        // A disconnect and reconnect must never fit between two ticks.
-        assert!(
-            tick_interval(true, false) < crate::connection::reconnect::reconnect_backoff_delay(1)
-        );
+    }
+
+    #[test]
+    fn every_new_connection_but_the_first_is_a_reconnect() {
+        let mut last = None;
+        let looks = [
+            (AgentStatus::Connecting, 0, false),
+            (AgentStatus::Connected, 1, false),
+            (AgentStatus::Connected, 1, false),
+            // Nobody looked while it was down.
+            (AgentStatus::Connected, 2, true),
+            (AgentStatus::Disconnected, 2, false),
+            // Up and down again unseen; it counts once it is up.
+            (AgentStatus::Connecting, 3, false),
+            (AgentStatus::Connected, 4, true),
+            (AgentStatus::Connected, 4, false),
+        ];
+        for (status, connections, expected) in looks {
+            assert_eq!(reconnected(&mut last, &status, connections), expected);
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! The reconnecting server WebSocket client: [`run_ws_client`] owns config, enrollment,
-//! backoff and credential-rejection handling; [`connection`] runs one live socket and
-//! [`backlog`] keeps what could not be sent.
+//! backoff and credential-rejection handling; [`connection`] runs one live socket,
+//! [`feed`] hands out what the server sends and [`backlog`] keeps what could not be sent.
 
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
 use tokio::time::{sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -22,6 +22,7 @@ use crate::connection::reconnect::{changed, reconnect_backoff_delay, set_status}
 
 mod backlog;
 mod connection;
+mod feed;
 mod url;
 
 // Whether the OS says when the network changed.
@@ -36,6 +37,7 @@ use self::windows as imp;
 
 use backlog::Backlog;
 use connection::{End, Link};
+pub use feed::CommandFeed;
 use url::{build_ws_url, redact_secret_from_ws_url};
 
 /// How long one address of the server may take to accept a connection. The OS would keep
@@ -156,12 +158,12 @@ impl Target {
 /// Run a reconnecting WebSocket client until `stop_rx` turns true or `outbound_rx` closes.
 ///
 /// - `outbound_rx` receives frames to send to the server (from IPC and/or local timers)
-/// - inbound WS `Text` frames are broadcast to all subscribers (typically the user-session companion)
+/// - `commands` passes the server's commands on to its subscribers (typically the user-session companion)
 pub async fn run_ws_client(
     shared_cfg: Arc<Mutex<Config>>,
     status: Arc<Mutex<AgentStatus>>,
     outbound_rx: mpsc::Receiver<OutboundFrame>,
-    inbound_text_tx: broadcast::Sender<String>,
+    commands: CommandFeed,
     stop_rx: watch::Receiver<bool>,
     config_changed_rx: watch::Receiver<u64>,
     opts: WsClientOpts,
@@ -172,7 +174,7 @@ pub async fn run_ws_client(
         status,
         outbound_rx,
         backlog: Backlog::new(opts.max_buffered_frames),
-        inbound_text_tx,
+        commands,
         stop_rx,
         config_changed_rx,
         opts,
@@ -186,7 +188,7 @@ struct Client {
     status: Arc<Mutex<AgentStatus>>,
     outbound_rx: mpsc::Receiver<OutboundFrame>,
     backlog: Backlog,
-    inbound_text_tx: broadcast::Sender<String>,
+    commands: CommandFeed,
     stop_rx: watch::Receiver<bool>,
     config_changed_rx: watch::Receiver<u64>,
     opts: WsClientOpts,
@@ -282,6 +284,7 @@ impl Client {
     /// for whatever keeps this agent from connecting. Breaks when the client should stop.
     async fn connect_once(&mut self, network_rx: &mut watch::Receiver<u64>) -> ControlFlow<()> {
         let mut cfg = self.config();
+        self.commands.set_source(&Target::of(&cfg));
         // Auto-enrolment (mDNS discovery) only acts on Windows.
         if cfg.agent_token.trim().is_empty() {
             let enrolled = self
@@ -314,6 +317,8 @@ impl Client {
         }
 
         let target = Target::of(&cfg);
+        // Enrolment may have changed it.
+        self.commands.set_source(&target);
         let ws_url_for_log = redact_secret_from_ws_url(&target.url);
         if !target.url.starts_with("wss://") {
             self.set_status(AgentStatus::Error(
@@ -382,7 +387,7 @@ impl Client {
                 target: &target,
                 outbound_rx: &mut self.outbound_rx,
                 backlog: &mut self.backlog,
-                inbound_text_tx: &self.inbound_text_tx,
+                commands: &self.commands,
                 stop_rx: &mut self.stop_rx,
                 config_changed_rx: &mut self.config_changed_rx,
                 network_rx,

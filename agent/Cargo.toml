@@ -185,7 +185,7 @@ panic         = "abort"
 # Local patches
 # ─────────────────────────────────────────────────────────────────────────────
 # browser-url 0.1.1 ships with two hardcoded debug println!s in its Windows
-# backend.  This is a verbatim copy with those two lines removed.
+# backend and searches the whole desktop on every call. The copy has neither; see its README.
 [patch.crates-io]
 browser-url = { path = "patches/browser-url" }
 

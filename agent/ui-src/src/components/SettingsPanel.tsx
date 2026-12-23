@@ -415,9 +415,10 @@ function useSettingsModel(initial: InitialSettings) {
 
   useEffect(() => {
     const poll = async () => {
-      const next = await invoke<StatusResponse>("get_status").catch(
-        (): StatusResponse => ({ status: "Error", message: "IPC unavailable" }),
-      );
+      const next = await invoke<StatusResponse>("get_status").catch((): StatusResponse => ({
+        status: "Error",
+        message: "IPC unavailable",
+      }));
       // Keeping the same object spares the whole panel a render.
       setStatus((current) =>
         current.status === next.status && current.message === next.message ? current : next,

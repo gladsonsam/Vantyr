@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Take, Write};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{
+    sync_channel, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError,
+};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -191,11 +193,23 @@ pub(in crate::commands) fn write_file_chunk(
         out: out_tx,
         _lease: generation.map(WorkerLease::new),
     };
-    if let Err(TrySendError::Full(chunk)) = worker.try_send(chunk) {
-        tokio::task::block_in_place(|| {
-            let _ = worker.send(chunk);
-        });
-    }
+    let Err(TrySendError::Full(chunk) | TrySendError::Disconnected(chunk)) = worker.try_send(chunk)
+    else {
+        return;
+    };
+    tokio::task::block_in_place(|| {
+        // Refused only when the worker is not running.
+        if let Err(SendError(chunk)) = worker.send(chunk) {
+            let reply = FileUploadResult {
+                path: &chunk.path,
+                ok: false,
+                error: "the upload could not be started",
+            };
+            let _ = chunk
+                .out
+                .blocking_send(reply_message(chunk.generation, &reply));
+        }
+    });
 }
 
 fn write_uploads(chunks: &Receiver<UploadChunk>) {

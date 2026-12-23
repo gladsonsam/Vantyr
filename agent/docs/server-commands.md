@@ -45,7 +45,7 @@ Replies are built from the typed structs in [`outbound/replies.rs`](../src/outbo
 | `ListLogSources` | `request_id` (trimmed; empty -> ignored) | `logs` | `logs.rs` | `log_sources` |
 | `ReadLogTail` | `request_id` (as above), `kind` (`local_agent`, 64 chars), `max_kb` (512, max 2048) | `logs` | `logs.rs` | `log_tail` |
 | `ListDir` | `path` (empty -> Documents, `__this_pc__` -> drives / mounts; 1024 chars) | `files` | `files/mod.rs` | `dir_list` |
-| `ReadFile` | `path` (2048 chars) | `files` | `files/transfer.rs` | `file_chunk` (3 MiB raw per chunk) |
+| `ReadFile` | `path` (2048 chars) | `files` | `files/transfer.rs` | `file_chunk` (1 MiB raw per chunk) |
 | `WriteFileChunk` | `path` (`__desktop__/<name>` for the signed-in user's desktop, never over another file), `total_chunks` (0), `chunk_index` (0), `data` base64 ("") | `files` | `files/transfer.rs` | `file_upload_result` (errors, and success on the last chunk) |
 | `Mkdir` | `request_id`, `path`, `name` (no separators); any empty -> ignored | `files` | `files/mod.rs` | `fs_op_result` (`op: mkdir`) |
 | `RenamePath` | `request_id`, `src`, `dst`; any empty -> ignored | `files` | `files/mod.rs` | `fs_op_result` (`op: rename`) |

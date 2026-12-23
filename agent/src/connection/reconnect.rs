@@ -1,6 +1,7 @@
 //! Helpers shared by the reconnecting WebSocket loops (`agent_loop` and
 //! `ws_client`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -15,6 +16,9 @@ const RECONNECT_BACKOFF_MAX_MS: u64 = 30_000;
 /// Counts the changes made by [`set_status`]. Each process has one server status, so
 /// whoever shows it can wait for a change instead of polling.
 static STATUS_CHANGES: LazyLock<watch::Sender<u64>> = LazyLock::new(watch::Sender::default);
+
+/// Counts how often this process's status became [`AgentStatus::Connected`].
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Delay before reconnect attempt `attempt` (1-based): exponential from
 /// [`RECONNECT_BACKOFF_BASE_MS`] up to [`RECONNECT_BACKOFF_MAX_MS`], plus
@@ -45,9 +49,19 @@ pub fn set_status(status: &Mutex<AgentStatus>, s: AgentStatus) {
         if *guard == s {
             return;
         }
+        if s == AgentStatus::Connected {
+            CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+        }
         *guard = s;
     }
     STATUS_CHANGES.send_modify(|n| *n = n.wrapping_add(1));
+}
+
+/// The status, and how many server connections there have been. Whoever only looks now and
+/// then finds a reconnect that was too quick to see in the count.
+pub fn status_and_connections(status: &Mutex<AgentStatus>) -> (AgentStatus, u64) {
+    let guard = status.lock().unwrap_or_else(|e| e.into_inner());
+    (guard.clone(), CONNECTIONS.load(Ordering::Relaxed))
 }
 
 /// Changes whenever [`set_status`] changes this process's status.
@@ -86,5 +100,17 @@ mod tests {
         set_status(&status, AgentStatus::Connected);
         assert_eq!(*status.lock().unwrap(), AgentStatus::Connected);
         assert!(changes.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_reconnect_between_two_looks_shows_in_the_count() {
+        let status = Mutex::new(AgentStatus::Connected);
+        let (before, connections) = status_and_connections(&status);
+        set_status(&status, AgentStatus::Connecting);
+        set_status(&status, AgentStatus::Connected);
+        let (after, more) = status_and_connections(&status);
+        assert_eq!(before, after);
+        // Other tests count along.
+        assert!(more > connections);
     }
 }

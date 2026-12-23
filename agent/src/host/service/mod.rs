@@ -17,7 +17,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
@@ -90,7 +90,7 @@ async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
     let (config_changed_tx, config_changed_rx) = watch::channel(0_u64);
     // Each companion connection limits what it has waiting here; see `companion`.
     let (to_ws_tx, to_ws_rx) = mpsc::channel::<crate::connection::ws_client::OutboundFrame>(1024);
-    let (from_ws_tx, _from_ws_rx_unused) = broadcast::channel::<String>(256);
+    let commands = crate::connection::ws_client::CommandFeed::default();
     let clipboard_routes = Arc::new(Mutex::new(
         crate::input::clipboard::session::Routes::default(),
     ));
@@ -98,7 +98,7 @@ async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
         shared_cfg.clone(),
         ws_status.clone(),
         to_ws_rx,
-        from_ws_tx.clone(),
+        commands.clone(),
         ws_stop_rx,
         config_changed_rx,
         crate::connection::ws_client::WsClientOpts::default(),
@@ -107,7 +107,7 @@ async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
     let live = host_commands::Live::default();
     let console_companions = companion::ConsoleCompanions::default();
     tokio::spawn(host_commands::run(
-        from_ws_tx.subscribe(),
+        commands.subscribe().1,
         live.clone(),
         console_companions.clone(),
         to_ws_tx.clone(),
@@ -172,7 +172,8 @@ async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
                         clipboard_client: uuid::Uuid::new_v4(),
                         clipboard_trusted: pipe_caller_is_trusted_agent(&pipe),
                     };
-                    tokio::spawn(companion::serve_companion(pipe, link, from_ws_tx.subscribe()));
+                    let (policies, commands) = commands.subscribe();
+                    tokio::spawn(companion::serve_companion(pipe, link, policies, commands));
                 }
             }
         }

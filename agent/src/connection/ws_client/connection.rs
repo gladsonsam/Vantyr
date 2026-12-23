@@ -2,27 +2,30 @@
 //! ways, and admission of the commands the server sends.
 
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, Instant, Interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{info, warn};
 
 use super::backlog::Backlog;
-use super::{agent_info_message, auth_rejected_message, OutboundFrame, Target, WsClientOpts};
+use super::{
+    agent_info_message, auth_rejected_message, CommandFeed, OutboundFrame, Target, WsClientOpts,
+};
 use crate::config::{AgentStatus, Config};
 use crate::connection::reconnect::{changed, set_status};
 
 /// How long the server may leave a ping unanswered before the connection counts as dead.
 const PING_PATIENCE: Duration = Duration::from_secs(60);
-/// The same after this device slept or its network changed: the connection may well be
-/// gone, and nothing else would say so.
+/// The same after this device slept or its network changed, from when the ping is written:
+/// the connection may well be gone, and nothing else would say so.
 const PROBE_PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a live connection shares with the reconnect loop that owns it.
@@ -33,7 +36,7 @@ pub(super) struct Link<'a> {
     pub(super) outbound_rx: &'a mut mpsc::Receiver<OutboundFrame>,
     /// Sent first, and keeps the frame that was being written when the connection ended.
     pub(super) backlog: &'a mut Backlog,
-    pub(super) inbound_text_tx: &'a broadcast::Sender<String>,
+    pub(super) commands: &'a CommandFeed,
     pub(super) stop_rx: &'a mut watch::Receiver<bool>,
     pub(super) config_changed_rx: &'a mut watch::Receiver<u64>,
     pub(super) network_rx: &'a mut watch::Receiver<u64>,
@@ -63,7 +66,7 @@ where
         target,
         outbound_rx,
         backlog,
-        inbound_text_tx,
+        commands,
         stop_rx,
         config_changed_rx,
         network_rx,
@@ -81,7 +84,9 @@ where
 
     // Beside the loop rather than in it: a large frame on a slow link must not keep the
     // server's commands waiting.
-    let mut writer = pin!(write_frames(ws_tx, control_rx, outbound_rx, backlog));
+    let pings_written = AtomicU64::new(0);
+    let writer = write_frames(ws_tx, control_rx, outbound_rx, backlog, &pings_written);
+    let mut writer = pin!(writer);
 
     let mut checks = ticker(Duration::from_millis(250));
     let mut pings = ticker(Duration::from_secs(20));
@@ -116,6 +121,7 @@ where
                     liveness.probe(Instant::now());
                     let _ = control.send(ping());
                 }
+                liveness.written(pings_written.load(Ordering::Relaxed), Instant::now());
                 if liveness.is_dead(Instant::now()) {
                     warn!("WS server stopped answering; reconnecting.");
                     break End::Lost;
@@ -163,12 +169,14 @@ where
                             set_status(status, AgentStatus::Error(auth_rejected_message(401)));
                             removed_by_server = Some(kind.to_string());
                         }
-                        let admitted = match parsed {
-                            Some(command) => admit(command, &control).await,
-                            None => Some(text.to_string()),
-                        };
-                        if let Some(text) = admitted {
-                            let _ = inbound_text_tx.send(text);
+                        match parsed {
+                            Some(message) => {
+                                if let Some(command) = admit(message, &control).await {
+                                    let kind = command["type"].as_str().unwrap_or_default();
+                                    commands.send(kind, command.to_string());
+                                }
+                            }
+                            None => commands.send("", text.to_string()),
                         }
                     }
                     // tungstenite answers pings itself; the server sends no binary frames.
@@ -197,19 +205,20 @@ fn ping() -> Message {
 }
 
 /// Write frames until the socket fails or `outbound_rx` closes. Every frame passes the
-/// permission fence at the last moment, however long it was queued.
+/// permission fence at the last moment, however long it was queued. Counts the pings.
 async fn write_frames<S>(
     mut ws_tx: SplitSink<WebSocketStream<S>, Message>,
     mut control_rx: mpsc::UnboundedReceiver<Message>,
     outbound_rx: &mut mpsc::Receiver<OutboundFrame>,
     backlog: &mut Backlog,
+    pings_written: &AtomicU64,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
         // `_place` is given back once the frame is written.
         let (message, _place) = if let Ok(message) = control_rx.try_recv() {
-            if !write(&mut ws_tx, message).await {
+            if !write_control(&mut ws_tx, message, pings_written).await {
                 return;
             }
             continue;
@@ -219,7 +228,7 @@ async fn write_frames<S>(
             tokio::select! {
                 biased;
                 Some(message) = control_rx.recv() => {
-                    if !write(&mut ws_tx, message).await {
+                    if !write_control(&mut ws_tx, message, pings_written).await {
                         return;
                     }
                     continue;
@@ -238,6 +247,21 @@ async fn write_frames<S>(
     }
 }
 
+/// [`write`] one of this client's own messages.
+async fn write_control<S>(
+    ws_tx: &mut SplitSink<WebSocketStream<S>, Message>,
+    message: Message,
+    pings_written: &AtomicU64,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let pings = u64::from(message.is_ping());
+    let ok = write(ws_tx, message).await;
+    pings_written.fetch_add(pings, Ordering::Relaxed);
+    ok
+}
+
 /// Write one frame, unless the fence drops it. `false` when the socket failed.
 async fn write<S>(ws_tx: &mut SplitSink<WebSocketStream<S>, Message>, message: Message) -> bool
 where
@@ -253,6 +277,11 @@ where
 struct Liveness {
     /// Something must arrive from the server before this.
     answer_due: Option<Instant>,
+    /// How many pings were queued.
+    pings: u64,
+    /// Which of them asks whether a connection in doubt still works, until something
+    /// arrives.
+    probe: Option<u64>,
     last_check: SystemTime,
 }
 
@@ -260,29 +289,50 @@ impl Liveness {
     fn new(now: SystemTime) -> Self {
         Self {
             answer_due: None,
+            pings: 0,
+            probe: None,
             last_check: now,
         }
     }
 
-    /// A routine ping went out. An earlier unanswered one keeps its deadline.
+    /// A ping was queued. An earlier unanswered one keeps its deadline.
     fn pinged(&mut self, now: Instant) {
+        self.pings += 1;
         self.answer_due.get_or_insert(now + PING_PATIENCE);
     }
 
-    /// A ping went out because the connection is in doubt.
+    /// The ping queued now asks whether a connection in doubt still works. It may have to
+    /// wait for a large frame to be written, so its shorter deadline starts in
+    /// [`Self::written`].
     fn probe(&mut self, now: Instant) {
-        self.answer_due = Some(now + PROBE_PATIENCE);
+        self.pinged(now);
+        self.probe.get_or_insert(self.pings);
+    }
+
+    /// `pings` of the queued pings are written.
+    fn written(&mut self, pings: u64, now: Instant) {
+        if self.probe.is_some_and(|probe| pings >= probe) {
+            let due = now + PROBE_PATIENCE;
+            // Only ever sooner, however often this is called.
+            self.answer_due = Some(self.answer_due.map_or(due, |known| known.min(due)));
+        }
     }
 
     fn heard(&mut self) {
         self.answer_due = None;
+        self.probe = None;
     }
 
     /// Whether this device slept since the last call, going by the clock having jumped.
     fn slept(&mut self, now: SystemTime) -> bool {
         let gap = now.duration_since(self.last_check).unwrap_or_default();
         self.last_check = now;
-        gap > Duration::from_secs(5)
+        let slept = gap > Duration::from_secs(5);
+        if slept && self.probe.is_none() {
+            // A routine ping's time ran on while nothing could answer it.
+            self.answer_due = None;
+        }
+        slept
     }
 
     fn is_dead(&self, now: Instant) -> bool {
@@ -304,7 +354,7 @@ fn removal_notice(message: &serde_json::Value) -> Option<&str> {
 async fn admit(
     message: serde_json::Value,
     control: &mpsc::UnboundedSender<Message>,
-) -> Option<String> {
+) -> Option<serde_json::Value> {
     if message["type"] == "disable_module" {
         let ack = crate::permissions::disable_and_wait(&message).await;
         let _ = control.send(Message::text(ack.to_string()));
@@ -317,7 +367,7 @@ async fn admit(
     ) {
         crate::input::clipboard::pin_request(&mut message);
     }
-    Some(message.to_string())
+    Some(message)
 }
 
 #[cfg(test)]
@@ -369,10 +419,47 @@ mod tests {
         let woke = start + Duration::from_secs(3600);
         assert!(liveness.slept(clock + Duration::from_secs(3600)));
         liveness.probe(woke);
+        liveness.written(2, woke);
         assert!(!liveness.is_dead(woke));
         assert!(liveness.is_dead(woke + PROBE_PATIENCE));
         // A clock set back is not sleep.
         assert!(!liveness.slept(clock));
+    }
+
+    #[test]
+    fn a_probe_waiting_behind_a_large_frame_is_not_overdue() {
+        let start = Instant::now();
+        let mut liveness = Liveness::new(SystemTime::now());
+        liveness.probe(start);
+        liveness.written(0, start + PROBE_PATIENCE);
+        assert!(!liveness.is_dead(start + PROBE_PATIENCE));
+        // A socket that takes nothing at all is dead too.
+        assert!(liveness.is_dead(start + PING_PATIENCE));
+
+        let written = start + PROBE_PATIENCE + Duration::from_secs(2);
+        liveness.written(1, written);
+        assert!(!liveness.is_dead(written));
+        assert!(liveness.is_dead(written + PROBE_PATIENCE));
+    }
+
+    #[test]
+    fn another_probe_does_not_extend_a_pending_one() {
+        let start = Instant::now();
+        let clock = SystemTime::now();
+        let mut liveness = Liveness::new(clock);
+        liveness.probe(start);
+        liveness.written(1, start);
+
+        let later = start + PROBE_PATIENCE / 2;
+        liveness.probe(later);
+        assert!(liveness.slept(clock + Duration::from_secs(60)));
+        liveness.probe(later);
+        liveness.written(3, later);
+        assert!(liveness.is_dead(start + PROBE_PATIENCE));
+
+        liveness.heard();
+        liveness.written(3, later);
+        assert!(!liveness.is_dead(start + PING_PATIENCE * 2));
     }
 
     #[test]
@@ -388,7 +475,8 @@ mod tests {
                 .send(OutboundFrame::Text(stuck.clone()))
                 .await
                 .unwrap();
-            let (inbound_text_tx, mut inbound_rx) = broadcast::channel(4);
+            let commands = CommandFeed::default();
+            let (_, mut inbound_rx) = commands.subscribe();
             let (stop_tx, mut stop_rx) = watch::channel(false);
             let (_config_tx, mut config_changed_rx) = watch::channel(0);
             let (_network_tx, mut network_rx) = watch::channel(0);
@@ -403,7 +491,7 @@ mod tests {
                 target: &target,
                 outbound_rx: &mut outbound_rx,
                 backlog: &mut backlog,
-                inbound_text_tx: &inbound_text_tx,
+                commands: &commands,
                 stop_rx: &mut stop_rx,
                 config_changed_rx: &mut config_changed_rx,
                 network_rx: &mut network_rx,

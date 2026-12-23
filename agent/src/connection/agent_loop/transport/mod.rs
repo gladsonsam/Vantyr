@@ -28,7 +28,7 @@ pub(super) struct SessionChannels {
     /// Everything for the server except live frames.
     pub(super) out_tx: mpsc::Sender<Message>,
     pub(super) live_tx: mpsc::Sender<LiveFrame>,
-    /// Drains both; ends once every `out_tx` is gone.
+    /// Drains both; ends once every `out_tx` is gone. May be aborted.
     pub(super) writer: tokio::task::JoinHandle<()>,
 }
 
