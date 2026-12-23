@@ -313,7 +313,7 @@ async fn a_watch_waits_while_a_read_goes_on_but_never_twice() {
     let s = offline_state();
     let agent = Uuid::new_v4();
     let (conn, _commands, _shutdown) = connect(&s, agent, 32);
-    let (owner, token) = lease(&s, agent, conn);
+    let (_, token) = lease(&s, agent, conn);
     let ask = |action: &str| {
         let request = Request {
             action: action.into(),
