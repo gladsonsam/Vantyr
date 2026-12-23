@@ -48,6 +48,8 @@ let capture: Json | null = null;
 let video = 0;
 let loudest = -1;
 let connections = 0;
+/** The longest wait for a picture since this was last set to 0. */
+let gap = 0;
 const recalled: { header: Json; jpeg: Buffer }[] = [];
 const messages: Json[] = [];
 /** A quality the agent would not pick itself, which shows that these arrived. */
@@ -84,8 +86,11 @@ Bun.serve({
         const header = JSON.parse(data.subarray(8, end).toString()) as Json;
         recalled.push({ header, jpeg: Buffer.from(data.subarray(end)) });
         send({ type: "history_frame_ack", uid: header.uid });
-      } else if (data[0] === 0xff && data[1] === 0xd8)
-        picture = { jpeg: Buffer.from(data), at: Date.now() };
+      } else if (data[0] === 0xff && data[1] === 0xd8) {
+        const at = Date.now();
+        if (picture) gap = Math.max(gap, at - picture.at);
+        picture = { jpeg: Buffer.from(data), at };
+      }
     },
   },
 });
@@ -202,10 +207,13 @@ console.log(
 );
 console.log(run("sc.exe", "start", "VantyrAgentService").text);
 
-const workers = () =>
+const processes = (argument: string) =>
   powershell(
-    `(Get-CimInstance Win32_Process | Where-Object CommandLine -like '*--capture-worker*').ProcessId`,
-  ).text.split(/\s+/);
+    `(Get-CimInstance Win32_Process | Where-Object { $_.Name -ne 'powershell.exe' -and $_.CommandLine -like '*${argument}*' }).ProcessId`,
+  )
+    .text.split(/\s+/)
+    .filter(Boolean);
+const workers = () => processes("--capture-worker");
 
 // ── The checks ───────────────────────────────────────────────────────────────
 await check("the service connects", async () => {
@@ -339,6 +347,26 @@ await check("the worker is replaced when it ends, and the picture comes back", a
   await until("a new picture", () => picture, 20_000);
   return `${before} → ${workers()[0]}`;
 });
+await check("the user's part starting anew, as at a sign-in, goes unnoticed", async () => {
+  const [before] = processes("--service-managed");
+  if (!before) throw new Error("it does not run");
+  await look("2-before-restart");
+  const connected = connections;
+  gap = 0;
+  run("taskkill", "/F", "/PID", before);
+  const end = Date.now() + 20_000;
+  let after: string | undefined;
+  while (!after && Date.now() < end) {
+    await sleep(500);
+    after = processes("--service-managed").find((id) => id !== before);
+  }
+  if (!after) throw new Error("it did not come back");
+  // It says what it is set to once it is up, which must not make the service reconnect.
+  await look("2-after-restart", 5000);
+  if (connections !== connected) throw new Error("the agent reconnected to the server");
+  if (gap > 2500) throw new Error(`no picture for ${gap} ms`);
+  return `${before} → ${after}, longest wait for a picture ${gap} ms`;
+});
 await check("H.264 video plays", async () => {
   show({ codec: "h264", delta_frames: true, interval_ms: 50 });
   await until("video", () => video > 2, 15_000);
@@ -360,6 +388,7 @@ await check(
   async () => {
     await clear();
     const before = await look("5-before-lock");
+    gap = 0;
     run("rundll32.exe", "user32.dll,LockWorkStation");
     const locked = await look("6-locked", 4000);
     if (similar(before, locked)) throw new Skip("this machine cannot be locked");
@@ -375,8 +404,12 @@ await check(
     await look("9-unlocked", 5000);
     tap("KeyU", "u");
     await expectTyped("u");
+    return `longest wait for a picture ${gap} ms`;
   },
 );
+await check("the agent stayed connected to the server all along", async () => {
+  if (connections !== 1) throw new Error(`it connected ${connections} times`);
+});
 
 // ── Afterwards ───────────────────────────────────────────────────────────────
 run("sc.exe", "stop", "VantyrAgentService");

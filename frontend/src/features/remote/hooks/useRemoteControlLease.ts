@@ -32,6 +32,9 @@ function sameScope(
 }
 /** Refusals that pass by themselves right after the picture changed (sign-in, admin prompt). */
 const passing = (code: unknown) => /^(capture_|agent_offline)/.test(String(code));
+/** Refusals of input that was on its way while the connection or the picture changed. */
+const outdated = (code: unknown) =>
+  /^(control_lease_|agent_offline$|module_report_required$)/.test(String(code));
 const RESUME_TRIES = 20;
 
 /**
@@ -55,6 +58,8 @@ export function useRemoteControlLease(
   const identity = useRef(captureIdentity);
   const capture = useRef(captureSession);
   const [grant, setGrant] = useState<Grant | null>(null);
+  /** Control was taken and not given back, though it may be on its way back right now. */
+  const [kept, setKept] = useState(false);
   const [acquiringScope, setAcquiringScope] = useState<CaptureScope | null>(null);
   const [feedback, setFeedback] = useState<{
     agentId: string;
@@ -117,8 +122,22 @@ export function useRemoteControlLease(
   }, []);
   const release = useCallback(() => {
     resumes.current = 0;
+    setKept(false);
     pause();
   }, [pause]);
+  /** The server no longer takes input from us. `true` when control comes back by itself. */
+  const refused = useCallback(
+    (code: unknown) => {
+      if (resumes.current <= 1 || !outdated(code)) {
+        release();
+        return false;
+      }
+      resumes.current -= 1;
+      pause();
+      return true;
+    },
+    [pause, release],
+  );
   const ask = useCallback(() => {
     if (!allowed.current || pending.current || current.current) return;
     const session = capture.current;
@@ -159,6 +178,7 @@ export function useRemoteControlLease(
   }, [setError]);
   const acquire = useCallback(() => {
     resumes.current = 0;
+    setKept(false);
     ask();
   }, [ask]);
   const resume = useCallback(() => {
@@ -256,6 +276,7 @@ export function useRemoteControlLease(
         current.current = next;
         resumes.current = RESUME_TRIES;
         setGrant(next);
+        setKept(true);
         fail("");
       } else {
         if (
@@ -388,6 +409,7 @@ export function useRemoteControlLease(
       : null;
   return {
     token,
+    kept,
     reconnectRequired: rejectedSession !== null && rejectedSession === captureSession,
     acquiring: sameScope(acquiringScope, rendered),
     error:
@@ -399,5 +421,6 @@ export function useRemoteControlLease(
     acquire,
     release,
     pause,
+    refused,
   };
 }

@@ -14,6 +14,8 @@ import { DeviceStill } from "./DeviceStill";
 
 interface Props {
   agent: Agent;
+  /** Online, or only out of reach for a moment. */
+  present: boolean;
   canOperate: boolean;
   reviewing: boolean;
   onShowLive: () => void;
@@ -23,7 +25,7 @@ interface Props {
 export function OverviewScreen(props: Props) {
   const { agent, canOperate } = props;
   const picture = useDevicePicture(agent.id, { online: agent.online, canView: canOperate });
-  if (agent.online) return <OnlineScreen {...props} picture={picture} />;
+  if (props.present) return <OnlineScreen {...props} picture={picture} />;
   if (!picture || props.reviewing) return null;
   return <LastScreen agent={agent} picture={picture} />;
 }
@@ -83,7 +85,7 @@ function OnlineScreen({
             sendWsMessage={send}
             dashboardRole={user?.role ?? null}
             streamActive={!reviewing}
-            online
+            online={agent.online}
             agentInfo={resolvedInfo}
             still={picture ? { picture, name: agent.name } : undefined}
             inFront={<InFront agentId={agent.id} front={liveStatus[agent.id]} />}

@@ -19,7 +19,6 @@ import {
 } from "@/features/agent-detail/lib/agentCapabilities";
 import { useDeviceModuleGrants } from "@/features/agent-settings/useDeviceModuleGrants";
 import { useClipboardSync } from "@/features/remote/hooks/useClipboardSync";
-import type { ClipboardSync } from "@/features/remote/lib/clipboardSync";
 import { useDesktopAudio } from "@/features/remote/hooks/useDesktopAudio";
 import { useDesktopUpload } from "@/features/remote/hooks/useDesktopUpload";
 import { useFullscreen } from "@/features/remote/hooks/useFullscreen";
@@ -28,6 +27,7 @@ import type { DisplayedRemoteFrame } from "@/features/remote/hooks/useMjpegFrame
 import { useRemoteControlLease } from "@/features/remote/hooks/useRemoteControlLease";
 import { useRemoteKeyboardCapture } from "@/features/remote/hooks/useKeyboardLock";
 import { useRemoteInput } from "@/features/remote/hooks/useRemoteInput";
+import { RECONNECT_GRACE_MS, useAtMost } from "@/features/remote/hooks/useAtMost";
 import { useScreenStream } from "@/features/remote/hooks/useScreenStream";
 import { useWaitTimeout } from "@/features/remote/hooks/useWaitTimeout";
 import {
@@ -45,6 +45,8 @@ import "./screen-remote.css";
 
 /** A stream that has shown nothing by now is not going to. */
 const FIRST_PICTURE_MS = 12_000;
+/** A device that reconnects sooner than this needs no mention. */
+const QUIET_RECONNECT_MS = 2000;
 const LIVE_SCREEN_OFF =
   "Live screen is off on this device. Turn it on in the Vantyr app there (Settings → Modules).";
 
@@ -79,7 +81,7 @@ export function ScreenTab({
   sendWsMessage,
   dashboardRole,
   streamActive,
-  online,
+  online: reachable,
   agentInfo,
   still,
   inFront,
@@ -95,19 +97,28 @@ export function ScreenTab({
   const toolsTrigger = useRef<HTMLButtonElement>(null);
   const clipboardTrigger = useRef<HTMLButtonElement>(null);
 
-  const access = useScreenAccess({ agentId, agentInfo, dashboardRole, online, streamActive });
+  const access = useScreenAccess({
+    agentId,
+    agentInfo,
+    dashboardRole,
+    online: reachable,
+    streamActive,
+  });
   const { canOperate, blockedByRole, screenAvailable, audioAvailable, liveScreenOff } = access;
   const { remoteInputAvailable, streamEnabled } = access;
 
   const stream = useScreenStream({
     agentId,
     streamEnabled,
-    online,
+    online: reachable,
     blockedByRole,
     onBeforeDisplay,
     videoEnabled: capabilityStatus(agentInfo, "screen_h264") === "supported",
   });
-  const { source, frames, streaming, stalled: isStalled, monitorIndex } = stream;
+  const { source, frames, holding, stalled: isStalled, monitorIndex } = stream;
+  // Everything around the picture stays as it is while the device only reconnects.
+  const online = reachable || holding;
+  const quiet = useAtMost(holding, QUIET_RECONNECT_MS);
   const {
     showNotificationModal,
     setShowNotificationModal,
@@ -131,7 +142,7 @@ export function ScreenTab({
   } = useFullscreen(containerRef, streamEnabled);
   const verifiedFrame = frames.verified;
   const remoteControlAllowed = [
-    online,
+    reachable,
     streamEnabled,
     canOperate,
     remoteInputAvailable,
@@ -142,22 +153,27 @@ export function ScreenTab({
     captureSession: stream.session || null,
     getCaptureStamp: frames.leaseStamp,
   });
-  const inputEnabled = remoteControlAllowed && lease.token !== null;
+  const inputEnabled = lease.token !== null;
+  // Signing in, locking and admin prompts change the screen, and control is asked for again.
+  const controlling = useSteadyControl(
+    inputEnabled,
+    [lease.kept, canOperate, streamEnabled].every(Boolean),
+  );
   const { release: releaseLease, pause: pauseLease } = lease;
   const keyboardCapture = useRemoteKeyboardCapture({
-    controlling: inputEnabled,
+    controlling,
     canControl: remoteControlAllowed,
     nativeFullscreen: fullscreen,
     pseudoFs,
   });
-  const controlToken = inputEnabled ? lease.token : null;
-  const clipboard = useClipboardSync(agentId, controlToken, access.clipboardSync);
+  const clipboard = useClipboardSync(agentId, lease.token, access.clipboardSync);
   const desktopUpload = useDesktopUpload(agentId, sendWsMessage, access.desktopUpload);
   const input = useRemoteInput({
     agentId,
     sendWsMessage,
     leaseToken: lease.token,
     inputEnabled,
+    controlling,
     frames,
     monitorIndex,
     overlayRef,
@@ -173,14 +189,14 @@ export function ScreenTab({
   const blockInput = useBlockInput(
     agentId,
     supports(agentInfo, "block_input"),
-    controlToken,
+    lease.token,
     input.ctrl,
   );
   const { ctrl, releaseHeldInput, setInputError, touchAction } = input;
   const pointerEnabled = inputEnabled && frames.verified;
   const audio = useDesktopAudio({
     agentId,
-    online,
+    online: reachable,
     enabled: [source.audio, canOperate, audioAvailable, streamActive].every(Boolean),
   });
   const maximized = fullscreen || pseudoFs;
@@ -192,9 +208,9 @@ export function ScreenTab({
       canOperate,
       audioAvailable,
       streamActive,
-      online,
+      reachable,
       verifiedFrame,
-      inputEnabled || maximized,
+      controlling || maximized,
     ].every(Boolean),
   );
   const neverArrived = useNeverArrived(
@@ -202,7 +218,7 @@ export function ScreenTab({
     stream,
     [streamEnabled, online, !blockedByRole].every(Boolean),
   );
-  const failed = frames.failed || neverArrived;
+  const failed = !holding && (frames.failed || neverArrived);
   const [fullscreenControl, setFullscreenControl] = useFullscreenControlPreference();
 
   const { abort: abortStream, changePreset, changeMonitor } = stream;
@@ -231,7 +247,7 @@ export function ScreenTab({
   };
 
   const { disable: disableInput } = input;
-  useRemoteInputRejection(agentId, disableInput, releaseLease, setInputError);
+  useRemoteInputRejection(agentId, disableInput, lease.refused, setInputError);
 
   useReleaseOnSessionExpiry(disableInput, releaseLease, setClipboardOpen);
   useViewportHeight(containerRef);
@@ -243,6 +259,8 @@ export function ScreenTab({
   };
 
   const connectionNote = remoteConnectionNote({
+    holding,
+    quiet,
     blockedByRole,
     online,
     screenAvailable,
@@ -271,7 +289,6 @@ export function ScreenTab({
       stream={stream}
       lease={lease}
       input={input}
-      clipboard={clipboard}
       blockInput={blockInput}
       audio={audio}
       sound={sound}
@@ -280,6 +297,8 @@ export function ScreenTab({
         onChange: setFullscreenControl,
       }}
       inputEnabled={inputEnabled}
+      controlling={controlling}
+      clipboardSync={access.clipboardSync}
       pointerEnabled={pointerEnabled}
       remoteControlAllowed={remoteControlAllowed && !lease.reconnectRequired}
       audioAvailable={audioAvailable}
@@ -325,7 +344,7 @@ export function ScreenTab({
       onFocusLeave={releaseHeldInput}
       frames={frames}
       streamEnabled={streamEnabled}
-      frameVisible={[streamEnabled, streaming, !stream.error].every(Boolean)}
+      frameVisible={stream.pictureVisible}
       online={online}
       aspectRatio={stream.aspectRatio}
       fullscreen={fullscreen}
@@ -342,10 +361,10 @@ export function ScreenTab({
       still={still}
       failed={failed}
       input={{
-        show: showInputOverlay(streamEnabled, inputEnabled, touchAction),
+        show: showInputOverlay(streamEnabled, controlling, touchAction),
         overlayRef,
         handlers: input.overlayHandlers,
-        label: remoteInputLabel(inputEnabled, pointerEnabled),
+        label: remoteInputLabel(controlling),
         showCursor: showTrackpadCursor(input.touchMode, input.cursorPreview),
         cursorRef: input.cursorMarkerRef,
       }}
@@ -375,10 +394,23 @@ function systemKeys(info: AgentInfo | null | undefined): "windows" | "other" | n
   return capabilityStatus(info, "platform")?.toLowerCase() === "linux" ? "other" : "windows";
 }
 
+function controlState(
+  lease: ReturnType<typeof useRemoteControlLease>,
+  controlling: boolean,
+  allowed: boolean,
+) {
+  return {
+    active: controlling,
+    acquiring: lease.acquiring && !controlling,
+    allowed: allowed || controlling,
+    busy: /another viewer|owns remote control/i.test(lease.error),
+  };
+}
+
 /** The panel is for moving text by hand, where the two clipboards are not kept the same. */
-function needsClipboardPanel(controlling: boolean, clipboard: ClipboardSync | null): boolean {
+function needsClipboardPanel(controlling: boolean, clipboardSync: boolean): boolean {
   // Browsers offer theirs to secure pages only.
-  return controlling && !(clipboard && "clipboard" in navigator);
+  return controlling && !(clipboardSync && "clipboard" in navigator);
 }
 
 /** Whether the device says it can do this; older ones do not know the newer things. */
@@ -404,6 +436,12 @@ function useBlockInput(
     if (supported && enabled && token) ctrl({ type: "BlockInput", enabled: true });
   }, [supported, enabled, token, ctrl]);
   return supported ? { enabled, onChange: change } : null;
+}
+
+/** In control, or about to be again after having had it. */
+function useSteadyControl(inputEnabled: boolean, kept: boolean): boolean {
+  const regaining = useAtMost(kept && !inputEnabled, RECONNECT_GRACE_MS);
+  return inputEnabled || regaining;
 }
 
 /** The stream claims to be running but has shown nothing for too long. */
@@ -460,6 +498,8 @@ function useScreenAccess({
 }
 
 function remoteConnectionNote({
+  holding,
+  quiet,
   blockedByRole,
   online,
   screenAvailable,
@@ -472,6 +512,9 @@ function remoteConnectionNote({
   verifiedFrame,
   remoteInputAvailable,
 }: {
+  /** The last picture is up while the device reconnects; `quiet` while that is not worth a word. */
+  holding: boolean;
+  quiet: boolean;
   blockedByRole: boolean;
   online: boolean;
   screenAvailable: boolean;
@@ -484,6 +527,7 @@ function remoteConnectionNote({
   verifiedFrame: boolean;
   remoteInputAvailable: boolean;
 }): string {
+  if (holding) return quiet ? "" : "Reconnecting…";
   return blockedByRole
     ? "Sign-in access required."
     : !online
@@ -535,11 +579,10 @@ function toggleDesktopAudio(audio: {
   if (audio.active || audio.connecting) audio.stop();
   else void audio.start();
 }
-function remoteInputLabel(enabled: boolean, pointer: boolean): string {
-  if (!enabled) return "Pan local screen view";
-  return pointer
+function remoteInputLabel(controlling: boolean): string {
+  return controlling
     ? "Remote control — click, drag, scroll and type to control the remote machine"
-    : "Remote keyboard and scroll — pointer input unavailable";
+    : "Pan local screen view";
 }
 function remotePlaceholder({
   online,
@@ -580,13 +623,16 @@ interface ScreenToolsProps {
   stream: ReturnType<typeof useScreenStream>;
   lease: ReturnType<typeof useRemoteControlLease>;
   input: ReturnType<typeof useRemoteInput>;
-  clipboard: ClipboardSync | null;
+  /** The two clipboards are kept the same while in control. */
+  clipboardSync: boolean;
   blockInput: ReturnType<typeof useBlockInput>;
   audio: ReturnType<typeof useDesktopAudio>;
   sound: ReturnType<typeof useSoundPreference>;
   /** "Fullscreen also takes control" setting. */
   fullscreenControl: { enabled: boolean; onChange: (enabled: boolean) => void };
   inputEnabled: boolean;
+  /** In control, or getting it back after the screen changed. */
+  controlling: boolean;
   pointerEnabled: boolean;
   remoteControlAllowed: boolean;
   audioAvailable: boolean;
@@ -631,12 +677,13 @@ function ScreenTools({
   stream,
   lease,
   input,
-  clipboard,
+  clipboardSync,
   blockInput,
   audio,
   sound,
   fullscreenControl,
   inputEnabled,
+  controlling,
   pointerEnabled,
   remoteControlAllowed,
   audioAvailable,
@@ -708,12 +755,12 @@ function ScreenTools({
   // control. If control isn't possible the view is still maximized and the reason is shown.
   const controlInFullscreen = () => {
     if (!maximized) onMaximize();
-    if (inputEnabled) return;
+    if (controlling) return;
     if (remoteControlAllowed) takeControl();
     else setInputError(connectionNote);
   };
   const maximizeToggle = () => {
-    if (!maximized && fullscreenControl.enabled && !inputEnabled) controlInFullscreen();
+    if (!maximized && fullscreenControl.enabled && !controlling) controlInFullscreen();
     else onMaximize();
   };
   const monitorSelection = remoteMonitorSelection(agentInfo, streamEnabled, monitorIndex);
@@ -734,12 +781,9 @@ function ScreenTools({
         inFront={inFront}
         control={{
           possible: controllable,
-          active: inputEnabled,
-          acquiring: lease.acquiring,
-          allowed: remoteControlAllowed,
-          busy: /another viewer|owns remote control/i.test(lease.error),
+          ...controlState(lease, controlling, remoteControlAllowed),
           onToggle: () => {
-            if (!inputEnabled) takeControl();
+            if (!controlling) takeControl();
             else lease.release();
           },
           onFullscreen: controlInFullscreen,
@@ -748,7 +792,7 @@ function ScreenTools({
         }}
         keyboard={{
           open: keyboardOpen,
-          enabled: inputEnabled,
+          enabled: controlling,
           ref: keyboardRef,
           onToggle: () => {
             releaseHeldInput();
@@ -775,7 +819,7 @@ function ScreenTools({
         clipboard={{
           ref: clipboardTrigger,
           open: toolsOpen && clipboardOpen,
-          enabled: needsClipboardPanel(inputEnabled, clipboard),
+          enabled: needsClipboardPanel(controlling, clipboardSync),
           onOpen: () => {
             releaseHeldInput();
             setKeyboardOpen(false);
@@ -894,13 +938,13 @@ function ScreenTools({
 function useRemoteInputRejection(
   agentId: string,
   disableInput: () => void,
-  releaseLease: () => void,
+  refused: (code: unknown) => boolean,
   setInputError: (error: string) => void,
 ) {
   useWsEvent("command_rejected", (message) => {
     if (message.agent_id !== agentId || message.module !== "remote_input") return;
     disableInput();
-    releaseLease();
+    if (refused(message.code)) return;
     setInputError(
       typeof message.error === "string"
         ? message.error

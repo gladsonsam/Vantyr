@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 mod companion;
@@ -121,8 +121,7 @@ async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
     let mut agent_ipc_server = ensure_agent_ipc_pipe_server();
 
     // Replaces a process that ended. Session changes are announced.
-    let mut process_check = tokio::time::interval(Duration::from_secs(1));
-    process_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut process_check = Instant::now();
 
     loop {
         tokio::select! {
@@ -133,10 +132,14 @@ async fn serve(mut events: mpsc::UnboundedReceiver<ServiceEvent>) {
                 }
                 ServiceEvent::SessionChanged => {
                     session_processes.session_changed();
+                    process_check = Instant::now() + session_processes.next_check();
                     console_companions.recheck();
                 }
             },
-            _ = process_check.tick() => session_processes.ensure_running(),
+            () = tokio::time::sleep_until(process_check) => {
+                session_processes.ensure_running();
+                process_check = Instant::now() + session_processes.next_check();
+            }
             res = updater_server.connect() => {
                 if let Err(e) = res {
                     warn!("Named pipe connect failed: {e}");

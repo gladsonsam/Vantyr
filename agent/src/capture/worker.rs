@@ -81,7 +81,7 @@ pub fn run() {
                 warn!("Capture worker session ended: {e:#}");
             }
             // Service may be restarting or the pipe briefly unavailable; retry.
-            tokio::time::sleep(Duration::from_millis(750)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
 }

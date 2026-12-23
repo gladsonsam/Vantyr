@@ -16,6 +16,8 @@ export type CaptureStamp = Pick<CaptureGeometry, "capture_id" | "geometry_revisi
 export interface FrameReport {
   streaming: boolean;
   error: boolean;
+  /** This picture may stay up while the source reconnects (see `holding`). */
+  holds?: boolean;
   size?: { width: number; height: number };
 }
 
@@ -31,6 +33,8 @@ export interface FrameSourceOptions {
   streamEnabled: boolean;
   /** The stream may be fetched (live view on, device online, role allowed). */
   enabled: boolean;
+  /** The last picture still stands in for the next one. */
+  holding: boolean;
   online: boolean;
   /** Called synchronously before a new frame is shown (real streams only). */
   onBeforeDisplay: (frame: DisplayedRemoteFrame | null) => void;

@@ -58,6 +58,11 @@ impl Drop for Child {
 /// Pause between launch attempts, so a process that dies at once (or a session
 /// with nobody signed in) is retried without spinning.
 const RELAUNCH_PAUSE: Duration = Duration::from_secs(3);
+/// The same just after a sign-in, sign-out or switch of user, when the first attempts often
+/// come before Windows has the new session ready and somebody may be watching.
+const SETTLING_PAUSE: Duration = Duration::from_millis(400);
+/// How long after such a change the short pause applies.
+const SETTLING: Duration = Duration::from_secs(10);
 
 /// The processes this service keeps running in the console session.
 #[derive(Default)]
@@ -70,6 +75,7 @@ pub(super) struct ConsoleSessionProcesses {
     worker: Option<(u32, Child)>,
     companion_retry: Option<Instant>,
     worker_retry: Option<Instant>,
+    changed: Option<Instant>,
 }
 
 impl ConsoleSessionProcesses {
@@ -78,11 +84,25 @@ impl ConsoleSessionProcesses {
     pub(super) fn session_changed(&mut self) {
         self.companion_retry = None;
         self.worker_retry = None;
+        self.changed = Some(Instant::now());
         self.ensure_running();
     }
 
+    /// When to call [`Self::ensure_running`] again.
+    pub(super) fn next_check(&self) -> Duration {
+        self.pause().min(Duration::from_secs(1))
+    }
+
+    fn pause(&self) -> Duration {
+        if self.changed.is_some_and(|at| at.elapsed() < SETTLING) {
+            SETTLING_PAUSE
+        } else {
+            RELAUNCH_PAUSE
+        }
+    }
+
     /// Keep the user companion and the SYSTEM capture worker running in the
-    /// active console session. Called every second.
+    /// active console session. Called at least every second.
     pub(super) fn ensure_running(&mut self) {
         let active = unsafe { WTSGetActiveConsoleSessionId() };
         // The worker must never outlive its session being on screen: two of them
@@ -100,14 +120,22 @@ impl ConsoleSessionProcesses {
     fn ensure_companion(&mut self, session: u32) {
         // Exit code 0 is deliberate (quit from the tray, or another copy already
         // runs); anything else is a crash and gets replaced.
+        let mut ended = false;
         self.companions.retain(|&id, child| {
             let crashed = child.exit_code().is_some_and(|code| code != 0);
             if crashed {
                 warn!("Agent in session {id} ended unexpectedly.");
+                ended |= id == session;
             }
             !crashed && (id == session || child.exit_code().is_none())
         });
-        if self.companions.contains_key(&session) || !due(&mut self.companion_retry) {
+        if ended {
+            // Windows also ends it when the user signs out. A new one would then only
+            // hold that up, so wait until the session is gone.
+            self.companion_retry = Some(Instant::now() + RELAUNCH_PAUSE);
+        }
+        let pause = self.pause();
+        if self.companions.contains_key(&session) || !due(&mut self.companion_retry, pause) {
             return;
         }
         match launch_user_agent_in_session(session) {
@@ -131,7 +159,8 @@ impl ConsoleSessionProcesses {
             );
             self.worker = None;
         }
-        if !due(&mut self.worker_retry) {
+        let pause = self.pause();
+        if !due(&mut self.worker_retry, pause) {
             return;
         }
         match launch_capture_worker_in_session(session) {
@@ -145,12 +174,12 @@ impl ConsoleSessionProcesses {
 }
 
 /// Whether the next attempt may run now; if so, starts the pause before the one after it.
-fn due(retry: &mut Option<Instant>) -> bool {
+fn due(retry: &mut Option<Instant>, pause: Duration) -> bool {
     let now = Instant::now();
     if retry.is_some_and(|at| now < at) {
         return false;
     }
-    *retry = Some(now + RELAUNCH_PAUSE);
+    *retry = Some(now + pause);
     true
 }
 

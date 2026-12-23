@@ -27,6 +27,24 @@ pub(super) async fn push_initial_policies(name: &str, agent_id: Uuid, state: &Ar
         }
     }
 
+    // Push Recall capture settings before the first keyframe of this session, so a
+    // cadence change or a kill switch set while this agent was offline applies now.
+    if let Ok(Some(settings)) =
+        recall_db::settings::effective_recall_settings(&state.db, agent_id).await
+    {
+        if let Err(e) = state.agents.send_command(
+            agent_id,
+            &ServerCommand::SetRecallSettings(SetRecallSettings::new(&settings)),
+        ) {
+            warn!("Failed to push Recall capture settings to {name}: {e}");
+        }
+    }
+
+    // The rest needs modules the device allows, which it reports first; this runs again then.
+    if !state.agents.modules.lock().contains_key(&agent_id) {
+        return;
+    }
+
     // Push network policy so internet block is re-applied after a reboot.
     if let Ok(blocked) = inet_db::get_agent_internet_blocked(&state.db, agent_id).await {
         if let Err(e) = state.agents.send_command(
@@ -57,19 +75,6 @@ pub(super) async fn push_initial_policies(name: &str, agent_id: Uuid, state: &Ar
             &ServerCommand::SetAppBlockRules(BlockRules::new(&rules)),
         ) {
             warn!("Failed to push app block rules to {name}: {e}");
-        }
-    }
-
-    // Push Recall capture settings before the first keyframe of this session, so a
-    // cadence change or a kill switch set while this agent was offline applies now.
-    if let Ok(Some(settings)) =
-        recall_db::settings::effective_recall_settings(&state.db, agent_id).await
-    {
-        if let Err(e) = state.agents.send_command(
-            agent_id,
-            &ServerCommand::SetRecallSettings(SetRecallSettings::new(&settings)),
-        ) {
-            warn!("Failed to push Recall capture settings to {name}: {e}");
         }
     }
 }

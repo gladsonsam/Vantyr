@@ -4,6 +4,7 @@ import { tuneScreenStream } from "@/api/endpoints/remote";
 import { StreamTuningQueue } from "../lib/streamTuningQueue";
 import { AutoStreamController } from "../lib/streamMetrics";
 import type { DisplayedRemoteFrame } from "@/features/remote/hooks/useMjpegFrames";
+import { RECONNECT_GRACE_MS, useAtMost } from "@/features/remote/hooks/useAtMost";
 import { useScreenStreamSource } from "@/features/remote/hooks/useScreenStreamSource";
 import type { FrameReport } from "@/features/remote/lib/screenStreamSource";
 import {
@@ -129,12 +130,17 @@ export function useScreenStream({
     [streamEnabled, agentId, session, initialTuning, monitorIndex],
   );
 
+  const allowed = streamEnabled && !blockedByRole;
+  const held = useHeldPicture(`${agentId}:${monitorIndex}`, { allowed, streaming });
+  const { holding } = held;
+
   const source = useScreenStreamSource();
   const report = (status: FrameReport) => {
     setStreaming(status.streaming);
     setError(status.error);
     if (status.streaming) {
       lastFrameAtMsRef.current = Date.now();
+      held.pictured(status.holds);
     }
     // Lock the container to the remote screen's exact aspect ratio.
     if (status.size) setAspectRatio(`${status.size.width} / ${status.size.height}`);
@@ -145,7 +151,8 @@ export function useScreenStream({
     streamUrl,
     session,
     streamEnabled,
-    enabled: streamEnabled && online && !blockedByRole,
+    enabled: allowed && online,
+    holding,
     online,
     onBeforeDisplay,
     report,
@@ -201,7 +208,7 @@ export function useScreenStream({
     setPrevStatusScope({ agentId, streamEnabled, session });
     setStreaming(false);
     setError(false);
-    setAspectRatio(null);
+    if (!held.known) setAspectRatio(null);
     setStalled(false);
   }
   useEffect(() => {
@@ -254,13 +261,16 @@ export function useScreenStream({
     [streamEnabled, restart],
   );
 
+  const failed = error || tuningError;
   return {
     source,
     frames,
     streamUrl,
     session,
     streaming,
-    error: error || tuningError,
+    holding,
+    pictureVisible: isVisible(streamEnabled, holding, streaming, failed),
+    error: failed,
     tuningError,
     aspectRatio,
     stalled,
@@ -271,6 +281,28 @@ export function useScreenStream({
     abort,
     restart,
   };
+}
+
+/**
+ * The device can drop out for a moment. Its last picture then stays until the next one, without
+ * taking input. One of another screen does not stay.
+ */
+function useHeldPicture(
+  screen: string,
+  { allowed, streaming }: { allowed: boolean; streaming: boolean },
+) {
+  const [pictured, setPictured] = useState<string | null>(null);
+  const known = allowed && pictured === screen;
+  if (pictured !== null && !known) setPictured(null);
+  return {
+    known,
+    holding: useAtMost(known && !streaming, RECONNECT_GRACE_MS),
+    pictured: (holds = false) => setPictured(holds ? screen : null),
+  };
+}
+
+function isVisible(enabled: boolean, holding: boolean, streaming: boolean, error: boolean) {
+  return enabled && (holding || (streaming && !error));
 }
 
 /** Own the server session identity and rotate it on visible-tab reentry. */

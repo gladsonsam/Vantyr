@@ -143,6 +143,16 @@ pub fn protocol_command(kind: &str) -> bool {
     ServerCommand::from_kind(kind).gate() == Gate::Protocol
 }
 impl AgentRegistry {
+    /// An agent says what its device allows right after it connects. Gives that a moment to
+    /// arrive, so a screen that was being watched comes straight back.
+    pub async fn wait_for_report(&self, id: Uuid) {
+        for _ in 0..20 {
+            if !self.connections.lock().contains_key(&id) || self.modules.lock().contains_key(&id) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
     pub fn module_authorized(&self, id: Uuid, module: Module) -> bool {
         let agents = self.connections.lock();
         let modules = self.modules.lock();

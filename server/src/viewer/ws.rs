@@ -365,8 +365,8 @@ pub(crate) async fn viewer_message(
         });
     }
 
-    if sent.is_err() {
-        warn!("Agent {agent_id} command channel full or closed");
+    if let Err(denied) = &sent {
+        warn!("Command {cmd_type} for agent {agent_id} not sent: {denied}");
     }
     event
 }

@@ -109,6 +109,7 @@ test("control comes back after an admin prompt, but not after letting go", async
   stamp = { capture_id: "capture-one", geometry_revision: 2 };
   await act(async () => root.render(createElement(Harness)));
   expect(lease.token).toBeNull();
+  expect(lease.kept).toBe(true);
   expect(asked()).toBe(2);
   await answer({ status: "denied", code: "capture_geometry_stale", error: "stale" });
   expect(lease.error).toBe("");
@@ -119,9 +120,25 @@ test("control comes back after an admin prompt, but not after letting go", async
   await act(async () => window.dispatchEvent(new window.Event("blur")));
   expect(lease.token).toBe("two");
   await act(async () => lease.release());
+  expect(lease.kept).toBe(false);
   stamp = { capture_id: "capture-one", geometry_revision: 3 };
   await act(async () => root.render(createElement(Harness)));
   expect(asked()).toBe(3);
+});
+test("input that arrives after a reconnect does not end control, a withdrawn permission does", async () => {
+  await act(async () => root.render(createElement(Harness)));
+  await act(async () => lease.acquire());
+  await answer(granted("one"));
+  await act(async () => void expect(lease.refused("control_lease_mismatch")).toBe(true));
+  expect(lease.token).toBeNull();
+  expect(lease.kept).toBe(true);
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 600)));
+  await answer(granted("two"));
+  expect(lease.token).toBe("two");
+  await act(async () => void expect(lease.refused("module_not_authorized")).toBe(false));
+  expect(lease.kept).toBe(false);
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 600)));
+  expect(asked()).toBe(2);
 });
 test("control taken by somebody else is not fought over", async () => {
   await act(async () => root.render(createElement(Harness)));

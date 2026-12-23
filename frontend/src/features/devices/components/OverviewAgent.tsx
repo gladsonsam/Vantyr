@@ -8,6 +8,7 @@ import { useSession } from "@/app/providers/useSession";
 import { AgentVitals } from "@/features/agent-detail/components/AgentVitals";
 import { useDeviceModuleGrants } from "@/features/agent-settings/useDeviceModuleGrants";
 import { useAgentActivitySessions } from "@/features/activity/useAgentActivitySessions";
+import { useSteadyOnline } from "@/features/remote/hooks/useAtMost";
 import { useStaggerIn } from "@/lib/motion";
 import { OverviewDnsStats } from "./OverviewStats";
 import { OverviewHistory } from "./OverviewHistory";
@@ -30,6 +31,7 @@ function AgentOverviewContent({ agentId, base, dnsDeviceId }: Props) {
   const activity = useAgentActivitySessions(agentId, "activity");
   const [reviewing, setReviewing] = useState(false);
   const canOperate = user?.role === "operator" || user?.role === "admin";
+  const present = useSteadyOnline(Boolean(agent?.online));
   const grants = useDeviceModuleGrants(agentId, canOperate && Boolean(agent?.online));
   const sections = useRef<HTMLDivElement>(null);
   useStaggerIn(sections, { withPage: true });
@@ -42,16 +44,17 @@ function AgentOverviewContent({ agentId, base, dnsDeviceId }: Props) {
       <div data-still className="empty:hidden">
         <OverviewScreen
           agent={agent}
+          present={present}
           canOperate={canOperate}
           reviewing={reviewing}
           onShowLive={() => setReviewing(false)}
         />
       </div>
-      {agent.online ? <AgentVitals agentId={agentId} base={base} /> : null}
+      {present ? <AgentVitals agentId={agentId} base={base} /> : null}
       <OverviewHistory
         agentId={agentId}
         base={base}
-        online={agent.online}
+        online={present}
         sessions={activity.sessions}
         loading={activity.loading}
         onReview={() => setReviewing(true)}

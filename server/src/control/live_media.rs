@@ -151,6 +151,7 @@ async fn agent_live_stream(
             Ok(monitor) => monitor,
             Err(error) => return error.response(),
         };
+    s.agents.wait_for_report(id).await;
     // Before the capture starts, so its first keyframe is not missed.
     let video = h264.then(|| s.media.video.subscribe(id));
     if let Err(error) =

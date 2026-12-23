@@ -15,6 +15,13 @@ function sameGeometry(a: CaptureGeometry | null, b: CaptureGeometry): boolean {
   return a?.capture_id === b.capture_id && a.geometry_revision === b.geometry_revision;
 }
 
+/** Free the pixels of a canvas nobody sees. */
+function wipe(element: HTMLCanvasElement) {
+  element.width = 1;
+  element.height = 1;
+  element.style.display = "none";
+}
+
 function useVideoFrames(options: FrameSourceOptions): FrameSource {
   const canvas = useRef<HTMLCanvasElement>(null);
   const displayed = useRef<DisplayedRemoteFrame | null>(null);
@@ -43,9 +50,7 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
       previous.height = 1;
     }
     if (element) {
-      element.width = 1;
-      element.height = 1;
-      element.style.display = "none";
+      wipe(element);
       setState((previousState) =>
         previousState.frame ? { ...previousState, frame: null } : previousState,
       );
@@ -55,19 +60,12 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
   const active = useRef<(() => void) | null>(null);
   const stop = useCallback(() => active.current?.(), []);
   useLayoutEffect(() => {
-    const initialElement = canvas.current;
     const initial = callbacks.current;
+    // Nothing on screen can be controlled from here on; the pixels may stay for a moment.
     const clear = () => {
       displayed.current = null;
       displayedElement.current = null;
       initial.onBeforeDisplay(null);
-      for (const element of new Set([initialElement, canvas.current])) {
-        if (element) {
-          element.width = 1;
-          element.height = 1;
-          element.style.display = "none";
-        }
-      }
     };
     clear();
     if (!scope) return;
@@ -114,7 +112,7 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
         displayed.current = committed;
         displayedElement.current = element;
         if (committed !== previous) setState({ scope, frame: committed, error: "" });
-        callbacks.current.report({ streaming: true, error: false, size: committed });
+        callbacks.current.report({ streaming: true, error: false, holds: true, size: committed });
       },
       stopped: (error) => {
         clear();
@@ -136,6 +134,10 @@ function useVideoFrames(options: FrameSourceOptions): FrameSource {
     };
   }, [scope]);
   const frame = state.scope === scope ? state.frame : null;
+  const shown = frame !== null || options.holding;
+  useLayoutEffect(() => {
+    if (!shown && canvas.current) wipe(canvas.current);
+  }, [shown]);
   const getDisplayed = useCallback(
     () => (displayedElement.current === canvas.current ? displayed.current : null),
     [],

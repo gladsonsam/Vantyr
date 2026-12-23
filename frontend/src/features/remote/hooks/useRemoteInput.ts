@@ -76,6 +76,7 @@ export function useRemoteInput({
   sendWsMessage,
   leaseToken,
   inputEnabled,
+  controlling,
   frames,
   monitorIndex,
   overlayRef,
@@ -93,6 +94,8 @@ export function useRemoteInput({
   leaseToken: string | null;
   /** Control is held and allowed right now. */
   inputEnabled: boolean;
+  /** As `inputEnabled`, or control is about to be back; what is typed then goes nowhere. */
+  controlling: boolean;
   frames: Pick<FrameSource, "surface" | "inputStamp" | "verifiedNow">;
   monitorIndex: number | null;
   overlayRef: RefObject<HTMLDivElement | null>;
@@ -159,10 +162,10 @@ export function useRemoteInput({
   // swallow the first keys (Enter/Space would re-toggle fullscreen).
   const inFullscreen = layout.fullscreen || layout.pseudoFs;
   useEffect(() => {
-    if (inputEnabled) {
+    if (controlling) {
       overlayRef.current?.focus();
     }
-  }, [inputEnabled, inFullscreen, overlayRef]);
+  }, [controlling, inFullscreen, overlayRef]);
 
   const ctrl = useCallback(
     (cmd: Record<string, unknown>, release = false) => {
@@ -513,7 +516,7 @@ export function useRemoteInput({
   // agent and stop the page from scrolling underneath it.
   useEffect(() => {
     const el = overlayRef.current;
-    if (!el || !inputEnabled || touchAction === "pan") return;
+    if (!el || !controlling || touchAction === "pan") return;
     const notches = createWheelAccumulator();
     const onWheelNative = (e: WheelEvent) => {
       e.preventDefault();
@@ -522,7 +525,7 @@ export function useRemoteInput({
     };
     el.addEventListener("wheel", onWheelNative, { passive: false });
     return () => el.removeEventListener("wheel", onWheelNative);
-  }, [inputEnabled, touchAction, ctrl, overlayRef]);
+  }, [controlling, touchAction, ctrl, overlayRef]);
 
   const sendKeys = useCallback(
     (commands: Record<string, unknown>[]) => {
@@ -575,7 +578,12 @@ export function useRemoteInput({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (!inputEnabledRef.current || e.nativeEvent.isComposing) return;
+      if (!inputEnabledRef.current) {
+        // Meant for the device, so it must not scroll this page or press its buttons.
+        if (controlling) e.preventDefault();
+        return;
+      }
+      if (e.nativeEvent.isComposing) return;
       if (physicalKeys) {
         // The browser answers with a paste event that carries the clipboard.
         if (keyboard.isPaste(e.nativeEvent)) {
@@ -609,7 +617,7 @@ export function useRemoteInput({
         sendText(action.text);
       }
     },
-    [ctrl, keyboard, paste, physicalKeys, sendKeys, sendText, releaseHeldInput],
+    [controlling, ctrl, keyboard, paste, physicalKeys, sendKeys, sendText, releaseHeldInput],
   );
 
   const handleKeyUp = useCallback(

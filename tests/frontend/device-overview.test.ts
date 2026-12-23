@@ -98,7 +98,8 @@ function stageHidden() {
   const screen = stage();
   return screen ? screen.closest("[inert]") !== null : undefined;
 }
-test("shows the live screen first, and removes its stage when the device is offline", async () => {
+test("shows the live screen first, keeps it through a reconnect, and removes it when the device stays away", async () => {
+  const waits: (() => void)[] = [];
   await render();
   expect(stageHidden()).toBe(false);
   const vitals = container.querySelector("[data-vitals]")!;
@@ -106,8 +107,16 @@ test("shows the live screen first, and removes its stage when the device is offl
     dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
   );
   expect(container.textContent).not.toContain("Active time today");
+  window.setTimeout = ((done: () => void) => waits.push(done)) as unknown as typeof setTimeout;
   online = false;
   await render();
+  expect(stageHidden()).toBe(false);
+  online = true;
+  await render();
+  expect(mounts).toEqual(["pc"]);
+  online = false;
+  await render();
+  await act(async () => waits.forEach((done) => done()));
   expect(stageHidden()).toBeUndefined();
   expect(container.textContent).toContain("Review history");
 });
