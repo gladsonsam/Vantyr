@@ -26,7 +26,7 @@ pub(super) fn network_changes() -> watch::Receiver<u64> {
                 AF_UNSPEC,
                 Some(address_changed),
                 None,
-                false,
+                0,
                 &raw mut registration,
             )
         };

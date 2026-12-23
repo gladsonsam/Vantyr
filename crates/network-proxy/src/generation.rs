@@ -11,10 +11,10 @@
 //! * The process-wide registry holds a strong `Arc<Generation>` from `reserve`
 //!   until a real proof is issued. Dropping a facade, a waiter or a caller
 //!   never frees the slot or detaches a handle.
-//! * `StopProof` has a private constructor. The no-overwrite shutdown driver is
-//!   built by the caller with `Shutdown::new(signal)` (never an overwrite
-//!   builder) and attached as `TaskLabel::ShutdownDriver`; only a drained,
-//!   normal `Ok(())` join of that handle can unlock a proof.
+//! * `StopProof` has a private constructor. The shutdown driver comes from
+//!   `engine_scope`, whose scope no caller can replace, and is attached as
+//!   `TaskLabel::ShutdownDriver`; only a drained, normal `Ok(())` join of that
+//!   handle can unlock a proof.
 //! * Retained handles are polled **by reference** while the state mutex is
 //!   held. A terminated handle's outcome is cached and the handle is kept, so
 //!   a timed-out or dropped waiter cannot consume it and a retry resumes.
@@ -38,6 +38,7 @@ use std::task::{Context, Poll, Waker};
 use crate::observations::ProxyObservations;
 use std::time::Duration;
 
+use rama::graceful::{Scope, WeakScope};
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use uuid::Uuid;
@@ -183,6 +184,27 @@ impl AdmissionGate {
         // `send_replace` stores the value even with zero live receivers.
         self.shared.closed_tx.send_replace(true);
     }
+}
+
+/// The scope all engine tasks of one generation run in, and the future that
+/// drives its shutdown.
+///
+/// Closing the gate aborts the scope at once, because Rama only ends an open
+/// tunnel when its scope is aborted, not when it is merely cancelled. The
+/// driver future finishes once the last task that ran in the scope is gone;
+/// from then on the scope takes no new work.
+pub(crate) fn engine_scope(
+    gate: AdmissionGate,
+) -> (WeakScope, impl Future<Output = ()> + Send + 'static) {
+    let scope = Scope::new().with_hard_signal(async move { gate.closed().await });
+    let handle = scope.clone_weak();
+    let tracked = scope.clone_weak();
+    (handle, async move {
+        // An aborted join returns while tasks may still be running.
+        if scope.join_once_cancelled().await.is_err() {
+            tracked.drained().await;
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -896,11 +918,7 @@ mod tests {
         ));
         assert_ne!(first.id(), zero_a.id());
         for generation in [first, zero_a, zero_b] {
-            let signal = generation.gate();
-            let shutdown = rama::graceful::Shutdown::new(async move { signal.closed().await });
-            let driver = tokio::spawn(async move {
-                shutdown.shutdown().await;
-            });
+            let driver = tokio::spawn(engine_scope(generation.gate()).1);
             generation
                 .attach(TaskLabel::Startup, tokio::spawn(async {}), false)
                 .unwrap();
@@ -928,11 +946,7 @@ mod tests {
         generation
             .attach(TaskLabel::Startup, startup, false)
             .unwrap();
-        let signal = generation.gate();
-        let shutdown = rama::graceful::Shutdown::new(async move { signal.closed().await });
-        let driver = tokio::spawn(async move {
-            shutdown.shutdown().await;
-        });
+        let driver = tokio::spawn(engine_scope(generation.gate()).1);
         generation
             .attach(TaskLabel::ShutdownDriver, driver, false)
             .unwrap();
@@ -959,11 +973,7 @@ mod tests {
         generation
             .attach(TaskLabel::Startup, startup, false)
             .unwrap();
-        let signal = generation.gate();
-        let shutdown = rama::graceful::Shutdown::new(async move { signal.closed().await });
-        let driver = tokio::spawn(async move {
-            shutdown.shutdown().await;
-        });
+        let driver = tokio::spawn(engine_scope(generation.gate()).1);
         generation
             .attach(TaskLabel::ShutdownDriver, driver, false)
             .unwrap();

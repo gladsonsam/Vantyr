@@ -32,7 +32,7 @@ native-tls        = "0.2.18"
 # ── Screen capture ────────────────────────────────────────────────────────────
 # xcap is a cross-platform screenshot library: X11 capture, monitor lists, and
 # the fallback on Windows when desktop duplication is unavailable.
-xcap = "0.9.10"
+xcap = "0.11.0"
 
 # ── Live video encoding ───────────────────────────────────────────────────────
 # Cisco's OpenH264 (BSD), compiled from source by the crate. Needs only a C++
@@ -98,7 +98,7 @@ sysinfo = "0.40.4"
 # ── Installed software (registry) / temp script files ────────────────────────
 tempfile = "3.27.0"
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -155,7 +155,7 @@ tauri-plugin-global-shortcut = "2.4.1"
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-updater = "2.14.1"
 minisign-verify = "0.3.0"
-mdns-sd = "0.22.0"
+mdns-sd = "0.23.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

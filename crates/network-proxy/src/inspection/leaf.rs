@@ -7,10 +7,12 @@
 //! certificate selection is not client authentication, so relying on the
 //! certificate alone would not stop a mismatched SNI from being accepted.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use rama::error::{BoxError, BoxErrorExt as _};
 use rama::net::address::{Host, HostWithPort};
+use rama::net::tls::ServerName;
 use rama::tls::rustls::dep::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
@@ -80,7 +82,10 @@ pub(crate) fn server_config(
 
     let guard = Arc::new(SniGuard {
         expected_host: target.host.to_str().to_ascii_lowercase(),
-        expected_is_ip: matches!(target.host, Host::Address(_)),
+        expected_ip: match &target.host {
+            Host::Address(ip) => Some(*ip),
+            _ => None,
+        },
         config: Arc::new(config),
     });
     Ok(TlsServerConfig::new().with_dynamic_config(guard))
@@ -91,12 +96,16 @@ pub(crate) fn server_config(
 /// present and different one is still refused.
 struct SniGuard {
     expected_host: String,
-    expected_is_ip: bool,
+    expected_ip: Option<IpAddr>,
     config: Arc<ServerConfig>,
 }
 
 impl DynamicConfigProvider for SniGuard {
-    async fn get_config(&self, hello: ClientHello<'_>) -> Result<Arc<ServerConfig>, BoxError> {
+    async fn get_config(
+        &self,
+        hello: ClientHello<'_>,
+        server_name: Option<&ServerName>,
+    ) -> Result<Arc<ServerConfig>, BoxError> {
         let expected = self.expected_host.trim_end_matches('.');
         match hello.server_name() {
             Some(name) => {
@@ -108,10 +117,22 @@ impl DynamicConfigProvider for SniGuard {
                     ))
                 }
             }
-            None if self.expected_is_ip => Ok(self.config.clone()),
-            None => Err(BoxError::from_static_str(
-                "inspection: missing SNI for a named CONNECT authority",
-            )),
+            None => {
+                let Some(expected_ip) = self.expected_ip else {
+                    return Err(BoxError::from_static_str(
+                        "inspection: missing SNI for a named CONNECT authority",
+                    ));
+                };
+                // rustls hides an IP literal sent as SNI; Rama reports it.
+                match server_name {
+                    Some(name) if name.as_ip() != Some(expected_ip) => {
+                        Err(BoxError::from_static_str(
+                            "inspection: SNI does not match CONNECT authority",
+                        ))
+                    }
+                    _ => Ok(self.config.clone()),
+                }
+            }
         }
     }
 }

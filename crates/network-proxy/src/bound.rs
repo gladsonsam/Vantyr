@@ -1,7 +1,7 @@
 //! Bounded ingress writes for Vantyr Proxy.
 //!
-//! A silent or partial request head is bounded by Rama's HTTP/1
-//! `header_read_timeout`; a client that sends a body slowly is bounded by the
+//! A silent or partial request head is bounded by Rama's HTTP/1 idle and
+//! header timeouts (`limit_head_time`); a client that sends a body slowly is bounded by the
 //! request-body deadline in `timeout_body`. What neither covers is a client
 //! that stops *reading* a response and lets connection writes block forever.
 //! This module wraps each accepted socket with a maintained Tokio write
@@ -13,12 +13,14 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rama::extensions::{Extension, Extensions, ExtensionsRef};
+use rama::http::core::server::conn::{http1, HeaderReadTimeout, IdleTimeout};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{sleep_until, Instant, Sleep};
 
 /// Marker copied through the HTTP connection into a CONNECT request. When
@@ -27,6 +29,41 @@ use tokio::time::{sleep_until, Instant, Sleep};
 pub struct IngressTimeoutOff(pub Arc<AtomicBool>);
 
 impl Extension for IngressTimeoutOff {}
+
+/// The slot an accepted socket takes in the connection limit. An established
+/// CONNECT tunnel gives it back: Rama keeps serving the connection for as
+/// long as the tunnel is open, and tunnels do not count toward the limit.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnectionPermit(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl Extension for ConnectionPermit {}
+
+impl ConnectionPermit {
+    pub(crate) fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    pub(crate) fn release(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// Close a connection that sends no request, or does not finish a request
+/// head, within `timeout`. Rama's defaults are a flat 10 and 60 seconds, and
+/// it would keep reading from a refused client for up to 30 more.
+pub(crate) fn limit_head_time(http1: &mut http1::Builder, timeout: Duration) {
+    http1
+        .set_idle_timeout(IdleTimeout {
+            first_request: timeout,
+            idle: timeout,
+        })
+        .set_header_read_timeout(HeaderReadTimeout {
+            grace: timeout,
+            min_rate: 0,
+            ceiling: timeout,
+        })
+        .unset_lingering_close();
+}
 
 /// An accepted socket whose writes have a progress deadline.
 pub struct BoundedIngress {

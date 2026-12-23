@@ -76,10 +76,10 @@ DHCP server nor changes routes.
 |---|---|---|
 | Docker Engine / Compose | 29.9.0 / v5.6.0 | runtime used for the recorded runs |
 | Stub upstream | `coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26` | authoritative deterministic zone |
-| Client base | `docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f` (3.22.8) | scratch client host |
-| DNS client tool | `bind-tools=9.20.30-r0` (ISC BIND `dig`) | UDP/TCP assertions, no wire parser |
+| Client base | `docker.io/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e` (3.25.1) | scratch client host |
+| DNS client tool | `bind-tools=9.20.30-r1` (ISC BIND `dig`) | UDP/TCP assertions, no wire parser |
 | Rust builder | `docker.io/library/rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa` | compiles the worker |
-| Runtime | `gcr.io/distroless/cc-debian12@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f` | nonroot (65532) worker runtime |
+| Runtime | `gcr.io/distroless/cc-debian12@sha256:e5d81ddde149641e2a9ba55be4545bc125c67de07508b03ba4c22e6eb0ded5aa` | nonroot (65532) worker runtime |
 | Shell lint | `koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d` | validation only |
 
 Digests were read from the registry tag listings before pinning. The client

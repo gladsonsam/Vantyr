@@ -52,8 +52,8 @@ vantyr-network-subscriptions = { path = "../crates/network-subscriptions" }
 vantyr-network-runtime = { path = "../crates/network-runtime" }
 vantyr-network-pki = { path = "../crates/network-pki" }
 secrecy = "=0.10.3"
-time = "=0.3.47"
-qrcode = { version = "=0.14.1", default-features = false, features = ["svg"] }
+time = "=0.3.55"
+qrcode = { version = "=0.15.0", default-features = false, features = ["svg"] }
 
 # ── Shared bounded block-page content policy (server write side only) ─────────
 vantyr-network-block-page = { path = "../crates/network-block-page" }
@@ -103,7 +103,7 @@ tempfile = "=3.27.0"
 idna = "1.1.0"
 
 # ── Agent local UI password hashing (Argon2 + SHA-256 legacy) ────────────────
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 
 # ── Recall thumbnails (JPEG decode + downscale only; no other codecs) ────────
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
@@ -115,12 +115,12 @@ regex = "1.13.2"
 # ── External notification providers (email, Slack, Discord, Teams, …) ──────
 async-trait = "0.1.92"
 lettre = { version = "0.11.24", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
-mdns-sd = "0.22.0"
-if-addrs = "0.15.0"
+mdns-sd = "0.23.1"
+if-addrs = "0.16.0"
 chrono-tz = "0.10.4"
 # P-256 key generation and validation for the private persistent VAPID identity.
 p256 = "0.14.0"
-web-push-native = "0.5.0"
+web-push-native = "0.6.0"
 
 [dev-dependencies]
 httparse = "=1.10.1" # Existing locked HTTP parser for bounded real-wire fixtures.
@@ -130,9 +130,9 @@ vantyr-network-proxy   = { path = "../crates/network-proxy", features = ["test-s
 # below is already pinned in the shared workspace Cargo.lock; no registry
 # version or checksum changes. Production server behaviour is untouched.
 hickory-server = "=0.26.4"
-rcgen          = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
-rustls         = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rcgen          = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rustls         = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 tokio-rustls   = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"

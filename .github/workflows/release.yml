@@ -70,7 +70,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 26
           cache: npm
@@ -145,7 +145,7 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install sqlx-cli
-        uses: taiki-e/install-action@v2.90.8
+        uses: taiki-e/install-action@v2.91.7
         with:
           tool: sqlx-cli@0.9.1
 
@@ -180,7 +180,7 @@ jobs:
           git diff --exit-code frontend/src/api/types/generated
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 26
           cache: npm
@@ -299,7 +299,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 26
           cache: npm
@@ -343,7 +343,7 @@ jobs:
           }
 
       - name: Build MSI + create draft release
-        uses: tauri-apps/tauri-action@action-v1.0.0
+        uses: tauri-apps/tauri-action@action-v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

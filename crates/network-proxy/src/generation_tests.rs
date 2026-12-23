@@ -95,7 +95,7 @@
 //!   * Direct guard-zero / driver-outside-executor introspection is private.
 //!     Case 13 asserts the behavioural proxy (borrowed wait resumes without
 //!     consuming joins); a real guard-domain assertion needs a parent seam.
-//!   * Core fixtures attach actual retained Startup and no-overwrite Shutdown
+//!   * Core fixtures attach actual retained Startup and `engine_scope`
 //!     driver handles before requesting a proof; bare reservations alone cannot
 //!     produce a guard-drain proof.
 //!   * Case 14 deliberately leaves one Failed generation owned (per design:
@@ -138,7 +138,9 @@ use vantyr_network_pki::{CaSigner, LeafRequest};
 
 use crate::auth::{fixed_authority_source, AuthoritySnapshotSource};
 use crate::credentials::{CredentialStore, HouseholdKind, Secret, COMMAND_PROXY_CONNECT};
-use crate::generation::{FailureCode, Generation, JoinOutcome, StopOutcome, StopProof, TaskLabel};
+use crate::generation::{
+    engine_scope, FailureCode, Generation, JoinOutcome, StopOutcome, StopProof, TaskLabel,
+};
 use crate::session_evidence::{
     EvidenceExpectation, EvidenceFailure, LocalEvidenceVerifier, SessionEvidence,
     SessionEvidenceVerifier, VerifiedIdentity, EVIDENCE_SCHEMA, SESSION_EVIDENCE_AUDIENCE,
@@ -210,7 +212,9 @@ impl DnsAddressResolver for NoDnsResolver {
     fn lookup_ipv6(
         &self,
         _domain: rama::net::address::Domain,
-    ) -> impl stream::Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl stream::Stream<Item = Result<rama::net::address::Ipv6AddrWithOptZone, Self::Error>>
+           + Send
+           + '_ {
         panic!("a pinned generation-test destination must not trigger DNS");
         #[allow(unreachable_code)]
         stream::empty()
@@ -978,11 +982,7 @@ fn core_generation(requested: SocketAddr) -> Arc<Generation> {
     {
         panic!("core startup handle was not retained");
     }
-    let signal = generation.gate();
-    let shutdown = rama::graceful::Shutdown::new(async move { signal.closed().await });
-    let driver = tokio::spawn(async move {
-        shutdown.shutdown().await;
-    });
+    let driver = tokio::spawn(engine_scope(generation.gate()).1);
     if generation
         .attach(TaskLabel::ShutdownDriver, driver, false)
         .is_err()
@@ -1833,12 +1833,9 @@ async fn cancelled_startup_retains_reservation_until_driver_and_startup_join() {
 async fn shutdown_driver_is_joined_outside_its_tracked_guard_domain() {
     let _guard = TEST_LOCK.lock().await;
     let generation = Generation::reserve("127.0.0.1:0".parse().unwrap()).unwrap();
-    let signal = generation.gate();
-    let shutdown = rama::graceful::Shutdown::new(async move { signal.closed().await });
-    let tracked_guard = shutdown.guard();
-    let driver = tokio::spawn(async move {
-        shutdown.shutdown().await;
-    });
+    let (scope, driver) = engine_scope(generation.gate());
+    let tracked_guard = scope.try_hold().unwrap();
+    let driver = tokio::spawn(driver);
     generation
         .attach(TaskLabel::Startup, tokio::spawn(async {}), false)
         .unwrap();

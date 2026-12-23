@@ -10,9 +10,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -23,10 +21,10 @@ use chrono::Utc;
 use rama::dns::client::resolver::DnsAddressResolver;
 use rama::error::BoxErrorExt as _;
 use rama::extensions::{ExtensionsRef, Ingress};
-use rama::graceful::Shutdown;
+use rama::graceful::Scope;
 use rama::http::client::{HttpClientService, HttpConnectRequestAdapter, HttpConnector};
 use rama::http::header;
-use rama::http::headers::{Connection, HeaderMapExt as _};
+use rama::http::headers::{Connection, DateNow, HeaderMapExt as _};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::layer::upgrade::{
     EagerHttpProxyConnector, UpgradeLayer, UpgradeOutput, UpgradeService,
@@ -35,7 +33,7 @@ use rama::http::matcher::MethodMatcher;
 use rama::http::server::HttpServer;
 use rama::http::BodyLimitLayer;
 use rama::http::{Body, HeaderValue, Request, Response, StatusCode, Version};
-use rama::io::GracefulIo;
+use rama::io::AbortableIo;
 use rama::net::address::{HostWithOptPort, OptPort};
 use rama::net::client::{
     ConnectRequest, ConnectionError, ConnectionErrorKind, ConnectorService,
@@ -43,7 +41,6 @@ use rama::net::client::{
 };
 use rama::net::proxy::{FirstByteTimeoutStart, IoForwardService};
 use rama::net::ConnectorTargetInputExt as _;
-use rama::rt::Executor;
 use rama::service::service_fn;
 use rama::service::BoxService;
 use rama::tcp::server::TcpListener as RamaTcpListener;
@@ -60,14 +57,14 @@ use vantyr_network_policy::{
 };
 
 use crate::auth::{proxy_authentication_required, AuthError, AuthState, AuthoritySnapshotSource};
-use crate::bound::{BoundedIngress, IngressTimeoutOff};
+use crate::bound::{limit_head_time, BoundedIngress, ConnectionPermit, IngressTimeoutOff};
 use crate::config::Config;
 use crate::credentials::{COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
 use crate::egress::{EgressConnector, EgressPolicy};
-use crate::generation::{AdmissionGate, Generation, StopOutcome, TaskLabel};
+use crate::generation::{engine_scope, AdmissionGate, Generation, StopOutcome, TaskLabel};
 use crate::inspection::{
-    HandshakeTimeoutConnector, InspectPolicy, InspectRelay, InspectionMode, InspectionModeMarker,
-    InspectionRuntime, PrepareInspection, RelayLimits,
+    without_tls_resumption, HandshakeTimeoutConnector, InspectPolicy, InspectRelay, InspectionMode,
+    InspectionModeMarker, InspectionRuntime, PrepareInspection, RelayLimits,
 };
 use crate::observations::{HttpObservation, HttpVisibility, ProxyObservations};
 use crate::session_evidence::{EvidenceFailure, SessionEvidenceVerifier, SESSION_EVIDENCE_HEADER};
@@ -75,6 +72,10 @@ use crate::timeout_body::deadline_body;
 
 type Upgrade = UpgradeService<rama::service::BoxService<Request, Response, Infallible>, Response>;
 type Forward = BoxService<Request, Response, ForwardError>;
+
+/// Most header fields accepted from an origin. Rama's own client limit is 4096
+/// and cannot be set through its connector.
+pub(crate) const MAX_RESPONSE_HEADERS: usize = 100;
 
 /// An upstream failure is either a deadline over the whole request/response
 /// exchange or another connection/protocol failure.
@@ -140,14 +141,19 @@ where
         if !self.admission.admit() {
             return Ok(());
         }
-        let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             tracing::warn!("connection limit reached; dropping accepted connection");
             return Ok(());
         };
+        let permit = ConnectionPermit::new(permit);
+        // Something else may still hold the socket's extensions when serving
+        // ends, so the slot is given back explicitly.
+        let _release = ReleaseOnDrop(permit.clone());
         let (bounded, bypass) = BoundedIngress::wrap(stream, self.ingress_write_timeout);
         bounded
             .extensions()
             .insert(IngressTimeoutOff(bypass.clone()));
+        bounded.extensions().insert(permit);
         let serve = async {
             if let Some(tls) = &self.tls {
                 let stream = tokio::time::timeout(self.handshake_timeout, tls.accept(bounded))
@@ -168,11 +174,17 @@ where
     }
 }
 
-// Maintained GracefulIo closes upstream HTTP driver I/O as well as the outer
+struct ReleaseOnDrop(ConnectionPermit);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+// Rama's AbortableIo closes upstream HTTP driver I/O as well as the outer
 // connection future. Rama owns those driver tasks; their individual JoinHandles
 // are not exposed, so StopProof claims guarded quiescence, not their outcomes.
-type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
 #[derive(Clone)]
 struct GenerationConnector<C> {
     inner: C,
@@ -188,12 +200,13 @@ where
         > + Clone,
     S: rama::io::Io + Unpin + ExtensionsRef + Send + 'static,
 {
-    type Output = EstablishedClientConnection<GracefulIo<CancelFuture, S>, ConnectRequest>;
+    type Output = EstablishedClientConnection<AbortableIo<S>, ConnectRequest>;
     type Error = ConnectionError;
 
     async fn serve(&self, input: ConnectRequest) -> Result<Self::Output, Self::Error> {
+        // `transport`: Rama would answer a local rejection with 403, not 502.
         let stopped = || {
-            ConnectionError::local(
+            ConnectionError::transport(
                 rama::error::BoxError::from_static_str("proxy generation is stopping"),
                 ConnectionErrorKind::Rejected,
             )
@@ -207,10 +220,10 @@ where
             result = self.inner.serve(input) => result?,
         };
         let admission = self.admission.clone();
-        let cancel: CancelFuture = Box::pin(async move { admission.closed().await });
+        let open = Scope::new().with_hard_signal(async move { admission.closed().await });
         Ok(EstablishedClientConnection {
             input: established.input,
-            conn: GracefulIo::new(cancel, established.conn),
+            conn: AbortableIo::new(&open, established.conn),
         })
     }
 }
@@ -273,7 +286,8 @@ where
 /// typed decoding: on a malformed list the nominations would be silently
 /// dropped while the named headers still escaped downstream. Mapping this to
 /// an upstream error keeps the client boundary clean instead of leaking the
-/// very fields the scrubber was meant to remove.
+/// very fields the scrubber was meant to remove. A response with more fields
+/// than `MAX_RESPONSE_HEADERS` fails too.
 #[derive(Clone)]
 struct ValidatedUpstreamResponse<C> {
     inner: C,
@@ -294,12 +308,18 @@ where
                 rama::error::BoxError::from_static_str("malformed upstream Connection header"),
             ));
         }
+        if response.headers().len() > MAX_RESPONSE_HEADERS {
+            return Err(ForwardError::Upstream(
+                rama::error::BoxError::from_static_str("too many upstream response headers"),
+            ));
+        }
         Ok(response)
     }
 }
 
-/// Disarm the ingress socket timers once an eager CONNECT has established its
-/// upstream socket. From then on the raw tunnel's own idle budget applies.
+/// Disarm the ingress socket timers and give back the connection slot once an
+/// eager CONNECT has established its upstream socket. From then on the raw
+/// tunnel's own idle budget applies.
 #[derive(Clone)]
 struct UpgradeBypassGuard<C> {
     inner: C,
@@ -319,14 +339,21 @@ where
     type Error = C::Error;
 
     async fn serve(&self, request: Request) -> Result<Self::Output, Self::Error> {
-        let bypass = request
+        let ingress = request
             .extensions()
-            .get_ref::<Ingress<rama::extensions::Extensions>>()
+            .get_ref::<Ingress<rama::extensions::Extensions>>();
+        let bypass = ingress
             .and_then(|ingress| ingress.0.get_ref::<IngressTimeoutOff>())
             .map(|marker| marker.0.clone());
+        let permit = ingress
+            .and_then(|ingress| ingress.0.get_ref::<ConnectionPermit>())
+            .cloned();
         let output = self.inner.serve(request).await?;
         if let Some(bypass) = bypass {
             bypass.store(true, Ordering::SeqCst);
+        }
+        if let Some(permit) = permit {
+            permit.release();
         }
         Ok(output)
     }
@@ -729,16 +756,10 @@ impl ProxyServer {
     {
         let limits = config.limits();
         let admission = generation.gate();
-        let signal = admission.clone();
-        // PRIVATE no-overwrite constructor. Never accept external Shutdown or
-        // weak guards. The executor is created before the driver may drain it.
-        let shutdown = Shutdown::new(async move { signal.closed().await });
-        let exec = Executor::graceful(shutdown.guard());
-        let driver = tokio::spawn(async move {
-            shutdown.shutdown().await;
-        });
+        // Never accept a scope from outside: only this one is tied to the gate.
+        let (scope, driver) = engine_scope(admission.clone());
         generation
-            .attach(TaskLabel::ShutdownDriver, driver, false)
+            .attach(TaskLabel::ShutdownDriver, tokio::spawn(driver), false)
             .map_err(|_| anyhow::anyhow!("proxy shutdown ownership unavailable"))?;
 
         #[cfg(test)]
@@ -768,7 +789,7 @@ impl ProxyServer {
 
         // CONNECT: establish egress BEFORE the 200, then relay an opaque raw
         // tunnel with idle + first-byte budgets. No TLS is terminated here.
-        let relay = IoForwardService::new(exec.clone())
+        let relay = IoForwardService::new(scope.clone())
             .with_idle_timeout(Duration::from_secs(limits.tunnel_idle_secs))
             .with_first_byte_timeout(Duration::from_secs(limits.request_timeout_secs))
             .with_first_byte_timeout_start(FirstByteTimeoutStart::ClientFirstByte);
@@ -776,7 +797,7 @@ impl ProxyServer {
         let noop =
             service_fn(|_req: Request| async { Ok::<_, Infallible>(Response::new(Body::empty())) })
                 .boxed();
-        let upgrade: Upgrade = UpgradeLayer::new(exec.clone(), MethodMatcher::CONNECT, connect)
+        let upgrade: Upgrade = UpgradeLayer::new(scope.clone(), MethodMatcher::CONNECT, connect)
             .into_layer(noop.clone());
 
         // OPTIONAL inspection: same validated egress socket, wrapped in normal
@@ -785,8 +806,9 @@ impl ProxyServer {
         // no separate dial and no fallback to the opaque upgrade on failure.
         let inspect_upgrade = match inspection.signer.as_ref() {
             Some(signer) => {
-                let upstream_config =
-                    upstream_tls.unwrap_or_else(|| TlsClientConfig::new().with_alpn_http_1());
+                let upstream_config = without_tls_resumption(
+                    upstream_tls.unwrap_or_else(|| TlsClientConfig::new().with_alpn_http_1()),
+                );
                 let tls_egress = HandshakeTimeoutConnector::new(
                     TlsConnector::secure(egress.clone()).with_base_config(upstream_config),
                     inspection.handshake_timeout,
@@ -795,7 +817,7 @@ impl ProxyServer {
                     .request_timeout_secs
                     .max(inspection.handshake_timeout.as_secs());
                 let inspect_relay = InspectRelay::new(
-                    exec.clone(),
+                    scope.clone(),
                     admission.clone(),
                     RelayLimits {
                         header_timeout: Duration::from_secs(limits.request_timeout_secs),
@@ -811,7 +833,7 @@ impl ProxyServer {
                     inspection.leaf_validity_secs,
                 ));
                 let inspected: Upgrade =
-                    UpgradeLayer::new(exec.clone(), MethodMatcher::CONNECT, prepared)
+                    UpgradeLayer::new(scope.clone(), MethodMatcher::CONNECT, prepared)
                         .into_layer(noop);
                 Some(inspected)
             }
@@ -821,7 +843,7 @@ impl ProxyServer {
         // Ordinary HTTP: dial only through the same egress policy, strip
         // hop-by-hop credentials and forwarding metadata via Rama layers.
         let adapter = HttpConnectRequestAdapter::new(egress);
-        let http_connector = HttpConnector::new(adapter, exec.clone());
+        let http_connector = HttpConnector::new(adapter, scope.clone());
         // Verified session evidence is worker-internal: strip it as explicitly
         // as the proxy credential so it never reaches an origin.
         //
@@ -833,24 +855,25 @@ impl ProxyServer {
         // that would otherwise escape to the client. Locally generated
         // responses (407/403/413/502/504) never pass through this stack, so
         // their required `Proxy-Authenticate` challenge stays intact.
-        let forward: Forward = RemoveResponseHeaderLayer::hop_by_hop()
-            .into_layer(
-                RemoveRequestHeaderLayer::exact(header::HeaderName::from_static(
-                    SESSION_EVIDENCE_HEADER,
-                ))
-                .into_layer(
-                    RemoveRequestHeaderLayer::forwarding_metadata().into_layer(
-                        RemoveRequestHeaderLayer::hop_by_hop().into_layer(
-                            ValidatedUpstreamResponse {
-                                inner: ForwardClient::new(
-                                    http_connector,
-                                    Duration::from_secs(limits.request_timeout_secs),
-                                ),
-                            },
-                        ),
-                    ),
+        //
+        // The strict variants matter: Rama's plain `hop_by_hop` passes on
+        // upgrades, trailers and the proxy credential.
+        let forward: Forward = (
+            RemoveResponseHeaderLayer::hop_by_hop_strict(),
+            RemoveResponseHeaderLayer::proxy_auth(),
+            RemoveRequestHeaderLayer::exact(header::HeaderName::from_static(
+                SESSION_EVIDENCE_HEADER,
+            )),
+            RemoveRequestHeaderLayer::forwarding_metadata(),
+            RemoveRequestHeaderLayer::hop_by_hop_strict(),
+            RemoveRequestHeaderLayer::proxy_auth(),
+        )
+            .into_layer(ValidatedUpstreamResponse {
+                inner: ForwardClient::new(
+                    http_connector,
+                    Duration::from_secs(limits.request_timeout_secs),
                 ),
-            )
+            })
             .boxed();
 
         let now = Utc::now();
@@ -903,12 +926,13 @@ impl ProxyServer {
             admission: admission.clone(),
         };
 
-        let mut http_server = HttpServer::new_http1(exec.clone());
+        let mut http_server = HttpServer::new_http1(scope.clone());
         http_server.http1_mut().set_max_headers(64);
         // A silent or partial request head must not hold the permit forever.
-        http_server
-            .http1_mut()
-            .set_header_read_timeout(Duration::from_secs(limits.request_timeout_secs));
+        limit_head_time(
+            http_server.http1_mut(),
+            Duration::from_secs(limits.request_timeout_secs),
+        );
         http_server
             .http1_mut()
             .try_set_max_buf_size(limits.max_header_bytes)
@@ -934,15 +958,15 @@ impl ProxyServer {
         let tcp = tokio::select! {
             biased;
             _ = admission.closed() => return Err(anyhow::anyhow!("proxy startup cancelled")),
-            result = RamaTcpListener::bind_address(config.bind_addr(), exec.clone()) =>
+            result = RamaTcpListener::bind_address(config.bind_addr(), scope.clone()) =>
                 result.map_err(|error| anyhow::anyhow!("bind failed: {error}"))?,
         };
         let bind_addr = tcp.local_addr()?;
         generation
             .record_bound(bind_addr)
             .map_err(|_| anyhow::anyhow!("proxy bound address reservation unavailable"))?;
-        // `TcpListener::serve` observes the graceful executor's guard and
-        // stops accepting when shutdown is triggered.
+        // `TcpListener::serve` holds the engine scope and stops accepting
+        // when shutdown is triggered.
         let task = tokio::spawn(tcp.serve(limited));
         generation
             .attach(TaskLabel::Listener, task, false)
@@ -1179,7 +1203,7 @@ impl ProxyService {
         let filter_source = crate::blocking::apply(self.filter.as_deref(), &host, &mut decision);
         let observation = if !is_connect || filter_source.is_some() {
             let target =
-                request.connector_target_with_default_port(if is_connect { 443 } else { 80 });
+                request.connector_authority_with_default_port(if is_connect { 443 } else { 80 });
             target.map(|target| HttpObservation {
                 event_id: uuid::Uuid::new_v4(),
                 at: Utc::now(),
@@ -1249,7 +1273,7 @@ impl ProxyService {
             // Choose the path only after credential, policy, body and target
             // validation above. Both paths use the same egress connector, so
             // an exception can never widen the destination.
-            let Some(target) = request.connector_target_with_default_port(443) else {
+            let Some(target) = request.connector_authority_with_default_port(443) else {
                 return status(StatusCode::BAD_REQUEST, "missing CONNECT authority");
             };
             let mode = self.inspection.mode_for_authenticated(
@@ -1374,7 +1398,16 @@ impl Service<Request> for ProxyService {
     type Error = Infallible;
 
     async fn serve(&self, request: Request) -> Result<Response, Infallible> {
-        Ok(self.handle(request).await)
+        let mut response = self.handle(request).await;
+        add_missing_date(&mut response);
+        Ok(response)
+    }
+}
+
+/// Rama's HTTP server no longer adds `Date` itself.
+pub(crate) fn add_missing_date(response: &mut Response) {
+    if !response.headers().contains_key(header::DATE) {
+        response.headers_mut().typed_insert(DateNow::new());
     }
 }
 

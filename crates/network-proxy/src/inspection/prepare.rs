@@ -58,7 +58,7 @@ where
                 "inspection path reached without an inspect decision",
             ));
         }
-        let Some(target) = request.connector_target_with_default_port(443) else {
+        let Some(target) = request.connector_authority_with_default_port(443) else {
             return Err(status(
                 StatusCode::BAD_REQUEST,
                 "missing CONNECT authority for inspection",
@@ -93,7 +93,7 @@ where
         // pre-200 502/504. Only on success do we attach the prepared leaf;
         // `UpgradeOutput.extensions` is public and reaches `Upgraded`.
         let output = self.inner.serve(request).await?;
-        output.extensions.insert(PreparedInspect { config });
+        output.extensions.insert(PreparedInspect { config, target });
         output.extensions.insert(policy);
         Ok(output)
     }

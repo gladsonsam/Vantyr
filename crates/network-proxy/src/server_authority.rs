@@ -26,6 +26,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,13 +35,13 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rama::error::extra::OpaqueError;
 use rama::error::BoxError;
+use rama::graceful::WeakScope;
 use rama::http::body::util::{BodyExt as _, CollectOptions};
-use rama::http::client::EasyHttpConnectorBuilder;
+use rama::http::client::{EasyHttpConnectorBuilder, HttpPooledConnectorConfig};
 use rama::http::{Request, Response};
 use rama::layer::MapErr;
 use rama::net::address::HostRef;
 use rama::net::uri::Uri;
-use rama::rt::Executor;
 use rama::service::BoxService;
 use rama::tls::client::TlsClientConfig;
 use rama::Service;
@@ -52,6 +53,7 @@ use vantyr_network_policy::Assignment;
 
 use crate::auth::{AuthoritySnapshot, AuthoritySnapshotSource};
 use crate::credentials::{AuthoritativeCredential, CredentialStore, HouseholdKind};
+use crate::inspection::without_tls_resumption;
 use crate::session_evidence::{
     EvidenceExpectation, EvidenceFailure, SessionEvidenceVerifier, VerifiedIdentity,
     MAX_EVIDENCE_BYTES, SESSION_EVIDENCE_AUDIENCE,
@@ -203,20 +205,24 @@ impl HttpBridge {
     }
 
     fn build_client(deadline: Duration, max_calls: usize, tls_config: TlsClientConfig) -> Self {
-        let client = EasyHttpConnectorBuilder::new()
-            .with_default_transport_connector()
+        // TCP to the configured origin only: Rama would otherwise add an
+        // HTTP/3 route and follow HTTPS records or Alt-Svc to other hosts.
+        let client = EasyHttpConnectorBuilder::new(WeakScope::detached())
+            .with_default_tcp_connector()
             .with_default_dns_connector()
-            .without_tls_proxy_support()
             .without_proxy_support()
-            .with_tls_support_using_rustls(tls_config)
-            .with_default_http_connector::<rama::http::Body>(Executor::default())
-            // Erase the connect future before pool/route adapters compose it.
-            // Rama's proxy-free path leaves this boundary to the caller; its
-            // failure-cache path applies the same maintained boxed seam.
-            .map_connector(|connector| {
-                Service::<rama::net::client::ConnectRequest>::boxed(connector)
+            .with_tls_support_using_rustls(without_tls_resumption(tls_config))
+            .with_default_http_connector::<rama::http::Body>()
+            .with_connection_pool(HttpPooledConnectorConfig {
+                max_connections_total: NonZeroUsize::new(50),
+                max_streams_per_connection: NonZeroUsize::new(100),
+                idle_timeout: Some(Duration::from_secs(300)),
+                wait_for_pool_timeout: Some(Duration::from_secs(120)),
+                http1_body_drain: None,
+                ..Default::default()
             })
-            .with_default_connection_pool()
+            .without_https_discovery()
+            .without_alt_svc()
             .build_client::<rama::http::Body, _, _>();
         Self {
             client: BoxService::new(MapErr::new(client, OpaqueError::into_box_error)),

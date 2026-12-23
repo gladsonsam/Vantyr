@@ -18,11 +18,13 @@ use rama::dns::client::resolver::DnsAddressResolver;
 use rama::error::{BoxError, BoxErrorExt as _, ErrorExt as _};
 use rama::extensions::Extensions;
 use rama::futures::stream::{BoxStream, StreamExt as _};
+use rama::net::address::{Domain, Host, HostWithPort};
 use rama::net::client::{
     AddressCandidates, ConnectRequest, ConnectionError, ConnectionErrorKind, ConnectorService,
     ConnectorTargetStream, EstablishedClientConnection,
 };
 use rama::tcp::client::service::TcpConnector;
+use rama::tcp::client::TcpStreamConnector;
 use rama::tcp::TcpStream;
 
 use crate::config::{canonical_host, normalize_ip, Config};
@@ -314,23 +316,95 @@ impl DestinationPolicy {
     }
 }
 
-/// A fixed, validated candidate source. Installing this on the request makes
-/// a resolver-aware transport dial exactly the approved sockets; there is no
-/// path where the transport performs its own lookup.
-#[derive(Clone)]
-struct FixedCandidates(Vec<SocketAddr>);
+/// The only name the transport ever sees. Rama uses a candidate stream only
+/// when its target is this exact domain and port; for any other target it
+/// would dial the request's own authority, so the client's name or IP literal
+/// is never handed to it. `.invalid` can never resolve (RFC 6761).
+fn validated_domain() -> Domain {
+    Domain::from_static("vantyr-validated.invalid")
+}
+
+/// A fixed, validated candidate source: the transport takes its addresses
+/// from here and has no path to a lookup of its own.
+struct FixedCandidates {
+    domain: Domain,
+    ips: Vec<IpAddr>,
+}
 
 impl AddressCandidates for FixedCandidates {
+    fn domain(&self) -> &Domain {
+        &self.domain
+    }
+
     fn stream<'a>(
         &'a self,
         _extensions: &'a Extensions,
-    ) -> BoxStream<'a, Result<SocketAddr, BoxError>> {
-        rama::futures::stream::iter(self.0.iter().copied().map(Ok)).boxed()
+    ) -> BoxStream<'a, Result<IpAddr, BoxError>> {
+        rama::futures::stream::iter(self.ips.iter().copied().map(Ok)).boxed()
     }
 }
 
+/// Opens the actual socket. It refuses every address that was not validated,
+/// so a change in how the transport picks targets fails closed.
+struct ApprovedDialer(Vec<SocketAddr>);
+
+impl ApprovedDialer {
+    fn approves(&self, addr: SocketAddr) -> bool {
+        self.0.iter().any(|approved| {
+            approved.port() == addr.port() && normalize_ip(approved.ip()) == normalize_ip(addr.ip())
+        })
+    }
+}
+
+impl TcpStreamConnector for ApprovedDialer {
+    type Error = BoxError;
+
+    async fn connect(&self, addr: SocketAddr) -> Result<TcpStream, Self::Error> {
+        if !self.approves(addr) {
+            return Err(BoxError::from_static_str(
+                "transport asked for a socket that was not validated",
+            ));
+        }
+        TcpStreamConnector::connect(&(), addr)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+/// Dial exactly these validated sockets. All of them share the approved port.
+async fn dial(candidates: Vec<SocketAddr>) -> Result<TcpStream, ConnectionError> {
+    let Some(port) = candidates.first().map(SocketAddr::port) else {
+        return Err(reject(DenyReason::NotApproved));
+    };
+    if candidates.iter().any(|addr| addr.port() != port) {
+        return Err(reject(DenyReason::NotApproved));
+    }
+    let target = HostWithPort::new(Host::Name(validated_domain()), port);
+    let source = ConnectorTargetStream::new(
+        target.clone(),
+        FixedCandidates {
+            domain: validated_domain(),
+            ips: candidates.iter().map(SocketAddr::ip).collect(),
+        },
+    );
+    if !source.matches_target(&target) {
+        return Err(reject(DenyReason::NotApproved));
+    }
+    // A fresh request: no extension from the client's request can redirect
+    // the transport or change its address family rules.
+    let request = ConnectRequest::new(target);
+    request.extensions.insert(source);
+    TcpConnector::new()
+        .with_connector(ApprovedDialer(candidates))
+        .connect(request)
+        .await
+        .map(|established| established.conn)
+}
+
+/// `transport`, not `local`: Rama answers a locally rejected CONNECT with 403,
+/// while a refused destination has always been a 502 here.
 fn reject(reason: DenyReason) -> ConnectionError {
-    ConnectionError::local(
+    ConnectionError::transport(
         BoxError::from_static_str("destination denied by Vantyr Proxy policy")
             .context_debug_field("reason", reason),
         ConnectionErrorKind::Rejected,
@@ -343,7 +417,6 @@ fn reject(reason: DenyReason) -> ConnectionError {
 pub struct EgressConnector<R> {
     policy: Arc<EgressPolicy>,
     resolver: R,
-    tcp: TcpConnector,
     connect_timeout: Duration,
     max_candidates: usize,
 }
@@ -353,7 +426,6 @@ impl<R> EgressConnector<R> {
         Self {
             policy: Arc::new(policy),
             resolver,
-            tcp: TcpConnector::new(),
             connect_timeout,
             max_candidates: 16,
         }
@@ -393,11 +465,10 @@ where
         let candidates = self
             .validated_candidates(&req.authority.host, req.authority.port)
             .await?;
-        // A candidate stream is mandatory: the transport cannot fall back to
-        // its own lookup of the authority after this point.
-        req.extensions
-            .insert(ConnectorTargetStream::new(FixedCandidates(candidates)));
-        self.tcp.connect(req).await
+        // The original request is returned untouched: TLS above this layer
+        // takes the server name from its authority.
+        let conn = dial(candidates).await?;
+        Ok(EstablishedClientConnection { input: req, conn })
     }
 
     /// Resolve and validate the approved candidate sockets. Kept as a single
@@ -442,8 +513,13 @@ where
         if resolved.len() < self.max_candidates {
             let mut v6 = std::pin::pin!(self.resolver.lookup_ipv6(domain));
             while let Some(item) = v6.next().await {
-                if let Ok(ip) = item {
-                    resolved.push(IpAddr::V6(ip));
+                if let Ok(answer) = item {
+                    // Only link-local answers carry a zone. The policy checks
+                    // plain addresses, so a zoned one is not a candidate.
+                    if answer.scope_id != 0 {
+                        continue;
+                    }
+                    resolved.push(IpAddr::V6(answer.ip));
                     if resolved.len() >= self.max_candidates {
                         break;
                     }
@@ -463,7 +539,7 @@ mod tests {
     use super::*;
     use rama::dns::client::resolver::DnsAddressResolver;
     use rama::futures::stream;
-    use rama::net::address::{Domain, Host};
+    use rama::net::address::Ipv6AddrWithOptZone;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -549,10 +625,10 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl stream::Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_
+        ) -> impl stream::Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_
         {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            stream::iter(self.v6.iter().copied().map(Ok))
+            stream::iter(self.v6.iter().copied().map(|ip| Ok(ip.into())))
         }
     }
 
@@ -691,6 +767,55 @@ mod tests {
             vec![SocketAddr::new(IpAddr::V4(approved), 443)],
             "a private/metadata/NAT64 answer must never become a dial candidate"
         );
+    }
+
+    #[tokio::test]
+    async fn dial_reaches_the_validated_socket_and_nothing_else() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (dialled, accepted) = tokio::join!(
+            dial(vec![addr]),
+            tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        );
+        assert!(dialled.is_ok(), "the validated socket is dialled");
+        accepted.unwrap().unwrap();
+
+        // Fails closed on nothing to dial and on candidates that disagree on
+        // the port, instead of guessing one.
+        assert!(dial(Vec::new()).await.is_err());
+        let other = SocketAddr::new(addr.ip(), addr.port() ^ 1);
+        assert!(dial(vec![addr, other]).await.is_err());
+
+        // The last guard refuses any other socket, whatever the transport asks.
+        let dialer = ApprovedDialer(vec![addr]);
+        assert!(!dialer.approves(other));
+        assert!(!dialer.approves(SocketAddr::from(([127, 0, 0, 2], addr.port()))));
+        assert!(TcpStreamConnector::connect(&dialer, other).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ip_literal_authority_still_dials_only_its_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pin = listener.local_addr().unwrap();
+        let connector = EgressConnector::new(
+            // The requested literal differs from the pin, so dialling the
+            // authority instead of the candidate would be visible.
+            EgressPolicy::new([("192.0.2.1".into(), pin.port(), Some(pin))]),
+            FakeResolver {
+                calls: Arc::new(AtomicUsize::new(0)),
+                v4: Vec::new(),
+                v6: Vec::new(),
+            },
+            Duration::from_secs(2),
+        );
+        let authority = HostWithPort::new(Host::Address("192.0.2.1".parse().unwrap()), pin.port());
+        let request = ConnectRequest::new(authority.clone());
+        let (established, accepted) = tokio::join!(
+            rama::Service::serve(&connector, request),
+            tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        );
+        accepted.unwrap().unwrap();
+        assert_eq!(established.unwrap().input.authority, authority);
     }
 
     #[test]

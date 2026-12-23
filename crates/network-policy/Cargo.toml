@@ -7,8 +7,8 @@ publish = false
 
 [dependencies]
 serde      = { version = "=1.0.230", features = ["derive"] }
-uuid       = { version = "=1.29.3", features = ["v4", "serde"] }
-chrono     = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
+uuid       = { version = "=1.30.0", features = ["v4", "serde"] }
+chrono     = { version = "=0.4.46", default-features = false, features = ["clock", "serde"] }
 chrono-tz  = { version = "=0.10.4", features = ["serde"] }
 
 # Shared I/O-free HTTP observation privacy; exact versions already in the lock.

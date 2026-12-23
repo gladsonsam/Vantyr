@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use rama::dns::client::resolver::DnsAddressResolver;
 use rama::error::BoxError;
 use rama::futures::stream;
+use rama::net::address::Ipv6AddrWithOptZone;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -47,7 +48,7 @@ impl DnsAddressResolver for NoDnsResolver {
     fn lookup_ipv6(
         &self,
         _domain: rama::net::address::Domain,
-    ) -> impl stream::Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl stream::Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         panic!("a pinned test destination must not trigger DNS");
         #[allow(unreachable_code)]
         stream::empty()
@@ -75,7 +76,7 @@ impl DnsAddressResolver for RebindingResolver {
     fn lookup_ipv6(
         &self,
         _domain: rama::net::address::Domain,
-    ) -> impl stream::Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl stream::Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         self.calls.fetch_add(1, Ordering::SeqCst);
         stream::empty()
     }

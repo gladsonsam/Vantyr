@@ -34,7 +34,7 @@ DURABLE_CONFIG_DIR="${LAB_DIR}/work/durable/config"
 DURABLE_WORK_DIR="${LAB_DIR}/work"
 # Pinned base only (no shell needed in the worker image): used to chown the
 # disposable state volume root to the nonroot runtime uid before start.
-PINNED_ALPINE="docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
+PINNED_ALPINE="docker.io/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
 
 compose() {
   docker compose -f "${LAB_DIR}/compose.yml" -p "${PROJECT}" "$@"

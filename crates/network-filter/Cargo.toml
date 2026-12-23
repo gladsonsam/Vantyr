@@ -9,10 +9,10 @@ publish = false
 # Maintained upstream parsers/matchers only. This crate never implements DNS
 # wire format, cryptography, or a full adblock syntax engine of its own.
 hickory-server   = { version = "=0.26.4", default-features = false, features = ["blocklist"] }
-adblock          = { version = "=0.13.6", default-features = false, features = ["debug-info"], optional = true }
+adblock          = { version = "=0.14.0", default-features = false, features = ["debug-info"], optional = true }
 regex            = { version = "=1.13.2", optional = true }
 futures-executor = "=0.3.34"
-sha2             = "=0.10.9"
+sha2             = "=0.11.3"
 
 [features]
 default = ["abp"]

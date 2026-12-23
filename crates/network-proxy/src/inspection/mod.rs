@@ -16,7 +16,7 @@ mod relay;
 
 pub use config::{InspectionConfig, InspectionException};
 
-pub(crate) use connector::HandshakeTimeoutConnector;
+pub(crate) use connector::{without_tls_resumption, HandshakeTimeoutConnector};
 pub(crate) use leaf::install_crypto_provider;
 pub(crate) use policy::{InnerPolicyError, InspectPolicy, InspectionPolicySnapshot};
 pub(crate) use prepare::PrepareInspection;

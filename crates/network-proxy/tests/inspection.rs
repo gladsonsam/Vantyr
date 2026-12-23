@@ -706,27 +706,45 @@ async fn absolute_form_uri_and_host_must_agree() {
         "the origin must see the pinned authority with its explicit port"
     );
 
-    // The URI and Host field must name the same authority in both directions.
-    for disagreeing in [
-        format!("GET https://origin.test:{port}/ HTTP/1.1\r\nHost: evil.test:{port}\r\n\r\n"),
-        format!("GET https://evil.test:{port}/ HTTP/1.1\r\nHost: origin.test:{port}\r\n\r\n"),
-    ] {
-        let response = inspected_request(
-            proxy.bind_addr(),
-            port,
-            &inspection_root,
-            "origin.test",
-            &disagreeing,
-        )
-        .await
-        .expect("the request itself is served a rejection response");
-        assert_eq!(status_line(&response), 403, "{response}");
-    }
+    // Rama's parser lets the request target replace a Host that differs from
+    // it (RFC 9112 section 3.2.2), so the other name never leaves the proxy.
+    let differing_host =
+        format!("GET https://origin.test:{port}/ HTTP/1.1\r\nHost: evil.test:{port}\r\n\r\n");
+    let response = inspected_request(
+        proxy.bind_addr(),
+        port,
+        &inspection_root,
+        "origin.test",
+        &differing_host,
+    )
+    .await
+    .expect("the request target names the CONNECT authority");
+    assert_eq!(status_line(&response), 200, "{response}");
+    let forwarded = origin.requests()[1].to_ascii_lowercase();
+    assert!(
+        forwarded.contains(&format!("host: origin.test:{port}")),
+        "{forwarded}"
+    );
+    assert!(!forwarded.contains("evil.test"), "{forwarded}");
+
+    // A target that names another authority is refused whatever Host says.
+    let differing_target =
+        format!("GET https://evil.test:{port}/ HTTP/1.1\r\nHost: origin.test:{port}\r\n\r\n");
+    let response = inspected_request(
+        proxy.bind_addr(),
+        port,
+        &inspection_root,
+        "origin.test",
+        &differing_target,
+    )
+    .await
+    .expect("the request itself is served a rejection response");
+    assert_eq!(status_line(&response), 403, "{response}");
 
     assert_eq!(
         origin.http_hits(),
-        1,
-        "only the agreeing request went upstream"
+        2,
+        "only requests for the pinned authority went upstream"
     );
     assert_eq!(origin.accepts(), 3, "one pinned dial per CONNECT");
     proxy.stop().await;

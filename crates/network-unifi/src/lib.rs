@@ -59,3 +59,12 @@ pub use transport::{Endpoint, HttpTransport, RawResponse, Transport, WriteTransp
 pub use update::NetworkUpdate;
 
 pub mod session_visibility;
+
+/// SHA-256 as lowercase hex, the form that saved plans and approvals are compared in.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}

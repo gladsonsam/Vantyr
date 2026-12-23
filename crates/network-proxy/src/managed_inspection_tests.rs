@@ -118,7 +118,9 @@ impl DnsAddressResolver for NoDnsResolver {
     fn lookup_ipv6(
         &self,
         _domain: rama::net::address::Domain,
-    ) -> impl stream::Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl stream::Stream<Item = Result<rama::net::address::Ipv6AddrWithOptZone, Self::Error>>
+           + Send
+           + '_ {
         panic!("a pinned managed-inspection destination must not trigger DNS");
         #[allow(unreachable_code)]
         stream::empty()

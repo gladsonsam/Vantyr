@@ -1,6 +1,6 @@
 # vantyr-network-proxy (Vantyr Proxy)
 
-A bounded HTTP/1 forward proxy and CONNECT gateway. Rama 0.4 owns the HTTP
+A bounded HTTP/1 forward proxy and CONNECT gateway. Rama 0.5 owns the HTTP
 parser, the eager CONNECT upgrade, the TCP connector and the relay; there is no
 custom HTTP/DNS parser and no new proxy engine.
 
@@ -49,15 +49,16 @@ For an inspected CONNECT:
    authority (rustls server-side certificate selection is not client
    authentication). The decrypted HTTP request's Host/authority is re-checked
    against the CONNECT authority, proxy credentials and forwarding metadata
-   are stripped again, and `HttpMitmRelay` serves h1 over the pre-established
-   upstream TLS socket.
+   are stripped again, and Rama's HTTP/1 server and client serve the session
+   over the pre-established upstream TLS socket. An absolute request target
+   decides the authority: a differing `Host` is replaced, never forwarded.
 5. The outer concurrency permit, h1 header timeout, body frame deadlines and
    graceful shutdown still apply. Upstream TLS has its own handshake timeout;
    the decrypted session has a bounded lifetime. Either direction stalling
    releases the permit.
 
 ALPN is `http/1.1` only. HTTP/2 and WebSocket remain unsupported inside the
-decrypted connection; a prior-knowledge h2 stream receives 505.
+decrypted connection; a prior-knowledge h2 stream is refused.
 
 ### Narrow opaque exceptions
 

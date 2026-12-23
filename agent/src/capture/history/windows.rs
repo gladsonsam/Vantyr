@@ -82,7 +82,7 @@ pub(super) fn ocr_rgba(mut img: RgbaImage) -> anyhow::Result<OcrOutput> {
             if words.len() >= MAX_OCR_WORDS {
                 break 'outer;
             }
-            let text = word.Text()?.to_string();
+            let text = word.Text()?.to_string_lossy();
             if text.trim().is_empty() {
                 continue;
             }
@@ -98,7 +98,7 @@ pub(super) fn ocr_rgba(mut img: RgbaImage) -> anyhow::Result<OcrOutput> {
     }
 
     Ok(OcrOutput {
-        text: result.Text()?.to_string(),
+        text: result.Text()?.to_string_lossy(),
         words,
     })
 }

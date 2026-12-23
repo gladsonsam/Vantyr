@@ -446,6 +446,9 @@ async fn home_web_encrypted_ingress_preserves_proxy_controls_and_bounds_handshak
     assert!(read_head(&mut tunnel).await.contains("hello"));
     drop(tunnel);
     let mut pending_handshake = connect(proxy.bind_addr()).await;
+    // Let the proxy accept it: a connection still in the listen queue is reset
+    // by the kernel when the listener closes, which is not what this checks.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     tokio::time::timeout(Duration::from_secs(3), proxy.stop())
         .await
         .unwrap();

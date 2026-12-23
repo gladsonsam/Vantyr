@@ -2,39 +2,51 @@
 //!
 //! `TlsAcceptorService` (Rama's maintained rustls acceptor) terminates only the
 //! downstream client TLS. The already validated, already TLS-connected
-//! upstream socket is handed to `HttpMitmRelay` unchanged — there is no second
-//! dial, no second DNS lookup and no fallback to an opaque tunnel if any of
-//! this fails. The inner HTTP request is re-checked against the full CONNECT
-//! authority (host and port) with Rama's maintained authority/URI parser, and
-//! stripped of proxy credentials and forwarding metadata before it reaches the
-//! origin. A nested CONNECT is refused inside the decrypted stream.
+//! upstream socket becomes the one HTTP/1 client connection of the session —
+//! there is no second dial, no second DNS lookup and no fallback to an opaque
+//! tunnel if any of this fails. The inner HTTP request is re-checked against
+//! the full CONNECT authority (host and port) with Rama's maintained
+//! authority/URI parser, and stripped of proxy credentials and forwarding
+//! metadata before it reaches the origin. A nested CONNECT is refused inside
+//! the decrypted stream.
+//!
+//! Rama's `HttpMitmRelay` is not used: it strips hop-by-hop headers before any
+//! middleware runs, which would hide the malformed `Connection` headers that
+//! have to be refused here, in both directions.
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rama::error::{BoxError, BoxErrorExt as _};
 use rama::extensions::{Extension, ExtensionsRef};
+use rama::graceful::{Cause, Scope, WeakScope};
+use rama::http::client::http_connect;
+use rama::http::conn::TargetHttpVersion;
 use rama::http::header::{self, HeaderName, HeaderValue};
 use rama::http::headers::{Connection, HeaderMapExt as _};
 use rama::http::layer::remove_header::{
-    remove_hop_by_hop_request_headers, remove_hop_by_hop_response_headers, RemoveRequestHeaderLayer,
+    remove_hop_by_hop_request_headers, remove_hop_by_hop_response_headers,
+    remove_proxy_auth_request_headers, remove_proxy_auth_response_headers,
+    RemoveRequestHeaderLayer,
 };
 use rama::http::layer::upgrade::Upgraded;
-use rama::http::proxy::mitm::HttpMitmRelay;
+use rama::http::server::HttpServer;
 use rama::http::{Body, Method, Request, Response, StatusCode, Version};
-use rama::io::BridgeIo;
-use rama::layer::ArcLayer;
+use rama::io::{AbortableIo, Bridge, BridgeIo};
 use rama::net::address::{HostWithOptPort, HostWithPort, OptPort};
-use rama::net::client::ConnectorTarget;
-use rama::rt::Executor;
-use rama::tls::rustls::server::TlsAcceptorService;
+use rama::net::client::ConnectRequest;
+use rama::service::service_fn;
+use rama::tls::rustls::server::{TlsAcceptorService, TlsStream};
 use rama::tls::server::TlsServerConfig;
 use rama::{Layer, Service};
 
 use super::{InnerPolicyError, InspectPolicy};
 use crate::auth::{proxy_authentication_required, AuthError};
+use crate::bound::limit_head_time;
 use crate::config::canonical_host;
 use crate::generation::AdmissionGate;
+use crate::server::{add_missing_date, MAX_RESPONSE_HEADERS};
 use crate::session_evidence::SESSION_EVIDENCE_HEADER;
 use crate::timeout_body::deadline_body;
 
@@ -42,12 +54,19 @@ use crate::timeout_body::deadline_body;
 /// is always TLS, and the CONNECT side applies the same default.
 const DEFAULT_TUNNEL_PORT: u16 = 443;
 
-/// Extension carrying the per-CONNECT issued TLS config. Inserted into the
-/// public `UpgradeOutput.extensions` before the 200 is written, and applied by
-/// Rama to `Upgraded` (and therefore to `BridgeIo`) on success.
+/// Request head limits inside the tunnel. Rama's defaults are 4096 fields and
+/// 1 MiB.
+const MAX_REQUEST_HEADERS: usize = 100;
+const MAX_REQUEST_HEAD_BYTES: usize = 8192 + 4096 * 100;
+
+/// Extension carrying the per-CONNECT issued TLS config and the authority it
+/// was issued for. Inserted into the public `UpgradeOutput.extensions` before
+/// the 200 is written, and applied by Rama to `Upgraded` (and therefore to
+/// `BridgeIo`) on success.
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedInspect {
     pub(crate) config: TlsServerConfig,
+    pub(crate) target: HostWithPort,
 }
 
 impl Extension for PreparedInspect {}
@@ -66,15 +85,15 @@ pub(crate) struct RelayLimits {
 /// Service registered with `EagerHttpProxyConnector` for the inspected path.
 #[derive(Clone)]
 pub(crate) struct InspectRelay {
-    exec: Executor,
+    scope: WeakScope,
     admission: AdmissionGate,
     limits: RelayLimits,
 }
 
 impl InspectRelay {
-    pub(crate) fn new(exec: Executor, admission: AdmissionGate, limits: RelayLimits) -> Self {
+    pub(crate) fn new(scope: WeakScope, admission: AdmissionGate, limits: RelayLimits) -> Self {
         Self {
-            exec,
+            scope,
             admission,
             limits,
         }
@@ -94,44 +113,31 @@ where
             .get_ref::<PreparedInspect>()
             .cloned()
             .ok_or_else(|| BoxError::from_static_str("inspection: missing prepared leaf config"))?;
-        let target = bridge
-            .extensions()
-            .get_ref::<ConnectorTarget>()
-            .cloned()
-            .ok_or_else(|| BoxError::from_static_str("inspection: missing CONNECT authority"))?;
-        // Keep the full CONNECT host *and* port. The decrypted request is
-        // checked against both, and the Host forwarded upstream is rebuilt
-        // from this same pinned authority (explicit port included).
-        let expected = target.0.canonicalize();
-        let pinned_authority = expected.to_string();
         let policy = bridge
             .extensions()
             .get_ref::<InspectPolicy>()
             .cloned()
             .ok_or_else(|| BoxError::from_static_str("inspection: missing policy context"))?;
 
-        let middleware = InspectLayer {
-            expected,
-            pinned_authority,
-            policy,
-            body_deadline: self.limits.body_deadline,
-            max_body_bytes: self.limits.max_body_bytes,
-        };
-        let mut relay = HttpMitmRelay::new(self.exec.clone()).with_http_middleware(middleware);
-        relay
-            .http1_mut()
-            .set_header_read_timeout(self.limits.header_timeout);
-
-        let BridgeIo(ingress, upstream) = bridge;
+        let Bridge { ingress, egress } = bridge;
         let inner = RelayInner {
-            relay: Arc::new(relay),
-            upstream: Arc::new(Mutex::new(Some(upstream))),
+            // Keep the full CONNECT host *and* port. The decrypted request is
+            // checked against both, and the Host forwarded upstream is rebuilt
+            // from this same pinned authority (explicit port included).
+            expected: prepared.target.canonicalize(),
+            policy,
+            limits: self.limits,
+            scope: self.scope.clone(),
+            upstream: Arc::new(Mutex::new(Some(egress.into_inner()))),
         };
         let acceptor = TlsAcceptorService::new(prepared.config, inner, false);
         tokio::select! {
             biased;
             _ = self.admission.closed() => Ok(()),
-            result = tokio::time::timeout(self.limits.session_timeout, acceptor.serve(ingress)) => {
+            result = tokio::time::timeout(
+                self.limits.session_timeout,
+                acceptor.serve(ingress.into_inner()),
+            ) => {
                 match result {
                     Ok(result) => result,
                     Err(_) => Err(BoxError::from_static_str("inspection decrypted session timed out")),
@@ -141,74 +147,107 @@ where
     }
 }
 
-/// Owns the one pre-established upstream socket and serves decrypted HTTP on
-/// the downstream TLS stream through Rama's MITM relay.
+/// Owns the one pre-established upstream socket and serves decrypted HTTP/1
+/// from the downstream TLS stream over it.
 #[derive(Clone)]
 struct RelayInner<Upstream> {
-    relay: Arc<HttpMitmRelay<InspectLayer>>,
+    expected: HostWithPort,
+    policy: InspectPolicy,
+    limits: RelayLimits,
+    scope: WeakScope,
     upstream: Arc<Mutex<Option<Upstream>>>,
 }
 
-impl<Upstream> Service<rama::tls::rustls::server::TlsStream<Upgraded>> for RelayInner<Upstream>
+impl<Upstream> Service<TlsStream<Upgraded>> for RelayInner<Upstream>
 where
     Upstream: rama::io::Io + Unpin + ExtensionsRef + Send + 'static,
 {
     type Output = ();
     type Error = BoxError;
 
-    async fn serve(
-        &self,
-        decrypted: rama::tls::rustls::server::TlsStream<Upgraded>,
-    ) -> Result<(), BoxError> {
+    async fn serve(&self, decrypted: TlsStream<Upgraded>) -> Result<(), BoxError> {
         let upstream = self
             .upstream
             .lock()
             .map_err(|_| BoxError::from_static_str("inspection: upstream slot poisoned"))?
             .take()
             .ok_or_else(|| BoxError::from_static_str("inspection: upstream already consumed"))?;
-        self.relay.serve(BridgeIo(decrypted, upstream)).await
+
+        // The socket is already open: this only starts an HTTP client on it.
+        // The version is required, so a transport that negotiated anything
+        // else is refused.
+        let connection = ConnectRequest::new(self.expected.clone());
+        connection
+            .extensions
+            .insert(TargetHttpVersion(Version::HTTP_11));
+        let client = http_connect::<_, _, Body>(upstream, connection, self.scope.clone())
+            .await?
+            .conn;
+        let service = InspectService {
+            // `Arc`: the HTTP server clones its service, the client cannot be.
+            inner: Arc::new(
+                (
+                    RemoveRequestHeaderLayer::hop_by_hop_strict(),
+                    RemoveRequestHeaderLayer::proxy_auth(),
+                    RemoveRequestHeaderLayer::forwarding_metadata(),
+                )
+                    .into_layer(client),
+            ),
+            pinned_authority: self.expected.to_string(),
+            expected: self.expected.clone(),
+            policy: self.policy.clone(),
+            body_deadline: self.limits.body_deadline,
+            max_body_bytes: self.limits.max_body_bytes,
+        };
+
+        let mut server = HttpServer::new_http1(self.scope.clone());
+        limit_head_time(server.http1_mut(), self.limits.header_timeout);
+        server.http1_mut().set_max_headers(MAX_REQUEST_HEADERS);
+        server
+            .http1_mut()
+            .try_set_max_buf_size(MAX_REQUEST_HEAD_BYTES)?;
+
+        // Once the upstream fails, the whole session ends: its one connection
+        // cannot be replaced, and nothing else may be sent on it.
+        let session = Scope::new();
+        let ingress = AbortableIo::new(&session, decrypted);
+        server
+            .serve(
+                ingress,
+                service_fn(move |request: Request| {
+                    let service = service.clone();
+                    let session = session.clone();
+                    async move {
+                        let mut response = if session.is_aborted() {
+                            upstream_failed()
+                        } else {
+                            service.serve(request).await.unwrap_or_else(|error| {
+                                tracing::debug!(%error, "inspected upstream request failed");
+                                session.abort(Cause::Reason("inspected upstream failed"));
+                                upstream_failed()
+                            })
+                        };
+                        add_missing_date(&mut response);
+                        Ok::<_, Infallible>(response)
+                    }
+                }),
+            )
+            .await
     }
 }
 
-/// Middleware applied to the decrypted upstream client. It is the only place
+/// Best effort: the client side is usually closed before this is written.
+fn upstream_failed() -> Response {
+    let mut response = status(StatusCode::BAD_GATEWAY, "upstream request failed");
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+/// Service in front of the decrypted upstream client. It is the only place
 /// that sees the inner request, so it re-asserts the authority and removes
 /// everything the outer proxy already strips for plain HTTP forwarding.
-#[derive(Clone)]
-struct InspectLayer {
-    expected: HostWithPort,
-    pinned_authority: String,
-    policy: InspectPolicy,
-    body_deadline: Duration,
-    max_body_bytes: usize,
-}
-
-type WrappedClient<S> = std::sync::Arc<
-    rama::http::layer::remove_header::RemoveRequestHeader<
-        rama::http::layer::remove_header::RemoveRequestHeader<S>,
-    >,
->;
-
-impl<S> Layer<S> for InspectLayer {
-    type Service = InspectService<WrappedClient<S>>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        // ArcLayer is Rama's maintained way to make the per-connection client
-        // service clonable (HttpClientService itself is not Clone).
-        let inner: WrappedClient<S> = ArcLayer::new().into_layer(
-            RemoveRequestHeaderLayer::hop_by_hop()
-                .into_layer(RemoveRequestHeaderLayer::forwarding_metadata().into_layer(inner)),
-        );
-        InspectService {
-            inner,
-            expected: self.expected.clone(),
-            pinned_authority: self.pinned_authority.clone(),
-            policy: self.policy.clone(),
-            body_deadline: self.body_deadline,
-            max_body_bytes: self.max_body_bytes,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct InspectService<S> {
     inner: S,
@@ -327,7 +366,7 @@ where
         // Hop-by-hop and forwarding layers remove the metadata; remove the
         // proxy credential explicitly as well so there is no reliance on a
         // single layer's header list.
-        request.headers_mut().remove(header::PROXY_AUTHORIZATION);
+        remove_proxy_auth_request_headers(request.headers_mut());
         // Session evidence is worker-internal too: strip it on the decrypted
         // path with the same explicitness as the proxy credential.
         request
@@ -378,7 +417,15 @@ where
                 "malformed upstream Connection header",
             ));
         }
+        if response.headers().len() > MAX_RESPONSE_HEADERS {
+            self.policy.record(observation, Some(502));
+            return Ok(status(
+                StatusCode::BAD_GATEWAY,
+                "too many upstream response headers",
+            ));
+        }
         remove_hop_by_hop_response_headers(response.headers_mut());
+        remove_proxy_auth_response_headers(response.headers_mut());
         self.policy
             .record(observation, Some(response.status().as_u16()));
         Ok(response.map(|body| deadline_body(body, self.body_deadline)))

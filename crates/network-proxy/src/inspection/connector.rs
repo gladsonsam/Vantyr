@@ -14,7 +14,20 @@ use rama::net::client::{
     ConnectRequest, ConnectionError, ConnectionErrorKind, ConnectorService,
     EstablishedClientConnection,
 };
+use rama::tls::client::TlsClientConfig;
+use rama::tls::rustls::client::RustlsClientConfigExt as _;
+use rama::tls::rustls::dep::rustls::client::Resumption;
 use rama::Service;
+
+/// Make every upstream connection do a full handshake. Rama shares one rustls
+/// config between connections, and a resumed session skips the certificate
+/// check, so a certificate that has since expired would still be accepted.
+pub(crate) fn without_tls_resumption(config: TlsClientConfig) -> TlsClientConfig {
+    config.with_modify_rustls_config(|mut config| {
+        config.resumption = Resumption::disabled();
+        Ok(config)
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct HandshakeTimeoutConnector<C> {

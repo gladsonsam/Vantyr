@@ -10,12 +10,12 @@ publish = false
 # Shared policy contracts and evaluation for Vantyr Network workers.
 vantyr-network-policy = { path = "../network-policy" }
 serde       = { version = "=1.0.230", features = ["derive"] }
-serde_json  = "=1.0.154"
+serde_json  = "=1.0.157"
 tempfile    = "=3.27.0"
-chrono      = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
+chrono      = { version = "=0.4.46", default-features = false, features = ["clock", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [dev-dependencies]
-uuid = { version = "=1.29.3", features = ["v4"] }
+uuid = { version = "=1.30.0", features = ["v4"] }

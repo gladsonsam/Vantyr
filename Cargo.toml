@@ -2,7 +2,6 @@
 members  = [
   "server",
   "protocol",
-  "server/patches/web-push-native",
   # Vantyr Network layer. Kept as small, independent
   # crates: a pure policy engine plus separate DNS and proxy protocol workers.
   "crates/network-policy",
@@ -25,10 +24,6 @@ members  = [
 ]
 exclude  = ["agent"]   # built separately (cargo xwin for the Windows release); depends on ./protocol by path
 resolver = "2"
-
-# Maintained compatibility patch: remove vulnerable pre-0.7 crypto-bigint stack.
-[patch.crates-io]
-web-push-native = { path = "server/patches/web-push-native" }
 
 # Integration tests use the real vault KDF and production work factors. Compile
 # its CPU-intensive loops normally so debug builds honor existing readiness

@@ -5,7 +5,6 @@ use crate::{config::validate_resource_id, session::SessionClient, Error};
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr},
@@ -246,7 +245,7 @@ impl FirewallInventory {
         let bytes = serde_json::to_vec(&json!({"networks":networks,"zones":zones,
             "policies":policies,"groups":groups,"legacy":legacy,"modern":self.modern}))
         .map_err(|_| invalid())?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(crate::sha256_hex(&bytes))
     }
     pub(crate) fn policies(&self) -> &[Value] {
         &self.policies

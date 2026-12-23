@@ -9,4 +9,4 @@ publish = false
 [dependencies]
 # One maintained HTML sanitizer, pinned. This crate deliberately has no DNS,
 # async runtime, HTTP server, database or template-framework dependency.
-ammonia = "=4.2.5"
+ammonia = "=4.2.7"

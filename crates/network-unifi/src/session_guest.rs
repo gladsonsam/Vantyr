@@ -31,7 +31,6 @@ impl SessionGuest {
     /// trusting redirect hints as authorization. Access state is deliberately
     /// excluded: a subsequent grant changes it without changing the association.
     pub fn association_fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(&(
             &self.controller,
             &self.site,
@@ -44,7 +43,7 @@ impl SessionGuest {
             self.associated_at,
         ))
         .expect("fixed association metadata");
-        format!("{:x}", Sha256::digest(bytes))
+        crate::sha256_hex(&bytes)
     }
     pub fn mac_address(&self) -> &str {
         &self.mac

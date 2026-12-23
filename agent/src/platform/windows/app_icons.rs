@@ -159,7 +159,7 @@ pub fn icon_png_from_exe_path(exe_path: &str, size_px: u32) -> Result<Vec<u8>> {
     }
 
     // Convert BGRA -> RGBA
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         let b = px[0];
         let r = px[2];
         px[0] = r;

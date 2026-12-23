@@ -40,13 +40,13 @@ vantyr-network-subscriptions = { path = "../network-subscriptions" }
 vantyr-network-block-page = { path = "../network-block-page" }
 # Durable base64 of validated list material inside the one bundle file. Already
 # pinned in the workspace lock by network-subscriptions; no new version.
-base64           = "=0.22.1"
+base64           = "=0.23.1"
 anyhow           = "=1.0.105"
 async-trait      = "=0.1.92"
-chrono           = { version = "=0.4.45", features = ["serde"] }
+chrono           = { version = "=0.4.46", features = ["serde"] }
 serde            = { version = "=1.0.230", features = ["derive"] }
-serde_json       = "=1.0.154"
-tokio            = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "signal"] }
+serde_json       = "=1.0.157"
+tokio            = { version = "=1.55.0", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "signal"] }
 # `tls-aws-lc-rs` enables the maintained DoT server listener API,
 # `https-aws-lc-rs` the maintained DoH/h2 server listener API and
 # `quic-aws-lc-rs` the maintained DoQ server listener API, on the same pinned
@@ -59,12 +59,10 @@ hickory-server   = { version = "=0.26.4", features = ["resolver", "tls-aws-lc-rs
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "serde", "tls-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs", "h3-aws-lc-rs", "dnssec-aws-lc-rs", "webpki-roots"] }
 # Maintained range type for operator-configured CIDR source ranges. Already
 # pinned in the shared workspace lock by the DNS stack; no new version.
-ipnet            = "=2.12.2"
+ipnet            = "=2.12.3"
 # Maintained local-interface enumeration for the wildcard-listener self-forward
-# guard. The exact 0.15.0 package is already resolved in the shared workspace
-# lock by the server's mDNS adapter, so this adds only this crate's dependency
-# edge: no new version, checksum or transitive stack.
-if-addrs         = "=0.15.0"
+# guard. The server uses the same version.
+if-addrs         = "=0.16.0"
 # Maintained token-bucket rate limiter for operator-local per-subnet admission.
 # Its sole dependency, thiserror 2, is already in the shared lockfile.
 ratelimit        = "=2.0.0"
@@ -72,35 +70,35 @@ ratelimit        = "=2.0.0"
 # three are already pinned in the workspace lock by the Hickory/axum stacks;
 # no new version, checksum or protocol stack is introduced. The builder supplies
 # bounded headers, header-read timeout and one-request connections directly.
-hyper            = { version = "=1.13.0", features = ["http1", "server", "client"] }
-hyper-util       = { version = "=0.1.21", features = ["tokio"] }
+hyper            = { version = "=1.13.1", features = ["http1", "server", "client"] }
+hyper-util       = { version = "=0.1.22", features = ["tokio"] }
 http-body-util   = "=0.1.5"
 # Typed HTTP/3 adapter around Hickory's maintained QUIC server; all versions
 # already pinned transitively by the resolver and HTTP stack.
 h3               = "=0.0.8"
 h3-quinn         = "=0.0.10"
 bytes            = "=1.12.2"
-http             = "=1.5.0"
-rustls           = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
-pem              = "=4.0.0"
+http             = "=1.6.0"
+rustls           = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+pem              = "=4.0.1"
 # Maintained X.509 validity parser for the operator-configured server cert.
 # Already pinned in the shared workspace lock by rcgen; no new version/checksum.
 x509-parser      = "=0.18.1"
 webpki-roots     = "=1.0.12"
-tracing          = "=0.1.44"
+tracing          = "=0.1.45"
 tokio-util       = { version = "0.7", features = ["rt"] }
 
 # Controller policy pull. Every version below is already pinned in the shared
 # workspace Cargo.lock; no new protocol/parser/crypto version is introduced.
 reqwest          = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
 url              = "=2.5.9"
-uuid             = { version = "=1.29.3", features = ["v4", "serde"] }
+uuid             = { version = "=1.30.0", features = ["v4", "serde"] }
 secrecy          = "=0.10.3"
-sha2             = "=0.10.9"
-thiserror        = "=1.0.69"
+sha2             = "=0.11.3"
+thiserror        = "=2.0.24"
 
 [target.'cfg(unix)'.dependencies]
-libc             = "=0.2.191"
+libc             = "=0.2.192"
 
 [dev-dependencies]
 # Test-only DoT/DoH/DoQ helpers. Cargo unifies these features with the
@@ -115,5 +113,5 @@ futures-util     = "=0.3.34"
 reqwest          = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 axum             = "=0.8.9"
 quinn            = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-rcgen            = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rcgen            = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio-rustls     = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }

@@ -134,7 +134,11 @@ fn service_options_digest(events: &Path, management: &Path) -> Result<String> {
     let mut digest = Sha256::new();
     digest.update(read_bounded(events)?);
     digest.update(read_bounded(management)?);
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 async fn run() -> Result<()> {

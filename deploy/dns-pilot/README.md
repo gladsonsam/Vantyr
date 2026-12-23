@@ -59,7 +59,7 @@ this README.
    route, and no system-resolver fallback.
 
 The runtime base pin **is** established from local maintained source:
-`gcr.io/distroless/cc-debian12@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f`,
+`gcr.io/distroless/cc-debian12@sha256:e5d81ddde149641e2a9ba55be4545bc125c67de07508b03ba4c22e6eb0ded5aa`,
 the exact pin in `tests/network-lab/Dockerfile.vantyr:36`. Treat it as a pin to
 re-verify when updated; never float it to a tag.
 

@@ -11,7 +11,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CONTRACT: &str = "session-service-firewall-v1";
@@ -20,9 +19,8 @@ fn invalid() -> Error {
     Error::InvalidPlan("Network access review is invalid".into())
 }
 fn digest(value: &impl Serialize) -> Result<String, Error> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(value).map_err(|_| invalid())?)
+    Ok(crate::sha256_hex(
+        &serde_json::to_vec(value).map_err(|_| invalid())?,
     ))
 }
 fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

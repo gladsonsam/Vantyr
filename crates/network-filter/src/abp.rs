@@ -538,7 +538,7 @@ fn validate_rewrite(
 impl AbpEngine {
     pub(crate) fn check(&self, host: &str) -> AbpVerdict {
         let url = format!("http://{host}/");
-        let request = Request::preparsed(&url, host, "", "other", false, "");
+        let request = Request::new_preparsed(&url, host, "", "other", false, "");
 
         // Important domain exceptions live in a dedicated exception-only
         // engine. Upstream reports a single selected exception for a match,
