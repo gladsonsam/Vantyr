@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 export type MarkPower = "on" | "away" | "off";
 export type MarkShape = "monitor" | "laptop" | "other";
 
-/** What the lit parts of the drawing are coloured with; `off` leaves the screen dark. */
+/** The colour of the logo on the screen; nothing around it is tinted. */
 const LIGHT: Record<MarkPower, string> = {
   on: "text-success",
   away: "text-warning",
@@ -14,7 +14,7 @@ const LIGHT: Record<MarkPower, string> = {
 
 /**
  * The device, drawn: a computer with its OS on the screen, or the type icon for anything else. The
- * screen says how it is: lit green when on, amber when nobody is at it, dark when off.
+ * logo says how it is: green when on, amber when nobody is at it, grey when off.
  */
 export function DeviceMark({
   shape,
@@ -33,12 +33,8 @@ export function DeviceMark({
       aria-hidden="true"
       className={cn("relative h-14 w-[4.5rem] shrink-0 md:h-[4.5rem] md:w-[5.75rem]", LIGHT[power])}
     >
-      {power === "off" ? null : (
-        <span className="absolute inset-x-1 inset-y-0 rounded-full bg-current opacity-20 blur-xl" />
-      )}
       {shape === "other" ? (
-        <span className="absolute inset-y-0 left-1/2 flex aspect-square -translate-x-1/2 items-center justify-center rounded-2xl border border-current/30 bg-background">
-          <span className="absolute inset-0 rounded-2xl bg-current opacity-10" />
+        <span className="absolute inset-y-0 left-1/2 flex aspect-square -translate-x-1/2 items-center justify-center rounded-2xl border border-border bg-muted/40">
           {createElement(icon, { size: 30, className: "relative" })}
         </span>
       ) : (
@@ -67,8 +63,7 @@ function Computer({ laptop, off, os }: { laptop: boolean; off: boolean; os: OsKi
           width={laptop ? 60 : 74}
           height={laptop ? 42 : 44}
           rx="3"
-          fill="currentColor"
-          opacity={off ? 0.07 : 0.2}
+          className="fill-muted/60"
         />
         {laptop ? (
           <path

@@ -44,7 +44,7 @@ export function CopyValue({
         title={`Copy ${label ?? "value"}`}
         aria-label={`Copy ${label ? `${label} ` : ""}${text}`}
         className={cn(
-          "group/copy inline-flex min-h-6 max-w-full cursor-pointer items-start gap-1.5 rounded-md px-1 py-0.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none max-sm:min-h-9 pointer-coarse:min-h-9",
+          "group/copy inline-flex min-h-6 max-w-full cursor-pointer items-start gap-1.5 rounded-md px-1 py-0.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none max-sm:min-h-9 max-sm:items-center pointer-coarse:min-h-9 pointer-coarse:items-center",
           mono && "font-sans text-[13px]",
         )}
       >

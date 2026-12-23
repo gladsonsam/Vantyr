@@ -24,6 +24,7 @@ export function MonitoringCard<TData extends RowData>({
   dayGroupColumn,
   refresh,
   actions,
+  footer,
   children,
 }: {
   title: ReactNode;
@@ -36,6 +37,8 @@ export function MonitoringCard<TData extends RowData>({
   refresh?: { onClick: () => void; loading: boolean; disabled: boolean; label: string };
   /** Extra controls beside the search. */
   actions?: ReactNode;
+  /** Under the rows, before the pages. */
+  footer?: ReactNode;
   /** Dialogs that belong to the rows. */
   children?: ReactNode;
 }) {
@@ -84,6 +87,7 @@ export function MonitoringCard<TData extends RowData>({
           emptyText={search ? "No matches" : empty}
         />
       </div>
+      {footer}
       <div className="px-5 empty:hidden">
         <DataTablePagination table={table} />
       </div>

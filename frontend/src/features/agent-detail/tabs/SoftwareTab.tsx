@@ -1,3 +1,6 @@
+import { useMemo, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { Button } from "@vantyr/ui/components/button";
 import { DataTableColumnHeader } from "@/components/common/data-table/DataTableColumnHeader";
 import {
   DataTableSortSelect,
@@ -13,14 +16,9 @@ import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabiliti
 import { CapabilityNotice } from "@/features/agent-detail/components/CapabilityNotice";
 import { MonitoringCard } from "@/features/agent-detail/components/MonitoringCard";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { installDateSortKey } from "@/lib/utils";
-
-type SoftwareRow = AgentSoftwareRow & {
-  /** `YYYYMMDD`, or undefined when unknown so undated rows sort last. */
-  install_date_sort: string | undefined;
-  /** Stable string for table sort (publisher may be null from API). */
-  publisher_sort: string;
-};
+import { SoftwareMark } from "@/features/agent-detail/components/SoftwareMark";
+import { toSoftwareItems, type SoftwareItem } from "@/features/agent-detail/lib/softwareList";
+import { cn } from "@/lib/utils";
 
 interface SoftwareTabProps {
   agentId: string;
@@ -30,84 +28,72 @@ interface SoftwareTabProps {
   onNotifyError?: (header: string, content?: string) => void;
 }
 
-/** "Jun 3, 2026" from the sort key's `YYYYMMDD`. */
+/** "Jun 3" this year, "Jun 3, 2025" before it, from the sort key's `YYYYMMDD`. */
 function installedOn(key: string | undefined): string {
   if (!key) return "";
   const date = new Date(Number(key.slice(0, 4)), Number(key.slice(4, 6)) - 1, Number(key.slice(6)));
-  return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  return date.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+  });
 }
 
-const columnHelper = createDataTableColumns<SoftwareRow>();
-const columns = columnHelper.columns([
-  columnHelper.accessor("name", {
-    header: ({ column }) => <DataTableColumnHeader column={column} title="Name" />,
-    cell: ({ row }) => (
-      <span className="block truncate" title={row.original.name}>
-        {row.original.name}
-      </span>
-    ),
-    // max-w-0 + w-full: the name takes the leftover width, instead of one long name widening the table.
-    meta: { className: "font-medium sm:w-full sm:max-w-0 max-sm:order-first max-sm:basis-full" },
-  }),
-  columnHelper.accessor("version", {
-    header: "Version",
-    enableSorting: false,
-    cell: ({ row }) => row.original.version,
-    meta: {
-      className: "whitespace-nowrap text-muted-foreground tabular-nums",
-      label: "Version",
-    },
-  }),
-  columnHelper.accessor("publisher_sort", {
-    header: ({ column }) => <DataTableColumnHeader column={column} title="Publisher" />,
-    cell: ({ row }) => (
-      <span className="block truncate" title={row.original.publisher ?? undefined}>
-        {row.original.publisher}
-      </span>
-    ),
-    meta: { className: "max-w-56 text-muted-foreground" },
-  }),
-  columnHelper.accessor("install_date_sort", {
-    header: ({ column }) => <DataTableColumnHeader column={column} title="Installed" />,
-    cell: ({ row }) => installedOn(row.original.install_date_sort),
-    sortDescFirst: true,
-    meta: {
-      className: "whitespace-nowrap text-muted-foreground tabular-nums",
-      label: "Installed",
-    },
-  }),
-]);
+const columnHelper = createDataTableColumns<SoftwareItem>();
+const softwareColumns = (agentId: string) =>
+  columnHelper.columns([
+    columnHelper.accessor("title", {
+      header: ({ column }) => <DataTableColumnHeader column={column} title="Name" />,
+      cell: ({ row }) => (
+        <div className="flex items-center gap-3.5" title={row.original.name}>
+          <SoftwareMark agentId={agentId} item={row.original} />
+          <div className="min-w-0">
+            <div className="truncate text-[15px] font-medium">{row.original.title}</div>
+            {row.original.publisher ? (
+              <div className="truncate text-[13px] text-muted-foreground">
+                {row.original.publisher}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ),
+      // max-w-0: a long name is cut short instead of widening the table.
+      meta: { className: "sm:w-3/5 sm:max-w-0 max-sm:order-first max-sm:basis-full" },
+    }),
+    columnHelper.accessor("version", {
+      header: "Version",
+      enableSorting: false,
+      cell: ({ row }) => row.original.version,
+      meta: { className: "whitespace-nowrap max-sm:ml-[50px]" },
+    }),
+    columnHelper.accessor("installed", {
+      header: ({ column }) => <DataTableColumnHeader column={column} title="Installed" />,
+      cell: ({ row }) => installedOn(row.original.installed),
+      sortDescFirst: true,
+      meta: { className: "whitespace-nowrap text-muted-foreground" },
+    }),
+  ]);
 
 const SORT_CHOICES: SortChoice[] = [
-  { id: "install_date_sort", desc: true, label: "Newest installed" },
-  { id: "install_date_sort", desc: false, label: "Oldest installed" },
-  { id: "name", desc: false, label: "Name A–Z" },
-  { id: "name", desc: true, label: "Name Z–A" },
-  { id: "publisher_sort", desc: false, label: "Publisher A–Z" },
+  { id: "installed", desc: true, label: "Newest installed" },
+  { id: "installed", desc: false, label: "Oldest installed" },
+  { id: "title", desc: false, label: "Name A–Z" },
+  { id: "title", desc: true, label: "Name Z–A" },
 ];
 
-function matchesSoftware(item: SoftwareRow, query: string): boolean {
+function matchesSoftware(item: SoftwareItem, query: string): boolean {
   const q = query.trim().toLowerCase();
-  if (!q) return true;
-  return (
-    item.name.toLowerCase().includes(q) ||
-    (item.version ?? "").toLowerCase().includes(q) ||
-    (item.publisher ?? "").toLowerCase().includes(q)
-  );
+  return [item.name, item.version, item.publisher].some((text) => text.toLowerCase().includes(q));
 }
 
-const NO_SOFTWARE: SoftwareRow[] = [];
+const NO_SOFTWARE: SoftwareItem[] = [];
 
 function toSoftwareInventory(data: {
   rows?: AgentSoftwareRow[];
   last_captured_at?: string | null;
 }) {
   return {
-    rows: (data.rows ?? []).map((r): SoftwareRow => ({
-      ...r,
-      install_date_sort: installDateSortKey(r.install_date ?? null),
-      publisher_sort: r.publisher ?? "",
-    })),
+    items: toSoftwareItems(data.rows ?? []),
     lastCaptured: data.last_captured_at ?? null,
   };
 }
@@ -124,7 +110,9 @@ export function SoftwareTab({
     ...agentQueries.software(agentId),
     select: toSoftwareInventory,
   });
-  const rows = softwareQuery.data?.rows ?? NO_SOFTWARE;
+  const items = softwareQuery.data?.items ?? NO_SOFTWARE;
+  const [showParts, setShowParts] = useState(false);
+  const [searching, setSearching] = useState(false);
   const lastCaptured = softwareQuery.data?.lastCaptured ?? null;
 
   const collect = useMutation({
@@ -141,12 +129,18 @@ export function SoftwareTab({
   const canCollect = dashboardRole !== "viewer";
   const softwareAvailable = capabilityAvailable(agentInfo, "software_inventory");
 
+  const apps = useMemo(() => items.filter((item) => !item.part), [items]);
+  const parts = items.length - apps.length;
+  const columns = useMemo(() => softwareColumns(agentId), [agentId]);
   const table = useDataTable({
-    data: rows,
+    // A search looks through everything.
+    data: showParts || searching ? items : apps,
     columns,
-    initialSorting: [{ id: "install_date_sort", desc: true }],
+    initialSorting: [{ id: "installed", desc: true }],
     filterFn: matchesSoftware,
   });
+  const hasSearch = String(table.state.globalFilter ?? "").trim() !== "";
+  if (hasSearch !== searching) setSearching(hasSearch);
 
   if (!softwareAvailable) {
     return (
@@ -179,6 +173,21 @@ export function SoftwareTab({
           ) : null}
           <DataTableSortSelect table={table} choices={SORT_CHOICES} className="w-40 sm:hidden" />
         </>
+      }
+      footer={
+        parts > 0 && !searching ? (
+          <div className="px-3 py-2">
+            <Button
+              variant="ghost"
+              className="text-muted-foreground"
+              aria-expanded={showParts}
+              onClick={() => setShowParts(!showParts)}
+            >
+              <ChevronDown className={cn("size-4", showParts && "rotate-180")} aria-hidden="true" />
+              {showParts ? "Hide" : "Show"} {parts} runtimes and components
+            </Button>
+          </div>
+        ) : null
       }
     />
   );
