@@ -25,6 +25,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(clipboard::http).layer(DefaultBodyLimit::max(clipboard::MAX_BODY_BYTES)),
         )
         .route("/agents/{id}/screen", get(live_media::agent_screen))
+        .route("/agents/{id}/screen/age", get(live_media::agent_screen_age))
         .route("/agents/{id}/mjpeg", get(live_media::agent_mjpeg))
         .route("/agents/{id}/video", get(live_media::agent_video))
         .route(

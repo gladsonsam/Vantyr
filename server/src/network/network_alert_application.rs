@@ -450,14 +450,8 @@ pub async fn history(
     let (at, id, limit) = q.cursor().map_err(StoreError::Invalid)?;
     let (mut tx, ctx) = begin(pool, hid, p, &[], false).await?;
     let now = authorize(&mut tx, hid, p, false, false).await?;
-    let dns = super::dns_events_retention::DnsEventRetention::from_env().clamped();
-    super::dns_events_db::prune_household_events(
-        &mut tx,
-        hid,
-        now - chrono::Duration::days(dns.max_age_days),
-        dns.max_per_household,
-    )
-    .await?;
+    let dns = super::dns_events_retention::DnsEventRetention::for_household(&mut tx, hid).await?;
+    super::network_alert_retention::shorten_dns(&mut tx, hid, now, dns.max_age_days).await?;
     let secs = super::proxy_events_db::retention_secs(&mut tx, hid).await?;
     super::proxy_events_db::prune(&mut tx, hid, now, secs).await?;
     let rows = store::read_history(&mut tx, &ctx, p.user, at, id, now, limit).await?;
@@ -478,7 +472,7 @@ pub async fn history(
     if out.len() < limit as usize {
         next = None;
     }
-    let last:Option<DateTime<Utc>>=sqlx::query_scalar("SELECT max(received_at) FROM (SELECT received_at FROM network_dns_events WHERE household_id=$1 UNION ALL SELECT received_at FROM network_proxy_events WHERE household_id=$1) source").bind(hid).fetch_one(&mut *tx).await?;
+    let last:Option<DateTime<Utc>>=sqlx::query_scalar("SELECT max(received_at) FROM (SELECT received_at FROM network_dns_event_batches WHERE household_id=$1 UNION ALL SELECT received_at FROM network_proxy_events WHERE household_id=$1) source").bind(hid).fetch_one(&mut *tx).await?;
     let coverage = NetworkHistoryCoverage {
         availability: ReportingAvailability::Unknown,
         last_received_at: last,

@@ -24,7 +24,7 @@ export function DnsPrivacyCard({ householdId }: { householdId: string }) {
     return <Retention householdId={householdId} saved={settings.data} settings={settings} />;
   return (
     <SettingsSection
-      title="Query log"
+      title="DNS log"
       action={settings.isError ? <RetryButton onClick={() => void settings.refetch()} /> : null}
     >
       <SectionEmpty>{settings.isError ? "Couldn’t load this setting" : "Loading…"}</SectionEmpty>
@@ -66,12 +66,12 @@ function Retention({
       await cache.invalidateQueries({ queryKey: ["network", householdId] });
     },
   });
-  const deletes = dirty && shorter ? "Saving deletes older queries right away." : undefined;
+  const deletes = dirty && shorter ? "Saving deletes older lookups right away." : undefined;
   return (
-    <SettingsSection title="Query log">
-      <SettingRow label="Keep queries for">
+    <SettingsSection title="DNS log">
+      <SettingRow label="Keep lookups for">
         <NumberInput
-          label="Days to keep queries"
+          label="Days to keep lookups"
           unit="days"
           value={form.days}
           disabled={mutation.isPending}
@@ -81,11 +81,11 @@ function Retention({
       </SettingRow>
       <SettingRow label="Keep at most">
         <NumberInput
-          label="Most queries to keep"
-          unit="queries"
+          label="Most lookups to keep"
+          unit="lookups"
           value={form.count}
           disabled={mutation.isPending}
-          error={countOk ? null : `Enter 1 to ${saved.max_query_limit.toLocaleString()} queries.`}
+          error={countOk ? null : `Enter 1 to ${saved.max_query_limit.toLocaleString()} lookups.`}
           onChange={(count) => setDraft({ ...form, count })}
         />
       </SettingRow>

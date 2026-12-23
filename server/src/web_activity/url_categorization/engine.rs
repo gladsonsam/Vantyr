@@ -14,6 +14,12 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use vantyr_network_subscriptions::{
+    config::{Limits, QueryPolicy},
+    error::Error as SourceError,
+    transport::{ConditionalHeaders, HttpTransport, ReqwestTransport},
+    url::ValidatedUrl,
+};
 
 use super::db;
 use crate::agents::db as agents_db;
@@ -121,10 +127,9 @@ fn suffix_candidates(hostname: &str) -> Vec<String> {
 }
 
 /// Canonicalize only the historical default redirect to its exact same public
-/// repository archive. Every other source must already be a direct public HTTPS
-/// archive URL. No arbitrary redirect, userinfo, query or proxy is accepted.
-pub(super) fn download_url(raw: &str) -> Result<vantyr_network_subscriptions::url::ValidatedUrl> {
-    use vantyr_network_subscriptions::{config::QueryPolicy, url::ValidatedUrl};
+/// repository archive. Every other source must be a public HTTPS archive URL
+/// without userinfo or query. Redirects are checked by [`redirect_target`].
+pub(super) fn download_url(raw: &str) -> Result<ValidatedUrl> {
     anyhow::ensure!(raw.len() <= 2048, "category source URL exceeds its bound");
     let canonical = match raw {
         super::LEGACY_SOURCE => super::LEGACY_DIRECT_SOURCE,
@@ -132,6 +137,77 @@ pub(super) fn download_url(raw: &str) -> Result<vantyr_network_subscriptions::ur
     };
     ValidatedUrl::parse(canonical, &QueryPolicy::Reject, 512)
         .map_err(|_| anyhow::anyhow!("category_source_invalid"))
+}
+
+/// Publishers move their archive between their own servers.
+const MAX_REDIRECTS: usize = 3;
+
+/// The part of a host name its owner registered, such as `example.org` or `example.co.uk`.
+/// There is no public-suffix list here, so a short second label under a country domain counts
+/// as a registry. A host this cannot place (an address, `co.uk` itself) has no domain, and
+/// redirects then have to stay on that host.
+fn registered_domain(host: &str) -> Option<&str> {
+    if host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let dots: Vec<usize> = host.rmatch_indices('.').map(|(at, _)| at).collect();
+    let last = *dots.first()?;
+    let second_starts = dots.get(1).map_or(0, |at| at + 1);
+    if host.len() - last - 1 == 2 && last - second_starts <= 3 {
+        dots.get(1)?;
+        return Some(&host[dots.get(2).map_or(0, |at| at + 1)..]);
+    }
+    Some(&host[second_starts..])
+}
+
+/// Where a redirect answer leads, if it stays with the publisher the administrator chose. The
+/// result passes the same checks as a typed address, and the client only connects to public
+/// addresses.
+fn redirect_target(
+    source: &ValidatedUrl,
+    current: &ValidatedUrl,
+    location: Option<&str>,
+) -> Option<ValidatedUrl> {
+    let next = url::Url::parse(current.as_str())
+        .ok()?
+        .join(location?)
+        .ok()?;
+    let next = download_url(next.as_str()).ok()?;
+    let same_publisher = next.host() == source.host()
+        || registered_domain(source.host())
+            .is_some_and(|domain| registered_domain(next.host()) == Some(domain));
+    (same_publisher && next.port() == source.port()).then_some(next)
+}
+
+/// Fetch the archive, or say why not in a code the settings page can explain.
+async fn download_archive(
+    client: &dyn HttpTransport,
+    source: ValidatedUrl,
+) -> Result<Vec<u8>, &'static str> {
+    let mut url = source.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let response = client
+            .get(
+                &url,
+                ConditionalHeaders::default(),
+                super::archive::MAX_DOWNLOAD,
+            )
+            .await
+            .map_err(|error| match error {
+                SourceError::LimitExceeded(..) => "category_download_too_large",
+                _ => "category_source_unreachable",
+            })?;
+        match response.status {
+            200 => return Ok(response.body),
+            301 | 302 | 303 | 307 | 308 => {
+                url = redirect_target(&source, &url, response.location.as_deref())
+                    .ok_or("category_source_moved")?;
+            }
+            404 | 410 => return Err("category_source_moved"),
+            _ => return Err("category_source_unreachable"),
+        }
+    }
+    Err("category_source_moved")
 }
 
 /// The existing settings/job rows stay authoritative. One owned PG session
@@ -169,11 +245,8 @@ pub async fn start_update_job(
         let _lease = lease;
         let mut phase = "category_download_failed";
         let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30 * 60), async {
-            use vantyr_network_subscriptions::{
-                config::Limits,
-                transport::{ConditionalHeaders, HttpTransport, ReqwestTransport},
-            };
-            let url = download_url(&source_url)?;
+            let url =
+                download_url(&source_url).inspect_err(|_| phase = "category_source_invalid")?;
             let limits = Limits {
                 request_timeout_secs: 180,
                 max_concurrency: 1,
@@ -181,16 +254,14 @@ pub async fn start_update_job(
             };
             let client = ReqwestTransport::new(&limits, None, None)
                 .map_err(|_| anyhow::anyhow!("category_download_failed"))?;
-            let response = client
-                .get(
-                    &url,
-                    ConditionalHeaders::default(),
-                    super::archive::MAX_DOWNLOAD,
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("category_download_failed"))?;
-            anyhow::ensure!(response.status == 200, "category_download_failed");
-            let bytes_done = response.body.len() as i64;
+            let archive = match download_archive(&client, url).await {
+                Ok(archive) => archive,
+                Err(code) => {
+                    phase = code;
+                    anyhow::bail!(code);
+                }
+            };
+            let bytes_done = archive.len() as i64;
             db::settings::job_set(
                 &pool,
                 "importing",
@@ -200,11 +271,10 @@ pub async fn start_update_job(
             )
             .await?;
             phase = "category_archive_rejected";
-            let sha256 = secrets::sha256_hex_bytes(&response.body);
-            let prepared = tokio::task::spawn_blocking(move || {
-                super::archive::prepare(response.body, &directory)
-            })
-            .await??;
+            let sha256 = secrets::sha256_hex_bytes(&archive);
+            let prepared =
+                tokio::task::spawn_blocking(move || super::archive::prepare(archive, &directory))
+                    .await??;
             let rejected = prepared.rejected;
             phase = "category_import_failed";
             db::lists::activate_release(&pool, &sha256, prepared, &expected).await?;
@@ -474,5 +544,106 @@ mod navigation_url_tests {
     fn accepts_browser_internal_schemes() {
         assert!(looks_like_complete_navigation_url("chrome://newtab/"));
         assert!(looks_like_complete_navigation_url("about:blank"));
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use vantyr_network_subscriptions::transport::TransportResponse;
+
+    const SOURCE: &str = super::super::RECOMMENDED_SOURCE;
+    const MOVED_TO: &str = "https://heimdall2.ut-capitole.fr/blacklists/download/blacklists.tar.gz";
+
+    /// Answers known addresses; anything else is a connection failure.
+    struct Site(Vec<(&'static str, u16, Option<&'static str>)>);
+
+    #[async_trait::async_trait]
+    impl HttpTransport for Site {
+        async fn get(
+            &self,
+            url: &ValidatedUrl,
+            _: ConditionalHeaders,
+            max: u64,
+        ) -> Result<TransportResponse, SourceError> {
+            let (_, status, location) = self
+                .0
+                .iter()
+                .find(|(address, ..)| *address == url.as_str())
+                .ok_or_else(|| SourceError::Transport(url.safe_display(), "refused".into()))?;
+            if *status == 0 {
+                return Err(SourceError::LimitExceeded(url.safe_display(), "bytes", max));
+            }
+            Ok(TransportResponse {
+                status: *status,
+                location: location.map(str::to_owned),
+                body: b"archive".to_vec(),
+                ..TransportResponse::default()
+            })
+        }
+    }
+
+    async fn download(site: Site) -> Result<Vec<u8>, &'static str> {
+        download_archive(&site, download_url(SOURCE).unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn the_recommended_address_is_followed_to_the_publishers_other_server() {
+        let site = Site(vec![(SOURCE, 302, Some(MOVED_TO)), (MOVED_TO, 200, None)]);
+        assert_eq!(download(site).await.unwrap(), b"archive");
+        let relative = Site(vec![
+            (SOURCE, 301, Some("/new/blacklists.tar.gz")),
+            (
+                "https://dsi.ut-capitole.fr/new/blacklists.tar.gz",
+                200,
+                None,
+            ),
+        ]);
+        assert_eq!(download(relative).await.unwrap(), b"archive");
+    }
+
+    #[tokio::test]
+    async fn every_failure_has_its_own_code() {
+        for (site, code) in [
+            (vec![], "category_source_unreachable"),
+            (vec![(SOURCE, 503, None)], "category_source_unreachable"),
+            (vec![(SOURCE, 404, None)], "category_source_moved"),
+            (vec![(SOURCE, 0, None)], "category_download_too_large"),
+            (vec![(SOURCE, 302, None)], "category_source_moved"),
+            (vec![(SOURCE, 302, Some(SOURCE))], "category_source_moved"),
+        ] {
+            assert_eq!(download(Site(site)).await.unwrap_err(), code);
+        }
+    }
+
+    #[test]
+    fn redirects_stay_https_public_and_with_the_same_publisher() {
+        let source = download_url(SOURCE).unwrap();
+        for location in [
+            "http://heimdall2.ut-capitole.fr/a.tar.gz",
+            "https://ut-capitole.fr.example.org/a.tar.gz",
+            "https://evilut-capitole.fr/a.tar.gz",
+            "https://127.0.0.1/a.tar.gz",
+            "https://heimdall2.ut-capitole.fr:8443/a.tar.gz",
+            "https://user@heimdall2.ut-capitole.fr/a.tar.gz",
+            "https://heimdall2.ut-capitole.fr/a.tar.gz?next=1",
+        ] {
+            assert!(
+                redirect_target(&source, &source, Some(location)).is_none(),
+                "{location}"
+            );
+        }
+        for (source, location) in [
+            ("https://a.co.uk/l.tar.gz", "https://b.co.uk/l.tar.gz"),
+            ("https://1.1.1.1/l.tar.gz", "https://8.8.1.1/l.tar.gz"),
+        ] {
+            let source = download_url(source).unwrap();
+            assert!(redirect_target(&source, &source, Some(location)).is_none());
+        }
+        assert_eq!(registered_domain("a.example.co.uk"), Some("example.co.uk"));
+        assert_eq!(registered_domain("a.b.example.org"), Some("example.org"));
+        assert_eq!(registered_domain("example.org"), Some("example.org"));
+        assert_eq!(registered_domain("co.uk"), None);
+        assert_eq!(registered_domain("localhost"), None);
     }
 }

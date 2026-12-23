@@ -20,6 +20,7 @@ export const agentKeys = {
   software: (id: string) => ["agents", id, "software"] as const,
   metrics: (id: string, hours: number) => ["agents", id, "metrics", hours] as const,
   logSources: (id: string) => ["agents", id, "logs", "sources"] as const,
+  screenAge: (id: string) => ["agents", id, "screen-age"] as const,
   logTail: (id: string, kind: string) => ["agents", id, "logs", "tail", kind] as const,
 };
 
@@ -71,6 +72,11 @@ export const agentQueries = {
     queryOptions({
       queryKey: agentKeys.metrics(id, hours),
       queryFn: () => api.agentMetrics(id, new Date(Date.now() - hours * 3600 * 1000).toISOString()),
+    }),
+  screenAge: (id: string) =>
+    queryOptions({
+      queryKey: agentKeys.screenAge(id),
+      queryFn: () => api.agentScreenAge(id),
     }),
   logSources: (id: string) =>
     queryOptions({

@@ -15,7 +15,7 @@
 //! typed seam a future fetch layer can use: hand it validated material and it
 //! goes through the same compile -> persist -> publish path as a local reload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -27,9 +27,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vantyr_network_filter::{
-    compile_with_limits, DiagnosticKind, FilterSnapshot, Limits, ListFormat, ListSource,
-    ServiceCatalog, ServiceDefinition, ServiceDomain, MAX_DIAGNOSTICS, MAX_LISTS, MAX_RULES,
-    MAX_TOTAL_SOURCE_BYTES,
+    compile_with_limits, CompileError, DiagnosticKind, FilterSnapshot, Limits, ListFormat,
+    ListSource, ServiceCatalog, ServiceDefinition, ServiceDomain, MAX_DIAGNOSTICS, MAX_LISTS,
+    MAX_RULES, MAX_TOTAL_SOURCE_BYTES,
 };
 
 use crate::config::{
@@ -38,13 +38,12 @@ use crate::config::{
 };
 
 /// Serialization ceiling for the one durable bundle *when it carries filter
-/// material*. The filter compiler bounds raw input at 8 MiB; base64 inflates
-/// that to about 10.7 MiB and JSON adds bounded metadata. 16 MiB leaves room
-/// for both without ever being unbounded, and matches the accepted
-/// subscription cache's snapshot ceiling.
-pub const MAX_FILTER_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+/// material*. The filter compiler bounds raw input at 32 MiB; base64 inflates
+/// that to about 42.7 MiB and JSON adds bounded metadata. 48 MiB leaves room
+/// for both without ever being unbounded.
+pub const MAX_FILTER_BUNDLE_BYTES: u64 = 48 * 1024 * 1024;
 /// Reject an implausible base64 field before decoding/allocating from it.
-const MAX_BASE64_FIELD_BYTES: usize = 12 * 1024 * 1024;
+const MAX_BASE64_FIELD_BYTES: usize = MAX_TOTAL_SOURCE_BYTES.div_ceil(3) * 4;
 
 /// Why a candidate's list material could not be prepared or recompiled. Every
 /// variant maps to a rejected candidate: the old whole runtime and disk stay.
@@ -88,6 +87,15 @@ pub struct StoredList {
     pub byte_len: usize,
     /// Attribution metadata only; never fetched and never exposed per query.
     pub source_url: Option<String>,
+    /// An enabled subscription that has never had usable content. It is stored
+    /// with no bytes and contributes no rules, so the gap is explicit in the
+    /// durable bundle instead of holding back every other setting.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unavailable: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -133,18 +141,37 @@ struct LoadedList {
     id: String,
     format: ListFormatSpec,
     origin: SourceOrigin,
-    bytes: Vec<u8>,
-    sha256_hex: String,
+    /// `None` for a subscription without usable content.
+    bytes: Option<Arc<[u8]>>,
     source_url: Option<String>,
 }
 
 /// Remote material provider. It returns already validated bytes from a cache;
-/// no URL is fetched here. A `None` for an enabled subscription fails closed.
+/// no URL is fetched here.
 pub type RemoteMaterial<'a> = dyn Fn(&str) -> Result<Option<Vec<u8>>, FilterError> + 'a;
 
 /// Default provider for workers with no subscription runtime.
 pub fn no_remote(_id: &str) -> Result<Option<Vec<u8>>, FilterError> {
     Ok(None)
+}
+
+/// What to do with an enabled subscription that has neither cached content nor
+/// a copy in the applied bundle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MissingContent {
+    /// Fail closed (first boot, local reload).
+    Reject,
+    /// Apply everything else and store the list as unavailable.
+    HoldBack,
+}
+
+/// A compiled candidate plus the lists whose newest content is not part of it.
+pub(crate) struct Prepared {
+    pub(crate) material: FilterMaterial,
+    pub(crate) snapshot: Arc<FilterSnapshot>,
+    /// List id to a readable reason. Such a list keeps the content that was
+    /// applied before, or contributes no rules when there was none.
+    pub(crate) held_back: BTreeMap<String, String>,
 }
 
 /// Build the filter snapshot and its durable material from configured local
@@ -155,6 +182,22 @@ pub fn prepare(
     revision: u64,
     remote: &RemoteMaterial<'_>,
 ) -> Result<Option<(FilterMaterial, Arc<FilterSnapshot>)>, FilterError> {
+    Ok(
+        prepare_over(config, revision, remote, None, MissingContent::Reject)?
+            .map(|prepared| (prepared.material, prepared.snapshot)),
+    )
+}
+
+/// [`prepare`] for a worker that already enforces `applied`. A subscription
+/// whose cache is empty keeps its applied content, and when the newest contents
+/// do not compile together the offending lists keep theirs.
+pub(crate) fn prepare_over(
+    config: &FilterConfig,
+    revision: u64,
+    remote: &RemoteMaterial<'_>,
+    applied: Option<&FilterMaterial>,
+    missing: MissingContent,
+) -> Result<Option<Prepared>, FilterError> {
     let ids = config.enabled_source_ids();
     let selected = config.selected_service_ids();
     if ids.is_empty() && selected.is_empty() {
@@ -167,9 +210,9 @@ pub fn prepare(
         .unwrap_or_default();
 
     let mut loaded: Vec<LoadedList> = Vec::with_capacity(ids.len());
-    let mut total = 0usize;
+    // The applied list behind each subscription whose content is new.
+    let mut replaced: Vec<(usize, Option<&StoredList>)> = Vec::new();
     for id in &ids {
-        let remaining = MAX_TOTAL_SOURCE_BYTES.saturating_sub(total);
         let format = config
             .source_format(id)
             .ok_or_else(|| FilterError::Invalid(format!("source {id} is not enabled")))?;
@@ -178,18 +221,11 @@ pub fn prepare(
             .ok_or_else(|| FilterError::Invalid(format!("source {id} has unknown origin")))?;
         let (bytes, source_url) = match origin {
             SourceOrigin::Inline => {
-                let bytes = config
+                let rules = config
                     .inline_rules
                     .get(id)
-                    .ok_or_else(|| FilterError::Invalid("Missing inline rules".into()))?
-                    .as_bytes()
-                    .to_vec();
-                if bytes.len() > remaining {
-                    return Err(FilterError::Invalid(
-                        "Inline rules exceed aggregate byte bound".into(),
-                    ));
-                }
-                (bytes, None)
+                    .ok_or_else(|| FilterError::Invalid("Missing inline rules".into()))?;
+                (Some(Arc::from(rules.as_bytes())), None)
             }
             SourceOrigin::Local => {
                 let spec = config
@@ -199,62 +235,118 @@ pub fn prepare(
                     .ok_or_else(|| {
                         FilterError::Invalid(format!("source {id} is not configured"))
                     })?;
-                (
-                    read_bounded_regular(&spec.path, remaining)?,
-                    spec.source_url.clone(),
-                )
+                let bytes = read_bounded_regular(&spec.path, MAX_TOTAL_SOURCE_BYTES)?;
+                (Some(Arc::from(bytes)), spec.source_url.clone())
             }
             SourceOrigin::Subscription => {
-                let bytes = remote(id)?.ok_or_else(|| {
-                    FilterError::Invalid(format!(
-                        "enabled subscription {id} has no cached material; failing closed"
-                    ))
-                })?;
-                if bytes.len() > remaining {
-                    return Err(FilterError::Invalid(format!(
-                        "subscription {id} exceeds the remaining aggregate byte bound"
-                    )));
-                }
-                let settings = config.subscriptions.as_ref().and_then(|settings| {
-                    settings
-                        .sources
-                        .iter()
-                        .find(|source| source.enabled && source.id == *id)
-                });
-                // Attribution only; the full URL is never fetched here and a
-                // safe display form is used when one is available.
-                let url = settings.map(|source| source.url.clone());
+                // Attribution only; the full URL is never fetched here.
+                let url = config
+                    .subscriptions
+                    .iter()
+                    .flat_map(|settings| &settings.sources)
+                    .find(|source| source.enabled && source.id == *id)
+                    .map(|source| source.url.clone());
+                // Same id, URL and format: another source's content is never
+                // reused, even under the same id.
+                let previous = applied
+                    .iter()
+                    .flat_map(|material| &material.lists)
+                    .find(|list| {
+                        list.id == *id
+                            && list.format == format
+                            && list.origin == SourceOrigin::Subscription
+                            && list.source_url == url
+                    });
+                let kept = previous.filter(|list| !list.unavailable);
+                let bytes = match (remote(id)?, kept) {
+                    (Some(newest), kept) => {
+                        if kept.map(|list| &list.sha256_hex) != Some(&hex(&Sha256::digest(&newest)))
+                        {
+                            replaced.push((loaded.len(), kept));
+                        }
+                        Some(Arc::from(newest))
+                    }
+                    (None, Some(list)) => Some(Arc::from(decode(list)?)),
+                    (None, None) if previous.is_some() || missing == MissingContent::HoldBack => {
+                        None
+                    }
+                    (None, None) => {
+                        return Err(FilterError::Invalid(format!(
+                            "enabled subscription {id} has no cached material; failing closed"
+                        )))
+                    }
+                };
                 (bytes, url)
             }
         };
-        total = total.saturating_add(bytes.len());
         loaded.push(LoadedList {
             id: id.clone(),
             format,
             origin,
-            sha256_hex: hex(&Sha256::digest(&bytes)),
             bytes,
             source_url,
         });
     }
 
-    let snapshot = compile_loaded(&loaded, catalog.as_ref(), &selected, revision)?;
-    let material = FilterMaterial {
-        lists: loaded
-            .iter()
-            .map(|list| StoredList {
-                id: list.id.clone(),
+    let mut held_back = BTreeMap::new();
+    let snapshot = match compile_loaded(&loaded, catalog.as_ref(), &selected, revision) {
+        Ok(snapshot) => snapshot,
+        Err(error) if replaced.is_empty() => return Err(error.into()),
+        Err(_) => {
+            // Each list passed on its own, so they clash with each other. Start
+            // from the content that is enforced now and add the new contents
+            // one by one, keeping whatever still compiles.
+            let mut newest = Vec::with_capacity(replaced.len());
+            for (index, kept) in replaced {
+                let kept = kept.map(decode).transpose()?.map(Arc::from);
+                newest.push((index, std::mem::replace(&mut loaded[index].bytes, kept)));
+            }
+            let mut snapshot = compile_loaded(&loaded, catalog.as_ref(), &selected, revision)?;
+            for (index, bytes) in newest {
+                let kept = std::mem::replace(&mut loaded[index].bytes, bytes);
+                match compile_loaded(&loaded, catalog.as_ref(), &selected, revision) {
+                    Ok(next) => snapshot = next,
+                    Err(error) => {
+                        loaded[index].bytes = kept;
+                        held_back.insert(loaded[index].id.clone(), clash_reason(&error));
+                    }
+                }
+            }
+            snapshot
+        }
+    };
+    let derivation = derive(&snapshot, &selected, &catalog_version);
+    let lists = loaded
+        .into_iter()
+        .map(|list| {
+            let bytes = list.bytes.as_deref().unwrap_or_default();
+            StoredList {
+                bytes_b64: BASE64.encode(bytes),
+                sha256_hex: hex(&Sha256::digest(bytes)),
+                byte_len: bytes.len(),
+                unavailable: list.bytes.is_none(),
+                id: list.id,
                 format: list.format,
                 origin: list.origin,
-                bytes_b64: BASE64.encode(&list.bytes),
-                sha256_hex: list.sha256_hex.clone(),
-                byte_len: list.bytes.len(),
-                source_url: list.source_url.clone(),
-            })
-            .collect(),
-        derivation: derive(&snapshot, &selected, &catalog_version),
-    };
-    Ok(Some((material, snapshot)))
+                source_url: list.source_url,
+            }
+        })
+        .collect();
+    Ok(Some(Prepared {
+        material: FilterMaterial { lists, derivation },
+        snapshot,
+        held_back,
+    }))
+}
+
+fn clash_reason(error: &CompileError) -> String {
+    match error {
+        CompileError::Limit(_) => format!(
+            "too large together with the other lists (at most {MAX_RULES} rules and {} MB in total)",
+            MAX_TOTAL_SOURCE_BYTES / (1024 * 1024)
+        ),
+        other => format!("does not work together with the other lists: {other}"),
+    }
 }
 
 /// Recompile an immutable snapshot from already validated durable material.
@@ -333,9 +425,7 @@ fn checked_recompile(
 
     let mut loaded: Vec<LoadedList> = Vec::with_capacity(material.lists.len());
     for list in &material.lists {
-        let bytes = BASE64.decode(&list.bytes_b64).map_err(|error| {
-            FilterError::Invalid(format!("list {} has invalid base64: {error}", list.id))
-        })?;
+        let bytes = decode(list)?;
         if list.origin == SourceOrigin::Inline
             && config
                 .inline_rules
@@ -351,8 +441,7 @@ fn checked_recompile(
             id: list.id.clone(),
             format: list.format,
             origin: list.origin,
-            sha256_hex: list.sha256_hex.clone(),
-            bytes,
+            bytes: (!list.unavailable).then(|| Arc::from(bytes)),
             source_url: list.source_url.clone(),
         });
     }
@@ -393,11 +482,15 @@ pub fn validate_material_shape(material: &FilterMaterial) -> Result<(), FilterEr
             material.lists.len()
         )));
     }
+    let mut seen = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut total = 0usize;
     for list in &material.lists {
         check_field(&list.id, "list id")?;
-        if !ids.insert(list.id.clone()) {
+        if !list.unavailable {
+            ids.insert(list.id.clone());
+        }
+        if !seen.insert(list.id.as_str()) {
             return Err(FilterError::Invalid(format!(
                 "duplicate list id {}",
                 list.id
@@ -421,9 +514,13 @@ pub fn validate_material_shape(material: &FilterMaterial) -> Result<(), FilterEr
                 list.id
             )));
         }
-        let bytes = BASE64.decode(&list.bytes_b64).map_err(|error| {
-            FilterError::Invalid(format!("list {} has invalid base64: {error}", list.id))
-        })?;
+        if list.unavailable && (list.byte_len != 0 || list.origin != SourceOrigin::Subscription) {
+            return Err(FilterError::Invalid(format!(
+                "list {} is marked unavailable but is not an empty subscription",
+                list.id
+            )));
+        }
+        let bytes = decode(list)?;
         if bytes.len() != list.byte_len || hex(&Sha256::digest(&bytes)) != list.sha256_hex {
             return Err(FilterError::Invalid(format!(
                 "list {} bytes disagree with its length or digest",
@@ -438,7 +535,7 @@ pub fn validate_material_shape(material: &FilterMaterial) -> Result<(), FilterEr
     let derivation = &material.derivation;
     if derivation.selected_services.len() > MAX_SELECTED_SERVICES
         || derivation.services.len() > MAX_SELECTED_SERVICES
-        || derivation.lists.len() != material.lists.len()
+        || derivation.lists.len() != ids.len()
     {
         return Err(FilterError::Invalid(
             "derivation counts disagree with the material".to_owned(),
@@ -506,18 +603,25 @@ fn compile_loaded(
     catalog: Option<&ServiceCatalog>,
     selected: &[String],
     revision: u64,
-) -> Result<Arc<FilterSnapshot>, FilterError> {
+) -> Result<Arc<FilterSnapshot>, CompileError> {
     let sources: Vec<ListSource<'_>> = loaded
         .iter()
-        .map(|list| ListSource {
-            id: list.id.clone(),
-            format: list_format(list.format),
-            bytes: &list.bytes,
-            source_url: list.source_url.clone(),
+        .filter_map(|list| {
+            Some(ListSource {
+                id: list.id.clone(),
+                format: list_format(list.format),
+                bytes: list.bytes.as_deref()?,
+                source_url: list.source_url.clone(),
+            })
         })
         .collect();
-    let snapshot = compile_with_limits(revision, &sources, catalog, selected, &Limits::default())?;
-    Ok(Arc::new(snapshot))
+    compile_with_limits(revision, &sources, catalog, selected, &Limits::default()).map(Arc::new)
+}
+
+fn decode(list: &StoredList) -> Result<Vec<u8>, FilterError> {
+    BASE64.decode(&list.bytes_b64).map_err(|error| {
+        FilterError::Invalid(format!("list {} has invalid base64: {error}", list.id))
+    })
 }
 
 fn derive(
@@ -695,5 +799,142 @@ mod tests {
             .unwrap();
         assert_eq!(again.revision(), 4);
         assert_eq!(again.total_rules(), 1);
+    }
+
+    fn subscriptions(sources: &[(&str, &str)], rules: Option<&str>) -> FilterConfig {
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|(id, url)| {
+                serde_json::json!({
+                    "id": id, "format": "hosts", "url": url,
+                    "metadata": { "title": "t", "publisher": "p", "license": "l" }
+                })
+            })
+            .collect();
+        let mut config: FilterConfig = serde_json::from_value(serde_json::json!({
+            "subscriptions": { "cache_path": ".", "sources": sources }
+        }))
+        .unwrap();
+        if let Some(rules) = rules {
+            config.inline_rules.insert("custom".into(), rules.into());
+        }
+        config
+    }
+
+    fn hold_back(
+        config: &FilterConfig,
+        contents: &[(&str, Vec<u8>)],
+        applied: Option<&FilterMaterial>,
+    ) -> Result<Prepared, FilterError> {
+        let remote = |id: &str| {
+            Ok(contents
+                .iter()
+                .find(|(content, _)| *content == id)
+                .map(|(_, bytes)| bytes.clone()))
+        };
+        let prepared = prepare_over(config, 1, &remote, applied, MissingContent::HoldBack)?
+            .expect("lists are enabled");
+        validate_material_shape(&prepared.material)?;
+        compile_from_material(Some(&prepared.material), config)?;
+        Ok(prepared)
+    }
+
+    fn bytes_of(prepared: &Prepared, id: &str) -> usize {
+        let lists = &prepared.material.lists;
+        lists.iter().find(|list| list.id == id).unwrap().byte_len
+    }
+
+    /// More than half of the byte bound, with one rule.
+    fn bulky() -> Vec<u8> {
+        let mut bytes = vec![b'#'; MAX_TOTAL_SOURCE_BYTES * 5 / 8];
+        bytes.extend_from_slice(b"\nbulky.test.example\n");
+        bytes
+    }
+
+    #[test]
+    fn over_the_bound_only_the_lists_that_do_not_fit_are_held_back() {
+        let small = b"small.test.example\n".to_vec();
+        let config = subscriptions(
+            &[("a", "https://a.test/a"), ("b", "https://a.test/b")],
+            None,
+        );
+        let applied =
+            hold_back(&config, &[("a", small.clone()), ("b", small.clone())], None).unwrap();
+
+        // `b` keeps the content that was enforced before.
+        let next = hold_back(
+            &config,
+            &[("a", bulky()), ("b", bulky())],
+            Some(&applied.material),
+        )
+        .unwrap();
+        assert_eq!(bytes_of(&next, "a"), bulky().len());
+        assert_eq!(bytes_of(&next, "b"), small.len());
+        assert_eq!(next.held_back.keys().collect::<Vec<_>>(), ["b"]);
+
+        // A new list that does not fit contributes nothing, beside an edit.
+        let config = subscriptions(
+            &[("a", "https://a.test/a"), ("c", "https://a.test/c")],
+            Some("||custom.test.example^"),
+        );
+        let next = hold_back(
+            &config,
+            &[("a", bulky()), ("c", bulky())],
+            Some(&next.material),
+        )
+        .unwrap();
+        assert_eq!(next.held_back.keys().collect::<Vec<_>>(), ["c"]);
+        assert_eq!(next.snapshot.total_rules(), 2);
+
+        // A rejected edit is not blamed on the lists.
+        let config = subscriptions(&[("a", "https://a.test/a")], Some("||bad.test/path^"));
+        assert!(matches!(
+            hold_back(&config, &[("a", small)], Some(&next.material)),
+            Err(FilterError::Filter(_))
+        ));
+    }
+
+    #[test]
+    fn missing_content_falls_back_to_the_same_source_only() {
+        let config = subscriptions(&[("a", "https://a.test/a")], None);
+        let applied = hold_back(&config, &[("a", b"old.test.example\n".to_vec())], None).unwrap();
+
+        // No cache left: the applied content stays, even when failing closed.
+        let kept = prepare_over(
+            &config,
+            1,
+            &no_remote,
+            Some(&applied.material),
+            MissingContent::Reject,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept.material, applied.material);
+
+        // Another URL under the same id starts empty.
+        let moved = subscriptions(&[("a", "https://b.test/a")], None);
+        let empty = hold_back(&moved, &[], Some(&applied.material)).unwrap();
+        assert_eq!(empty.snapshot.total_rules(), 0);
+        assert!(empty.material.lists[0].unavailable);
+        let reject = MissingContent::Reject;
+        assert!(prepare_over(&moved, 1, &no_remote, Some(&applied.material), reject).is_err());
+        assert!(prepare_over(&moved, 1, &no_remote, Some(&empty.material), reject).is_ok());
+    }
+
+    #[test]
+    fn unavailable_material_must_be_empty() {
+        let config = subscriptions(&[("a", "https://a.test/a")], None);
+        let mut forged = hold_back(&config, &[("a", b"old.test.example\n".to_vec())], None)
+            .unwrap()
+            .material;
+        forged.lists[0].unavailable = true;
+        assert!(validate_material_shape(&forged).is_err());
+    }
+
+    #[test]
+    fn the_bundle_bound_fits_the_largest_material() {
+        let encoded = MAX_TOTAL_SOURCE_BYTES.div_ceil(3) * 4;
+        assert!(encoded <= MAX_BASE64_FIELD_BYTES);
+        assert!((encoded + 4 * 1024 * 1024) as u64 <= MAX_FILTER_BUNDLE_BYTES);
     }
 }

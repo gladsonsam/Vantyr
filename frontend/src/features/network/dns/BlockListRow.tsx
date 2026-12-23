@@ -59,11 +59,7 @@ export function BlockListRow({
           <div className="truncate font-medium" title={title}>
             {title}
           </div>
-          {problem ? (
-            <div className={cn("truncate text-xs", problem.text)} title={problem.detail}>
-              {problem.detail}
-            </div>
-          ) : null}
+          {problem ? <div className={cn("text-xs", problem.text)}>{problem.detail}</div> : null}
         </div>
       </div>
       <span className="text-right text-muted-foreground tabular-nums max-sm:hidden">

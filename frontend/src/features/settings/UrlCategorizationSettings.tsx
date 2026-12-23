@@ -186,6 +186,18 @@ function SwitchRow({
   );
 }
 
+const FAILURES: Record<string, string> = {
+  category_source_moved: "The lists are no longer at this address. Choose another source.",
+  category_source_unreachable: "Couldn’t reach the site the lists come from.",
+  category_download_too_large: "The download is too large.",
+  category_source_invalid: "The source has to be a public https address.",
+  category_archive_rejected: "The downloaded file isn’t a usable list archive.",
+  category_download_failed: "The download failed.",
+};
+
+/** The server names the reason with a code; anything it has no words for stays as it came. */
+const updateFailure = (code: string) => FAILURES[code] ?? `Last update failed: ${code}`;
+
 /** How old and how large the downloaded lists are, and the button that fetches them again. */
 function ListsRow({
   urlCat,
@@ -210,7 +222,7 @@ function ListsRow({
         description={
           failure && !running ? (
             <span role="alert" className="break-words text-destructive">
-              Last update failed: {failure}
+              {updateFailure(failure)}
             </span>
           ) : undefined
         }

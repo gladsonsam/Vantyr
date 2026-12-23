@@ -5,10 +5,13 @@
 //! This module only runs SQL. Validation, auth, retention policy and clock
 //! decisions live in the service/retention modules.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use super::dns_client_devices::AddressDevice;
 use super::dns_events_dto::{ValidEvent, MAX_TOP_N};
 
 #[derive(Clone, Debug, FromRow, serde::Serialize)]
@@ -106,60 +109,60 @@ pub async fn batch_receipt(
     .await
 }
 
-/// Insert one validated event. Duplicate `(household_id, event_id)` rows are
-/// ignored so a replay cannot double-count an observation.
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_event(
+/// Insert one batch's new events and return how many were stored. Duplicate
+/// `(household_id, event_id)` rows are ignored so a replay cannot double-count an
+/// observation.
+pub async fn insert_events(
     conn: &mut PgConnection,
     household_id: Uuid,
     gateway_id: Uuid,
-    event: &ValidEvent,
-) -> sqlx::Result<bool> {
-    let res = sqlx::query(
-        r"
-        INSERT INTO network_dns_events (
+    events: &[&ValidEvent],
+) -> sqlx::Result<u64> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let mut query = QueryBuilder::<Postgres>::new(
+        r"INSERT INTO network_dns_events (
             household_id, gateway_id, event_id, device_id, observed_at, name,
             query_type, protocol, allow, reason_code, policy_revision, applied_rule,
             upstream, cache_state, flags_rd, flags_cd, flags_ra, flags_ad,
             filter_blocked, filter_source_id, filter_source_kind, denied_alias_target,
             correlation_id, client_addr, response_rcode, response_outcome, response_error
-        ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-            $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
-        )
-        ON CONFLICT (household_id, event_id) DO NOTHING
-        ",
-    )
-    .bind(household_id)
-    .bind(gateway_id)
-    .bind(event.event_id)
-    .bind(event.device_id)
-    .bind(event.observed_at)
-    .bind(&event.name)
-    .bind(&event.query_type)
-    .bind(&event.protocol)
-    .bind(event.allow)
-    .bind(&event.reason_code)
-    .bind(event.policy_revision)
-    .bind(&event.applied_rule)
-    .bind(&event.upstream)
-    .bind(&event.cache_state)
-    .bind(event.flags.rd)
-    .bind(event.flags.cd)
-    .bind(event.flags.ra)
-    .bind(event.flags.ad)
-    .bind(event.filter_blocked)
-    .bind(&event.filter_source_id)
-    .bind(&event.filter_source_kind)
-    .bind(&event.denied_alias_target)
-    .bind(&event.correlation_id)
-    .bind(&event.client_addr)
-    .bind(event.response_rcode)
-    .bind(&event.response_outcome)
-    .bind(&event.response_error)
-    .execute(conn)
-    .await?;
-    Ok(res.rows_affected() == 1)
+        ) ",
+    );
+    query.push_values(events, |mut row, event| {
+        row.push_bind(household_id)
+            .push_bind(gateway_id)
+            .push_bind(event.event_id)
+            .push_bind(event.device_id)
+            .push_bind(event.observed_at)
+            .push_bind(&event.name)
+            .push_bind(&event.query_type)
+            .push_bind(&event.protocol)
+            .push_bind(event.allow)
+            .push_bind(&event.reason_code)
+            .push_bind(event.policy_revision)
+            .push_bind(&event.applied_rule)
+            .push_bind(&event.upstream)
+            .push_bind(&event.cache_state)
+            .push_bind(event.flags.rd)
+            .push_bind(event.flags.cd)
+            .push_bind(event.flags.ra)
+            .push_bind(event.flags.ad)
+            .push_bind(event.filter_blocked)
+            .push_bind(&event.filter_source_id)
+            .push_bind(&event.filter_source_kind)
+            .push_bind(&event.denied_alias_target)
+            .push_bind(&event.correlation_id)
+            .push_bind(&event.client_addr)
+            .push_bind(event.response_rcode)
+            .push_bind(&event.response_outcome)
+            .push_bind(&event.response_error);
+    });
+    query.push(" ON CONFLICT (household_id, event_id) DO NOTHING");
+    // The text differs per batch size, so caching it would only fill the cache.
+    let res = query.build().persistent(false).execute(conn).await?;
+    Ok(res.rows_affected())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,41 +193,58 @@ pub async fn insert_receipt(
     Ok(())
 }
 
-/// Enforce the household count cap inside the ingest transaction, so concurrent
-/// batches for the same household cannot grow the table without bound.
-pub async fn prune_household_events(
+/// A place in a household's log, newest first: `(observed_at, id)`.
+pub type LogPosition = (DateTime<Utc>, i64);
+
+/// The newest lookup beyond the `keep` newest, if there are that many. Walks the
+/// time index past every kept row, so it is not for the ingest or read path.
+pub async fn count_bound(
     conn: &mut PgConnection,
     household_id: Uuid,
-    cutoff: DateTime<Utc>,
-    max_per_household: i64,
-) -> sqlx::Result<u64> {
-    super::network_alert_retention::shorten_dns(
-        conn,
-        household_id,
-        Utc::now(),
-        (Utc::now() - cutoff).num_days(),
-    )
-    .await?;
-    let res = sqlx::query(
-        r"
-        DELETE FROM network_dns_events
-        WHERE household_id = $1 AND (
-            observed_at < $2
-            OR id NOT IN (
-                SELECT id FROM network_dns_events
-                WHERE household_id = $1
-                ORDER BY observed_at DESC, id DESC
-                LIMIT $3
-            )
-        )
-        ",
+    keep: i64,
+) -> sqlx::Result<Option<LogPosition>> {
+    sqlx::query_as(
+        r"SELECT observed_at, id FROM network_dns_events WHERE household_id = $1
+          ORDER BY observed_at DESC, id DESC OFFSET $2 LIMIT 1",
     )
     .bind(household_id)
-    .bind(cutoff)
-    .bind(max_per_household)
+    .bind(keep)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Delete up to `limit` of the household's oldest lookups at or before `bound`.
+/// The caller holds the household lock.
+pub async fn evict_batch(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    bound: LogPosition,
+    limit: i64,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        r"DELETE FROM network_dns_events WHERE household_id = $1 AND id IN (
+              SELECT id FROM network_dns_events
+              WHERE household_id = $1 AND (observed_at, id) <= ($2, $3)
+              ORDER BY observed_at, id LIMIT $4
+          )",
+    )
+    .bind(household_id)
+    .bind(bound.0)
+    .bind(bound.1)
+    .bind(limit)
     .execute(conn)
     .await?;
     Ok(res.rows_affected())
+}
+
+pub async fn households_with_events(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        r"SELECT h.id FROM network_households h WHERE EXISTS (
+              SELECT 1 FROM network_dns_events e WHERE e.household_id = h.id
+          ) ORDER BY h.id",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn prune_household_batches(
@@ -276,11 +296,19 @@ pub async fn prune_all_batches(
 
 // ─── Bounded reads ───────────────────────────────────────────────────────────
 
+/// Everything that identifies one device in the log: the ids it may be recorded
+/// under, and the addresses it holds with the time it has held each since.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceScope {
+    pub device_ids: Vec<Uuid>,
+    pub addresses: Vec<(String, DateTime<Utc>)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct EventFilter<'a> {
     pub household_id: Uuid,
     pub domain: Option<&'a str>,
-    pub device_id: Option<Uuid>,
+    pub device: Option<&'a DeviceScope>,
     pub reason: Option<&'a str>,
     pub allow: Option<bool>,
     pub from: DateTime<Utc>,
@@ -295,55 +323,44 @@ fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// Append the shared tenant + time + optional filters as ` AND ...` clauses.
-/// The identical predicate is used for the page, the total, top-domain,
-/// top-device and time-series queries inside one REPEATABLE READ snapshot, so
-/// counts cannot disagree. An alias prefix (`""` or `"e."`) keeps it reusable
-/// in joined queries.
-fn push_conditions(qb: &mut QueryBuilder<Postgres>, filter: &EventFilter<'_>, alias: &str) {
-    let c = |name: &str| -> String { format!("{alias}{name}") };
-    qb.push(" AND ");
-    qb.push(c("household_id"));
-    qb.push(" = ");
-    qb.push_bind(filter.household_id);
-    qb.push(" AND ");
-    qb.push(c("observed_at"));
-    qb.push(" >= ");
-    qb.push_bind(filter.from);
-    qb.push(" AND ");
-    qb.push(c("observed_at"));
-    qb.push(" <= ");
-    qb.push_bind(filter.to);
+/// Append the shared tenant + time + optional filters. The identical predicate is
+/// used for the page, the total, top-domain, top-device and time-series queries
+/// inside one REPEATABLE READ snapshot, so counts cannot disagree.
+fn push_where(qb: &mut QueryBuilder<Postgres>, filter: &EventFilter<'_>) {
+    qb.push(" WHERE network_dns_events.household_id = ")
+        .push_bind(filter.household_id)
+        .push(" AND network_dns_events.observed_at >= ")
+        .push_bind(filter.from)
+        .push(" AND network_dns_events.observed_at <= ")
+        .push_bind(filter.to);
     if let Some(domain) = filter.domain {
-        qb.push(" AND ");
-        qb.push(c("name"));
-        qb.push(" LIKE '%' || ");
-        qb.push_bind(escape_like(domain));
-        qb.push(" || '%' ESCAPE '\\'");
+        qb.push(" AND network_dns_events.name LIKE '%' || ")
+            .push_bind(escape_like(domain))
+            .push(" || '%' ESCAPE '\\'");
     }
-    if let Some(device_id) = filter.device_id {
-        qb.push(" AND ");
-        qb.push(c("device_id"));
-        qb.push(" = ");
-        qb.push_bind(device_id);
+    if let Some(device) = filter.device {
+        qb.push(" AND (network_dns_events.device_id = ANY(")
+            .push_bind(device.device_ids.clone())
+            .push(")");
+        // Spelled out rather than joined, so each address can use the client index.
+        for (address, since) in &device.addresses {
+            qb.push(
+                " OR (network_dns_events.device_id IS NULL AND network_dns_events.client_addr = ",
+            )
+            .push_bind(address.clone())
+            .push(" AND network_dns_events.observed_at >= ")
+            .push_bind(*since)
+            .push(")");
+        }
+        qb.push(")");
     }
     if let Some(reason) = filter.reason {
-        qb.push(" AND ");
-        qb.push(c("reason_code"));
-        qb.push(" = ");
-        qb.push_bind(reason.to_string());
+        qb.push(" AND network_dns_events.reason_code = ")
+            .push_bind(reason.to_string());
     }
     if let Some(allow) = filter.allow {
-        qb.push(" AND ");
-        qb.push(c("allow"));
-        qb.push(" = ");
-        qb.push_bind(allow);
+        qb.push(" AND network_dns_events.allow = ").push_bind(allow);
     }
-}
-
-fn push_where(qb: &mut QueryBuilder<Postgres>, filter: &EventFilter<'_>) {
-    qb.push(" WHERE 1 = 1");
-    push_conditions(qb, filter, "network_dns_events.");
 }
 
 pub async fn count_events(conn: &mut PgConnection, filter: &EventFilter<'_>) -> sqlx::Result<i64> {
@@ -371,32 +388,64 @@ pub async fn search_events(
     qb.build_query_as::<EventRow>().fetch_all(conn).await
 }
 
-#[derive(Clone, Debug, FromRow)]
-pub struct RetentionState {
-    pub stored_count: i64,
-    pub oldest: Option<DateTime<Utc>>,
-    pub newest: Option<DateTime<Utc>>,
-    /// Latest server clock at which an authenticated batch was actually
-    /// ingested for this household. Server-owned, never worker-asserted.
-    pub last_ingest_at: Option<DateTime<Utc>>,
-}
-
-/// Actual retained coverage for the household (or one device), independent of
-/// the read filters. Used to report shortened windows honestly.
-pub async fn retention_state(
+pub async fn count_since(
     conn: &mut PgConnection,
     household_id: Uuid,
-    device_id: Option<Uuid>,
-) -> sqlx::Result<RetentionState> {
+    cutoff: DateTime<Utc>,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM network_dns_events WHERE household_id = $1 AND observed_at >= $2",
+    )
+    .bind(household_id)
+    .bind(cutoff)
+    .fetch_one(conn)
+    .await
+}
+
+/// Oldest and newest retained lookup of the household or one device, independent of
+/// the read window. Used to report shortened windows honestly.
+pub async fn coverage(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    device: Option<&DeviceScope>,
+    cutoff: DateTime<Utc>,
+) -> sqlx::Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+    let filter = EventFilter {
+        household_id,
+        domain: None,
+        device,
+        reason: None,
+        allow: None,
+        from: cutoff,
+        // Ingest accepts clocks up to a minute ahead.
+        to: Utc::now() + chrono::Duration::days(1),
+    };
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT COUNT(*)::bigint AS stored_count, MIN(observed_at) AS oldest, MAX(observed_at) AS newest, MAX(received_at) AS last_ingest_at FROM network_dns_events WHERE household_id = ",
+        "SELECT min(at), max(at) FROM (SELECT observed_at AS at FROM network_dns_events",
     );
-    qb.push_bind(household_id);
-    if let Some(device_id) = device_id {
-        qb.push(" AND device_id = ");
-        qb.push_bind(device_id);
-    }
-    qb.build_query_as::<RetentionState>().fetch_one(conn).await
+    push_where(&mut qb, &filter);
+    // Without a device both ends come straight off the time index. With one that
+    // walk would pass every other device's rows, so the subquery is kept whole.
+    qb.push(if device.is_some() {
+        " OFFSET 0) scoped"
+    } else {
+        ") scoped"
+    });
+    qb.build_query_as().fetch_one(conn).await
+}
+
+/// Latest server clock at which an authenticated batch was ingested for this
+/// household. Server-owned, never worker-asserted.
+pub async fn last_ingest_at(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+) -> sqlx::Result<Option<DateTime<Utc>>> {
+    sqlx::query_scalar(
+        "SELECT max(received_at) FROM network_dns_event_batches WHERE household_id = $1",
+    )
+    .bind(household_id)
+    .fetch_one(conn)
+    .await
 }
 
 /// Keyset cursor: `(observed_at, id)` strictly older than the last row.
@@ -423,25 +472,6 @@ pub async fn search_events_after(
     qb.build_query_as::<EventRow>().fetch_all(conn).await
 }
 
-#[derive(Clone, Copy, Debug, FromRow)]
-pub struct AllowCount {
-    /// NULL is an explicit withheld/unknown policy decision, never ALLOW.
-    pub allow: Option<bool>,
-    pub count: i64,
-}
-
-pub async fn allow_counts(
-    conn: &mut PgConnection,
-    filter: &EventFilter<'_>,
-) -> sqlx::Result<Vec<AllowCount>> {
-    let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT allow, COUNT(*)::bigint AS count FROM network_dns_events",
-    );
-    push_where(&mut qb, filter);
-    qb.push(" GROUP BY allow");
-    qb.build_query_as::<AllowCount>().fetch_all(conn).await
-}
-
 #[derive(Clone, Debug, FromRow, serde::Serialize)]
 pub struct NameCount {
     pub name: String,
@@ -458,6 +488,10 @@ pub struct DeviceCount {
 pub struct BucketCount {
     pub bucket: DateTime<Utc>,
     pub count: i64,
+    pub blocked: i64,
+    /// Lookups whose policy decision was withheld; part of `count` only.
+    #[serde(skip)]
+    pub unknown: i64,
 }
 
 pub async fn top_domains(
@@ -473,66 +507,89 @@ pub async fn top_domains(
     qb.build_query_as::<NameCount>().fetch_all(conn).await
 }
 
+/// Most active devices, counting a lookup without a device id for the device that
+/// holds its address, plus the number of lookups that match no device.
 pub async fn top_devices(
     conn: &mut PgConnection,
     filter: &EventFilter<'_>,
+    holders: &[AddressDevice],
 ) -> sqlx::Result<(Vec<DeviceCount>, i64)> {
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT COUNT(*) FILTER (WHERE device_id IS NULL)::bigint AS unknown FROM network_dns_events",
+        "SELECT COALESCE(network_dns_events.device_id, holder.device_id) AS device_id, COUNT(*)::bigint AS count
+         FROM network_dns_events LEFT JOIN unnest(",
+    );
+    qb.push_bind(
+        holders
+            .iter()
+            .map(|h| h.address.clone())
+            .collect::<Vec<_>>(),
+    )
+    .push(", ")
+    .push_bind(holders.iter().map(|h| h.since).collect::<Vec<_>>())
+    .push(", ")
+    .push_bind(holders.iter().map(|h| h.device_id).collect::<Vec<_>>())
+    .push(
+        ") AS holder(address, since, device_id)
+              ON network_dns_events.device_id IS NULL
+             AND network_dns_events.client_addr = holder.address
+             AND network_dns_events.observed_at >= holder.since",
     );
     push_where(&mut qb, filter);
-    let unknown: (i64,) = qb.build_query_as().fetch_one(&mut *conn).await?;
-
-    let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT device_id, COUNT(*)::bigint AS count FROM network_dns_events",
-    );
-    push_where(&mut qb, filter);
-    qb.push(
-        " AND device_id IS NOT NULL GROUP BY device_id ORDER BY count DESC, device_id ASC LIMIT ",
-    );
-    qb.push_bind(MAX_TOP_N as i64 + 1);
-    let rows = qb.build_query_as::<DeviceCount>().fetch_all(conn).await?;
-    Ok((rows, unknown.0))
+    qb.push(" GROUP BY 1 ORDER BY 2 DESC, 1 ASC");
+    let rows: Vec<(Option<Uuid>, i64)> = qb.build_query_as().fetch_all(conn).await?;
+    let mut unknown = 0;
+    let mut devices = Vec::new();
+    for (device_id, count) in rows {
+        match device_id {
+            Some(device_id) => devices.push(DeviceCount { device_id, count }),
+            None => unknown = count,
+        }
+    }
+    Ok((devices, unknown))
 }
 
-/// Time series over fixed-width buckets with honest zeros for empty buckets.
-/// Every bucket uses the same tenant/time/filter predicate as the total.
+/// Time series over fixed-width buckets from `origin`, with honest zeros for empty
+/// buckets. Every bucket uses the same tenant/time/filter predicate as the total,
+/// and a lookup at the very end of the window belongs to the last bucket.
 pub async fn time_series(
     conn: &mut PgConnection,
     filter: &EventFilter<'_>,
+    origin: DateTime<Utc>,
     bucket_seconds: i64,
     bucket_count: i64,
 ) -> sqlx::Result<Vec<BucketCount>> {
-    let mut qb = QueryBuilder::<Postgres>::new(
-        r"
-        SELECT b.bucket AS bucket, COUNT(e.id)::bigint AS count
-        FROM generate_series(0, ",
-    );
-    qb.push_bind(bucket_count - 1);
-    qb.push(
-        r") AS g(i)
-        CROSS JOIN LATERAL (
-            SELECT ",
-    );
-    qb.push_bind(filter.from);
-    qb.push(" + make_interval(secs => (g.i * ");
-    qb.push_bind(bucket_seconds);
-    qb.push(
-        r")::double precision) AS bucket
-        ) AS b
-        LEFT JOIN network_dns_events e
-          ON e.observed_at >= b.bucket
-         AND (e.observed_at < b.bucket + make_interval(secs => ",
-    );
-    qb.push_bind(bucket_seconds);
-    qb.push("::double precision) OR (g.i = ");
-    qb.push_bind(bucket_count - 1);
-    qb.push(" AND e.observed_at = ");
-    qb.push_bind(filter.to);
-    qb.push("))");
-    // Same predicate as the other queries, with the joined alias. Empty
-    // buckets still produce a row with count zero.
-    push_conditions(&mut qb, filter, "e.");
-    qb.push(" GROUP BY b.bucket ORDER BY b.bucket");
-    qb.build_query_as::<BucketCount>().fetch_all(conn).await
+    // Buckets are matched by value, so use the precision the database keeps.
+    let origin = DateTime::from_timestamp_micros(origin.timestamp_micros()).unwrap_or(origin);
+    let at = |i: i64| origin + chrono::Duration::seconds(i * bucket_seconds);
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT LEAST(date_bin(make_interval(secs => ");
+    qb.push_bind(bucket_seconds as f64)
+        .push("), observed_at, ")
+        .push_bind(origin)
+        .push("), ")
+        .push_bind(at(bucket_count - 1))
+        .push(
+            ") AS bucket, COUNT(*)::bigint AS count,
+               COUNT(*) FILTER (WHERE NOT allow)::bigint AS blocked,
+               COUNT(*) FILTER (WHERE allow IS NULL)::bigint AS unknown
+             FROM network_dns_events",
+        );
+    push_where(&mut qb, filter);
+    qb.push(" GROUP BY 1");
+    let mut found: HashMap<DateTime<Utc>, BucketCount> = qb
+        .build_query_as::<BucketCount>()
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| (row.bucket, row))
+        .collect();
+    Ok((0..bucket_count)
+        .map(|i| {
+            found.remove(&at(i)).unwrap_or(BucketCount {
+                bucket: at(i),
+                count: 0,
+                blocked: 0,
+                unknown: 0,
+            })
+        })
+        .collect())
 }

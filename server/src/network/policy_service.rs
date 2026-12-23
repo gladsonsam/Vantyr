@@ -1009,6 +1009,7 @@ pub async fn read_policy(
     // both independent authority windows against ONE post-mutation DB clock;
     // any invalidity rolls the usage write back with the transaction.
     gateway_db::mark_credential_used(&mut tx, credential.id).await?;
+    gateway_db::touch_gateway_seen(&mut tx, credential.household_id, credential.gateway_id).await?;
     let final_now = super::policy_approvals_service::fresh_clock(&mut tx, now).await?;
     check_worker_credential(&credential, secret, final_now)?;
     if policy

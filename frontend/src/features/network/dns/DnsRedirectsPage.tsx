@@ -1,4 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import { ArrowRight, Pencil, Plus, Signpost, Trash2 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
@@ -16,7 +17,7 @@ import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
 import { EmptyState } from "@/components/common/EmptyState";
 import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { ApplyingText, GatewayNotice } from "@/features/network/dns-status/GatewayNotice";
-import { useGatewayProgress } from "@/features/network/dns-status/gatewayState";
+import { useGatewayProgress } from "@/features/network/gateways/useGatewayStatus";
 import { ResetMenu } from "./SettingsActionBar";
 import { RequireDnsManagement } from "./dnsManagementContext";
 import type { DnsEditor } from "./dnsEditor";
@@ -62,8 +63,18 @@ function Redirects({
 }) {
   const saved = desired?.config.runtime.local_records;
   const records = saved ?? [];
-  const progress = useGatewayProgress(householdId, desired?.config_version ?? 0);
-  const [editing, setEditing] = useState<number | "new" | null>(null);
+  const progress = useGatewayProgress(householdId);
+  const [params, setParams] = useSearchParams();
+  const [picked, setPicked] = useState<number | "new" | null>(null);
+  // "Add redirect" elsewhere opens this page with ?add=1.
+  const adding = params.has("add");
+  const editing = adding ? "new" : picked;
+  const setEditing = (next: number | "new" | null) => {
+    setPicked(next);
+    if (!adding) return;
+    params.delete("add");
+    setParams(params, { replace: true });
+  };
   const [removing, setRemoving] = useState<number | null>(null);
   const locked = editor.busy || editor.conflict;
   const save = (next: DnsLocalRecord[]) =>

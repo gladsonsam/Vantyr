@@ -6,6 +6,7 @@ use super::network_alert_service::{
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(super) fn error(error: StoreError) -> ApiError {
@@ -177,8 +178,13 @@ fn parts(key: &NetworkSourceKey) -> (&'static str, Uuid, Uuid) {
         } => ("proxy", *gateway_id, *event_id),
     }
 }
-/// Reserve before source insert, under H. Existing rows without guard are
-/// honest cutover legacy, NEVER novel/backfilled alerts. None means duplicate.
+/// One source observation asking to be stored.
+pub(super) struct Candidate {
+    pub key: NetworkSourceKey,
+    pub digest: String,
+    pub observed: DateTime<Utc>,
+}
+
 pub(super) async fn reserve(
     conn: &mut PgConnection,
     key: NetworkSourceKey,
@@ -186,104 +192,149 @@ pub(super) async fn reserve(
     observed: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> ApiResult<Option<NovelSource>> {
+    let candidate = Candidate {
+        key,
+        digest: digest.to_owned(),
+        observed,
+    };
+    Ok(reserve_all(conn, vec![candidate], now)
+        .await?
+        .pop()
+        .flatten())
+}
+
+/// Reserve before source insert, under H. Existing rows without guard are
+/// honest cutover legacy, NEVER novel/backfilled alerts. None means duplicate.
+/// The candidates come from one gateway's batch and have distinct event ids.
+pub(super) async fn reserve_all(
+    conn: &mut PgConnection,
+    candidates: Vec<Candidate>,
+    now: DateTime<Utc>,
+) -> ApiResult<Vec<Option<NovelSource>>> {
     if !conn.is_in_transaction() {
         return Err(ApiError::Internal(anyhow::anyhow!(
             "source reservation requires caller transaction"
         )));
     }
-    if key.household_id().is_nil() {
+    let Some(first) = candidates.first() else {
+        return Ok(Vec::new());
+    };
+    let hid = first.key.household_id();
+    let (source, gid, _) = parts(&first.key);
+    if hid.is_nil() {
         return Err(ApiError::bad_request("invalid source household"));
     }
-    if observed < now - Duration::days(30)
-        || observed > now + Duration::seconds(60)
-        || digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    {
-        return Err(ApiError::bad_request("invalid source identity boundary"));
+    let mut ids = Vec::with_capacity(candidates.len());
+    for candidate in &candidates {
+        let (kind, gateway, eid) = parts(&candidate.key);
+        if candidate.key.household_id() != hid || kind != source || gateway != gid {
+            return Err(ApiError::Internal(anyhow::anyhow!(
+                "source reservation mixes origins"
+            )));
+        }
+        if candidate.observed < now - Duration::days(30)
+            || candidate.observed > now + Duration::seconds(60)
+            || candidate.digest.len() != 64
+            || !candidate
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(ApiError::bad_request("invalid source identity boundary"));
+        }
+        ids.push(eid);
     }
-    let hid = key.household_id();
-    let (source, gid, eid) = parts(&key);
     // Only expired identity may be removed; never evict an eligible guard.
-    sqlx::query("DELETE FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4 AND dedupe_until<=$5")
-        .bind(hid).bind(source).bind(gid).bind(eid).bind(now).execute(&mut *conn).await?;
-    let prior:Option<(Option<String>,String)>=sqlx::query_as("SELECT payload_sha256,digest_kind FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
-        .bind(hid).bind(source).bind(gid).bind(eid).fetch_optional(&mut *conn).await?;
-    if let Some((hash, kind)) = prior {
-        if kind != "legacy_dns_unknown" && hash.as_deref() != Some(digest) {
-            return Err(ApiError::conflict(
-                "event_id already has a different payload",
-            ));
-        }
-        return Ok(None);
-    }
-    let legacy: Option<(DateTime<Utc>, Option<String>)> = if source == "dns" {
-        sqlx::query_as("SELECT observed_at,NULL::text FROM network_dns_events WHERE household_id=$1 AND event_id=$2").bind(hid).bind(eid).fetch_optional(&mut *conn).await?
+    sqlx::query("DELETE FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=ANY($4) AND dedupe_until<=$5")
+        .bind(hid).bind(source).bind(gid).bind(&ids).bind(now).execute(&mut *conn).await?;
+    let prior: Vec<(Uuid, Option<String>, String)> = sqlx::query_as("SELECT event_id,payload_sha256,digest_kind FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=ANY($4)")
+        .bind(hid).bind(source).bind(gid).bind(&ids).fetch_all(&mut *conn).await?;
+    let prior: HashMap<_, _> = prior
+        .into_iter()
+        .map(|(eid, hash, kind)| (eid, (hash, kind)))
+        .collect();
+    let legacy: Vec<(Uuid, DateTime<Utc>, Option<String>)> = if source == "dns" {
+        sqlx::query_as("SELECT event_id,observed_at,NULL::text FROM network_dns_events WHERE household_id=$1 AND event_id=ANY($2)").bind(hid).bind(&ids).fetch_all(&mut *conn).await?
     } else {
-        sqlx::query_as("SELECT observed_at,payload_sha256 FROM network_proxy_events WHERE household_id=$1 AND gateway_id=$2 AND event_id=$3").bind(hid).bind(gid).bind(eid).fetch_optional(&mut *conn).await?
+        sqlx::query_as("SELECT event_id,observed_at,payload_sha256 FROM network_proxy_events WHERE household_id=$1 AND gateway_id=$2 AND event_id=ANY($3)").bind(hid).bind(gid).bind(&ids).fetch_all(&mut *conn).await?
     };
-    if let Some((_, Some(ref hash))) = legacy {
-        if hash != digest {
-            return Err(ApiError::conflict(
-                "event_id already has a different payload",
-            ));
+    let legacy: HashMap<_, _> = legacy
+        .into_iter()
+        .map(|(eid, stamp, hash)| (eid, (stamp, hash)))
+        .collect();
+
+    let changed = || ApiError::conflict("event_id already has a different payload");
+    let lifetime = service::guard_lifetime(source);
+    let mut novel = Vec::with_capacity(candidates.len());
+    let mut guard_ids = Vec::new();
+    let mut guard_hashes = Vec::new();
+    let mut guard_stamps = Vec::new();
+    let mut guard_kinds = Vec::new();
+    for (eid, candidate) in ids.iter().zip(&candidates) {
+        let digest = candidate.digest.as_str();
+        if let Some((hash, kind)) = prior.get(eid) {
+            if kind != "legacy_dns_unknown" && hash.as_deref() != Some(digest) {
+                return Err(changed());
+            }
+            novel.push(false);
+            continue;
+        }
+        let stored = legacy.get(eid);
+        if let Some((_, Some(hash))) = stored {
+            if hash != digest {
+                return Err(changed());
+            }
+        }
+        novel.push(stored.is_none());
+        let (stamp, hash) = match stored {
+            Some((stamp, hash)) => (*stamp, hash.clone()),
+            None => (candidate.observed, Some(candidate.digest.clone())),
+        };
+        if stamp + lifetime > now {
+            guard_ids.push(*eid);
+            guard_hashes.push(hash);
+            guard_stamps.push(stamp);
+            guard_kinds.push(match (source, stored) {
+                ("dns", Some(_)) => "legacy_dns_unknown",
+                ("dns", None) => "dns_typed_v1",
+                _ => "proxy_instance_v1",
+            });
         }
     }
-    if legacy
-        .as_ref()
-        .is_some_and(|(stamp, _)| *stamp + Duration::days(30) + Duration::seconds(60) <= now)
-    {
-        return Ok(None);
+    if !guard_ids.is_empty() {
+        // DNS guards are pruned after the ingest has committed, not on every batch.
+        if source == "proxy" {
+            super::network_alert_db::prune_expired_admissions(conn, hid, source, now).await?;
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT admissions FROM network_alert_usage WHERE household_id=$1")
+                .bind(hid)
+                .fetch_one(&mut *conn)
+                .await?;
+        if count + guard_ids.len() as i64 > service::MAX_ADMISSIONS {
+            return Err(ApiError::status(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "network event replay guard cap",
+            ));
+        }
+        sqlx::query("INSERT INTO network_alert_admissions(household_id,source,source_gateway,event_id,payload_sha256,observed_at,dedupe_until,digest_kind) SELECT $1,$2,$3,g.event_id,g.hash,g.stamp,g.stamp+interval '2592060 seconds',g.kind FROM unnest($4::uuid[],$5::text[],$6::timestamptz[],$7::text[]) AS g(event_id,hash,stamp,kind)")
+            .bind(hid).bind(source).bind(gid).bind(&guard_ids).bind(&guard_hashes).bind(&guard_stamps).bind(&guard_kinds).execute(&mut *conn).await?;
     }
-    super::network_alert_db::prune_expired_admissions(conn, hid, now).await?;
-    let count: i64 =
-        sqlx::query_scalar("SELECT admissions FROM network_alert_usage WHERE household_id=$1")
-            .bind(hid)
-            .fetch_one(&mut *conn)
-            .await?;
-    if count >= service::MAX_ADMISSIONS {
-        return Err(ApiError::status(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "network event replay guard cap",
-        ));
-    }
-    let (stamp, hash, kind) = match &legacy {
-        Some((stamp, hash)) => (
-            *stamp,
-            hash.as_deref(),
-            if source == "dns" {
-                "legacy_dns_unknown"
-            } else {
-                "proxy_instance_v1"
-            },
-        ),
-        None => (
-            observed,
-            Some(digest),
-            if source == "dns" {
-                "dns_typed_v1"
-            } else {
-                "proxy_instance_v1"
-            },
-        ),
-    };
-    if stamp + Duration::days(30) + Duration::seconds(60) > now {
-        sqlx::query("INSERT INTO network_alert_admissions(household_id,source,source_gateway,event_id,payload_sha256,observed_at,dedupe_until,digest_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(hid).bind(source).bind(gid).bind(eid).bind(hash).bind(stamp).bind(stamp+Duration::days(30)+Duration::seconds(60)).bind(kind).execute(&mut *conn).await?;
-    }
-    if legacy.is_some() {
-        return Ok(None);
-    }
-    let transaction = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+    let transaction: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
         .fetch_one(conn)
         .await?;
-    Ok(Some(NovelSource {
-        key,
-        digest: digest.to_owned(),
-        transaction,
-        used: false,
-    }))
+    Ok(candidates
+        .into_iter()
+        .zip(novel)
+        .map(|(candidate, novel)| {
+            novel.then(|| NovelSource {
+                key: candidate.key,
+                digest: candidate.digest,
+                transaction: transaction.clone(),
+                used: false,
+            })
+        })
+        .collect())
 }
 
 pub(super) async fn evaluate_dns(
@@ -304,6 +355,10 @@ pub(super) async fn evaluate_dns(
         return Ok(());
     };
     if device.is_some_and(|id| id.is_nil()) {
+        return Ok(());
+    }
+    // Too late to have a replay guard, so it cannot be alerted on exactly once.
+    if observed + service::guard_lifetime("dns") <= now {
         return Ok(());
     }
     let deadline = observed + Duration::days(days);

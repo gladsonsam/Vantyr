@@ -33,7 +33,7 @@ export function logPlaceholder({
   filtering: boolean;
   total: number;
 }): string {
-  if (failed) return "The log couldn’t be loaded.";
+  if (failed) return "No log to show.";
   if (waiting) return "Loading…";
   if (filtering && total > 0) return "No lines match this filter.";
   return "Nothing has been logged yet.";

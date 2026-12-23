@@ -1,10 +1,12 @@
 import { Link } from "react-router-dom";
-import { ChevronDown, Globe } from "lucide-react";
+import { ChevronDown, Globe, ShieldCheck } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@vantyr/ui/components/dropdown-menu";
@@ -15,6 +17,7 @@ import {
   AGENT_POWER_ACTION_META,
   AGENT_QUICK_TOOL_META,
 } from "@/features/agent-detail/lib/agentActionMeta";
+import type { InternetBlocker } from "@/features/remote/lib/blocking";
 import { cn } from "@/lib/utils";
 
 const { wake: WAKE, lock: LOCK, restart: RESTART, shutdown: SHUTDOWN } = AGENT_POWER_ACTION_META;
@@ -97,6 +100,8 @@ interface AgentInternetActionProps {
   /** Only admins can change the internet policy; everyone else gets a link to the Blocking tab. */
   canChange: boolean;
   pending: boolean;
+  /** The rule elsewhere that decides, when the switch here can't. */
+  blocker: InternetBlocker | null;
   onRequestBlock: () => void;
   onAllow: () => void;
 }
@@ -107,6 +112,7 @@ export function AgentInternetAction({
   blocked,
   canChange,
   pending,
+  blocker,
   onRequestBlock,
   onAllow,
 }: AgentInternetActionProps) {
@@ -142,8 +148,18 @@ export function AgentInternetAction({
         {face}
         <ChevronDown className="opacity-60" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-52">
-        {blocked ? (
+      <DropdownMenuContent align="end" className={blocker ? "w-64" : "w-52"}>
+        {blocker ? (
+          <DropdownMenuGroup>
+            <DropdownMenuLabel className="font-normal">
+              <span className="block font-medium text-foreground">Blocked by {blocker.rule}</span>
+              That rule is for {blocker.appliesTo}.
+            </DropdownMenuLabel>
+            <DropdownMenuItem render={<Link to={blocker.to} />}>
+              <ShieldCheck /> Open rule
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+        ) : blocked ? (
           <DropdownMenuItem onClick={onAllow}>
             <Globe /> Allow internet
           </DropdownMenuItem>

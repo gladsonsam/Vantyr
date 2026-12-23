@@ -1,5 +1,6 @@
 import type { ApiClient } from "@/api";
-import { demoAgents, isoHoursAgo, isoMinutesAgo } from "@/demo/data";
+import { demoAgents, DEMO_NIGHT, isoHoursAgo, isoMinutesAgo } from "@/demo/data";
+import { asRecord } from "./helpers";
 
 type DemoAuditRow = {
   id: number;
@@ -76,6 +77,13 @@ function demoAuditRows(): DemoAuditRow[] {
     },
     { actor: "admin", client_ip: "10.0.3.5", action: "view_urls", status: "ok", detail: {} },
     {
+      actor: "network_gateway",
+      client_ip: null,
+      action: "network_action",
+      status: "ok",
+      detail: {},
+    },
+    {
       actor: "admin",
       client_ip: "10.0.3.5",
       action: "power_action",
@@ -101,14 +109,33 @@ export function demoAuditApi(): Partial<ApiClient> {
       );
       return { rows: rows.slice(0, params?.limit ?? 500) };
     },
-    agentSessionsAll: async () => ({
-      rows: demoAgents.map((a, i) => ({
-        id: i + 1,
-        agent_id: a.id,
-        agent_name: a.name,
-        connected_at: a.last_connected_at ?? isoHoursAgo(i + 1),
-        disconnected_at: a.online ? null : a.last_disconnected_at,
-      })),
-    }),
+    agentSessionsAll: async (params) => {
+      const only = asRecord(params).agentId;
+      return {
+        rows: demoAgents
+          .filter((a) => !only || a.id === only)
+          .flatMap((a, i) => {
+            const row = { agent_id: a.id, agent_name: a.name };
+            const connected = a.last_connected_at ?? isoHoursAgo(i + 1);
+            const hours = (before: number) =>
+              new Date(Date.parse(connected) - before * 3_600_000).toISOString();
+            // Newest first: now or last, then the day before with a night in between.
+            return [
+              {
+                ...row,
+                id: i * 2 + 1,
+                connected_at: hours(DEMO_NIGHT.to),
+                disconnected_at: a.online ? null : a.last_disconnected_at,
+              },
+              {
+                ...row,
+                id: i * 2 + 2,
+                connected_at: hours(26),
+                disconnected_at: hours(DEMO_NIGHT.from),
+              },
+            ];
+          }),
+      };
+    },
   };
 }

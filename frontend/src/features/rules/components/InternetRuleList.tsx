@@ -9,6 +9,7 @@ export type InternetRuleAction = "schedule" | "delete";
 /** One row per internet block rule: who it blocks and when. */
 export function InternetRuleList({
   rules,
+  linkedId,
   groups,
   agentsById,
   switchesDisabled,
@@ -16,6 +17,8 @@ export function InternetRuleList({
   onAction,
 }: {
   rules: InternetBlockRule[];
+  /** The rule the address points at. */
+  linkedId: number | null;
   groups: AgentGroup[];
   agentsById: Record<string, Agent>;
   switchesDisabled: boolean;
@@ -30,6 +33,7 @@ export function InternetRuleList({
           <RuleRow
             key={r.id}
             enabled={r.enabled}
+            linked={r.id === linkedId}
             icon={Globe}
             switchLabel={`Enable rule ${title}`}
             switchDisabled={switchesDisabled}

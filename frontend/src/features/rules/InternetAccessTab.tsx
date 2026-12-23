@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import { Globe } from "lucide-react";
 import { ConfirmDeleteDialog } from "@/components/common/ConfirmDeleteDialog";
 import { errorText } from "@/api";
@@ -49,6 +50,9 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
     [groups, agentsById],
   );
   const list = useRuleListView(rules, haystack);
+  // A device blocked by a rule links to that rule.
+  const [params] = useSearchParams();
+  const linkedId = Number(params.get("rule")) || null;
 
   const openCreate = () => {
     create.reset();
@@ -135,6 +139,7 @@ export function InternetAccessTab({ groups, agents }: InternetAccessTabProps) {
       rows={
         <InternetRuleList
           rules={list.displayed}
+          linkedId={linkedId}
           groups={groups}
           agentsById={agentsById}
           switchesDisabled={toggle.isPending}

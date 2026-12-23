@@ -216,18 +216,18 @@ pub async fn history_blob(
                 .into_response()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Only a confirmed missing path under an available, trusted root is
-            // orphan evidence. Permission/I/O/path safety errors preserve rows.
-            if let Err(e) = db::frames::delete_orphaned_screen_frame(&s.db, id, frame_id).await {
-                tracing::warn!(error = %e, %id, frame_id, "failed to delete orphaned screen_frames row");
-            }
-            (StatusCode::NOT_FOUND, "Frame blob missing").into_response()
+            // The row stays: a missing file usually means the picture folder is not the
+            // one it was written to, and the picture returns with the right folder.
+            crate::error::api_json_error(
+                StatusCode::NOT_FOUND,
+                "picture_missing",
+                "The picture file is no longer in the server's screen history folder.",
+            )
         }
         Err(e) => ApiError::Internal(e.into()).into_response(),
     }
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod thumb_tests {
     use super::*;

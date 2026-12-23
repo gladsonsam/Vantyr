@@ -59,12 +59,13 @@ import { VI } from "@/components/common/Icons";
 import { DashboardUserAvatar } from "@/features/users/DashboardUserAvatar";
 import { useServerVersionPayload } from "@/api/serverVersionStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
-import type { Agent, DashboardNavUser } from "@/api/types";
+import type { DashboardNavUser } from "@/api/types";
 import { AGENT_TAB_META, searchAgentTabs } from "@/features/agent-detail/lib/agentTabNav";
 import { DeviceSidebarNav } from "@/features/devices/components/DeviceSidebarNav";
-import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
+import { connectedCount, type DeviceRow } from "@/features/devices/lib/deviceModel";
 import { findDeviceRow, hasAgentTools } from "@/features/devices/lib/findDeviceRow";
-import { CommandMenu, type CommandPage } from "./CommandMenu";
+import { CommandMenu } from "./CommandMenu";
+import { ADD_REDIRECT, commandDevices, deepPages, type CommandTarget } from "./commandItems";
 
 const COLLAPSE_KEY = "sidebar-collapsed";
 
@@ -79,13 +80,11 @@ interface AppShellProps {
   showNetwork?: boolean;
   onOpenActivityLog?: () => void;
   onOpenNotifications?: () => void;
-  /** Devices offered by the ⌘K palette and counted on the nav item. */
-  agents?: Agent[];
-  /** Devices online across every kind (agent, DNS, proxy). Falls back to online agents when unknown. */
-  onlineDevices?: number;
-  /** Total devices listed on the Devices page, paired with `onlineDevices`. */
-  totalDevices?: number;
-  onSelectAgent?: (agentId: string) => void;
+  /** Every device, as the Devices page lists them: found by the ⌘K palette and counted in the menu. */
+  devices: DeviceRow[];
+  /** The list is still incomplete, so the menu shows no count yet. */
+  devicesLoading?: boolean;
+  onSelectDevice: (row: DeviceRow) => void;
   /**
    * Hide the breadcrumb bar and the page title block (the agent detail page
    * renders its own header). Sidebar and children stay.
@@ -307,13 +306,6 @@ function MainSidebarNav({ sections }: { sections: NavSection[] }) {
   ));
 }
 
-/** The device's menu while a device is open; the app's menu until its row is known. */
-function DeviceNav({ deviceKey, sections }: { deviceKey: string; sections: NavSection[] }) {
-  const { rows } = useDeviceRows();
-  const row = findDeviceRow(rows, deviceKey);
-  return row ? <DeviceSidebarNav row={row} /> : <MainSidebarNav sections={sections} />;
-}
-
 /** On a phone the menu is a sheet; choosing a page closes it. */
 function CloseMobileNavOnNavigate() {
   const { pathname, search } = useLocation();
@@ -322,35 +314,21 @@ function CloseMobileNavOnNavigate() {
   return null;
 }
 
-const EMPTY_AGENTS: NonNullable<AppShellProps["agents"]> = [];
-
-type CommandMenuProps = Parameters<typeof CommandMenu>[0];
-
 /**
  * ⌘K on any page of a device (Overview, DNS, Proxy, every agent tool) also lists that device's
- * tools, using the same names as the device's menu. Only mounted on device routes, so the
- * device list is not loaded anywhere else.
+ * tools, using the same names as the device's menu.
  */
-function DeviceCommandMenu({
-  deviceKey,
-  title,
-  ...menu
-}: Omit<CommandMenuProps, "tools"> & { deviceKey: string; title: string }) {
-  const navigate = useNavigate();
-  const { rows } = useDeviceRows();
-  const row = findDeviceRow(rows, deviceKey);
-  const tools = hasAgentTools(row)
-    ? {
-        heading: `Tools / ${row.label || title || "this device"}`,
-        onOverview: () => navigate(`/devices/${row.key}`),
-        items: searchAgentTabs("").map((tab) => ({
-          id: tab,
-          ...AGENT_TAB_META[tab],
-          onSelect: () => navigate(`/devices/${row.key}/agent?tab=${tab}`),
-        })),
-      }
-    : undefined;
-  return <CommandMenu {...menu} tools={tools} />;
+function deviceTools(row: DeviceRow | undefined, navigate: (to: string) => void) {
+  if (!hasAgentTools(row)) return undefined;
+  return {
+    heading: `Tools / ${row.label}`,
+    onOverview: () => navigate(`/devices/${row.key}`),
+    items: searchAgentTabs("").map((tab) => ({
+      id: tab,
+      ...AGENT_TAB_META[tab],
+      onSelect: () => navigate(`/devices/${row.key}/agent?tab=${tab}`),
+    })),
+  };
 }
 
 export function AppShell({
@@ -363,10 +341,9 @@ export function AppShell({
   showNetwork = false,
   onOpenActivityLog,
   onOpenNotifications,
-  agents = EMPTY_AGENTS,
-  onlineDevices,
-  totalDevices,
-  onSelectAgent,
+  devices,
+  devicesLoading = false,
+  onSelectDevice,
   hideTopBar = false,
 }: AppShellProps) {
   const { pathname, search } = useLocation();
@@ -408,22 +385,29 @@ export function AppShell({
     onOpenUsers,
     showNetwork,
     {
-      online: onlineDevices ?? agents.filter((agent) => agent.online).length,
-      total: totalDevices ?? agents.length,
+      online: devices.filter((row) => connectedCount(row) > 0).length,
+      total: devicesLoading ? 0 : devices.length,
     },
   );
-  const commandPages: CommandPage[] = sections.flatMap((section) =>
-    section.items.map((item) => ({
-      label: item.label,
-      icon: item.icon,
-      onSelect: () => navigate(item.path),
-    })),
-  );
-  commandPages.push({
-    label: "Account settings",
-    icon: UserCog,
-    onSelect: onShowPreferences,
-  });
+  const isAdmin = currentUser?.role === "admin";
+  const deeper = deepPages({ isAdmin, showNetwork });
+  const commandPages: CommandTarget[] = [
+    ...sections.flatMap((section) =>
+      section.items
+        // The palette names what the DNS entry opens: the query log.
+        .filter((item) => !deeper.some((page) => page.to === item.path))
+        .map((item) => ({ label: item.label, icon: item.icon, to: item.path })),
+    ),
+    ...deeper,
+    {
+      label: "Account settings",
+      keywords: ["password", "profile", "theme", "sign in"],
+      icon: UserCog,
+      to: "/account",
+      searchOnly: true,
+    },
+  ];
+  const openDevice = openDeviceKey ? findDeviceRow(devices, openDeviceKey) : undefined;
   const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null);
 
   const userLabel = currentUser
@@ -449,8 +433,9 @@ export function AppShell({
             ref={menuRef}
             className="relative gap-2 px-1 group-data-[collapsible=icon]:px-0"
           >
-            {openDeviceKey ? (
-              <DeviceNav deviceKey={openDeviceKey} sections={sections} />
+            {/* The app's menu stands in until the device's row is known. */}
+            {openDevice ? (
+              <DeviceSidebarNav row={openDevice} />
             ) : (
               <MainSidebarNav sections={sections} />
             )}
@@ -514,25 +499,19 @@ export function AppShell({
           </div>
         </SidebarInset>
 
-        {openDeviceKey ? (
-          <DeviceCommandMenu
-            deviceKey={openDeviceKey}
-            title={title}
-            open={commandOpen}
-            onOpenChange={setCommandOpen}
-            pages={commandPages}
-            agents={agents}
-            onSelectAgent={onSelectAgent}
-          />
-        ) : (
-          <CommandMenu
-            open={commandOpen}
-            onOpenChange={setCommandOpen}
-            pages={commandPages}
-            agents={agents}
-            onSelectAgent={onSelectAgent}
-          />
-        )}
+        <CommandMenu
+          open={commandOpen}
+          onOpenChange={setCommandOpen}
+          pages={commandPages}
+          actions={isAdmin && showNetwork ? [ADD_REDIRECT] : []}
+          tools={deviceTools(openDevice, navigate)}
+          devices={commandDevices(devices)}
+          onSelectDevice={(key) => {
+            const row = devices.find((candidate) => candidate.key === key);
+            if (row) onSelectDevice(row);
+          }}
+          onNavigate={navigate}
+        />
       </SidebarProvider>
     </TooltipProvider>
   );

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE agent_sessions s\n        SET disconnected_at = GREATEST(\n            o.connected_at,\n            (SELECT MAX(m.ts) FROM agent_metrics m\n             WHERE m.agent_id = o.agent_id AND m.ts BETWEEN o.connected_at AND o.until),\n            (SELECT MAX(w.ts) FROM window_events w\n             WHERE w.agent_id = o.agent_id AND w.ts BETWEEN o.connected_at AND o.until)\n        )\n        FROM (\n            SELECT a.id, a.agent_id, a.connected_at, COALESCE(\n                (SELECT MIN(n.connected_at) FROM agent_sessions n\n                 WHERE n.agent_id = a.agent_id AND n.connected_at > a.connected_at),\n                NOW()) AS until\n            FROM agent_sessions a\n            WHERE a.disconnected_at IS NULL\n        ) o\n        WHERE o.id = s.id\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "f1d5ef85e978929ca11ec2eaa104ad4814b6043ddec3ec5448d00168110689b8"
+}

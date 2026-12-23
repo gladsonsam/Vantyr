@@ -1,16 +1,11 @@
-import type { ReactNode } from "react";
 import { Navigate } from "react-router-dom";
 import { CopyValue } from "@/components/common/CopyValue";
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { SectionCard } from "@/components/common/SectionCard";
-import {
-  AvailabilityGate,
-  UnavailableSection,
-} from "@/features/network/components/AvailabilityGate";
+import { UnavailableSection } from "@/features/network/components/AvailabilityGate";
 import { PageLoading } from "@/features/network/components/PageLoading";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
-import type { ProxyView } from "@/features/network/runtime/types";
 import { useProxyAccessQuery, useProxyQuery } from "@/features/network/runtime/useRuntimeQueries";
 import { SignInCredentialsCard } from "./CredentialsCard";
 import { InspectionCard } from "./InspectionCard";
@@ -81,8 +76,11 @@ export function ProxyOverviewPage() {
   return <Navigate to="/network/proxy/sign-in" replace />;
 }
 
-/** Loads the proxy snapshot once for a page, or shows the standard loading, failed or unavailable state. */
-function ProxyGate({ children }: { children: (proxy: ProxyView) => ReactNode }) {
+/**
+ * HTTPS inspection: an explicit opt-in, not "working" until devices report trusting the authority. Old
+ * links go to Web protection on a server that can't do it.
+ */
+export function ProxyInspectionPage() {
   const query = useProxyQuery();
   if (query.isPending) return <PageLoading />;
   if (query.isError) {
@@ -93,21 +91,7 @@ function ProxyGate({ children }: { children: (proxy: ProxyView) => ReactNode }) 
       />
     );
   }
-  if (query.data.state === "unavailable") {
-    return <UnavailableSection title="HTTPS inspection" reason={query.data.reason} />;
-  }
-  return <>{children(query.data.data)}</>;
-}
-
-/** HTTPS inspection: an explicit opt-in, not "working" until devices report trusting the authority. */
-export function ProxyInspectionPage() {
-  return (
-    <ProxyGate>
-      {(proxy) => (
-        <AvailabilityGate title="HTTPS inspection" value={proxy.inspection}>
-          {(inspection) => <InspectionCard inspection={inspection} />}
-        </AvailabilityGate>
-      )}
-    </ProxyGate>
-  );
+  const inspection = query.data.state === "ready" ? query.data.data.inspection : null;
+  if (inspection?.state !== "ready") return <Navigate to="/network/proxy" replace />;
+  return <InspectionCard inspection={inspection.data} />;
 }

@@ -1,4 +1,4 @@
-import { requestJson, csrfHeaders, apiUrl } from "@/api/client";
+import { apiUrl, csrfHeaders, get, requestJson } from "@/api/client";
 
 export type MjpegStreamTuning = {
   jpegQ: number;
@@ -54,6 +54,10 @@ export interface ClipboardReply {
 }
 
 export const remoteEndpoints = {
+  /** When the newest picture of a running live screen was taken; null without one. Never starts it. */
+  agentScreenAge: (agentId: string): Promise<{ captured_at: string | null }> =>
+    get(`/agents/${encodeURIComponent(agentId)}/screen/age`),
+
   agentClipboard: (
     agentId: string,
     body: ClipboardRequest,

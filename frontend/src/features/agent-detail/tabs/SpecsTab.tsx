@@ -8,6 +8,7 @@ import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { CopyValue } from "@/components/common/CopyValue";
 import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { ResourceHistory } from "@/features/agent-detail/components/ResourceHistory";
+import { shortUserName } from "@/features/fleet/lib/fleetUtils";
 import {
   capabilityLabel,
   capabilityValueTone,
@@ -107,7 +108,7 @@ function SystemSpecs({ info }: { info: AgentInfo }) {
     { label: "Processor", value: formatProcessor(info) },
     { label: "Memory", value: formatMemoryGb(info.memory_total_mb) },
     { label: "Displays", value: formatDisplays(info.monitors) },
-    { label: "Signed in", value: info.current_user },
+    { label: "Signed in", value: shortUserName(info.current_user) || "Nobody" },
   ]);
   return (
     <SectionCard rows title="Specs">

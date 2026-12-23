@@ -44,9 +44,7 @@ async fn present(s: &AppState, id: Uuid, frame: i64) -> bool {
 }
 
 #[sqlx::test(migrations = false)]
-async fn blob_errors_preserve_rows_missing_files_heal_and_available_reads_preserve_bytes(
-    db: sqlx::PgPool,
-) {
+async fn reads_never_delete_rows_even_when_the_picture_file_is_missing(db: sqlx::PgPool) {
     let (s, id, _, _) = fixture(db).await;
     let reference = format!("{id}/20260101/{}.jpg", Uuid::new_v4());
     let frame = add(&s, id, &reference).await;
@@ -81,11 +79,22 @@ async fn blob_errors_preserve_rows_missing_files_heal_and_available_reads_preser
     );
     assert!(present(&s, id, frame).await);
     std::fs::remove_file(&path).unwrap();
+    for width in [None, Some(160)] {
+        let response = request_width(s.clone(), id, frame, width).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "picture_missing");
+        assert!(present(&s, id, frame).await);
+    }
+    std::fs::write(&path, jpeg).unwrap();
     assert_eq!(
         request(s.clone(), id, frame).await.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::OK,
+        "the picture is back as soon as its file is"
     );
-    assert!(!present(&s, id, frame).await);
     // The row lookup is still strictly scoped to the requested device.
     let another = add(&s, id, &reference).await;
     assert_eq!(

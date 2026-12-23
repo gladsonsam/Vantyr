@@ -95,6 +95,7 @@ fn stored_list(id: &str, format: ListFormatSpec, bytes: &[u8]) -> StoredList {
         sha256_hex: hex(&Sha256::digest(bytes)),
         byte_len: bytes.len(),
         source_url: None,
+        unavailable: false,
     }
 }
 

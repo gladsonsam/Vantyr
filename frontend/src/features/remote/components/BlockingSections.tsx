@@ -23,24 +23,13 @@ import {
   capabilityStatus,
 } from "@/features/agent-detail/lib/agentCapabilities";
 import {
-  blockSourceLabel,
   capabilityPhrase,
   deleteConsequence,
+  type InternetBlocker,
   resolvedScopeKind,
   scopeLabel,
 } from "@/features/remote/lib/blocking";
 import { cn } from "@/lib/utils";
-
-const RULES_LINK = (
-  <Button
-    variant="outline"
-    size="sm"
-    nativeButton={false}
-    render={<RouterLink to="/rules?tab=internet-access" />}
-  >
-    Open Rules
-  </Button>
-);
 
 /**
  * What the internet switch in the device header can't say: it didn't load, a rule elsewhere decides,
@@ -48,14 +37,12 @@ const RULES_LINK = (
  */
 export function InternetNotice({
   failed,
-  blocked,
-  source,
+  blocker,
   info,
   onReload,
 }: {
   failed: boolean;
-  blocked: boolean;
-  source: string | null;
+  blocker: InternetBlocker | null;
   info?: AgentInfo | null;
   onReload: () => void;
 }) {
@@ -66,14 +53,24 @@ export function InternetNotice({
         action={<RetryButton onClick={onReload} />}
       />
     );
-  const inherited = blocked ? blockSourceLabel(source) : null;
-  if (inherited)
+  if (blocker)
     return (
       <ActionNotice
         tone="warning"
-        title={`Internet is blocked by ${inherited}`}
-        action={RULES_LINK}
-      />
+        title={`Internet is blocked by ${blocker.rule}`}
+        action={
+          <Button
+            variant="outline"
+            size="sm"
+            nativeButton={false}
+            render={<RouterLink to={blocker.to} />}
+          >
+            Open rule
+          </Button>
+        }
+      >
+        That rule is for {blocker.appliesTo}.
+      </ActionNotice>
     );
   const problem = capabilityProblem(info, "network_blocking", "Internet blocking");
   return problem ? <ActionNotice tone="warning" title={problem} /> : null;

@@ -8,6 +8,7 @@ import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { PageLoading } from "@/features/network/components/PageLoading";
 import { QueryError } from "@/features/network/components/QueryError";
+import { LocalDnsSetup } from "@/features/network/overview/LocalDnsSetup";
 import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
 import { AddGatewayDialog } from "./AddGatewayDialog";
 import { GatewayList } from "./GatewayList";
@@ -27,7 +28,10 @@ export function NetworkGatewaysPage() {
         title="Gateways"
         actions={
           isAdmin && statuses.length > 0 ? (
-            <AddGatewayDialog household={household.id} onIssued={setIssued} />
+            <>
+              <LocalDnsSetup household={household.id} advanced />
+              <AddGatewayDialog household={household.id} onIssued={setIssued} />
+            </>
           ) : null
         }
       />
@@ -53,7 +57,7 @@ export function NetworkGatewaysPage() {
         />
       ) : (
         <SectionCard rows label="Gateways">
-          <GatewayList statuses={statuses} />
+          <GatewayList household={household.id} statuses={statuses} />
         </SectionCard>
       )}
       <IssuedTokenDialog issued={issued} onClose={() => setIssued(null)} />

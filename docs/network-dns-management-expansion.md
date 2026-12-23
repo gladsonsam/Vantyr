@@ -55,9 +55,9 @@ block-page and gateway-details URLs continue to work.
   trust anchors. Invalid or unverifiable recursive answers fail closed. Local
   records remain local. Shaped IPv6 responses do not retain an AD assertion.
 - **Query retention:** versioned household age/count choices bounded by the
-  process-wide privacy ceilings. Shortening applies immediately and on ingest,
-  reads, statistics and the bounded idle-household sweep, including existing
-  alert-payload retirement. Defaults remain seven days and 5,000 queries unless
+  process-wide privacy ceilings. Shortening applies immediately, on ingest and
+  in the idle-household sweep, including existing alert-payload retirement; reads
+  and statistics hide lookups past the age limit. Defaults are seven days and 1,000,000 queries unless
   the operator configures different process ceilings. A count cap can remove
   observations before the selected age. Deleted data cannot be recovered by
   increasing a setting later.

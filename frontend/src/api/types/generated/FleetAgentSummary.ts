@@ -6,7 +6,12 @@ export type FleetAgentSummary = {
 /**
  * Sanitized by [`sanitize_fleet_info`]; typed as the shape that allowlist keeps.
  */
-info: AgentInfo | null, info_reported_at: string | null, last_window: FleetWindow | null, internet_blocked: boolean, 
+info: AgentInfo | null, info_reported_at: string | null, 
+/**
+ * The window in front, or the last one seen when the device is offline. `null` when the
+ * device is online and has not reported a window since it started or came back.
+ */
+last_window: FleetWindow | null, internet_blocked: boolean, 
 /**
  * Scope of the always-on rule that applies: `all`, `group` or `agent`.
  */

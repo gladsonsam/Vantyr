@@ -37,6 +37,41 @@ export function stripWww(hostname: string): string {
   return h.toLowerCase().startsWith("www.") ? h.slice(4) : h;
 }
 
+/**
+ * One row per website. The server groups by exact address and by category, so a site comes back once
+ * more for "www." and again for the time before it was given a category.
+ */
+export function mergeSites<
+  T extends {
+    hostname: string;
+    category_key: string | null;
+    time_ms: number;
+    visit_count: number;
+    last_ts: string;
+  },
+>(rows: T[]): T[] {
+  const uncategorized = (row: T) => !row.category_key || row.category_key === "uncategorized";
+  const sites = new Map<string, T>();
+  for (const row of rows) {
+    const hostname = stripWww(row.hostname).toLowerCase().replace(/\.$/, "");
+    const same = sites.get(hostname);
+    if (!same) {
+      sites.set(hostname, { ...row, hostname });
+      continue;
+    }
+    // The category it has now names it, not the "uncategorized" it started with.
+    const [older, newer] = same.last_ts < row.last_ts ? [same, row] : [row, same];
+    sites.set(hostname, {
+      ...(uncategorized(newer) ? older : newer),
+      hostname,
+      time_ms: (Number(same.time_ms) || 0) + (Number(row.time_ms) || 0),
+      visit_count: (Number(same.visit_count) || 0) + (Number(row.visit_count) || 0),
+      last_ts: newer.last_ts,
+    });
+  }
+  return [...sites.values()].sort((a, b) => b.time_ms - a.time_ms);
+}
+
 /** Enabled UT1 categories as sorted select options. */
 export function toCategoryOptions(res: {
   categories: { key: string; label?: string; enabled: boolean }[];

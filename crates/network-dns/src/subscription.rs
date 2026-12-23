@@ -39,7 +39,7 @@ use vantyr_network_subscriptions::validate::{
 };
 
 use crate::config::{ListFormatSpec, SubscriptionSettings, SubscriptionSourceSpec};
-use crate::filter::{prepare as prepare_filter, FilterError};
+use crate::filter::{prepare_over, FilterError, FilterMaterial, MissingContent};
 use crate::server::{DnsServer, ReloadError};
 
 /// Default integrator reaction tick. The fetcher still enforces each source's
@@ -126,7 +126,13 @@ pub struct AppliedStatus {
     pub filter_generation: u64,
     pub filter_identity: String,
     pub applied_at: Option<DateTime<Utc>>,
+    /// The newest list contents could not be applied. Cleared by the next
+    /// successful apply. Download problems are only on the list itself.
     pub last_error: Option<String>,
+    /// The cache pointer could not be saved. Everything is applied, but a
+    /// restart downloads the lists again.
+    #[serde(default)]
+    pub cache_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -190,7 +196,7 @@ struct FetcherEntry {
 }
 
 struct StagedInner {
-    entries: Vec<(String, Arc<Fetcher<FormatValidator>>)>,
+    entries: Vec<(SubscriptionSourceSpec, Arc<Fetcher<FormatValidator>>)>,
     cache: PathBuf,
     activated: std::sync::atomic::AtomicBool,
 }
@@ -208,6 +214,22 @@ impl Drop for StagedInner {
 #[derive(Clone)]
 pub struct StagedManaged {
     inner: Arc<StagedInner>,
+}
+
+impl StagedManaged {
+    fn source(&self, spec: &SubscriptionSourceSpec) -> Option<Arc<Fetcher<FormatValidator>>> {
+        self.inner
+            .entries
+            .iter()
+            .find(|(staged, _)| same_source(staged, spec))
+            .map(|(_, fetcher)| fetcher.clone())
+    }
+}
+
+/// Whether both specs name the same content. Interval, age limit and labels may
+/// differ; another URL or format never reuses downloaded bytes.
+pub(crate) fn same_source(left: &SubscriptionSourceSpec, right: &SubscriptionSourceSpec) -> bool {
+    left.id == right.id && left.url == right.url && left.format == right.format
 }
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -418,7 +440,15 @@ pub struct SubscriptionRuntime {
     /// The cache root the currently applied managed specs were bound to. On a
     /// restart this is the discovered ACTIVE cache, not the bare root.
     managed_cache_root: Mutex<PathBuf>,
+    /// Lists whose newest content is downloaded but not part of the applied
+    /// filter, with the reason.
+    held_back: Mutex<BTreeMap<String, String>>,
+    /// What the last successful combine was built from, so an idle tick does
+    /// not compile hundreds of thousands of unchanged rules again.
+    combined: Mutex<Option<(u64, ContentVersions)>>,
 }
+
+type ContentVersions = BTreeMap<String, Option<String>>;
 
 impl SubscriptionRuntime {
     /// Build fetchers from small settings. Cache files hold bytes, not config.
@@ -479,6 +509,8 @@ impl SubscriptionRuntime {
             ticks: AtomicU64::new(0),
             factory,
             active_caches: Mutex::new(BTreeSet::new()),
+            held_back: Mutex::new(BTreeMap::new()),
+            combined: Mutex::new(None),
         })
     }
 
@@ -660,6 +692,18 @@ impl SubscriptionRuntime {
         &self,
         specs: &[SubscriptionSourceSpec],
     ) -> Result<StagedManaged, FilterError> {
+        self.stage_managed_after(specs, None)
+    }
+
+    /// [`Self::stage_managed`], also carrying over what an earlier attempt that
+    /// could not be applied already downloaded. Every source that is unchanged
+    /// (same id, URL and format) keeps its last good content, due time and
+    /// backoff, so staging an edit never downloads it again.
+    pub(crate) fn stage_managed_after(
+        &self,
+        specs: &[SubscriptionSourceSpec],
+        earlier: Option<&StagedManaged>,
+    ) -> Result<StagedManaged, FilterError> {
         self.reclaim_owned_inactive();
         let serial = STAGE_SEQ.fetch_add(1, Ordering::SeqCst);
         // The instance id makes the path proof-owned and collision-free even
@@ -685,7 +729,15 @@ impl SubscriptionRuntime {
         for spec in specs {
             let fetcher = (self.factory)(spec, &cache, self.trusted_ca_pem.as_deref())
                 .map_err(|error| FilterError::Io(error.to_string()))?;
-            entries.push((spec.id.clone(), Arc::new(fetcher)));
+            if let Some(donor) = self
+                .active_source(spec)
+                .or_else(|| earlier.and_then(|staged| staged.source(spec)))
+            {
+                fetcher
+                    .adopt(&spec.id, &donor)
+                    .map_err(|error| FilterError::Io(error.to_string()))?;
+            }
+            entries.push((spec.clone(), Arc::new(fetcher)));
         }
         Ok(StagedManaged {
             inner: Arc::new(StagedInner {
@@ -696,6 +748,51 @@ impl SubscriptionRuntime {
         })
     }
 
+    /// The active managed fetcher for exactly this source, if there is one.
+    fn active_source(
+        &self,
+        spec: &SubscriptionSourceSpec,
+    ) -> Option<Arc<Fetcher<FormatValidator>>> {
+        if !self.managed_ids.lock().unwrap().contains(&spec.id)
+            || !self
+                .specs
+                .lock()
+                .unwrap()
+                .get(&spec.id)
+                .is_some_and(|active| same_source(active, spec))
+        {
+            return None;
+        }
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.id == spec.id)
+            .map(|entry| entry.fetcher.clone())
+    }
+
+    /// Enabled staged sources with no usable content yet. Only these are worth
+    /// a download before an edit is applied: the integrator refreshes the rest
+    /// when they are due.
+    pub(crate) fn staged_missing(staged: &StagedManaged) -> Vec<String> {
+        staged
+            .inner
+            .entries
+            .iter()
+            .filter(|(spec, fetcher)| {
+                spec.enabled
+                    && fetcher
+                        .status(&spec.id)
+                        .map_or(true, |report| report.content_version.is_none())
+            })
+            .map(|(spec, _)| spec.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn is_staged(staged: &StagedManaged, id: &str) -> bool {
+        staged.inner.entries.iter().any(|(spec, _)| spec.id == id)
+    }
+
     /// Download staged candidates only; active fetchers stay untouched.
     pub async fn staged_refresh(
         staged: &StagedManaged,
@@ -704,11 +801,7 @@ impl SubscriptionRuntime {
     ) -> Vec<String> {
         let mut errors = Vec::new();
         for id in ids {
-            let Some((_, fetcher)) = staged
-                .inner
-                .entries
-                .iter()
-                .find(|(candidate, _)| candidate == id)
+            let Some((_, fetcher)) = staged.inner.entries.iter().find(|(spec, _)| spec.id == *id)
             else {
                 errors.push(format!("{id}: staged source is absent"));
                 continue;
@@ -729,7 +822,7 @@ impl SubscriptionRuntime {
             .inner
             .entries
             .iter()
-            .find(|(candidate_id, _)| candidate_id == id)
+            .find(|(spec, _)| spec.id == id)
             .ok_or_else(|| FilterError::Invalid(format!("staged source {id} is absent")))?
             .1
             .last_good_bytes(id)
@@ -740,8 +833,8 @@ impl SubscriptionRuntime {
     /// fetchers already hold validated candidates; transferring them (and
     /// taking ownership of their cache) cannot fail. The active locator is
     /// updated atomically so a fresh runtime can find this exact cache. If
-    /// locator persistence/removal fails, the live bundle remains usable and
-    /// the bounded runtime diagnostic is included in management status reports.
+    /// locator persistence/removal fails, the live bundle remains usable and a
+    /// bounded `cache_error` is kept in the runtime status.
     pub fn activate_staged(&self, staged: StagedManaged, specs: &[SubscriptionSourceSpec]) {
         let mut managed = self.managed_ids.lock().unwrap();
         let mut entries = self.entries.lock().unwrap();
@@ -750,13 +843,13 @@ impl SubscriptionRuntime {
         faults.retain(|fault| !managed.contains(&fault.id));
         managed.clear();
         let mut specs_map = self.specs.lock().unwrap();
-        for (id, fetcher) in &staged.inner.entries {
+        for (spec, fetcher) in &staged.inner.entries {
             entries.push(FetcherEntry {
-                id: id.clone(),
+                id: spec.id.clone(),
                 fetcher: fetcher.clone(),
                 cache_root: staged.inner.cache.clone(),
             });
-            managed.insert(id.clone());
+            managed.insert(spec.id.clone());
         }
         for spec in specs {
             // Applied specs are durable truth even when a source is disabled.
@@ -765,11 +858,12 @@ impl SubscriptionRuntime {
         if staged.inner.entries.is_empty() {
             // No active managed cache exists any more; do not leave an empty
             // candidate directory on every deactivation.
-            if let Err(error) = std::fs::remove_file(self.root.join(ACTIVE_LOCATOR)) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    self.record_error(format!("active cache locator removal failed: {error}"));
-                }
-            }
+            self.record_cache_error(
+                std::fs::remove_file(self.root.join(ACTIVE_LOCATOR))
+                    .err()
+                    .filter(|error| error.kind() != std::io::ErrorKind::NotFound)
+                    .map(|error| format!("active cache locator removal failed: {error}")),
+            );
             self.active_caches.lock().unwrap().clear();
             *self.managed_cache_root.lock().unwrap() = self.root.clone();
             staged.inner.activated.store(false, Ordering::SeqCst);
@@ -782,12 +876,13 @@ impl SubscriptionRuntime {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
             let locator = format!("{CACHE_META_VERSION}\n{name}\n{digest}\n");
-            if let Err(error) = atomic_write(&self.root.join(ACTIVE_LOCATOR), &locator) {
-                // The bundle is already durable and the in-memory fetchers
-                // remain usable, but restart may lose this cache binding.
-                // Surface that degradation without freshening content age.
-                self.record_error(format!("active cache locator write failed: {error}"));
-            }
+            // The bundle is already durable and the in-memory fetchers remain
+            // usable, but a restart may lose this cache binding.
+            self.record_cache_error(
+                atomic_write(&self.root.join(ACTIVE_LOCATOR), &locator)
+                    .err()
+                    .map(|error| format!("active cache locator write failed: {error}")),
+            );
             // Exactly one managed cache is active after a valid switch; the
             // previous one becomes reclaimable only from this point on.
             let mut active = self.active_caches.lock().unwrap();
@@ -929,13 +1024,23 @@ impl SubscriptionRuntime {
             filter_identity: status.filter_identity.clone(),
             applied_at: None,
             last_error: None,
+            cache_error: None,
         };
     }
 
-    /// Record a bounded bootstrap diagnostic that must stay visible even
-    /// though the applied bundle itself is healthy.
-    pub fn record_error(&self, detail: impl AsRef<str>) {
-        self.applied.lock().unwrap().last_error = Some(bounded(detail));
+    fn record_cache_error(&self, detail: Option<String>) {
+        if let Some(detail) = &detail {
+            tracing::warn!("{detail}");
+        }
+        self.applied.lock().unwrap().cache_error = detail.map(bounded);
+    }
+
+    /// Replace the lists whose newest content is not part of the applied filter.
+    pub(crate) fn set_held_back(&self, held_back: BTreeMap<String, String>) {
+        *self.held_back.lock().unwrap() = held_back
+            .into_iter()
+            .map(|(id, reason)| (id, bounded(reason)))
+            .collect();
     }
 
     pub fn handle(&self) -> SubscriptionHandle {
@@ -948,19 +1053,25 @@ impl SubscriptionRuntime {
         }
     }
 
-    /// Validated cache bytes for one configured source. No network I/O here.
+    /// Validated cache bytes for one configured source. No network I/O here. A
+    /// quarantined cache has none; an unknown source is an error.
     pub fn last_good(&self, id: &str) -> Result<Option<Vec<u8>>, FilterError> {
-        self.entries
+        let fetcher = self
+            .entries
             .lock()
             .unwrap()
             .iter()
             .find(|entry| entry.id == id)
-            .ok_or_else(|| {
-                FilterError::Invalid(format!("subscription source {id} is quarantined"))
-            })?
-            .fetcher
-            .last_good_bytes(id)
-            .map_err(|error| FilterError::Io(error.to_string()))
+            .map(|entry| entry.fetcher.clone());
+        match fetcher {
+            Some(fetcher) => fetcher
+                .last_good_bytes(id)
+                .map_err(|error| FilterError::Io(error.to_string())),
+            None if self.faults.lock().unwrap().iter().any(|f| f.id == id) => Ok(None),
+            None => Err(FilterError::Invalid(format!(
+                "subscription source {id} has no fetcher"
+            ))),
+        }
     }
 
     /// Start the one integrator task. A second call is a no-op. `server` is a
@@ -1060,11 +1171,33 @@ impl SubscriptionRuntime {
                 continue;
             };
             match fetcher.refresh(id, force).await {
-                Ok(_) => {}
+                // Nothing was attempted for these.
+                Ok(_)
+                | Err(
+                    SubscriptionErrorKind::Disabled(_) | SubscriptionErrorKind::AbuseCooldown(..),
+                ) => {}
                 Err(error) => errors.push(format!("{id}: {error}")),
             }
         }
-        self.apply_combined(server, Utc::now(), errors);
+        for error in errors {
+            tracing::warn!("DNS list refresh failed: {error}");
+        }
+        self.apply_combined(server, Utc::now());
+    }
+
+    fn content_versions(&self) -> ContentVersions {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let report = entry.fetcher.status(&entry.id).ok();
+                (
+                    entry.id.clone(),
+                    report.and_then(|report| report.content_version),
+                )
+            })
+            .collect()
     }
 
     /// Rebuild a quarantined source from the cache root it was bound to. There
@@ -1185,6 +1318,18 @@ impl SubscriptionRuntime {
         errors
     }
 
+    /// Whether a source's own schedule allows a download now. A quarantined
+    /// source has no schedule and may always be retried.
+    pub(crate) fn is_due(&self, id: &str) -> bool {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.fetcher.status(id).ok())
+            .and_then(|report| report.next_due_at)
+            .is_none_or(|due| due <= Utc::now())
+    }
+
     /// Download-only seeding helper; no DNS state is touched.
     pub async fn refresh_downloads(&self, force: bool) -> Vec<String> {
         let mut errors = Vec::new();
@@ -1206,79 +1351,88 @@ impl SubscriptionRuntime {
     /// Combine CURRENT settings with all last-good bytes and apply through the
     /// one material path. A bounded retry handles a concurrent local/controller
     /// commit that changed the bundle generation while material was prepared.
-    fn apply_combined(&self, server: &DnsServer, now: DateTime<Utc>, errors: Vec<String>) {
+    fn apply_combined(&self, server: &DnsServer, now: DateTime<Utc>) {
+        let result = self.try_apply_combined(server, now);
+        self.applied.lock().unwrap().last_error = result.err().map(bounded);
+    }
+
+    fn try_apply_combined(&self, server: &DnsServer, now: DateTime<Utc>) -> Result<(), String> {
         for _ in 0..MAX_RETRIES {
             // Capture the whole-bundle generation BEFORE reading any settings
             // or preparing material, and re-read both on every retry.
-            let basis = server.status().bundle_generation;
-            let config = server.local_config();
-            let effective = match server.management_state() {
+            let active = server.active_snapshot();
+            let basis = active.state.generation;
+            let config = &active.config;
+            let effective = match &active.management {
                 Some(management) => {
-                    match crate::management_worker::merge_config(&config, &management.config) {
-                        Ok(effective) => effective,
-                        Err(error) => {
-                            self.applied.lock().unwrap().last_error = Some(error.to_string());
-                            return;
-                        }
-                    }
+                    crate::management_worker::merge_config(config, &management.config)
+                        .map_err(|error| error.to_string())?
                 }
                 None => config.filter.clone(),
             };
-            let result =
-                prepare_filter(&effective, config.policy_revision, &|id| self.last_good(id));
-            match result {
-                Ok(Some((material, _snapshot))) => {
-                    match server.apply_filter_material(material, basis, now) {
-                        Ok(outcome) => {
-                            use crate::server::MaterialOutcome;
-                            let (generation, filter_generation) = match outcome {
-                                MaterialOutcome::Applied {
-                                    generation,
-                                    filter_generation,
-                                    ..
-                                }
-                                | MaterialOutcome::Unchanged {
-                                    generation,
-                                    filter_generation,
-                                    ..
-                                } => (generation, filter_generation),
-                            };
-                            let mut applied = self.applied.lock().unwrap();
-                            applied.generation = generation;
-                            applied.filter_generation = filter_generation;
-                            applied.filter_identity = material_identity_from_server(server);
-                            applied.applied_at = Some(now);
-                            // `last_error` is sticky until restart: a skipped
-                            // or successful later poll must not erase a real
-                            // download failure from the status view.
-                            if !errors.is_empty() {
-                                applied.last_error = Some(bounded(errors.join("; ")));
-                            }
-                            return;
+            let versions = self.content_versions();
+            // Local files are read again on every tick; downloads are compared.
+            if !effective.sources.iter().any(|source| source.enabled)
+                && *self.combined.lock().unwrap() == Some((basis, versions.clone()))
+            {
+                return Ok(());
+            }
+            let Some(prepared) = prepare_over(
+                &effective,
+                config.policy_revision,
+                &|id| self.last_good(id),
+                active.filter_material.as_ref(),
+                MissingContent::Reject,
+            )
+            .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            // The old filter is only kept alive by this handle and by queries
+            // in flight once the new one is published.
+            drop(active);
+            match server.apply_compiled_material(
+                prepared.material,
+                Some(prepared.snapshot),
+                basis,
+                now,
+            ) {
+                Ok(outcome) => {
+                    use crate::server::MaterialOutcome;
+                    let (generation, filter_generation) = match outcome {
+                        MaterialOutcome::Applied {
+                            generation,
+                            filter_generation,
+                            ..
                         }
-                        Err(ReloadError::StaleBasis { .. }) => continue,
-                        Err(error) => {
-                            self.applied.lock().unwrap().last_error =
-                                Some(bounded(error.to_string()));
-                            return;
-                        }
-                    }
+                        | MaterialOutcome::Unchanged {
+                            generation,
+                            filter_generation,
+                            ..
+                        } => (generation, filter_generation),
+                    };
+                    self.set_held_back(prepared.held_back);
+                    *self.combined.lock().unwrap() = Some((generation, versions));
+                    let mut applied = self.applied.lock().unwrap();
+                    applied.generation = generation;
+                    applied.filter_generation = filter_generation;
+                    applied.filter_identity = material_identity_from_server(server);
+                    applied.applied_at = Some(now);
+                    return Ok(());
                 }
-                Ok(None) => return,
-                Err(error) => {
-                    self.applied.lock().unwrap().last_error = Some(bounded(error.to_string()));
-                    return;
-                }
+                Err(ReloadError::StaleBasis { .. }) => continue,
+                Err(error) => return Err(error.to_string()),
             }
         }
-        self.applied.lock().unwrap().last_error = Some(
+        Err(
             "combined material basis changed too often; retrying on the next bounded tick"
                 .to_owned(),
-        );
+        )
     }
 
     /// Truthful per-source download state and what DNS actually applied.
     pub fn status(&self) -> (Vec<SourceStatus>, AppliedStatus) {
+        let held_back = self.held_back.lock().unwrap().clone();
         let mut sources: Vec<SourceStatus> = self
             .entries
             .lock()
@@ -1301,7 +1455,10 @@ impl SubscriptionRuntime {
                     stale: report.as_ref().is_some_and(|report| report.stale),
                     failure_count: report.as_ref().map_or(0, |report| report.failure_count),
                     cooldown_until: report.as_ref().and_then(|report| report.cooldown_until),
-                    last_error: report.as_ref().and_then(|report| report.last_error.clone()),
+                    last_error: report
+                        .as_ref()
+                        .and_then(|report| report.last_error.clone())
+                        .or_else(|| held_back.get(&entry.id).cloned()),
                     bytes: report.as_ref().map_or(0, |report| report.bytes as u64),
                     rule_count: report.as_ref().and_then(|report| report.rule_count),
                     content_version: report
@@ -1333,6 +1490,44 @@ impl SubscriptionRuntime {
         );
         sources.sort_by(|left, right| left.id.cmp(&right.id));
         (sources, self.applied.lock().unwrap().clone())
+    }
+
+    /// [`Self::status`] seen from the applied filter: a list that could not be
+    /// downloaded or combined says whether its previous rules are still in
+    /// force (`failed_with_last_good`) or it blocks nothing (`unavailable`).
+    pub(crate) fn status_over(
+        &self,
+        applied: Option<&FilterMaterial>,
+    ) -> (Vec<SourceStatus>, AppliedStatus) {
+        let held_back = self.held_back.lock().unwrap().clone();
+        let (mut sources, runtime) = self.status();
+        for source in &mut sources {
+            if source.download != "never_fetched" && !held_back.contains_key(&source.id) {
+                continue;
+            }
+            let enforced = applied.and_then(|material| {
+                let list = material
+                    .lists
+                    .iter()
+                    .find(|list| list.id == source.id && !list.unavailable)?;
+                let derived = material
+                    .derivation
+                    .lists
+                    .iter()
+                    .find(|derived| derived.id == source.id)?;
+                Some((list.byte_len as u64, derived.accepted_rules as u64))
+            });
+            source.download = match (enforced, &source.last_error) {
+                (Some(_), Some(_)) => "failed_with_last_good",
+                (Some(_), None) => "stale",
+                (None, Some(_)) => "unavailable",
+                (None, None) => continue,
+            }
+            .to_owned();
+            source.bytes = enforced.map_or(0, |(bytes, _)| bytes);
+            source.rule_count = enforced.map(|(_, rules)| rules);
+        }
+        (sources, runtime)
     }
 
     pub fn diagnostics(&self) -> RuntimeDiagnostics {
@@ -1379,6 +1574,8 @@ impl SubscriptionRuntime {
             active_caches: Mutex::new(BTreeSet::new()),
             instance_id: new_instance_id(),
             managed_cache_root: Mutex::new(PathBuf::new()),
+            held_back: Mutex::new(BTreeMap::new()),
+            combined: Mutex::new(None),
         }
     }
 }

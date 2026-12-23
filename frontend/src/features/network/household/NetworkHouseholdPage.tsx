@@ -1,7 +1,5 @@
-import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { UserRound } from "lucide-react";
-import { Button } from "@vantyr/ui/components/button";
 import { get } from "@/api/client";
 import { networkQueries } from "@/api/queries/network";
 import type { NetworkPerson } from "@/api/types";
@@ -30,7 +28,6 @@ function deviceNames(inventory: HouseholdInventory, person: NetworkPerson): stri
 
 function PeopleSection({ inventory }: { inventory: HouseholdInventory }) {
   const { persons, household, isAdmin } = inventory;
-  const { user } = useSession();
   const linked = useQuery({
     queryKey: ["network", household, "inventory", "people-directory"],
     queryFn: () =>
@@ -73,11 +70,6 @@ function PeopleSection({ inventory }: { inventory: HouseholdInventory }) {
                 person={person}
               />
             ) : null}
-            {hasAccount(person) && user?.role === "admin" ? (
-              <Button variant="ghost" size="sm" nativeButton={false} render={<Link to="/users" />}>
-                Manage
-              </Button>
-            ) : null}
           </div>
         );
       })}
@@ -88,6 +80,7 @@ function PeopleSection({ inventory }: { inventory: HouseholdInventory }) {
 /** People and what they use, then every device. Reads for all; writes for admins. */
 export function NetworkHouseholdPage() {
   const household = useNetworkHousehold();
+  const { user } = useSession();
   const isAdmin = useNetworkAdmin(household.id);
   const persons = useQuery(networkQueries.persons(household.id));
   const devices = useQuery(networkQueries.devices(household.id));
@@ -131,7 +124,8 @@ export function NetworkHouseholdPage() {
           ) : null
         }
       />
-      <PeopleSection inventory={inventory} />
+      {/* Dashboard administrators manage everyone on the People page. */}
+      {user?.role === "admin" ? null : <PeopleSection inventory={inventory} />}
       <HouseholdDevices inventory={inventory} />
     </div>
   );

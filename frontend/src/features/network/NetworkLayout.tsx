@@ -1,14 +1,14 @@
 import { PageOutlet } from "@/app/shell/PageOutlet";
-import { useContext, useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   Activity,
   Bell,
   ChevronDown,
   Globe,
+  House,
   KeyRound,
   LayoutDashboard,
-  MonitorSmartphone,
   Network,
   ScrollText,
   Server,
@@ -16,7 +16,7 @@ import {
   ShieldOff,
   Unplug,
   Router,
-  Users,
+  type LucideIcon,
 } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
@@ -32,41 +32,76 @@ import { NetworkScopeContext, useNetworkHousehold } from "./access/networkScope"
 import { useNetworkAdmin } from "./access/useNetworkAdmin";
 import { useNetworkAccess } from "./access/useNetworkAccess";
 import { PageLoading } from "./components/PageLoading";
-import { createHttpRuntime } from "./runtime/httpRuntime";
-import { NetworkRuntimeContext, unavailableRuntime } from "./runtime/NetworkRuntimeSource";
+import { HouseholdRuntime } from "./runtime/HouseholdRuntime";
 
-const GATEWAYS = { id: "gateways", to: "/network/gateways", label: "Gateways", icon: Server };
-
-/** What is used day to day first. The overview sits at "/network", so it only wins when nothing else does. */
-function primaryItems(isAdmin: boolean) {
-  return [
-    { id: "overview", to: "/network", label: "Overview", icon: LayoutDashboard },
-    ...(isAdmin
-      ? [
-          { id: "router", to: "/network/router", label: "Router", icon: Router },
-          { id: "clients", to: "/network/clients", label: "Devices", icon: MonitorSmartphone },
-        ]
-      : []),
-    { id: "household", to: "/network/household", label: "People", icon: Users },
-    { id: "requests", to: "/network/web-requests", label: "Web requests", icon: Activity },
-    ...(isAdmin
-      ? [
-          { id: "alerts", to: "/network/alerts", label: "Alerts", icon: Bell },
-          { id: "proxy", to: "/network/proxy", label: "Web protection", icon: Globe },
-        ]
-      : []),
-  ];
+interface NavItem {
+  id: string;
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  /** Other addresses that belong to this item. */
+  also?: string;
 }
 
-function advancedItems(isAdmin: boolean) {
-  if (!isAdmin) return [GATEWAYS];
-  return [
-    GATEWAYS,
-    { id: "policies", to: "/network/policies", label: "Policies", icon: ShieldCheck },
-    { id: "audit", to: "/network/audit", label: "Audit", icon: ScrollText },
-    { id: "access", to: "/network/access", label: "Access", icon: KeyRound },
-  ];
-}
+const OVERVIEW: NavItem = {
+  id: "overview",
+  to: "/network",
+  label: "Overview",
+  icon: LayoutDashboard,
+};
+const GATEWAYS: NavItem = {
+  id: "gateways",
+  to: "/network/gateways",
+  label: "Gateways",
+  icon: Server,
+};
+const HOUSEHOLD: NavItem = {
+  id: "household",
+  to: "/network/household",
+  label: "Household",
+  icon: House,
+};
+
+/**
+ * What is used day to day. DNS has its own place in the sidebar, and devices and people have their own
+ * pages there too. The overview sits at "/network", so it only wins when nothing else does.
+ */
+const ADMIN_ITEMS: NavItem[] = [
+  OVERVIEW,
+  {
+    id: "router",
+    to: "/network/router",
+    label: "Router",
+    icon: Router,
+    also: "/network/clients",
+  },
+  GATEWAYS,
+  {
+    id: "proxy",
+    to: "/network/proxy",
+    label: "Web protection",
+    icon: Globe,
+    also: "/network/web-requests",
+  },
+];
+
+const VIEWER_ITEMS: NavItem[] = [
+  OVERVIEW,
+  GATEWAYS,
+  { id: "requests", to: "/network/web-requests", label: "Web requests", icon: Activity },
+  HOUSEHOLD,
+];
+
+const ADVANCED_ITEMS: NavItem[] = [
+  HOUSEHOLD,
+  { id: "alerts", to: "/network/alerts", label: "Website alerts", icon: Bell },
+  { id: "policies", to: "/network/policies", label: "Policies", icon: ShieldCheck },
+  { id: "access", to: "/network/access", label: "Access", icon: KeyRound },
+  { id: "audit", to: "/network/audit", label: "Change history", icon: ScrollText },
+];
+
+const isUnder = (pathname: string, base: string | undefined) =>
+  base !== undefined && (pathname === base || pathname.startsWith(`${base}/`));
 
 /** One list, so exactly one item is ever current; "Advanced" adds the rarely used pages to it. */
 function SectionNav() {
@@ -74,14 +109,20 @@ function SectionNav() {
   const isAdmin = useNetworkAdmin(household.id);
   const { pathname } = useLocation();
   const [expanded, setExpanded] = useState(false);
-  const advanced = advancedItems(isAdmin);
-  const onAdvancedPage = advanced.some((item) => pathname.startsWith(item.to));
+  const advanced = isAdmin ? ADVANCED_ITEMS : [];
+  const onAdvancedPage = advanced.some((item) => isUnder(pathname, item.to));
   const open = expanded || onAdvancedPage;
-  const primary = primaryItems(isAdmin);
+  const primary = isAdmin ? ADMIN_ITEMS : VIEWER_ITEMS;
   return (
     <div className="flex items-center gap-1 max-lg:border-b lg:flex-col lg:items-stretch">
-      <SettingsNavLinks items={open ? [...primary, ...advanced] : primary} label="Network" />
-      {onAdvancedPage ? null : (
+      <SettingsNavLinks
+        items={open ? [...primary, ...advanced] : primary}
+        label="Network"
+        isActive={({ to }, path) =>
+          isUnder(path, to) || isUnder(path, primary.find((item) => item.to === to)?.also)
+        }
+      />
+      {onAdvancedPage || advanced.length === 0 ? null : (
         <button
           type="button"
           aria-expanded={open}
@@ -138,17 +179,6 @@ function EnrollDeviceLink() {
       </Link>
     </p>
   );
-}
-
-/**
- * Supplies the server-backed runtime (DNS events and statistics) for one household. When something
- * above already supplied a runtime (the demo environment), that one is kept.
- */
-function HouseholdRuntime({ householdId, children }: { householdId: string; children: ReactNode }) {
-  const inherited = useContext(NetworkRuntimeContext);
-  const http = useMemo(() => createHttpRuntime(householdId), [householdId]);
-  if (inherited !== unavailableRuntime) return <>{children}</>;
-  return <NetworkRuntimeContext.Provider value={http}>{children}</NetworkRuntimeContext.Provider>;
 }
 
 /**

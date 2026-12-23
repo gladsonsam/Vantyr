@@ -2902,6 +2902,20 @@ async fn api_key_observations_poll_connected_clients_and_scope_dns_history(pool:
     assert_eq!(status, 200, "{dns}");
     assert_eq!(dns["events"].as_array().unwrap().len(), 1);
     assert_eq!(dns["events"][0]["domain"], "current-device.example");
+    let log = format!("/api/network/households/{hid}/dns/events?device_id={did}");
+    let (status, page) = http.get(&log).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["rows"][0]["address_device_id"], json!(did));
+    // An API key cannot read Wi-Fi networks; the page explains it from this code.
+    let (status, refused) = http
+        .get(&format!(
+            "{}/sites/{SITE_A}/phone-networks",
+            controller_path(hid, cid)
+        ))
+        .await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "router_needs_password_login");
     // No ownership, trust, DNS policy mapping or enrolled connection is granted by observation.
     let connections: i64 =
         sqlx::query_scalar("SELECT count(*) FROM network_connections WHERE household_id=$1")
@@ -2940,6 +2954,7 @@ async fn api_key_observations_poll_connected_clients_and_scope_dns_history(pool:
         409,
         "shared source address must not borrow an identity"
     );
+    assert_eq!(http.get(&log).await.1["total"], 0);
     *fake.observed_clients.lock().unwrap() = json!([]);
     let row = connection_row(&pool, hid, cid).await.unwrap();
     super::router_observations::collect(&state, &row)
@@ -3034,6 +3049,49 @@ async fn agent_observations_join_dns_without_router_and_reject_stale_or_shared_a
     let outside = Http::new(&base, token, csrf);
     assert_eq!(outside.get(&path).await.0, 403);
     assert_eq!(outside.get(&dns_path).await.0, 403);
+    // The log names the household device behind that hardware address, only for
+    // lookups made since it has held the IP, and filters and counts by it.
+    let device: Uuid = sqlx::query_scalar("INSERT INTO network_devices(household_id,canonical_key,label,device_type) VALUES($1,'2cf05da8af07','Sitting room PC','computer') RETURNING id")
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let log = format!("/api/network/households/{hid}/dns/events");
+    let (status, page) = http.get(&log).await;
+    assert_eq!(status, 200, "{page}");
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["domain"], "current.example");
+    assert!(rows[0]["device_id"].is_null());
+    assert_eq!(rows[0]["address_device_id"], json!(device));
+    assert_eq!(rows[0]["address_device_label"], "Sitting room PC");
+    assert!(rows[1]["address_device_id"].is_null());
+    let (_, page) = http.get(&format!("{log}?device_id={device}")).await;
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["rows"][0]["domain"], "current.example");
+    let stats_path = format!("/api/network/households/{hid}/dns/stats");
+    let (status, stats) = http.get(&stats_path).await;
+    assert_eq!(status, 200, "{stats}");
+    assert_eq!(
+        stats["top_devices"],
+        json!([{"device_id":device,"count":1}])
+    );
+    assert_eq!(stats["unknown_device_queries"], 1);
+    let (_, stats) = http.get(&format!("{stats_path}?device_id={device}")).await;
+    assert_eq!(stats["total_queries"], 1, "{stats}");
+    // A merged connection is part of the device it was merged into.
+    let primary: Uuid = sqlx::query_scalar("INSERT INTO network_devices(household_id,canonical_key,label,device_type) VALUES($1,'2cf05da8af08','Whole PC','computer') RETURNING id")
+        .bind(hid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO network_device_links(household_id,primary_device_id,secondary_device_id,created_by) VALUES($1,$2,$3,$4)")
+        .bind(hid).bind(primary).bind(device).bind(admin).execute(&pool).await.unwrap();
+    for id in [primary, device] {
+        let (_, page) = http.get(&format!("{log}?device_id={id}")).await;
+        assert_eq!(page["total"], 1, "{page}");
+        assert_eq!(page["rows"][0]["address_device_id"], json!(primary));
+    }
     let raw: i64 =
         sqlx::query_scalar("SELECT count(*) FROM network_dns_events WHERE device_id IS NOT NULL")
             .fetch_one(&pool)
@@ -3063,6 +3121,9 @@ async fn agent_observations_join_dns_without_router_and_reject_stale_or_shared_a
         .await
         .unwrap();
     assert_eq!(http.get(&dns_path).await.0, 409);
+    let (_, page) = http.get(&log).await;
+    assert_eq!(page["total"], 2);
+    assert!(page["rows"][0]["address_device_id"].is_null(), "{page}");
     state.agents.connections.lock().remove(&other);
     assert_eq!(http.get(&dns_path).await.0, 200);
     state

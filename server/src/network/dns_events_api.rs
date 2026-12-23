@@ -4,11 +4,10 @@
 //!
 //! Nothing here publishes policy, claims enforcement or reports verification.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
@@ -16,13 +15,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
-use crate::http::{audit_ip, AuthUser};
+use crate::http::AuthUser;
 use crate::state::AppState;
 
 use super::dns_events_db;
 use super::dns_events_dto::{EventBatchBody, EventQueryParams, StatsQueryParams};
 use super::dns_events_service::{self, SearchOutcome, StatsOutcome};
-use super::{authz, gateway_api};
+use super::{authz, dns_client_devices};
 
 fn reject_json(rejection: JsonRejection) -> ApiError {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -58,7 +57,8 @@ pub async fn events_search(
     Query(params): Query<EventQueryParams>,
 ) -> ApiResult<Json<SearchOutcome>> {
     require_events_read(&s.db, user.user_id, hid).await?;
-    let mut result = dns_events_service::search(&s.db, hid, &params, Utc::now()).await?;
+    let holders = dns_client_devices::current(&s, hid).await?;
+    let mut result = dns_events_service::search(&s.db, hid, &params, &holders, Utc::now()).await?;
     super::dns_client_names::enrich(hid, &mut result.rows).await;
     Ok(Json(result))
 }
@@ -82,8 +82,9 @@ pub async fn events_stats(
         }
     };
 
+    let holders = dns_client_devices::current(&s, hid).await?;
     Ok(Json(
-        dns_events_service::stats(&s.db, hid, &params, device_ok, Utc::now()).await?,
+        dns_events_service::stats(&s.db, hid, &params, device_ok, &holders, Utc::now()).await?,
     ))
 }
 
@@ -92,7 +93,6 @@ pub async fn events_stats(
 pub async fn worker_ingest(
     State(s): State<Arc<AppState>>,
     headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Result<Json<EventBatchBody>, JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let body = body.map_err(reject_json)?.0;
@@ -100,22 +100,6 @@ pub async fn worker_ingest(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let outcome = dns_events_service::ingest(&s.db, bearer, body, Utc::now()).await?;
-
-    let ip = audit_ip(&headers, addr);
-    gateway_api::audit_worker(
-        &s,
-        outcome.household_id,
-        ip.as_deref(),
-        "network_dns_events_ingest",
-        json!({
-            "gateway_id": outcome.gateway_id,
-            "batch_id": outcome.batch_id,
-            "event_count": outcome.event_count,
-            "inserted": outcome.inserted,
-            "replayed": outcome.replayed,
-        }),
-    )
-    .await;
 
     Ok(Json(json!({
         "ok": true,

@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
+use chrono::{DateTime, TimeDelta, Utc};
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::control::capture_arbitration::{ActiveCapture, RetiredCaptures};
+use crate::control::capture_arbitration::{frame_geometry, ActiveCapture, RetiredCaptures};
 use crate::control::video_relay::{VideoPacket, VideoRelay};
 
 /// Normalised MJPEG viewer tuning (after clamping query params).
@@ -116,6 +117,20 @@ impl LiveMedia {
                 last_update: Instant::now(),
             },
         );
+    }
+
+    /// When the newest frame of the capture running now was received. A frame that is still
+    /// cached from an earlier capture does not count.
+    pub fn newest_frame_at(&self, agent_id: Uuid) -> Option<DateTime<Utc>> {
+        let active = self.mjpeg_active_capture.lock().get(&agent_id).copied()?;
+        let frame = self.frames.lock().get(&agent_id).cloned()?;
+        let capture = frame_geometry(&frame.jpeg)
+            .and_then(|geometry| geometry["capture_id"].as_str()?.parse::<Uuid>().ok());
+        if capture.is_some_and(|id| active.retired_capture_ids.contains(&Some(id))) {
+            return None;
+        }
+        let age = TimeDelta::from_std(frame.last_update.elapsed()).ok()?;
+        Some(Utc::now() - age)
     }
 
     /// Relay an H.264 frame to its viewers. It is also cached like a JPEG: control

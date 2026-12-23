@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::middleware::from_fn_with_state;
 use axum::Router;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -336,7 +336,7 @@ async fn auth_and_tenant_separation(pool: PgPool) {
     assert_eq!(row["evidence"], "network_observation");
     assert!(row["person_label"].is_null());
     assert_eq!(page["retention"]["keep_days"], 7);
-    assert_eq!(page["retention"]["cap_count"], 5000);
+    assert_eq!(page["retention"]["cap_count"], 1_000_000);
     assert_eq!(page["retention"]["stored_count"], 1);
     assert_eq!(page["unsupported_sources"], json!(["proxy", "agent"]));
     assert!(row.get("person_id").is_none());
@@ -844,10 +844,15 @@ async fn stats_counts_are_from_observations_only(pool: PgPool) {
             device_id: None,
         },
         false,
+        &[],
         now,
     )
     .await
     .unwrap();
+    assert_eq!(
+        exact.time_series.iter().map(|b| b.blocked).sum::<i64>(),
+        exact.blocked
+    );
     assert_eq!(
         exact.time_series.iter().map(|b| b.count).sum::<i64>(),
         exact.total_queries
@@ -870,7 +875,11 @@ async fn stats_counts_are_from_observations_only(pool: PgPool) {
         .map(|b| b["count"].as_i64().unwrap())
         .sum();
     assert_eq!(series_sum, 4, "time series must reconcile with total");
-    assert_eq!(stats["time_series"].as_array().unwrap().len(), 24);
+    let buckets = stats["time_series"].as_array().unwrap();
+    assert_eq!(buckets.len(), 24);
+    assert_eq!(buckets[23]["count"], 3);
+    assert_eq!(buckets[23]["blocked"], 1);
+    assert_eq!(buckets[21]["blocked"], 0);
     assert_eq!(stats["top_domains"][0]["name"], "a.example");
     assert_eq!(stats["top_domains"][0]["count"], 2);
     assert_eq!(stats["unknown_device_queries"], 2);
@@ -878,7 +887,7 @@ async fn stats_counts_are_from_observations_only(pool: PgPool) {
     assert_eq!(stats["top_devices"][0]["count"], 2);
 
     assert_eq!(stats["retention_days"], 7);
-    assert_eq!(stats["cap_count"], 5000);
+    assert_eq!(stats["cap_count"], 1_000_000);
     assert_eq!(stats["stored_count"], 4);
     let window_start: chrono::DateTime<Utc> =
         stats["window_start"].as_str().unwrap().parse().unwrap();
@@ -890,10 +899,8 @@ async fn stats_counts_are_from_observations_only(pool: PgPool) {
     assert_eq!(stats["unsupported_sources"], json!(["proxy", "agent"]));
     assert_eq!(stats["top_blocked"][0]["name"], "a.example");
     assert_eq!(stats["top_blocked"][0]["count"], 1);
-    assert_eq!(
-        stats["shortened"], true,
-        "last observation precedes the window end"
-    );
+    // The oldest of these lookups is a few hours old.
+    assert_eq!(stats["shortened"], true);
 
     let (_, hour) = http
         .get(&format!(
@@ -902,6 +909,7 @@ async fn stats_counts_are_from_observations_only(pool: PgPool) {
         .await;
     assert_eq!(hour["total_queries"], 3);
     assert_eq!(hour["time_series"].as_array().unwrap().len(), 12);
+    assert_eq!(hour["shortened"], false);
 
     let (_, month) = http
         .get(&format!(
@@ -1063,4 +1071,187 @@ async fn unassigned_owned_devices_can_report_activity_without_inferred_people(po
     assert_eq!(code, 200, "{page}");
     assert_eq!(page["total"], 1);
     assert!(page["rows"][0]["person_label"].is_null());
+}
+
+async fn insert_lookups(pool: &PgPool, hid: Uuid, gid: Uuid, count: i32, age: ChronoDuration) {
+    sqlx::query(
+        r"INSERT INTO network_dns_events
+          (household_id, gateway_id, event_id, observed_at, name, query_type,
+           protocol, allow, reason_code, cache_state)
+          SELECT $1, $2, gen_random_uuid(), $3::timestamptz - g * interval '1 millisecond',
+                 'bulk.example', 'A', 'udp', true, 'device_default', 'miss'
+          FROM generate_series(1, $4) g",
+    )
+    .bind(hid)
+    .bind(gid)
+    .bind(Utc::now() - age)
+    .bind(count)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn lookups(pool: &PgPool, hid: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM network_dns_events WHERE household_id = $1")
+        .bind(hid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn a_lower_limit_deletes_in_batches_and_ingest_keeps_to_it(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let gid = create_gateway(&http, hid, "dns").await;
+    let cred = issue_cred(&http, hid, gid, vec!["report_dns_events"]).await;
+    let send = |name: &'static str| {
+        let events = vec![event(
+            Uuid::new_v4(),
+            name,
+            Utc::now(),
+            true,
+            "device_default",
+            None,
+        )];
+        http.worker_paced(
+            "/worker/network/dns/events",
+            &cred,
+            batch(Uuid::new_v4(), hid, gid, events),
+        )
+    };
+
+    // More rows than one delete transaction takes, by count and by age.
+    insert_lookups(&pool, hid, gid, 4_500, ChronoDuration::hours(1)).await;
+    let path = format!("/api/network/households/{hid}/dns/privacy");
+    let (status, body) = Http::send(
+        http.builder(reqwest::Method::POST, &path)
+            .json(&json!({"expected_version": 0, "keep_days": 2, "max_queries": 3})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["max_query_limit"], 1_000_000);
+    // A delete that takes over five seconds finishes after the response.
+    for _ in 0..300 {
+        if lookups(&pool, hid).await == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lookups(&pool, hid).await, 3);
+
+    // The first ingest applies the count limit; the next few minutes may overshoot.
+    assert_eq!(send("first.example").await.0, 200);
+    assert_eq!(lookups(&pool, hid).await, 3);
+    assert_eq!(send("second.example").await.0, 200);
+    assert_eq!(lookups(&pool, hid).await, 4);
+    super::dns_events_retention::prune_dns_events(&pool)
+        .await
+        .unwrap();
+    assert_eq!(lookups(&pool, hid).await, 3);
+
+    // Rows past the age limit are never shown, and the next ingest deletes them.
+    insert_lookups(&pool, hid, gid, 5, ChronoDuration::days(3)).await;
+    let from = (Utc::now() - ChronoDuration::days(5)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let (status, page) = http
+        .get(&format!(
+            "/api/network/households/{hid}/dns/events?from={from}"
+        ))
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["retention"]["stored_count"], 3);
+    assert_eq!(send("third.example").await.0, 200);
+    assert_eq!(lookups(&pool, hid).await, 4);
+}
+
+#[sqlx::test]
+async fn an_event_batch_marks_the_gateway_seen_and_is_not_audited(pool: PgPool) {
+    let (base, _task) = spawn_router(pool.clone()).await;
+    let admin = insert_user(&pool, "admin", "admin").await;
+    let (token, csrf) = session_for(&pool, admin, "admin").await;
+    let http = Http::new(&base, token, csrf);
+    let hid = bootstrap_as(&http, "Home").await;
+    let gid = create_gateway(&http, hid, "dns").await;
+    let cred = issue_cred(&http, hid, gid, vec!["report_dns_events"]).await;
+    let audited = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM network_audit), (SELECT COUNT(*) FROM audit_log)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = audited().await;
+    for (last_seen, moved) in [
+        (None, true),
+        (Some(Utc::now() - ChronoDuration::seconds(20)), false),
+        (Some(Utc::now() - ChronoDuration::minutes(2)), true),
+    ] {
+        sqlx::query("UPDATE network_gateways SET last_seen_at = $2 WHERE id = $1")
+            .bind(gid)
+            .bind(last_seen)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events = vec![event(
+            Uuid::new_v4(),
+            "a.example",
+            Utc::now(),
+            true,
+            "device_default",
+            None,
+        )];
+        let (status, body) = http
+            .worker_paced(
+                "/worker/network/dns/events",
+                &cred,
+                batch(Uuid::new_v4(), hid, gid, events),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let seen: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT last_seen_at FROM network_gateways WHERE id = $1")
+                .bind(gid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(Utc::now() - seen < ChronoDuration::seconds(15), moved);
+    }
+    assert_eq!(audited().await, before);
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_0119_raises_only_the_old_maximum(pool: PgPool) {
+    let all = sqlx::migrate!("./migrations");
+    let before = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            all.iter().filter(|m| m.version < 119).cloned().collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before.run(&pool).await.unwrap();
+    for (name, max) in [("full", 5_000_i64), ("chosen", 300)] {
+        sqlx::query("WITH h AS (INSERT INTO network_households(name) VALUES($1) RETURNING id) INSERT INTO network_dns_retention_settings SELECT id,1,7,$2 FROM h")
+            .bind(name)
+            .bind(max)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    all.run(&pool).await.unwrap();
+    let after: Vec<(String, i64, i64)> = sqlx::query_as("SELECT h.name,s.max_queries,s.version FROM network_dns_retention_settings s JOIN network_households h ON h.id=s.household_id ORDER BY h.name")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        [
+            ("chosen".to_string(), 300, 1),
+            ("full".to_string(), 1_000_000, 2)
+        ]
+    );
 }

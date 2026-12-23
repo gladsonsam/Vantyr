@@ -571,14 +571,15 @@ async fn tombstones_thirty_day_boundary_and_hard_cap_backpressure(pool: PgPool) 
         db::counts(&mut tx, f.hid).await.unwrap().admissions,
         MAX_ADMISSIONS
     );
+    let forgotten = clock() + guard_lifetime("dns");
     assert_eq!(
-        db::prune_expired_admissions(&mut tx, f.hid, expiry - Duration::microseconds(1))
+        db::prune_expired_admissions(&mut tx, f.hid, "dns", forgotten - Duration::microseconds(1))
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        db::prune_expired_admissions(&mut tx, f.hid, expiry)
+        db::prune_expired_admissions(&mut tx, f.hid, "dns", forgotten)
             .await
             .unwrap(),
         1024

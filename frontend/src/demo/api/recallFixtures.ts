@@ -99,7 +99,7 @@ export function demoRange(opts: unknown): {
   buckets: number;
 } {
   const o = (opts ?? {}) as { from?: string; to?: string; limit?: number; buckets?: number };
-  const to = o.to ? new Date(o.to).getTime() : Date.now();
+  const to = Math.min(o.to ? new Date(o.to).getTime() : Infinity, Date.now());
   const from = o.from ? new Date(o.from).getTime() : to - 24 * 3600 * 1000;
   return {
     from,

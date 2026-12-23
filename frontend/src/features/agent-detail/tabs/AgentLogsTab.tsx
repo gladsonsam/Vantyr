@@ -11,14 +11,13 @@ import {
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { agentQueries } from "@/api/queries/agents";
-import { errorText } from "@/api";
 import { CopyTextButton } from "@/components/common/CopyTextButton";
 import { SectionCard } from "@/components/common/SectionCard";
 import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
 import { LogViewer } from "@/features/agent-detail/components/LogViewer";
 import { filterLog, logPlaceholder } from "@/features/agent-detail/lib/logView";
-import { logPollInterval, logRetry } from "@/features/agent-detail/lib/logPolling";
+import { logPollInterval, logProblem, logRetry } from "@/features/agent-detail/lib/logPolling";
 import { AuditTab } from "@/features/logs/AuditTab";
 import { cn } from "@/lib/utils";
 
@@ -68,12 +67,13 @@ function DeviceLog({ agentId, toggle }: { agentId: string; toggle: ReactNode }) 
   return (
     <div className="flex flex-col gap-4">
       {toggle}
-      {log.error ? (
+      {log.problem ? (
         <ActionNotice
-          title="Couldn’t load the log"
+          tone="warning"
+          title={log.problem.title}
           action={<RetryButton pending={log.refreshing} onClick={() => void log.refresh()} />}
         >
-          {log.error}
+          {log.problem.detail}
         </ActionNotice>
       ) : null}
       <SectionCard
@@ -195,7 +195,7 @@ function useAgentLogData(agentId: string, autoRefresh: boolean) {
   const [sourceId, setSourceId] = useState<string>("local_agent");
   const [refreshing, setRefreshing] = useState(false);
 
-  const sourcesQuery = useQuery(agentQueries.logSources(agentId));
+  const sourcesQuery = useQuery({ ...agentQueries.logSources(agentId), retry: logRetry });
   const sources = sourcesQuery.isError ? NO_SOURCES : (sourcesQuery.data?.sources ?? NO_SOURCES);
   const loadingSources = sourcesQuery.isFetching;
   // Fall back to the first source the agent offers when the current pick isn't one of them.
@@ -210,7 +210,7 @@ function useAgentLogData(agentId: string, autoRefresh: boolean) {
   });
   const logText = tailQuery.isError ? "" : (tailQuery.data?.text ?? "");
   const failure = sourcesQuery.error ?? tailQuery.error;
-  const error = failure ? errorText(failure) : null;
+  const problem = failure ? logProblem(failure) : null;
 
   /** Reload the tail, and the list of logs too when that is what failed. */
   const refresh = async () => {
@@ -230,7 +230,7 @@ function useAgentLogData(agentId: string, autoRefresh: boolean) {
     sources,
     loadingSources,
     logText,
-    error,
+    problem,
     refresh,
     tailFailed: tailQuery.isError,
     tailPending: tailQuery.isPending,

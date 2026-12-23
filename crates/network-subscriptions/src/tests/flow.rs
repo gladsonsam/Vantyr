@@ -307,6 +307,35 @@ async fn real_tls_conditional_get_last_good_and_restart_flow() {
     let healed = first_fetcher.status("public").unwrap();
     assert_eq!(healed.consecutive_failures, 0);
     assert!(healed.cooldown_until.is_none());
+    assert_eq!(healed.last_error, None);
+
+    // A second cache for the same URL takes over content, schedule and
+    // validators without any request, and can be reopened on its own.
+    let hits_before_adopt = state.hits.load(Ordering::SeqCst);
+    let adopted_dir = tempfile::tempdir().unwrap();
+    let adopted = fetcher(adopted_dir.path(), &base, &ca, &cfg, clock.clone());
+    adopted.adopt("public", &first_fetcher).unwrap();
+    assert_eq!(adopted.status("public").unwrap(), healed);
+    assert_eq!(
+        adopted.refresh("public", false).await.unwrap(),
+        FetchOutcome::Skipped
+    );
+    assert_eq!(state.hits.load(Ordering::SeqCst), hits_before_adopt);
+    drop(adopted);
+    let reopened = fetcher(adopted_dir.path(), &base, &ca, &cfg, clock.clone());
+    assert_eq!(
+        reopened.last_good_bytes("public").unwrap(),
+        first_fetcher.last_good_bytes("public").unwrap()
+    );
+    let mut moved = cfg.clone();
+    moved.sources[0].url.push_str("-moved");
+    let moved_dir = tempfile::tempdir().unwrap();
+    let moved = fetcher(moved_dir.path(), &base, &ca, &moved, clock.clone());
+    assert!(matches!(
+        moved.adopt("public", &first_fetcher),
+        Err(Error::CacheUrlMismatch(_))
+    ));
+    assert_eq!(moved.last_good_bytes("public").unwrap(), None);
 
     // Offline restart loads validated bytes; no request is made.
     let saved = first_fetcher.last_good_bytes("public").unwrap().unwrap();

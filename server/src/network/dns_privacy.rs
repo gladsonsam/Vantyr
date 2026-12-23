@@ -1,5 +1,9 @@
 //! Household-admin retention choices beneath the process-wide privacy ceilings.
-use super::{authz, db, dns_events_db, dns_events_retention::DnsEventRetention};
+use super::{
+    authz, db, dns_events_db,
+    dns_events_retention::{self, DnsEventRetention},
+    network_alert_retention,
+};
 use crate::{
     error::{ApiError, ApiResult},
     http::AuthUser,
@@ -13,6 +17,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,11 +97,12 @@ pub async fn save(
     sqlx::query("INSERT INTO network_dns_retention_settings(household_id,version,keep_days,max_queries) VALUES($1,$2,$3,$4) ON CONFLICT(household_id) DO UPDATE SET version=$2,keep_days=$3,max_queries=$4").bind(hid).bind(next).bind(body.keep_days).bind(body.max_queries).execute(&mut *tx).await?;
     let now = Utc::now();
     let cutoff = now - chrono::Duration::days(body.keep_days);
-    dns_events_db::prune_household_events(&mut tx, hid, cutoff, body.max_queries).await?;
+    network_alert_retention::shorten_dns(&mut tx, hid, now, body.keep_days).await?;
     dns_events_db::prune_household_batches(&mut tx, hid, cutoff, ceiling.max_batches_per_household)
         .await?;
     sqlx::query("INSERT INTO network_audit(household_id,actor,action,status,detail) VALUES($1,$2,'dns_retention_changed','ok',$3)").bind(hid).bind(&user.username).bind(serde_json::json!({"version":next,"keep_days":body.keep_days,"max_queries":body.max_queries})).execute(&mut *tx).await?;
     tx.commit().await?;
+    delete_past_limits(&state.db, hid).await;
     Ok(Json(View {
         version: next,
         keep_days: body.keep_days,
@@ -104,4 +110,17 @@ pub async fn save(
         max_keep_days: ceiling.max_age_days,
         max_query_limit: ceiling.max_per_household,
     }))
+}
+
+/// Lookups past the new age limit are hidden from the moment the setting is saved.
+/// Deleting up to two million rows takes a minute or so, so a large job finishes
+/// after the response; an interrupted one is picked up by ingest and the sweep.
+async fn delete_past_limits(pool: &sqlx::PgPool, hid: Uuid) {
+    let pool = pool.clone();
+    let task = tokio::spawn(async move {
+        if let Err(error) = dns_events_retention::enforce(&pool, hid, usize::MAX).await {
+            tracing::warn!(%error, "DNS lookups past the new limits were not all deleted");
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }

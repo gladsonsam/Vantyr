@@ -11,3 +11,18 @@ export function mergeLiveStatus(
 ): AgentLiveStatus {
   return { ...(prev ?? {}), ...patch };
 }
+
+/** A device clock this far behind the server's still dates its window before the connection. */
+const CLOCK_SKEW_MS = 60_000;
+
+/**
+ * Whether a stored window is what is open now. A device reports it again each time it connects, so
+ * one from before that belongs to an earlier session.
+ */
+export function isCurrentWindow(
+  reportedAt: string | null | undefined,
+  connectedAt: string | null | undefined,
+): boolean {
+  if (!reportedAt || !connectedAt) return true;
+  return !(Date.parse(reportedAt) < Date.parse(connectedAt) - CLOCK_SKEW_MS);
+}

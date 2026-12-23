@@ -2,7 +2,8 @@ import { useMemo } from "react";
 import { cn } from "@/lib/utils";
 import { AppMark } from "./AppMark";
 import { appNameOf } from "./activityBlocks";
-import { appColor, IDLE_APP } from "./appColor";
+import { isAbsent } from "./absence";
+import { appColor } from "./appColor";
 import type { DayStats } from "./dayStats";
 import { formatDuration, type Session } from "./sessionAggregator";
 import { fmtHour, fmtTime } from "./sessionTimeline";
@@ -17,7 +18,7 @@ interface Bounds {
 /** The hours the sessions cover, rounded out to whole hours, with a tick every few. */
 function useHours(sessions: Session[], bounds: Bounds | undefined) {
   return useMemo(() => {
-    const active = sessions.filter((s) => s.appName !== IDLE_APP);
+    const active = sessions.filter((s) => !isAbsent(s.appName));
     const spans = active.length > 0 ? active : sessions;
     const first = Math.min(...spans.map((s) => s.startTime.getTime()));
     const last = Math.max(...spans.map((s) => s.endTime.getTime()));
@@ -69,7 +70,7 @@ export function DayStrip({
       <div aria-hidden="true">
         <div className="relative h-8 overflow-hidden rounded-lg bg-muted/50">
           {sessions.map((s) => {
-            if (s.appName === IDLE_APP) return null;
+            if (isAbsent(s.appName)) return null;
             const left = place(s.startTime.getTime());
             const width = Math.max(place(s.endTime.getTime()) - left, 0.3);
             const alerted = Boolean(s.alertEvents?.length);

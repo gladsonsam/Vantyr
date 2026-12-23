@@ -59,7 +59,7 @@ function canonicalSource(s: DnsSubscriptionSource): string {
   });
 }
 
-/** In-memory DNS management for the demo gateway: seeded desired config v3, reported v2. */
+/** In-memory DNS management for the demo gateway: seeded with a config the gateway already runs. */
 export function demoDnsManagementApi(): Partial<ApiClient> {
   const seedConfig: DnsManagementConfig = {
     sources: [
@@ -76,7 +76,7 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
         id: "trackers",
         url: "https://lists.example.org/trackers.txt",
         format: "abp",
-        enabled: false,
+        enabled: true,
         interval_secs: 43_200,
         max_stale_secs: null,
         metadata: { title: "Example tracker list", publisher: "Example Org", license: "CC0-1.0" },
@@ -124,7 +124,12 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
     updated_by: "demo-user-admin",
   };
 
-  const reportedSha = fakeDigest({ ...seedConfig, selected_services: [] });
+  /** The gateway runs a saved change a few seconds later, like a real one. */
+  let running = desired;
+  function runningConfig(): DnsDesiredView {
+    if (Date.now() - Date.parse(desired.updated_at) > 4_000) running = desired;
+    return running;
+  }
   const sourceStatus: Record<string, DnsSourceStatus> = {
     "ads-basic": {
       id: "ads-basic",
@@ -151,7 +156,7 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
       stale: false,
       failure_count: 3,
       cooldown_until: ahead(30),
-      last_error: "connection timed out",
+      last_error: "response for source trackers exceeded the 8 MiB byte limit (9437184 bytes)",
       bytes: 412_160,
       rule_count: 9_870,
       downloaded_sha256: fakeDigest("trackers-body"),
@@ -185,17 +190,17 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
   }
 
   function view(): DnsManagementView {
+    const applied = runningConfig();
     return {
       desired: structuredClone(desired),
       delivery: [
         {
           gateway_id: GATEWAY,
-          delivered_version: 3,
-          delivered_sha256:
-            desired.config_version === 3 ? desired.body_sha256 : fakeDigest(seedConfig),
+          delivered_version: applied.config_version,
+          delivered_sha256: applied.body_sha256,
           delivered_at: ago(60 * 2),
-          reported_version: 2,
-          reported_sha256: reportedSha,
+          reported_version: applied.config_version,
+          reported_sha256: applied.body_sha256,
           reported_at: ago(0),
           status_received_at: ago(0),
         },
@@ -247,22 +252,23 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
           downloaded_sha256: null,
         },
     );
+    const applied = runningConfig();
     return {
       desired_version: desired.config_version,
       gateways: [
         {
           gateway_id: GATEWAY,
-          delivered_version: 3,
-          reported_version: 2,
+          delivered_version: applied.config_version,
+          reported_version: applied.config_version,
           status: {
-            config_version: 2,
-            body_sha256: reportedSha,
+            config_version: applied.config_version,
+            body_sha256: applied.body_sha256,
             report_id: "5f0c2d7e-1b3a-4c55-9a0e-7d1f4e2b8c10",
             reported_at: ago(0),
             received_at: ago(0),
             applied: {
-              config_version: 2,
-              body_sha256: reportedSha,
+              config_version: applied.config_version,
+              body_sha256: applied.body_sha256,
               generation: 12,
               filter_generation: 7,
               filter_identity: fakeDigest("filter-7").slice(0, 32),
@@ -280,9 +286,9 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
   let privacy = {
     version: 0,
     keep_days: 7,
-    max_queries: 5000,
-    max_keep_days: 7,
-    max_query_limit: 5000,
+    max_queries: 1_000_000,
+    max_keep_days: 30,
+    max_query_limit: 2_000_000,
   };
   return {
     dnsPrivacy: async () => structuredClone(privacy),
@@ -291,9 +297,9 @@ export function demoDnsManagementApi(): Partial<ApiClient> {
         throw new ApiError("DNS retention changed elsewhere; reload and try again", 409);
       if (
         body.keep_days < 1 ||
-        body.keep_days > 7 ||
+        body.keep_days > privacy.max_keep_days ||
         body.max_queries < 1 ||
-        body.max_queries > 5000
+        body.max_queries > privacy.max_query_limit
       )
         throw new ApiError("Choose retention within the server limits", 400);
       privacy = {

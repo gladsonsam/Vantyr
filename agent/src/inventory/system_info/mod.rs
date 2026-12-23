@@ -38,16 +38,26 @@ pub fn active_username() -> Option<String> {
     {
         return None;
     }
-    imp::active_console_user()
+    imp::active_console_user().filter(|user| !is_machine_account(user))
 }
 
-/// Fast local fallback (may be empty when running as a service / non-interactive).
+/// `COMPUTER$` and the built-in service accounts are what the SYSTEM service runs as, which
+/// says nothing about who is signed in.
+fn is_machine_account(user: &str) -> bool {
+    let account = user.rsplit('\\').next().unwrap_or(user);
+    account.ends_with('$')
+        || ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE"]
+            .iter()
+            .any(|service| account.eq_ignore_ascii_case(service))
+}
+
+/// Fast local fallback; `None` when running as a service or otherwise non-interactive.
 pub fn env_username_fallback() -> Option<String> {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_machine_account(s))
 }
 
 /// Lightweight periodic resource sample (CPU / memory / system disk) for the
@@ -269,4 +279,24 @@ pub fn collect_agent_info() -> serde_json::Value {
         },
         Some(generation),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_machine_account;
+
+    #[test]
+    fn service_accounts_are_not_a_signed_in_user() {
+        for name in [
+            "DESKTOP-1$",
+            "HOME\\DESKTOP-1$",
+            "SYSTEM",
+            "NT AUTHORITY\\System",
+        ] {
+            assert!(is_machine_account(name), "{name}");
+        }
+        for name in ["alice", "DESKTOP-1\\alice", "SYSTEM\\alice"] {
+            assert!(!is_machine_account(name), "{name}");
+        }
+    }
 }

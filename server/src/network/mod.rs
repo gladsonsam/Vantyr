@@ -53,6 +53,7 @@ mod device_links;
 mod device_people;
 mod device_visibility;
 mod dns_blocking_catalog;
+mod dns_client_devices;
 mod dns_client_names;
 mod dns_diagnostics;
 mod dns_endpoint_api;

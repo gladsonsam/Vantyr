@@ -11,9 +11,9 @@ use crate::url::ValidatedUrl;
 
 /// Hard upper bounds. These are limits of the implementation, not tuning knobs.
 pub const MAX_SOURCES: usize = 32;
-pub const MAX_CANDIDATE_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_AGGREGATE_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_CANDIDATE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_AGGREGATE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SNAPSHOT_BYTES: u64 = 48 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 512;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 2048;
 pub const MIN_INTERVAL_SECS: u64 = 5 * 60;
@@ -116,13 +116,13 @@ impl Limits {
             return Err(bad("max_sources", "must be 1..=32"));
         }
         if self.max_candidate_bytes == 0 || self.max_candidate_bytes > MAX_CANDIDATE_BYTES {
-            return Err(bad("max_candidate_bytes", "must be 1..=8 MiB"));
+            return Err(bad("max_candidate_bytes", "must be 1..=32 MiB"));
         }
         if self.max_aggregate_bytes == 0 || self.max_aggregate_bytes > MAX_AGGREGATE_BYTES {
-            return Err(bad("max_aggregate_bytes", "must be 1..=8 MiB"));
+            return Err(bad("max_aggregate_bytes", "must be 1..=32 MiB"));
         }
         if self.max_snapshot_bytes == 0 || self.max_snapshot_bytes > MAX_SNAPSHOT_BYTES {
-            return Err(bad("max_snapshot_bytes", "must be 1..=16 MiB"));
+            return Err(bad("max_snapshot_bytes", "must be 1..=48 MiB"));
         }
         if self.max_header_bytes == 0 || self.max_header_bytes > MAX_HEADER_BYTES {
             return Err(bad("max_header_bytes", "must be 1..=512"));

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_sessions SET disconnected_at = NOW() WHERE disconnected_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b0f880836ace757c1da3cd3766b5199845ef67a24546c1dc1d444ae0ca37ffb1"
+}

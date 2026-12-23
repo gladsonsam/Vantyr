@@ -22,9 +22,19 @@ use super::network_alert_dto::*;
 use super::network_alert_match::{evaluate_rules, MatchObservation, MatchOutcome, MatchedField};
 
 pub const MAX_BINDINGS: i64 = 256;
-// Compact exact identities live for30d even after visible query retention. The
-// production budget must cover sustained Home traffic, not a small test run.
+// Compact exact identities outlive visible query retention. The production
+// budget must cover sustained Home traffic, not a small test run.
 pub const MAX_ADMISSIONS: i64 = 10_000_000;
+
+/// How long an accepted observation is remembered so a replay is not stored or
+/// alerted on again. A DNS worker holds its queue in memory and retries a batch
+/// once, within minutes, and a home sends some 500,000 lookups a day, so a month
+/// of them would pass the cap above and stop intake. A DNS lookup that arrives
+/// later than this is still stored, but raises no alert.
+pub(super) fn guard_lifetime(source: &str) -> Duration {
+    let days = if source == "dns" { 1 } else { 30 };
+    Duration::days(days) + Duration::seconds(60)
+}
 pub const MAX_EVALUATIONS: i64 = 262_144;
 pub const MAX_COOLDOWNS: i64 = 4096;
 pub const MAX_HISTORY: i64 = 5000;
@@ -576,7 +586,9 @@ async fn admit_inner(
         device(conn, ctx.household_id, id).await?;
     }
     all_coordinates(conn, ctx).await?;
-    db::prune_expired_admissions(conn, ctx.household_id, now).await?;
+    if !reserved {
+        db::prune_expired_admissions(conn, ctx.household_id, key.source, now).await?;
+    }
     db::prune_sensitive(conn, ctx.household_id, now).await?;
     db::prune_cooldowns(conn, ctx.household_id, now).await?;
     let rows = db::list_rules(conn, ctx.household_id).await?;

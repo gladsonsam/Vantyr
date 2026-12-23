@@ -26,24 +26,48 @@ use crate::permissions::Module;
 /// same file or terminal request. While nobody is signed in on the console (for
 /// example during a Remote Desktop session) every companion counts.
 #[derive(Clone, Default)]
-pub(super) struct ConsoleCompanions(Arc<Mutex<HashSet<uuid::Uuid>>>);
+pub(super) struct ConsoleCompanions(Arc<Mutex<Companions>>);
+
+#[derive(Default)]
+struct Companions {
+    on_screen: HashSet<uuid::Uuid>,
+    /// In a Remote Desktop session, or switched away from.
+    elsewhere: HashSet<uuid::Uuid>,
+}
 
 impl ConsoleCompanions {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<uuid::Uuid>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Companions> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether any user has a companion running that answers commands.
+    pub fn any(&self) -> bool {
+        let companions = self.lock();
+        !companions.on_screen.is_empty() || !companions.elsewhere.is_empty()
     }
 
     /// Update this connection's entry; returns whether somebody else is on screen.
     fn off_screen(&self, client: uuid::Uuid, pipe: &NamedPipeServer) -> bool {
         use crate::input::clipboard::session;
-        if session::pipe_user_session(pipe).is_some() {
-            self.lock().insert(client);
-            return false;
-        }
-        let mut on_screen = self.lock();
-        on_screen.remove(&client);
+        let on_screen = session::pipe_user_session(pipe).is_some();
         // The capture worker is in the console session but is no user's process.
-        !on_screen.is_empty() && session::pipe_session(pipe) != Some(session::active_console())
+        let elsewhere =
+            !on_screen && session::pipe_session(pipe) != Some(session::active_console());
+        let mut companions = self.lock();
+        companions.forget(client);
+        if on_screen {
+            companions.on_screen.insert(client);
+        } else if elsewhere {
+            companions.elsewhere.insert(client);
+        }
+        elsewhere && !companions.on_screen.is_empty()
+    }
+}
+
+impl Companions {
+    fn forget(&mut self, client: uuid::Uuid) {
+        self.on_screen.remove(&client);
+        self.elsewhere.remove(&client);
     }
 }
 
@@ -55,7 +79,7 @@ impl Drop for ConsoleEntry<'_> {
         self.0
             .console_companions
             .lock()
-            .remove(&self.0.clipboard_client);
+            .forget(self.0.clipboard_client);
     }
 }
 

@@ -161,12 +161,12 @@ ids and states only, never config metadata or URLs.
 | `SubscriptionReport.cooldown_until` | `cooldown_until` | bounded timestamp |
 | `SubscriptionReport.stale` | `stale` | bool |
 | `SubscriptionReport.failure_count` | `failure_count` | u64 |
-| `SubscriptionReport.last_error` | `last_error` | redact URLs/secrets, trim, <=200 printable chars |
-| `SubscriptionReport.bytes` | `bytes` | <=8 MiB |
-| `SubscriptionReport.rule_count` | `rule_count` | optional u64 |
+| `SubscriptionReport.last_error` | `last_error` | optional problem with this list, also when it still applies; redact URLs/secrets, trim, <=200 printable chars |
+| `SubscriptionReport.bytes` | `bytes` | <=32 MiB |
+| `SubscriptionReport.rule_count` | `rule_count` | optional, <=1,000,000 |
 | SHA-256 of the cached bytes | `downloaded_sha256` | 64 lowercase hex; **never** the raw ETag/`content_version` |
 | `AppliedStatus.config_version` | `applied.config_version` | may lag; ledger-validated |
-| `AppliedStatus.generation/filter_generation/filter_identity/applied_at/last_error` | same names | bounded; identity <=64 |
+| `AppliedStatus.generation/filter_generation/filter_identity/applied_at/last_error` | same names | bounded; identity <=64; `last_error` is null again after a successful apply |
 | — | `applied` **null** | truthful when delivered but never applied (failed download/compile) |
 
 Worker status envelope: `{audience, command, household_id, gateway_id, kind,

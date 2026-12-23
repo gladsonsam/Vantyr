@@ -53,6 +53,7 @@ import type {
   SavedFleetView,
 } from "@/features/fleet/lib/fleetPreferences";
 import { DEFAULT_FLEET_SORT, type FleetSort } from "@/features/fleet/lib/fleetSort";
+import { toolbarControls } from "@/features/fleet/lib/toolbarControls";
 
 const SORT_LABELS: Record<FleetSort["key"], string> = {
   connectivity: "Connectivity",
@@ -120,74 +121,22 @@ export function FleetToolbar({
   onToggleColumn,
 }: Props) {
   const [saveOpen, setSaveOpen] = useState(false);
-  const [name, setName] = useState("");
-  const tabsScroller = useRef<HTMLDivElement>(null);
   const filtered = Boolean(
     current.search.trim() || current.status !== "all" || current.favoritesOnly,
   );
-  const trimmed = name.trim();
-  const full =
-    preferences.views.length >= 20 && !preferences.views.some((view) => view.name === trimmed);
-  const canSave = ready && Boolean(trimmed) && !full && current.search.length <= 512;
-
-  useEffect(() => {
-    tabsScroller.current
-      ?.querySelector<HTMLElement>("[data-active]")
-      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [current.status]);
-
+  const show = toolbarControls(current, counts);
+  const hasMenu =
+    show.save ||
+    preferences.views.length > 0 ||
+    onShowRemoved !== undefined ||
+    current.view === "table";
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-end gap-4 border-b border-border/60">
-        <div
-          ref={tabsScroller}
-          className="-mb-px min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
-          <Tabs
-            value={current.status}
-            onValueChange={(value) => onStatus(value as FleetStatusFilter)}
-          >
-            <TabsList variant="line" aria-label="Device status" className="h-11! w-max gap-2 p-0">
-              {STATUS_TABS.map((tab) => (
-                <TabsTrigger
-                  key={tab.value}
-                  value={tab.value}
-                  className="h-full! flex-none gap-2 px-2.5 after:bottom-0!"
-                >
-                  {tab.label}
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {counts[tab.value]}
-                  </span>
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-        </div>
-      </div>
+      {show.status ? (
+        <StatusTabs status={current.status} counts={counts} onStatus={onStatus} />
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <InputGroup className="h-9 min-w-0 flex-1 basis-40 rounded-lg border-border/80 bg-card/55 sm:max-w-64 sm:flex-none sm:basis-64">
-          <InputGroupAddon>
-            <Search />
-          </InputGroupAddon>
-          <InputGroupInput
-            aria-label="Search fleet devices"
-            placeholder="Search devices"
-            maxLength={512}
-            value={current.search}
-            onChange={(event) => onSearch(event.target.value)}
-          />
-          {current.search && (
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                size="icon-xs"
-                aria-label="Clear search"
-                onClick={() => onSearch("")}
-              >
-                <X />
-              </InputGroupButton>
-            </InputGroupAddon>
-          )}
-        </InputGroup>
+        <SearchField value={current.search} onSearch={onSearch} />
 
         <div className="flex flex-wrap items-center gap-2 sm:ml-auto sm:shrink-0">
           {filtered && (
@@ -202,92 +151,160 @@ export function FleetToolbar({
               <span className="hidden sm:inline">Clear filters</span>
             </Button>
           )}
-          <Toggle
-            variant="outline"
-            size="default"
-            className="size-9 px-0 aria-pressed:text-warning"
-            aria-label="Favorites only"
-            title="Favorites only"
-            pressed={current.favoritesOnly}
-            disabled={!ready}
-            onPressedChange={onFavoritesOnly}
-          >
-            <Star fill={current.favoritesOnly ? "currentColor" : "none"} />
-          </Toggle>
+          {show.favorites ? (
+            <Toggle
+              variant="outline"
+              size="default"
+              className="size-9 px-0 aria-pressed:text-warning"
+              aria-label="Favorites only"
+              title="Favorites only"
+              pressed={current.favoritesOnly}
+              disabled={!ready}
+              onPressedChange={onFavoritesOnly}
+            >
+              <Star fill={current.favoritesOnly ? "currentColor" : "none"} />
+            </Toggle>
+          ) : null}
 
-          <FleetSortMenu current={current} onSort={onSort} />
+          {show.sort ? <FleetSortMenu current={current} onSort={onSort} /> : null}
 
-          <MoreMenu
-            ready={ready}
-            preferences={preferences}
-            onApply={onApply}
-            setSaveOpen={setSaveOpen}
-            onRemove={onRemove}
-            onShowRemoved={onShowRemoved}
-            columns={current.view === "table" ? columns : []}
-            onToggleColumn={onToggleColumn}
-          />
+          {hasMenu ? (
+            <MoreMenu
+              canSave={show.save}
+              ready={ready}
+              preferences={preferences}
+              onApply={onApply}
+              setSaveOpen={setSaveOpen}
+              onRemove={onRemove}
+              onShowRemoved={onShowRemoved}
+              columns={current.view === "table" ? columns : []}
+              onToggleColumn={onToggleColumn}
+            />
+          ) : null}
 
           {/* The table never renders on phones (useFleetTable forces the grid there),
               so the view switch is dead UI below md. */}
-          <SegmentToggle
-            label="Fleet view mode"
-            className="hidden h-9 items-center rounded-lg border border-border/70 bg-transparent p-0.5 md:flex"
-            value={current.view}
-            onChange={onView}
-            options={[
-              {
-                value: "grid",
-                ariaLabel: "Grid view",
-                title: "Grid view",
-                label: <LayoutGrid className="size-4" />,
-              },
-              {
-                value: "table",
-                ariaLabel: "List view",
-                title: "List view",
-                label: <List className="size-4" />,
-              },
-            ]}
-          />
+          {show.view ? (
+            <SegmentToggle
+              label="Fleet view mode"
+              className="hidden h-9 items-center rounded-lg border border-border/70 bg-transparent p-0.5 md:flex"
+              value={current.view}
+              onChange={onView}
+              options={[
+                {
+                  value: "grid",
+                  ariaLabel: "Grid view",
+                  title: "Grid view",
+                  label: <LayoutGrid className="size-4" />,
+                },
+                {
+                  value: "table",
+                  ariaLabel: "List view",
+                  title: "List view",
+                  label: <List className="size-4" />,
+                },
+              ]}
+            />
+          ) : null}
         </div>
       </div>
 
       <SaveFleetViewDialog
-        saveOpen={saveOpen}
-        setSaveOpen={setSaveOpen}
-        canSave={canSave}
+        open={saveOpen}
+        onOpenChange={setSaveOpen}
+        views={preferences.views}
+        ready={ready && current.search.length <= 512}
         onSave={onSave}
-        trimmed={trimmed}
-        setName={setName}
-        name={name}
-        full={full}
       />
     </div>
   );
 }
 
-function SaveFleetViewDialog({
-  saveOpen,
-  setSaveOpen,
-  canSave,
-  onSave,
-  trimmed,
-  setName,
-  name,
-  full,
+function StatusTabs({
+  status,
+  counts,
+  onStatus,
 }: {
-  saveOpen: boolean;
-  setSaveOpen: import("react").Dispatch<import("react").SetStateAction<boolean>>;
-  canSave: boolean;
-  onSave: (name: string) => void;
-  trimmed: string;
-  setName: import("react").Dispatch<import("react").SetStateAction<string>>;
-  name: string;
-  full: boolean;
+  status: FleetStatusFilter;
+  counts: StatusCounts;
+  onStatus: (value: FleetStatusFilter) => void;
 }) {
+  const scroller = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    scroller.current
+      ?.querySelector<HTMLElement>("[data-active]")
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [status]);
   return (
-    <Dialog open={saveOpen} onOpenChange={setSaveOpen}>
+    <div className="flex items-end gap-4 border-b border-border/60">
+      <div
+        ref={scroller}
+        className="-mb-px min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        <Tabs value={status} onValueChange={(value) => onStatus(value as FleetStatusFilter)}>
+          <TabsList variant="line" aria-label="Device status" className="h-11! w-max gap-2 p-0">
+            {STATUS_TABS.map((tab) => (
+              <TabsTrigger
+                key={tab.value}
+                value={tab.value}
+                className="h-full! flex-none gap-2 px-2.5 after:bottom-0!"
+              >
+                {tab.label}
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {counts[tab.value]}
+                </span>
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+      </div>
+    </div>
+  );
+}
+
+function SearchField({ value, onSearch }: { value: string; onSearch: (value: string) => void }) {
+  return (
+    <InputGroup className="h-9 min-w-0 flex-1 basis-40 rounded-lg border-border/80 bg-card/55 sm:max-w-64 sm:flex-none sm:basis-64">
+      <InputGroupAddon>
+        <Search />
+      </InputGroupAddon>
+      <InputGroupInput
+        aria-label="Search fleet devices"
+        placeholder="Search devices"
+        maxLength={512}
+        value={value}
+        onChange={(event) => onSearch(event.target.value)}
+      />
+      {value && (
+        <InputGroupAddon align="inline-end">
+          <InputGroupButton size="icon-xs" aria-label="Clear search" onClick={() => onSearch("")}>
+            <X />
+          </InputGroupButton>
+        </InputGroupAddon>
+      )}
+    </InputGroup>
+  );
+}
+
+function SaveFleetViewDialog({
+  open,
+  onOpenChange,
+  views,
+  ready,
+  onSave,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  views: SavedFleetView[];
+  ready: boolean;
+  onSave: (name: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const trimmed = name.trim();
+  const full = views.length >= 20 && !views.some((view) => view.name === trimmed);
+  const canSave = ready && Boolean(trimmed) && !full;
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <form
           className="grid gap-4"
@@ -296,7 +313,7 @@ function SaveFleetViewDialog({
             if (!canSave) return;
             onSave(trimmed);
             setName("");
-            setSaveOpen(false);
+            onOpenChange(false);
           }}
         >
           <DialogHeader>
@@ -316,7 +333,7 @@ function SaveFleetViewDialog({
             ) : null}
           </Field>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setSaveOpen(false)}>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={!canSave}>
@@ -391,6 +408,7 @@ function FleetSortMenu({
 
 /** Everything about the list that is not used every day: saved views, columns, removed devices. */
 function MoreMenu({
+  canSave,
   ready,
   preferences,
   onApply,
@@ -400,6 +418,7 @@ function MoreMenu({
   columns,
   onToggleColumn,
 }: Pick<Props, "ready" | "preferences" | "onApply" | "onRemove" | "onShowRemoved"> & {
+  canSave: boolean;
   setSaveOpen: (open: boolean) => void;
   columns: NonNullable<Props["columns"]>;
   onToggleColumn: Props["onToggleColumn"];
@@ -428,9 +447,11 @@ function MoreMenu({
             <DropdownMenuSeparator />
           </>
         ) : null}
-        <DropdownMenuItem disabled={!ready} onClick={() => setSaveOpen(true)}>
-          <BookmarkPlus /> Save this view
-        </DropdownMenuItem>
+        {canSave ? (
+          <DropdownMenuItem disabled={!ready} onClick={() => setSaveOpen(true)}>
+            <BookmarkPlus /> Save this view
+          </DropdownMenuItem>
+        ) : null}
         {views.length > 0 ? (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>

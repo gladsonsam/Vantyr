@@ -81,6 +81,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let pool = db::connect_and_migrate(&cfg).await?;
+    match agents::db::end_abandoned_sessions(&pool).await {
+        Ok(0) => {}
+        Ok(sessions) => info!(sessions, "Closed connections left open by an unclean stop"),
+        Err(error) => warn!(%error, "Could not close connections left open by an unclean stop"),
+    }
+    recall::storage_check::report_missing_pictures(&pool, &screen_history_dir).await;
 
     let allow_insecure_dashboard_open = auth::users::bootstrap_dashboard_users(&pool, &cfg).await?;
 
@@ -300,11 +306,17 @@ async fn main() -> anyhow::Result<()> {
             tracing::debug!(%error, "could not set TCP_NODELAY");
         }
     });
+    let sessions_db = state.db.clone();
     let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        if let Err(error) = agents::db::end_all_sessions(&sessions_db).await {
+            warn!(%error, "Could not record that devices disconnected");
+        }
+    })
     .await;
 
     if let Some(task) = router_observations {

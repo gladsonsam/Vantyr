@@ -181,8 +181,10 @@ async fn discover(
         return Err(ApiError::forbidden());
     }
     if row.auth_kind != "session" {
-        return Err(ApiError::conflict(
-            "Automatic phone setup needs a supported router Wi-Fi connection",
+        return Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "router_needs_password_login",
+            "Reading Wi-Fi networks needs the router connected with a username and password",
         ));
     }
     let _permit = controllers::controller_io()?;

@@ -1,6 +1,7 @@
-import { Lock, Moon } from "lucide-react";
+import { Lock, Moon, PowerOff } from "lucide-react";
 import { AppIcon } from "@/components/common/AppIcon";
-import { appColor, IDLE_APP } from "./appColor";
+import { IDLE_APP, OFF_APP } from "./absence";
+import { appColor } from "./appColor";
 import { isLockScreenApp } from "./sessionTimeline";
 
 /** An app's own icon, or its initial in the app's colour until the device has sent one. */
@@ -15,16 +16,23 @@ export function AppMark({
   name: string;
   size?: number;
 }) {
-  // Locked or away: nobody was in an app.
-  const away = exeName === IDLE_APP;
-  if (away || isLockScreenApp(exeName))
+  // Nobody was in an app.
+  const Absent =
+    exeName === IDLE_APP
+      ? Moon
+      : exeName === OFF_APP
+        ? PowerOff
+        : isLockScreenApp(exeName)
+          ? Lock
+          : null;
+  if (Absent)
     return (
       <span
         className="inline-flex shrink-0 items-center justify-center text-muted-foreground"
         style={{ width: size, height: size }}
         aria-hidden="true"
       >
-        {away ? <Moon size={size * 0.7} /> : <Lock size={size * 0.7} />}
+        <Absent size={size * 0.7} />
       </span>
     );
   const color = appColor(exeName);

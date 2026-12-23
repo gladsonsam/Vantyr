@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
-import { Globe, Search } from "lucide-react";
+import { Link } from "react-router-dom";
+import { ChevronRight, Globe, Search } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@vantyr/ui/components/input-group";
 import { errorText, get } from "@/api/client";
@@ -35,31 +36,44 @@ const dnsSchema = z.object({
 });
 
 const ROWS = 8;
+const LATEST_ROWS = 6;
 type Filter = "all" | "allowed" | "blocked";
 
 /**
- * What this device looked up most recently, matched by the address it has now. Used for devices that
- * have no DNS profile of their own: `agent` finds them by their agent, `router` by the router's list.
+ * What this device looked up most recently, matched by the address its agent has now. Only for a
+ * device that isn't one of the home's own devices yet; those have the full log.
  */
-export function DnsRequestsCard({ by }: { by: "agent" | "router" }) {
+export function DnsRequestsCard({
+  viewAllTo,
+}: {
+  /** Shows a few rows and a link instead of the whole card. */
+  viewAllTo?: string;
+}) {
   const device = useDevice();
   const access = useNetworkAccess();
   const home = access.state === "ready" ? access.household.id : "";
-  const id = by === "agent" ? device.agentId : device.deviceId;
-  const known =
-    by === "agent" ? Boolean(device.agentNetwork?.length) : Boolean(device.router?.address);
-  return known && id ? <DnsRequests home={home} by={by} id={id} /> : null;
+  const id = device.agentNetwork?.length ? device.agentId : null;
+  if (id) return <DnsRequests home={home} by="agent" id={id} viewAllTo={viewAllTo} />;
+  return viewAllTo ? null : <NoLookups />;
 }
+
+const NoLookups = () => (
+  <SectionCard rows title="DNS requests">
+    <SectionEmpty>No lookups from this device yet</SectionEmpty>
+  </SectionCard>
+);
 
 /** The same for a device that has no page of its own. */
 export function DnsRequests({
   home,
   by,
   id,
+  viewAllTo,
 }: {
   home: string;
   by: "agent" | "router";
   id: string;
+  viewAllTo?: string;
 }) {
   const source = by === "agent" ? "agent-observations" : "router-observations/devices";
   const query = useQuery({
@@ -79,8 +93,38 @@ export function DnsRequests({
         {errorText(query.error)}
       </ActionNotice>
     );
-  if (!query.data || query.data.events.length === 0) return null;
-  return <Requests events={query.data.events} failed={query.isError} />;
+  if (!query.data) return null;
+  const { events } = query.data;
+  if (viewAllTo) return events.length > 0 ? <Latest events={events} to={viewAllTo} /> : null;
+  if (events.length === 0) return by === "agent" ? <NoLookups /> : null;
+  return <Requests events={events} failed={query.isError} />;
+}
+
+function Latest({ events, to }: { events: DnsObservation[]; to: string }) {
+  return (
+    <SectionCard
+      rows
+      title="Latest lookups"
+      action={
+        <Button
+          variant="ghost"
+          size="sm"
+          className="-mr-2 text-muted-foreground"
+          nativeButton={false}
+          render={<Link to={to} />}
+        >
+          View all
+          <ChevronRight />
+        </Button>
+      }
+    >
+      {dnsDomainRows(events, "all", "")
+        .slice(0, LATEST_ROWS)
+        .map((row) => (
+          <RequestRow key={JSON.stringify([row.domain, row.allow, row.reason])} row={row} />
+        ))}
+    </SectionCard>
+  );
 }
 
 function Requests({ events, failed }: { events: DnsObservation[]; failed: boolean }) {

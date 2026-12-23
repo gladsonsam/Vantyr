@@ -1,44 +1,40 @@
-import { ConnectionNotice } from "@/features/devices/components/ConnectionNotice";
+import { ActionNotice } from "@/components/common/ActionNotice";
 import { DeviceRules } from "@/features/devices/components/DeviceRules";
 import { DnsRequestsCard } from "@/features/devices/components/DnsRequestsCard";
 import { QueriesCard } from "@/features/devices/components/dns/QueriesCard";
-import { QueryLog } from "@/features/devices/components/dns/QueryLog";
 import { RunCheck } from "@/features/devices/components/RunCheck";
 import { useDevice } from "@/features/devices/deviceContext";
-import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
-import { DnsManagementScope } from "@/features/network/dns/DnsManagementScope";
+import { dnsSilent, type DeviceRow } from "@/features/devices/lib/deviceModel";
+import { DnsLog } from "@/features/network/activity/DnsLog";
+import { TimeAgo } from "@/features/network/components/TimeAgo";
+import { useNow } from "@/features/network/lib/useNow";
 
 /** This device as Vantyr DNS sees it: how much it asks, the log, and the rules behind it. */
 export function DeviceDnsPage() {
   const device = useDevice();
   const { deviceId } = device;
-  const byAddress = Boolean(device.agentNetwork?.length);
   return (
     <div className="space-y-6">
-      <ConnectionNotice
-        connection={device.connections.dns}
-        title="DNS stopped hearing from this device"
-      />
-      {byAddress ? <DnsRequestsCard by="agent" /> : null}
-      {deviceId && !byAddress ? (
+      <SilentNotice device={device} />
+      {deviceId ? (
         <>
           <QueriesCard deviceId={deviceId} action={<RunCheck deviceId={deviceId} kind="dns" />} />
-          <DeviceQueryLog deviceId={deviceId} />
+          <DnsLog deviceId={deviceId} />
+          <DeviceRules deviceId={deviceId} />
         </>
-      ) : null}
-      {deviceId ? <DeviceRules deviceId={deviceId} /> : null}
+      ) : (
+        <DnsRequestsCard key={device.key} />
+      )}
     </div>
   );
 }
 
-/** Rows can add rules when the DNS settings are available to this person; the log never waits for them. */
-function DeviceQueryLog({ deviceId }: { deviceId: string }) {
-  const access = useNetworkAccess();
-  const log = <QueryLog deviceId={deviceId} />;
-  if (access.state !== "ready") return log;
+function SilentNotice({ device }: { device: DeviceRow }) {
+  if (!dnsSilent(device, useNow())) return null;
   return (
-    <DnsManagementScope householdId={access.household.id} optional quiet>
-      {log}
-    </DnsManagementScope>
+    <ActionNotice tone="warning" title="This device isn’t using your DNS">
+      It’s online, but its last lookup was <TimeAgo iso={device.connections.dns.lastSeenAt} />. It
+      may be set to another DNS server.
+    </ActionNotice>
   );
 }

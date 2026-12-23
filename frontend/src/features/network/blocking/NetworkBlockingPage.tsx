@@ -8,7 +8,7 @@ import type { DnsBlockingList, DnsOperation, DnsSubscriptionSource } from "@/api
 import { RetryButton } from "@/components/common/ActionNotice";
 import { SectionEmpty } from "@/components/common/SectionCard";
 import { ApplyingText, GatewayNotice } from "@/features/network/dns-status/GatewayNotice";
-import { useGatewayProgress } from "@/features/network/dns-status/gatewayState";
+import { useGatewayProgress } from "@/features/network/gateways/useGatewayStatus";
 import { BlockListHead, BlockListRow } from "@/features/network/dns/BlockListRow";
 import { DnsCustomRulesCard } from "@/features/network/dns/DnsCustomRulesCard";
 import { DnsListsCard } from "@/features/network/dns/DnsListsCard";
@@ -66,7 +66,7 @@ function Blocking({ management }: { management: DnsManagement }) {
     queryKey: [...dnsKeys.root(householdId), "blocking-catalog"],
     queryFn: () => api.dnsBlockingCatalog(householdId),
   });
-  const progress = useGatewayProgress(householdId, desired?.config_version ?? 0);
+  const progress = useGatewayProgress(householdId);
   const suggested = new Set((catalog.data?.lists ?? []).map((list) => list.id));
   return (
     <div className="space-y-6">

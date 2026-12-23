@@ -2,6 +2,7 @@ import type { CSSProperties, ReactNode, RefObject } from "react";
 import { Monitor } from "lucide-react";
 import { DeviceStill } from "@/features/devices/components/DeviceStill";
 import type { DevicePicture } from "@/features/devices/lib/devicePicture";
+import { LiveBadge } from "./LiveBadge";
 import type { RemoteInput } from "@/features/remote/hooks/useRemoteInput";
 import type { FrameSource } from "@/features/remote/lib/screenStreamSource";
 
@@ -42,6 +43,7 @@ function InputOverlay({
  * input overlay, plus `children` (toolbar, dialogs) inside the same fullscreen tree.
  */
 export function ScreenViewport({
+  agentId,
   containerRef,
   onFocusLeave,
   frames,
@@ -59,6 +61,7 @@ export function ScreenViewport({
   note,
   children,
 }: {
+  agentId: string;
   containerRef: RefObject<HTMLDivElement | null>;
   /** Focus moved out of the viewer. */
   onFocusLeave: () => void;
@@ -115,11 +118,7 @@ export function ScreenViewport({
         />
 
         {/* A quiet live label while windowed; maximized, the desktop gets every pixel. The placeholder above already explains connecting and offline. */}
-        {online && !isMaximized && live && (
-          <span title="Live desktop" className="remote-live-badge">
-            Live
-          </span>
-        )}
+        {online && !isMaximized && live && <LiveBadge agentId={agentId} />}
 
         <InputOverlay input={input} />
         {note && (

@@ -78,12 +78,12 @@ NXDOMAIN denial. SafeSearch remains local when unmanaged.
 
 Keep the current config, worker identity and durable state; do not discard the
 bundle merely to enroll management. Use the existing private last-known-good
-rollback path. The default subscription engine has an 8 MiB aggregate source
-byte limit. The three current suggestions total 5,032,404 bytes in the
-2026-11-28 official raw-file response headers (Light 2,058,618; NSFW 1,916,367;
-Gambling Mini 1,057,419). The optional threat mini feed was not included because
-all four together would exceed the limit. Selecting many large custom sources
-or future growth may still fail atomically.
+rollback path. The subscription engine has a limit of 32 MiB of list sources and
+1,000,000 rules in total. The three current suggestions total 5,032,404 bytes in
+the 2026-11-28 official raw-file response headers (Light 2,058,618; NSFW
+1,916,367; Gambling Mini 1,057,419). A list that does not fit keeps its
+previously applied content, or contributes nothing when it is new, and says so
+in its own status; the rest is still applied.
 Failures must remain visible instead of displaying a saved selection as active.
 
 ## Blocking reasons and categories

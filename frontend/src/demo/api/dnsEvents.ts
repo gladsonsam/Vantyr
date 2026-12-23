@@ -128,6 +128,17 @@ function demoRows(): DnsEventRow[] {
       response_outcome: "answered",
       response_rcode: 0,
     }),
+    // Not mapped by the worker, but the router knows which device has this address now.
+    extra("demo-address-device", 4, {
+      device_id: null,
+      device_label: null,
+      address_device_id: "dev-tablet",
+      address_device_label: "Kitchen tablet",
+      domain: "games.example",
+      client_addr: "192.168.1.42",
+      response_outcome: "answered",
+      response_rcode: 0,
+    }),
     extra("demo-nxdomain", 6, {
       domain: "no-such-host.example",
       response_outcome: "answered",
@@ -322,9 +333,11 @@ function statsFor(all: DnsEventRow[], q: DnsStatsRequest): DnsStatsResponse {
     (_, i) => base.series[Math.floor((i * base.series.length) / buckets)]?.total ?? 1,
   );
   const counts = apportion(total, shape);
+  const blockedCounts = apportion(blocked, counts);
   const timeSeries = counts.map((count, i) => ({
     bucket: new Date(from + i * bucketSecs * 1000).toISOString(),
     count,
+    blocked: Math.min(count, blockedCounts[i] ?? 0),
   }));
 
   // Household-wide: four DNS devices plus the unmapped remainder, so the parts sum to the total.

@@ -559,7 +559,7 @@ export interface DomainCount {
   count: number;
 }
 
-/** One DNS statistics bucket. The server reports a total per bucket only, so `blocked` can be absent. */
+/** One DNS statistics bucket. Older servers report a total only, so `blocked` can be absent. */
 export interface DnsSeriesPoint {
   at: string;
   total: number;

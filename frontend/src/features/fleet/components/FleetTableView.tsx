@@ -176,7 +176,7 @@ export function FleetTableView({
                       </div>
                       <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
                         <span className="truncate">
-                          {hasValue(row.user) ? row.user : "No user"}
+                          {hasValue(row.user) ? row.user : "Nobody signed in"}
                         </span>
 
                         {hasValue(row.ip) ? (

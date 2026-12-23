@@ -129,7 +129,7 @@ function RuleRow({
       />
       {path ? (
         <p className="text-xs text-muted-foreground">
-          Pages inside secure sites are only matched when HTTPS inspection is on.
+          On secure sites (https) only the website can be matched, not the page.
         </p>
       ) : null}
       {rule.schedule ? (

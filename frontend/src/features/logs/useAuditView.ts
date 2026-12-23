@@ -18,8 +18,8 @@ import {
 export function useAuditView(agentId: string | undefined, scope: AuditScope) {
   const agents = useContext(AgentsContext)?.agents;
   const [status, setStatus] = useState("all");
-  // Opening a page is logged too; those reads bury real actions, so they are opt-in.
-  const [showViews, setShowViews] = useState(false);
+  // What the system does by itself buries what people did, so it is opt-in.
+  const [showSystem, setShowSystem] = useState(false);
   const [query, setQuery] = useState("");
   const [newestFirst, setNewestFirst] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
@@ -41,12 +41,12 @@ export function useAuditView(agentId: string | undefined, scope: AuditScope) {
   const forDevice = Boolean(agentId);
 
   const scoped = useMemo(
-    () => scopeRows(rows, scope, forDevice, showViews),
-    [rows, scope, forDevice, showViews],
+    () => scopeRows(rows, scope, forDevice, showSystem),
+    [rows, scope, forDevice, showSystem],
   );
-  const hiddenViews = useMemo(
-    () => (showViews ? 0 : scopeRows(rows, scope, forDevice, true).length - scoped.length),
-    [rows, scope, forDevice, showViews, scoped],
+  const hiddenSystem = useMemo(
+    () => (showSystem ? 0 : scopeRows(rows, scope, forDevice, true).length - scoped.length),
+    [rows, scope, forDevice, showSystem, scoped],
   );
   const matching = useMemo(
     () =>
@@ -60,7 +60,7 @@ export function useAuditView(agentId: string | undefined, scope: AuditScope) {
   );
 
   // A page number only means something for the view it was chosen in; any change of view starts at page 1.
-  const viewKey = [agentId ?? "", scope, status, showViews, query, newestFirst].join("\u0000");
+  const viewKey = [agentId ?? "", scope, status, showSystem, query, newestFirst].join("\u0000");
   const [paging, setPaging] = useState({ key: viewKey, page: 1 });
   if (paging.key !== viewKey) setPaging({ key: viewKey, page: 1 });
   const pages = pageCount(matching.length);
@@ -78,7 +78,7 @@ export function useAuditView(agentId: string | undefined, scope: AuditScope) {
     rows,
     matching,
     shown,
-    hiddenViews,
+    hiddenSystem,
     page,
     pages,
     goToPage,
@@ -87,8 +87,8 @@ export function useAuditView(agentId: string | undefined, scope: AuditScope) {
     filters: {
       status,
       setStatus,
-      showViews,
-      setShowViews,
+      showSystem,
+      setShowSystem,
       query,
       setQuery,
       newestFirst,

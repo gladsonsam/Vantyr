@@ -186,7 +186,16 @@ export function auditTone(status: string): AuditTone {
   return key === "rejected" ? "rejected" : "failed";
 }
 
-/** Opening a page is logged too; these reads bury real actions, so the list hides them until asked. */
-export function isPageView(action: string): boolean {
-  return action.startsWith("view_");
+/** Who the server names when nobody pressed anything: a device's agent, or a DNS or proxy gateway. */
+const AUTOMATIC_ACTORS = new Set(["agent", "network_gateway", "system"]);
+
+/**
+ * Rows that only show the system doing its work, and page views. They bury what people did, so the log
+ * hides them until asked. Something that went wrong always shows.
+ */
+export function isSystemActivity(row: { action: string; actor: string; status: string }): boolean {
+  if (row.action.startsWith("view_")) return true;
+  return (
+    AUTOMATIC_ACTORS.has(row.actor.toLowerCase()) && !/^(error|failed|rejected)$/i.test(row.status)
+  );
 }

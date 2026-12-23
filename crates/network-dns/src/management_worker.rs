@@ -18,7 +18,7 @@ use crate::config::{
     Config, FilterConfig, ListFormatSpec, ServiceCatalogSpec, ServiceDomainSpec, ServiceSpec,
     SubscriptionSettings, SubscriptionSourceSpec,
 };
-use crate::filter::{material_identity, no_remote, prepare as prepare_filter};
+use crate::filter::{material_identity, no_remote, prepare_over, MissingContent};
 use crate::management::{
     ManagementClient, ManagementError, ManagementOptions, ManagementState, MAX_RECEIPTS,
 };
@@ -27,11 +27,9 @@ use crate::management_dto::{
     RefreshAckDto, RuntimeSettingsDto, SourceStatusDto, WorkerStatusBody,
 };
 use crate::server::{DnsServer, ReloadError};
-use crate::subscription::SubscriptionRuntime;
+use crate::subscription::{same_source, StagedManaged, SubscriptionRuntime};
 
 const MAX_RETRIES: usize = 2;
-
-type RemoteFn = Box<dyn Fn(&str) -> Result<Option<Vec<u8>>, crate::filter::FilterError>>;
 
 /// Worker-side management coordinator. Default OFF: only constructed when the
 /// operator supplies explicit private options.
@@ -41,14 +39,42 @@ pub struct ManagementWorker {
     subscriptions: Option<Arc<SubscriptionRuntime>>,
     cancel: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
-    /// Transient errors are observations, not durable commits: a failing poll
-    /// must not churn the bundle generation or rewrite applied state.
+    /// Why the desired config is not applied. An observation, not a durable
+    /// commit: a failing poll must not churn the bundle generation or rewrite
+    /// applied state.
     error: Mutex<Option<String>>,
     /// In-memory cache-clear ack. Deliberately NOT persisted: persisting a
     /// receipt would bump the bundle generation, which a clear must never do.
     clear_ack: Mutex<Option<ClearAckDto>>,
     probe_results: Mutex<BTreeMap<Uuid, vantyr_network_dns_settings::DnsProbeResult>>,
     last_renewal: Mutex<Option<std::time::Instant>>,
+    /// The desired config that could not be applied, if any.
+    pending: Mutex<Option<PendingApply>>,
+    /// Its downloads, so the next attempt does not fetch them again.
+    staged: Mutex<Option<StagedManaged>>,
+    /// Manual refresh tokens whose download failed. The list's own backoff
+    /// decides when they are tried again.
+    failed_tokens: Mutex<BTreeSet<String>>,
+}
+
+struct PendingApply {
+    version: u64,
+    digest: String,
+    failures: u32,
+    not_before: std::time::Instant,
+    error: String,
+}
+
+impl PendingApply {
+    /// Two quick retries for a passing conflict, then 10 s doubling to 5 min:
+    /// every attempt compiles the whole filter.
+    fn delay(failures: u32) -> std::time::Duration {
+        let secs = match failures {
+            0..=2 => 0,
+            more => (10u64 << (more - 3).min(5)).min(300),
+        };
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 impl ManagementWorker {
@@ -67,6 +93,9 @@ impl ManagementWorker {
             clear_ack: Mutex::new(None),
             probe_results: Mutex::new(BTreeMap::new()),
             last_renewal: Mutex::new(None),
+            pending: Mutex::new(None),
+            staged: Mutex::new(None),
+            failed_tokens: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -125,8 +154,6 @@ impl ManagementWorker {
             }
         }
         // A recovered cycle must not keep an earlier transient failure alive.
-        // Durable applied-state and subscription-runtime degradations are
-        // reported independently and retain their existing priority.
         *self.error.lock().unwrap() = None;
         // Endpoint verification has separate authority and an independent
         // operator opt-in. Ordinary list management must not attempt these
@@ -139,7 +166,7 @@ impl ManagementWorker {
         let response = match self.client.read().await {
             Ok(response) => response,
             Err(error) => {
-                self.record_error(server, &error.to_string()).await;
+                self.record_error(&error.to_string());
                 return;
             }
         };
@@ -151,15 +178,13 @@ impl ManagementWorker {
         let desired_digest = match response.body_sha256.as_deref() {
             Some(digest) => digest.to_owned(),
             None => {
-                self.record_error(server, "desired config has no digest")
-                    .await;
+                self.record_error("desired config has no digest");
                 return;
             }
         };
         let Some(desired) = response.config.clone() else {
             // `verify_read` already rejected an incomplete or unknown shape.
-            self.record_error(server, "desired config shape is unsupported")
-                .await;
+            self.record_error("desired config shape is unsupported");
             return;
         };
 
@@ -173,22 +198,19 @@ impl ManagementWorker {
         match admit_version(applied.as_ref(), response.config_version, &desired_digest) {
             Ok(Admission::Idempotent) => {
                 // Still report observations, but never rewrite applied state.
+                *self.pending.lock().unwrap() = None;
+                *self.staged.lock().unwrap() = None;
             }
             Err(error) => {
-                self.record_error(server, &error.to_string()).await;
+                self.record_error(&error.to_string());
                 // An inadmissible envelope must not mutate fetchers/cache or
                 // send a status report with an unacknowledged version.
                 return;
             }
-            Ok(Admission::Apply) => match self
-                .apply_desired(server, response.config_version, &desired_digest, &desired)
-                .await
-            {
-                Ok(()) => {}
-                Err(error) => {
-                    self.record_error(server, &error.to_string()).await;
-                }
-            },
+            Ok(Admission::Apply) => {
+                self.apply_or_wait(server, response.config_version, &desired_digest, &desired)
+                    .await;
+            }
         }
 
         {
@@ -219,6 +241,52 @@ impl ManagementWorker {
                 &response.pending_cache_clear,
             )
             .await;
+    }
+
+    /// Apply, or report the last failure while waiting to retry the same
+    /// desired config. A newer edit is always tried at once.
+    async fn apply_or_wait(
+        &self,
+        server: &DnsServer,
+        version: u64,
+        digest_value: &str,
+        desired: &ManagementConfig,
+    ) {
+        let failures = {
+            let pending = self.pending.lock().unwrap();
+            match pending
+                .as_ref()
+                .filter(|pending| pending.version == version && pending.digest == digest_value)
+            {
+                Some(pending) if std::time::Instant::now() < pending.not_before => {
+                    *self.error.lock().unwrap() = Some(pending.error.clone());
+                    return;
+                }
+                Some(pending) => pending.failures,
+                None => 0,
+            }
+        };
+        let result = self
+            .apply_desired(server, version, digest_value, desired)
+            .await;
+        *self.pending.lock().unwrap() = match result {
+            Ok(()) => {
+                *self.staged.lock().unwrap() = None;
+                None
+            }
+            Err(error) => {
+                let error = redact(&error.to_string());
+                *self.error.lock().unwrap() = Some(error.clone());
+                let failures = failures.saturating_add(1);
+                Some(PendingApply {
+                    version,
+                    digest: digest_value.to_owned(),
+                    failures,
+                    not_before: std::time::Instant::now() + PendingApply::delay(failures),
+                    error,
+                })
+            }
+        };
     }
 
     async fn apply_desired(
@@ -338,40 +406,51 @@ impl ManagementWorker {
                 .map(to_source_spec)
                 .collect::<Vec<_>>();
             let staged = match &self.subscriptions {
-                Some(runtime) => Some(
-                    runtime
-                        .stage_managed(&managed)
-                        .map_err(|error| ManagementError::Integrity(error.to_string()))?,
-                ),
+                Some(runtime) => {
+                    let earlier = self.staged.lock().unwrap().take();
+                    let staged = runtime
+                        .stage_managed_after(&managed, earlier.as_ref())
+                        .map_err(|error| ManagementError::Integrity(error.to_string()))?;
+                    *self.staged.lock().unwrap() = Some(staged.clone());
+                    // Due time and backoff hold here too; only an explicitly
+                    // delivered manual token forces a download.
+                    let missing = SubscriptionRuntime::staged_missing(&staged);
+                    for error in SubscriptionRuntime::staged_refresh(&staged, &missing, false).await
+                    {
+                        // Shown on the list itself; the edit goes ahead.
+                        tracing::warn!("DNS list download failed: {}", redact(&error));
+                    }
+                    Some(staged)
+                }
                 None => None,
             };
-            let enabled: Vec<String> = managed
-                .iter()
-                .filter(|spec| spec.enabled)
-                .map(|spec| spec.id.clone())
-                .collect();
-            if let Some(staged) = &staged {
-                // Routine poll/retry honours due time and cooldowns; only an
-                // explicitly delivered manual token uses force=true.
-                let errors = SubscriptionRuntime::staged_refresh(staged, &enabled, false).await;
-                if !errors.is_empty() {
-                    return Err(ManagementError::Integrity(redact(&errors.join("; "))));
+            let remote = |id: &str| match (&staged, &self.subscriptions) {
+                (Some(staged), _) if SubscriptionRuntime::is_staged(staged, id) => {
+                    SubscriptionRuntime::staged_last_good(staged, id)
                 }
-            }
-            let remote: RemoteFn = match &staged {
-                Some(staged) => {
-                    let staged = staged.clone();
-                    Box::new(move |id| SubscriptionRuntime::staged_last_good(&staged, id))
-                }
-                None => Box::new(no_remote),
+                (_, Some(runtime)) => runtime.last_good(id),
+                _ => no_remote(id),
             };
-            let (material, filter) = match prepare_filter(&combined, local.policy_revision, &remote)
-                .map_err(|error| ManagementError::Integrity(error.to_string()))?
-            {
-                Some(pair) => pair,
+            let active = server.active_snapshot();
+            let prepared = prepare_over(
+                &combined,
+                local.policy_revision,
+                &remote,
+                active.filter_material.as_ref(),
+                // Without a fetcher nothing would ever fill the gap or report it.
+                match staged {
+                    Some(_) => MissingContent::HoldBack,
+                    None => MissingContent::Reject,
+                },
+            )
+            .map_err(|error| ManagementError::Integrity(error.to_string()))?;
+            drop(active);
+            let (material, filter, held_back) = match prepared {
+                Some(prepared) => (prepared.material, prepared.snapshot, prepared.held_back),
                 None => (
                     crate::filter::FilterMaterial::default(),
                     crate::filter::empty_filter(),
+                    BTreeMap::new(),
                 ),
             };
             // Persist settings and material in ONE atomic bundle publish.
@@ -455,6 +534,7 @@ impl ManagementWorker {
                     // candidate is durable, under the same generation epoch.
                     if let (Some(runtime), Some(staged)) = (&self.subscriptions, staged) {
                         runtime.activate_staged(staged, &managed);
+                        runtime.set_held_back(held_back);
                     }
                     return Ok(());
                 }
@@ -488,7 +568,12 @@ impl ManagementWorker {
         let mut receipts = state.receipts.clone();
         let mut next_expiry = state.receipt_expiry.clone();
         let mut changed = false;
-        let mut errors = Vec::new();
+        let mut failed = {
+            let delivered: BTreeSet<String> = tokens.iter().map(token_key).collect();
+            let mut failed = self.failed_tokens.lock().unwrap();
+            failed.retain(|key| delivered.contains(key));
+            failed.clone()
+        };
         for token in tokens {
             if token.config_version != state.config_version
                 || !configured.contains(token.source_id.as_str())
@@ -503,13 +588,20 @@ impl ManagementWorker {
             }) {
                 continue;
             }
+            let key = token_key(token);
+            if failed.contains(&key) && !runtime.is_due(&token.source_id) {
+                continue;
+            }
             let failures = runtime
                 .refresh_only(std::slice::from_ref(&token.source_id), true)
                 .await;
             if !failures.is_empty() {
-                errors.push(redact(&failures.join("; ")));
+                // Shown on the list itself, not as a failed configuration.
+                tracing::warn!("DNS list refresh failed: {}", redact(&failures.join("; ")));
+                failed.insert(key);
                 continue;
             }
+            failed.remove(&key);
             // A newer sequence supersedes older receipts for the same source
             // and config version; stale acknowledgements are never resent.
             receipts.retain(|receipt| {
@@ -540,27 +632,22 @@ impl ManagementWorker {
             );
             changed = true;
         }
+        *self.failed_tokens.lock().unwrap() = failed;
         if !changed {
             return;
         }
         let mut next = state;
         next.receipts = receipts;
         next.receipt_expiry = next_expiry;
-        next.last_error = if errors.is_empty() {
-            None
-        } else {
-            Some(redact(&errors.join("; ")))
-        };
+        next.last_error = None;
         let basis = server.status().bundle_generation;
-        match server.commit_management(None, None, next, basis, Utc::now()) {
-            Ok(_) => {}
-            Err(error) => {
-                self.record_error(server, &error.to_string()).await;
-            }
+        if let Err(error) = server.commit_management(None, None, next, basis, Utc::now()) {
+            // The token stays unacknowledged and is delivered again.
+            tracing::warn!("DNS list refresh receipt was not saved: {error}");
         }
     }
 
-    async fn record_error(&self, _server: &DnsServer, detail: &str) {
+    fn record_error(&self, detail: &str) {
         *self.error.lock().unwrap() = Some(redact(detail));
     }
 
@@ -570,13 +657,11 @@ impl ManagementWorker {
     /// configuration, claims reachability, or persists a secret.
     async fn sync_endpoint_verification(&self, server: &DnsServer) {
         if let Err(error) = server.report_endpoints(&self.client, Utc::now()).await {
-            self.record_error(server, &format!("endpoint report: {error}"))
-                .await;
+            tracing::warn!("DNS endpoint report failed: {error}");
             return;
         }
         if let Err(error) = server.install_challenges(&self.client).await {
-            self.record_error(server, &format!("challenge pull: {error}"))
-                .await;
+            tracing::warn!("DNS endpoint challenge pull failed: {error}");
         }
     }
 
@@ -588,11 +673,12 @@ impl ManagementWorker {
         desired: &ManagementConfig,
         clear_tokens: &[crate::management_dto::PendingCacheClearView],
     ) -> Result<(), ManagementError> {
-        let state = server.management_state();
+        let active = server.active_snapshot();
+        let state = active.management.clone();
         let status = server.status();
         let (all_sources, runtime_error) = match &self.subscriptions {
             Some(runtime) => {
-                let (sources, applied) = runtime.status();
+                let (sources, applied) = runtime.status_over(active.filter_material.as_ref());
                 (sources, applied.last_error)
             }
             None => (Vec::new(), None),
@@ -606,6 +692,21 @@ impl ManagementWorker {
         let applied_this_version = state
             .as_ref()
             .is_some_and(|applied| applied.config_version == desired_version);
+        // Sources whose content the applied config and the desired one share.
+        let unchanged: BTreeSet<&str> = desired
+            .sources
+            .iter()
+            .filter(|source| {
+                state.as_ref().is_some_and(|applied| {
+                    applied
+                        .config
+                        .sources
+                        .iter()
+                        .any(|old| same_source(&to_source_spec(old), &to_source_spec(source)))
+                })
+            })
+            .map(|source| source.id.as_str())
+            .collect();
         // Execute at most one delivered clear per token, only against the
         // currently applied config. This is a real clear of the live cache;
         // it never persists a receipt or bumps a generation, and an exact ack
@@ -659,20 +760,21 @@ impl ManagementWorker {
             .filter(|source| scoped_ids.contains(source.id.as_str()))
             .take(crate::management::MAX_RECEIPTS)
             .map(|source| {
-                if !applied_this_version {
+                if !unchanged.contains(source.id.as_str()) {
                     // The active cache belongs to an older applied URL. Never
-                    // attribute it to the newer desired config.
+                    // attribute it to the newer desired config, and do not call
+                    // the pending config a problem of this list.
                     return SourceStatusDto {
                         id: source.id,
-                        download: DownloadState::Unavailable,
+                        download: DownloadState::NeverFetched,
                         checked_at: None,
                         fetched_at: None,
                         content_changed_at: None,
                         next_due_at: None,
                         stale: true,
-                        failure_count: source.failure_count,
+                        failure_count: 0,
                         cooldown_until: None,
-                        last_error: Some("desired config is not applied".to_owned()),
+                        last_error: None,
                         bytes: 0,
                         rule_count: None,
                         downloaded_sha256: None,
@@ -704,18 +806,14 @@ impl ManagementWorker {
             filter_generation: status.filter_generation,
             filter_identity: status.filter_identity.clone(),
             applied_at: state.applied_at,
-            // An applied-state degradation (for example a failed active cache
-            // locator write/removal) is the truth about the running listener
-            // and outranks a transient worker observation such as a failed
-            // endpoint report. Otherwise that observation shadows the real
-            // locator failure in every status report. Durable state and the
-            // policy publication time are untouched by this choice.
-            last_error: state
-                .last_error
-                .as_ref()
-                .map(|value| redact(value))
-                .or_else(|| runtime_error.as_deref().map(redact))
-                .or_else(|| self.error.lock().unwrap().clone()),
+            // Only "the configuration, or newer list content, could not be
+            // applied". A download problem is on the list itself.
+            last_error: self
+                .error
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| runtime_error.as_deref().map(redact)),
         });
         let body = WorkerStatusBody {
             audience: crate::controller::CONTROLLER_AUDIENCE.to_owned(),
@@ -797,6 +895,10 @@ fn admit_version(
         return Ok(Admission::Idempotent);
     }
     Ok(Admission::Apply)
+}
+
+fn token_key(token: &crate::management_dto::PendingRefreshView) -> String {
+    crate::management::receipt_key(&token.source_id, token.refresh_seq, token.config_version)
 }
 
 /// Redact untrusted detail before it can be reported or persisted.

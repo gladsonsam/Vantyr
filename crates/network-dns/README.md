@@ -171,8 +171,8 @@ config; the validated list **bytes** never live in that config:
   the **one** bundle. Source paths are never re-read: an abrupt restart after
   a source file changed or vanished still serves the filter that was actually
   applied, with the original policy age.
-- The one bundle store is explicitly raised to a 16 MiB serialization ceiling
-  so the accepted 8 MiB raw aggregate fits after base64 + JSON overhead. The
+- The one bundle store is explicitly raised to a 48 MiB serialization ceiling
+  so the accepted 32 MiB raw aggregate fits after base64 + JSON overhead. The
   runtime default remains 1 MiB for every other store and all prior payloads;
   old bundles without `filter` stay valid.
 - Household policy is authoritative. A query is checked against lists only
@@ -507,13 +507,13 @@ ids, HTTPS URLs, formats, enablement, intervals, required operator metadata, a
 cache directory and an optional trusted CA — never bytes. Each candidate is
 compiled with the maintained parser for its configured format before the cache
 promotes it. The integrator then assembles ALL current enabled sources plus
-the local service catalog, compiles within the 8 MiB aggregate bound and uses
+the local service catalog, compiles within the 32 MiB aggregate bound and uses
 the same material path as a local reload. No URL is fetched without that opt-in
 and no provider is bundled.
 
 A clean installation has no applied bundle and no cache: startup performs ONE
-bounded verified fetch/compile before binding, and fails closed if required
-material is still missing. A valid bundle restart never fetches or revalidates
+bounded verified fetch/compile before binding, and fails closed if material
+required by the local configuration is still missing. A valid bundle restart never fetches or revalidates
 a cache before serving — a missing, corrupt or URL-mismatched cache is
 quarantined per source with a bounded diagnostic and a bounded retry, while
 the applied bytes and original publication age are served immediately.
@@ -530,10 +530,21 @@ Download state is not enforcement state: `DnsServer::subscription_status()`
 reports per-source download status/checked time/error alongside what DNS
 actually applied (generation, filter identity, applied time, last combined
 error). A failed download, bad syntax, empty/oversized candidate, redirect,
-429/503, TLS failure or failed persist leaves the whole last-known-good filter
-and disk untouched and reports the error. An enabled source with no cache on
-first boot fails closed — there is no empty-list fallback. On restart the
-bundle is authoritative even if the cache or config changed while down.
+429/503 or TLS failure leaves that list's last-known-good rules enforced and is
+reported on the list only, until its next successful refresh. The applied
+`last_error` means that a configuration or new list content could not be
+applied; it clears when one is. On restart the bundle is authoritative even if
+the cache or config changed while down.
+
+A managed configuration edit never waits for a list. Sources whose id, URL and
+format are unchanged keep their downloaded content, due time and backoff, and
+are not downloaded for the edit. A new or changed source is downloaded once; if
+that fails, everything else is applied, the list contributes no rules and its
+status is `unavailable` with the reason. A changed URL or format never reuses
+the rules of the previous one. If all lists together exceed the rule or byte
+bound, the lists that do not fit keep their previously applied content
+(`failed_with_last_good`), or contribute nothing when they are new. An edit that
+cannot be applied is retried twice at once, then after 10 s doubling to 5 min.
 
 ## Operator-local source admission (opt-in)
 

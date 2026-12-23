@@ -1,14 +1,17 @@
 import { useState } from "react";
-import type {
-  DnsDesiredView,
-  DnsDeviceSettings,
-  DnsSafeSearchSettings,
-  NetworkDevice,
-} from "@/api/types";
+import { ArrowLeft, ChevronRight, Plus } from "lucide-react";
+import { Button } from "@vantyr/ui/components/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@vantyr/ui/components/dropdown-menu";
+import type { DnsDesiredView, DnsDeviceSettings, DnsSafeSearchSettings } from "@/api/types";
 import { validateDnsDevice, type DnsFieldError } from "@/api/dnsManagementValidation";
+import { SectionEmpty } from "@/components/common/SectionCard";
 import { SettingsSection } from "@/features/network/components/SettingsSection";
-import { DevicePicker } from "./DevicePicker";
-import type { DeviceOption } from "./deviceOptions";
+import { deviceDnsSummary, type DeviceOption } from "./deviceOptions";
 import type { DnsEditor } from "./dnsEditor";
 import { formOfSafeSearch, newSafeSearchForm } from "./dnsSafeSearchForm";
 import { cleanLines, normalizeGroup } from "./dnsUpstreamForm";
@@ -40,6 +43,7 @@ function settingsOf(form: DnsDeviceSettings): DnsDeviceSettings {
   };
 }
 
+/** The devices with their own DNS settings, and the form for one of them. */
 export function DnsDevicesCard({
   householdId,
   desired,
@@ -50,92 +54,150 @@ export function DnsDevicesCard({
   editor: DnsEditor;
 }) {
   const savedMap = desired?.config.runtime.device_dns ?? NO_DEVICES;
+  const [open, setOpen] = useState<string | null>(null);
   return (
-    <WithHouseholdDevices title="Device" householdId={householdId} savedIds={Object.keys(savedMap)}>
-      {(devices, options) => (
-        <DeviceDnsCard devices={devices} options={options} savedMap={savedMap} editor={editor} />
-      )}
+    <WithHouseholdDevices
+      title="Devices with their own settings"
+      householdId={householdId}
+      savedIds={Object.keys(savedMap)}
+    >
+      {(devices, options) => {
+        const option = options.find(({ id }) => id === open);
+        return option ? (
+          <DeviceDnsCard
+            key={option.id}
+            device={option}
+            removed={!devices.some((device) => device.id === option.id)}
+            saved={savedMap[option.id]}
+            editor={editor}
+            onClose={() => setOpen(null)}
+          />
+        ) : (
+          <DeviceList options={options} savedMap={savedMap} onOpen={setOpen} />
+        );
+      }}
     </WithHouseholdDevices>
   );
 }
 
-function DeviceDnsCard({
-  devices,
+function DeviceList({
   options,
   savedMap,
-  editor,
+  onOpen,
 }: {
-  devices: NetworkDevice[];
   options: DeviceOption[];
   savedMap: Record<string, DnsDeviceSettings>;
-  editor: DnsEditor;
+  onOpen: (id: string) => void;
 }) {
-  const [selected, setSelected] = useState("");
-  const [draft, setDraft] = useState<{
-    id: string;
-    basis: number;
-    settings: DnsDeviceSettings;
-  } | null>(null);
-  const id = draft?.id ?? (selected || options[0].id);
-  const saved: DnsDeviceSettings | undefined = savedMap[id];
+  const others = options.filter(({ id }) => !savedMap[id]);
+  return (
+    <SettingsSection
+      title="Devices with their own settings"
+      action={
+        others.length ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button size="sm" />}>
+              <Plus /> Add device settings
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="max-h-80 w-60">
+              {others.map(({ id, label }) => (
+                <DropdownMenuItem key={id} onClick={() => onOpen(id)}>
+                  <span className="truncate">{label}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null
+      }
+    >
+      {others.length === options.length ? (
+        <SectionEmpty>Every device uses the household settings</SectionEmpty>
+      ) : null}
+      {options.map(({ id, label }) => {
+        const settings = savedMap[id];
+        return settings ? (
+          <button
+            key={id}
+            type="button"
+            onClick={() => onOpen(id)}
+            className="flex w-full items-center gap-4 px-5 py-3.5 text-left text-sm outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
+          >
+            <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+            <span className="min-w-0 truncate text-muted-foreground">
+              {deviceDnsSummary(settings)}
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          </button>
+        ) : null;
+      })}
+    </SettingsSection>
+  );
+}
+
+function DeviceDnsCard({
+  device,
+  removed,
+  saved,
+  editor,
+  onClose,
+}: {
+  device: DeviceOption;
+  /** Its settings are still saved, but the device is gone. */
+  removed: boolean;
+  saved: DnsDeviceSettings | undefined;
+  editor: DnsEditor;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<{ basis: number; settings: DnsDeviceSettings } | null>(null);
   const current = saved ?? defaults();
   const form = draft?.settings ?? current;
   const dirty = JSON.stringify(form) !== JSON.stringify(current);
   // The version the draft started from; saving against a newer one would undo someone's change.
   const basis = draft?.basis ?? editor.expectedVersion;
   const stale = basis !== editor.expectedVersion;
-  const removed = !devices.some((d) => d.id === id);
   const locked = editor.busy || editor.conflict || removed;
   const settings = settingsOf(form);
   const errors = validateDnsDevice(settings);
   const save = async () => {
-    if (await editor.run([{ op: "set_device_dns", device_id: id, settings }], basis))
+    if (await editor.run([{ op: "set_device_dns", device_id: device.id, settings }], basis))
       setDraft(null);
   };
   const reset = async () => {
-    if (await editor.run([{ op: "reset_device_dns", device_id: id }], editor.expectedVersion))
-      setDraft(null);
+    const operation = { op: "reset_device_dns", device_id: device.id } as const;
+    if (await editor.run([operation], editor.expectedVersion)) onClose();
   };
   return (
-    <SettingsSection
-      title="Device"
-      action={
-        <>
-          <DevicePicker
-            options={options}
-            value={id}
-            // Another device is only one Save or Discard away, so a draft is never lost.
-            disabled={dirty || editor.busy}
-            onChange={(next) => {
-              setSelected(next);
-              setDraft(null);
-            }}
-          />
-          {saved ? <ResetDevice editor={editor} onConfirm={reset} /> : null}
-        </>
-      }
-    >
-      <DeviceRows
-        form={form}
-        locked={locked}
-        errors={draft ? errors : []}
-        change={(patch) =>
-          setDraft({
-            id,
-            basis,
-            settings: { ...form, ...patch },
-          })
-        }
-      />
-      <SettingsActionBar
-        dirty={dirty}
-        warning={stale ? DRAFT_STALE : undefined}
-        busy={editor.busy}
-        onDiscard={() => setDraft(null)}
-        onSave={() => void save()}
-        saveDisabled={locked || stale || !dirty || errors.length > 0}
-      />
-    </SettingsSection>
+    <div className="space-y-4">
+      <Button
+        variant="ghost"
+        size="sm"
+        className="-ml-2.5"
+        // Leaving is only one Save or Discard away, so a draft is never lost.
+        disabled={dirty || editor.busy}
+        onClick={onClose}
+      >
+        <ArrowLeft /> Devices
+      </Button>
+      <SettingsSection
+        title={device.label}
+        action={saved ? <ResetDevice editor={editor} onConfirm={reset} /> : null}
+      >
+        <DeviceRows
+          form={form}
+          locked={locked}
+          errors={draft ? errors : []}
+          change={(patch) => setDraft({ basis, settings: { ...form, ...patch } })}
+        />
+        <SettingsActionBar
+          dirty={dirty}
+          warning={stale ? DRAFT_STALE : undefined}
+          busy={editor.busy}
+          onDiscard={() => setDraft(null)}
+          onSave={() => void save()}
+          saveDisabled={locked || stale || !dirty || errors.length > 0}
+        />
+      </SettingsSection>
+    </div>
   );
 }
 
@@ -180,7 +242,7 @@ function DeviceRows({
         onChange={(filtering_enabled) => change({ filtering_enabled })}
       />
       <SwitchRow
-        label="Record in query log"
+        label="Record in the DNS log"
         disabled={locked}
         checked={form.log_queries}
         onChange={(log_queries) => change({ log_queries })}

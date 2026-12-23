@@ -16,6 +16,12 @@ export const auditEndpoints = {
     return get(`/audit?${q.toString()}`);
   },
 
-  agentSessionsAll: (params?: { limit?: number }): Promise<{ rows: AgentSessionEvent[] }> =>
-    get(`/agent-sessions${limitOffsetQuery(params)}`),
+  /** Connections, newest first. A server that does not know `agentId` answers for every device. */
+  agentSessionsAll: ({ agentId, ...page }: { limit?: number; agentId?: string } = {}): Promise<{
+    rows: AgentSessionEvent[];
+  }> => {
+    const query = limitOffsetQuery(page);
+    const agent = agentId ? `${query ? "&" : "?"}agent_id=${encodeURIComponent(agentId)}` : "";
+    return get(`/agent-sessions${query}${agent}`);
+  },
 };

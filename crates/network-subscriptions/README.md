@@ -105,9 +105,9 @@ does not decide that a licence exists.
 | Setting | Default | Hard bound |
 | --- | --- | --- |
 | configured sources | — | 32 |
-| candidate bytes per list | 8 MiB | <= 8 MiB |
-| aggregate cached bytes | 8 MiB | <= 8 MiB |
-| snapshot file | 16 MiB | <= 16 MiB |
+| candidate bytes per list | 32 MiB | <= 32 MiB |
+| aggregate cached bytes | 32 MiB | <= 32 MiB |
+| snapshot file | 48 MiB | <= 48 MiB |
 | conditional/cache header | 512 B | <= 512 B |
 | parser diagnostic | 2048 B | <= 2048 B |
 | connect timeout | 10 s | 1..=3600 s |

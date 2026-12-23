@@ -1,9 +1,10 @@
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import { dayKey, formatDayHeading } from "@/features/activity/sessionTimeline";
 import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
 import type { NetworkEvent } from "@/features/network/runtime/types";
 import { cn } from "@/lib/utils";
 import { ActivityRow, CELL, WIDE_ONLY } from "./ActivityRow";
+import { groupEvents } from "./groupEvents";
 import { QuickRuleButton } from "./QuickRuleButton";
 import { useVisibleColumns } from "./useVisibleColumns";
 
@@ -30,9 +31,10 @@ function useSourceNames(): Map<string, string> {
   ]);
 }
 
-// On a phone the device and the result are written under the website instead.
+const ACTIONS = { label: "Actions", className: "w-44 max-sm:hidden" };
+// On a phone the website gets the whole width: the rest is written under it or in its details.
 const COLUMNS = [
-  { label: "Time", className: "w-24 sm:w-28" },
+  { label: "Time", className: "w-24 max-sm:hidden" },
   { label: "Website", className: "" },
   { label: "Device", className: "w-44 max-sm:hidden" },
   { label: "Result", className: "w-24 max-sm:hidden" },
@@ -57,26 +59,35 @@ export function ActivityTable({
   oneDevice?: boolean;
 }) {
   const names = useSourceNames();
-  const columns = COLUMNS.filter((column) => !oneDevice || column.label !== "Device");
-  const span = useVisibleColumns(columns) + (canAct ? 1 : 0);
+  // Ids of lookups whose line is open. A line can gain and lose lookups while it is read.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (ids: string[], open: boolean) =>
+    setOpened((current) => {
+      const next = new Set(current);
+      for (const id of ids) {
+        if (open) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  const columns = [
+    ...COLUMNS.filter((column) => !oneDevice || column.label !== "Device"),
+    ...(canAct ? [ACTIONS] : []),
+  ];
+  const span = useVisibleColumns(columns);
   return (
     <div className="overflow-x-auto" aria-busy={busy}>
       <table className="w-full table-fixed border-collapse text-left text-sm">
         <caption className="sr-only">
           DNS lookups, newest first. Expand a website for technical details.
         </caption>
-        <thead className="border-b border-border/50 text-xs text-muted-foreground">
+        <thead className="max-sm:hidden border-b border-border/50 text-xs text-muted-foreground">
           <tr>
             {columns.map(({ label, className }) => (
               <th key={label} scope="col" className={cn(CELL, "font-medium", className)}>
-                {label}
+                {label === ACTIONS.label ? <span className="sr-only">{label}</span> : label}
               </th>
             ))}
-            {canAct ? (
-              <th scope="col" className={cn(CELL, "w-32 sm:w-44")}>
-                <span className="sr-only">Actions</span>
-              </th>
-            ) : null}
           </tr>
         </thead>
         <tbody className="divide-y divide-border/50">
@@ -86,23 +97,32 @@ export function ActivityTable({
                 <th
                   scope="colgroup"
                   colSpan={span}
-                  className="px-5 py-2 text-xs font-medium text-muted-foreground"
+                  className="px-5 py-2 text-xs max-sm:px-4 font-medium text-muted-foreground"
                 >
                   {day.label}
                 </th>
               </tr>
-              {day.events.map((event) => (
-                <ActivityRow
-                  key={event.id}
-                  event={event}
-                  names={names}
-                  columns={span}
-                  showDevice={!oneDevice}
-                  action={
-                    canAct ? <QuickRuleButton event={event} sayForAll={oneDevice} /> : undefined
-                  }
-                />
-              ))}
+              {groupEvents(day.events).map((group) => {
+                const ids = group.events.map((event) => event.id);
+                const open = ids.some((id) => opened.has(id));
+                return (
+                  <ActivityRow
+                    // The oldest lookup: new ones join the line at its other end.
+                    key={ids[ids.length - 1]}
+                    group={group}
+                    open={open}
+                    onToggle={() => toggle(ids, !open)}
+                    names={names}
+                    columns={span}
+                    showDevice={!oneDevice}
+                    action={
+                      canAct ? (
+                        <QuickRuleButton event={group.events[0]} sayForAll={oneDevice} />
+                      ) : undefined
+                    }
+                  />
+                );
+              })}
             </Fragment>
           ))}
         </tbody>

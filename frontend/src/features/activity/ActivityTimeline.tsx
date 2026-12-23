@@ -361,7 +361,7 @@ function TimelineRow({ item, context }: { item: TimelineItem; context: RowContex
     />
   );
   if (item.kind === "session") return row(item);
-  if (item.kind === "away")
+  if (item.kind === "absent")
     return (
       <div
         id={`vtl-s-${item.session.id}`}
@@ -370,8 +370,8 @@ function TimelineRow({ item, context }: { item: TimelineItem; context: RowContex
         <span className="w-13 shrink-0 text-xs whitespace-nowrap sm:w-16">
           {fmtTime(item.session.startTime)}
         </span>
-        <AppMark agentId={undefined} exeName={item.session.appName} name="Away" />
-        <span className="flex-1">Away</span>
+        <AppMark agentId={undefined} exeName={item.session.appName} name="" />
+        <span className="flex-1">{item.session.appDisplayName}</span>
         <span className="shrink-0">{formatDuration(item.session.duration)}</span>
         {/* Keeps the durations of rows that open and rows that don't in one column. */}
         <span aria-hidden="true" className="w-4 shrink-0" />

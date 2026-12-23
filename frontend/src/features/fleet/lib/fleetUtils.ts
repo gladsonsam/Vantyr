@@ -28,8 +28,15 @@ export function hasValue(value: string | null | undefined): value is string {
   return Boolean(trimmed) && trimmed !== "-" && trimmed !== "—";
 }
 
-/** Windows reports "PC-NAME\\Sam"; only the person's part is worth reading. */
+/** Whether what the device reports as its user is its own account: nobody is signed in. */
+export const isNobody = (user: string | null | undefined) => Boolean(user?.trim().endsWith("$"));
+
+/**
+ * Windows reports "PC-NAME\\Sam"; only the person's part is worth reading. With nobody signed in it
+ * reports the computer's own account ("PC-NAME$"), which is no one.
+ */
 export function shortUserName(user: string | null | undefined): string {
+  if (isNobody(user)) return "";
   return (user ?? "").split("\\").pop()?.trim() ?? "";
 }
 

@@ -13,7 +13,6 @@ export function DeviceOverviewPage() {
   const device = useDevice();
   const base = `/devices/${device.key}`;
   const agentId = device.connections.agent.state !== "none" ? device.agentId : null;
-  const byAddress = Boolean(device.agentNetwork?.length);
   const hasDns = device.connections.dns.state !== "none" && device.deviceId !== null;
   return (
     <div className="space-y-6">
@@ -21,16 +20,13 @@ export function DeviceOverviewPage() {
         <OverviewAgent
           agentId={agentId}
           base={base}
-          dnsDeviceId={hasDns && !byAddress && !device.router ? device.deviceId : null}
+          dnsDeviceId={hasDns && !device.router ? device.deviceId : null}
         />
       ) : (
         <NetworkFigures device={device} />
       )}
       {device.router && device.deviceId ? <TrafficCard deviceId={device.deviceId} /> : null}
-      {byAddress || device.router ? (
-        <DnsRequestsCard key={device.key} by={byAddress ? "agent" : "router"} />
-      ) : null}
-      {device.router ? null : <Filtering device={device} base={base} />}
+      <Filtering device={device} base={base} />
       <Connections device={device} base={base} />
     </div>
   );
@@ -47,17 +43,18 @@ function NetworkFigures({ device }: { device: DeviceRow }) {
 }
 
 function Filtering({ device, base }: { device: DeviceRow; base: string }) {
-  const hasDns = device.connections.dns.state !== "none";
+  if (!device.deviceId) return <DnsRequestsCard key={device.key} viewAllTo={`${base}/dns`} />;
+  const hasDns = device.connections.dns.state !== "none" || device.router !== undefined;
   const hasProxy = device.connections.proxy.state !== "none";
-  if (!device.deviceId || !(hasDns || hasProxy)) return null;
+  if (!(hasDns || hasProxy)) return null;
   return (
-    <div className="grid items-start gap-6 lg:grid-cols-2">
+    <div className="grid items-start gap-6 lg:grid-cols-2 [&>:only-child]:col-span-full">
       <DeviceDecisions
         deviceId={device.deviceId}
         limit={6}
         viewAllTo={hasDns ? `${base}/dns` : `${base}/proxy`}
       />
-      <DeviceRules deviceId={device.deviceId} />
+      {device.router ? null : <DeviceRules deviceId={device.deviceId} />}
     </div>
   );
 }

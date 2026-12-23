@@ -38,6 +38,7 @@ import { devicePresentation } from "@/features/devices/lib/deviceIcons";
 import { SettingsPageHeader, SettingsRow } from "@/features/settings/components/SettingsLayout";
 import { forEachConcurrent } from "@/lib/forEachConcurrent";
 import { useNetworkHousehold } from "../access/networkScope";
+import { BackLink } from "../dns/SettingRow";
 import { PageLoading } from "../components/PageLoading";
 import { TimeAgo } from "../components/TimeAgo";
 
@@ -117,8 +118,9 @@ export function NetworkDevicesPage() {
   const { site, device } = findSelected(sites, params.get("device"), siteIndex);
   return (
     <div className="space-y-6">
+      {device ? null : <BackLink to="/network/router">Router</BackLink>}
       <SettingsPageHeader
-        title={device ? device.label : "Devices"}
+        title={device ? device.label : "Devices on your router"}
         actions={site ? <RefreshRouters refresh={refresh} /> : null}
       />
       {refresh.isError ? (

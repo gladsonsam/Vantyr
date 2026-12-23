@@ -1,7 +1,7 @@
 import { ConnectionNotice } from "@/features/devices/components/ConnectionNotice";
-import { QueryLog } from "@/features/devices/components/dns/QueryLog";
 import { HttpsInspectionCard } from "@/features/devices/components/proxy/HttpsInspectionCard";
 import { ProxyStatsCard } from "@/features/devices/components/proxy/ProxyStatsCard";
+import { RequestLog } from "@/features/devices/components/proxy/RequestLog";
 import { SignInCard } from "@/features/devices/components/proxy/SignInCard";
 import { RunCheck } from "@/features/devices/components/RunCheck";
 import { useDevice } from "@/features/devices/deviceContext";
@@ -22,7 +22,7 @@ export function DeviceProxyPage() {
             deviceId={deviceId}
             action={<RunCheck deviceId={deviceId} kind="proxy" />}
           />
-          <QueryLog deviceId={deviceId} source="proxy" />
+          <RequestLog deviceId={deviceId} />
         </>
       ) : null}
       <div className="grid items-start gap-6 lg:grid-cols-2">

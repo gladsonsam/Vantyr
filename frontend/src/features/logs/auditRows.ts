@@ -1,5 +1,5 @@
 import type { AuditRecord } from "@/api/types";
-import { formatAuditAction, isPageView } from "./auditActions";
+import { formatAuditAction, isSystemActivity } from "./auditActions";
 
 export type AuditScope = "all" | "auth" | "operator";
 
@@ -34,14 +34,14 @@ export function toAuditRows(data: { rows: AuditRecord[] }): AuditRow[] {
   }));
 }
 
-/** Rows the scope tabs and the page-views switch leave in (a device's own log ignores the scope). */
+/** Rows the scope tabs and the system-activity switch leave in (a device's own log ignores the scope). */
 export function scopeRows(
   rows: AuditRow[],
   scope: AuditScope,
   forDevice: boolean,
-  showViews: boolean,
+  showSystem: boolean,
 ): AuditRow[] {
-  const visible = showViews ? rows : rows.filter((r) => !isPageView(r.action));
+  const visible = showSystem ? rows : rows.filter((r) => !isSystemActivity(r));
   if (forDevice || scope === "all") return visible;
   return visible.filter((r) => (scope === "auth" ? r.actor === "auth" : r.actor !== "auth"));
 }

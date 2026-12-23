@@ -1,4 +1,5 @@
 import type { ApiClient } from "@/api";
+import { demoLiveStatus } from "@/demo/data";
 import { asRecord } from "./helpers";
 import type { DemoState } from "./state";
 
@@ -6,6 +7,9 @@ import type { DemoState } from "./state";
 export function demoRemoteApi(state: DemoState): Partial<ApiClient> {
   const { clipboard, moduleStatus } = state;
   return {
+    agentScreenAge: async (id) => ({
+      captured_at: new Date(demoLiveStatus[String(id)]?.idleSinceMs ?? Date.now()).toISOString(),
+    }),
     agentClipboard: async (id, body, signal) => {
       if ((signal as AbortSignal | undefined)?.aborted)
         throw new DOMException("Aborted", "AbortError");

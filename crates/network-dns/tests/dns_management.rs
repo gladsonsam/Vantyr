@@ -38,12 +38,12 @@ use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 use vantyr_network_dns::config::{YouTubeSafeSearch, MAX_NAME_LEN};
 use vantyr_network_dns::{
-    config_digest, CacheSettingsDto, Config, DenySettingsDto, DnsServer, DurableOptions,
-    EventQueue, ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig,
+    config_digest, CacheSettingsDto, Config, DenySettingsDto, DnsServer, DownloadState,
+    DurableOptions, EventQueue, ListFormatDto, ListFormatSpec, ManagementClient, ManagementConfig,
     ManagementOptions, ManagementWorker, RuntimeSettingsDto, SafeSearchSettingsDto,
     SafeSearchYouTubeDto, ServiceCatalogDto, ServiceDomainDto, ServiceDto, SourceMetadataDto,
-    SubscriptionRuntime, SubscriptionSettings, SubscriptionSourceDto, WorkerReadResponse,
-    WorkerStatusBody, MAX_BOGUS_NXDOMAIN_IPS,
+    SourceStatusDto, SubscriptionRuntime, SubscriptionSettings, SubscriptionSourceDto,
+    WorkerReadResponse, WorkerStatusBody, MAX_BOGUS_NXDOMAIN_IPS,
 };
 use vantyr_network_subscriptions::config::SourceMetadata;
 use vantyr_network_subscriptions::fetcher::Fetcher;
@@ -62,6 +62,8 @@ fn policy_stamp() -> &'static str {
     static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     STAMP.get_or_init(|| Utc::now().to_rfc3339()).as_str()
 }
+/// Accepted by the settings bounds, rejected by the filter compiler.
+const BAD_RULES: &str = "||example.test/path^";
 const GATEWAY: &str = "22222222-3333-4444-5555-666666666666";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -290,6 +292,42 @@ struct ListState {
     body: Mutex<Vec<u8>>,
     delay: Mutex<Duration>,
     hits: AtomicU64,
+    /// Independent lists under `/lists/{name}`.
+    named: Mutex<BTreeMap<String, NamedList>>,
+}
+
+#[derive(Clone, Default)]
+struct NamedList {
+    status: u16,
+    body: &'static str,
+    hits: u64,
+}
+
+impl ListState {
+    fn serve(&self, name: &str, status: u16, body: &'static str) {
+        let mut named = self.named.lock().unwrap();
+        let list = named.entry(name.to_owned()).or_default();
+        list.status = status;
+        list.body = body;
+    }
+
+    fn hits_of(&self, name: &str) -> u64 {
+        self.named.lock().unwrap()[name].hits
+    }
+}
+
+async fn named_list_handler(
+    State(state): State<Arc<ListState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let mut named = state.named.lock().unwrap();
+    let list = named.get_mut(&name).expect("served list");
+    list.hits += 1;
+    axum::http::Response::builder()
+        .status(list.status)
+        .body(axum::body::Body::from(list.body))
+        .unwrap()
+        .into_response()
 }
 
 async fn list_handler(State(state): State<Arc<ListState>>) -> Response {
@@ -320,9 +358,11 @@ async fn start_list_server() -> (String, String, Arc<ListState>, Guard) {
         body: Mutex::new(Vec::new()),
         delay: Mutex::new(Duration::ZERO),
         hits: AtomicU64::new(0),
+        named: Mutex::new(BTreeMap::new()),
     });
     let router = Router::new()
         .route("/list", get(list_handler))
+        .route("/lists/{name}", get(named_list_handler))
         .with_state(state.clone());
     let (base, guard) = tls_router(server_config(&cert, &[]), router).await;
     (base, ca, state, guard)
@@ -1089,6 +1129,7 @@ async fn failed_new_desired_keeps_active_fetchers_and_lkg_refresh() {
 
     let mut v2 = desired("https://localhost:1/dead", true);
     v2.sources[0].id = "remote-list-2".to_owned();
+    v2.runtime.custom_rules = Some(BAD_RULES.to_owned());
     set_desired(&control, 2, &v2);
     let before = h.server.status();
     h.sync().await;
@@ -1468,8 +1509,10 @@ async fn status_report_is_scoped_and_never_attributes_an_unapplied_url() {
     assert!(admitted.sources.len() <= 32 && admitted.refresh_ack.len() <= 32);
     assert_ne!(admitted.report_id, Uuid::nil());
 
-    // Same source id, different URL that cannot apply: no old-hash attribution.
+    // Same source id, different URL in a config that cannot apply: no old-hash
+    // attribution, and the config problem is not blamed on the lists.
     let mut changed = desired("https://localhost:1/dead", true);
+    changed.runtime.custom_rules = Some(BAD_RULES.to_owned());
     let mut second_changed = changed.sources[0].clone();
     second_changed.id = "remote-list-b".to_owned();
     changed.sources.push(second_changed);
@@ -1493,12 +1536,241 @@ async fn status_report_is_scoped_and_never_attributes_an_unapplied_url() {
     let report = reports(&control).last().unwrap().clone();
     assert!(report.sources.len() <= 32);
     assert_eq!(report.sources.len(), 2);
-    assert_eq!(report.applied.as_ref().unwrap().config_version, 1);
+    let applied = report.applied.as_ref().unwrap();
+    assert_eq!(applied.config_version, 1);
+    assert!(applied.last_error.is_some());
     assert_eq!(report.sources[0].downloaded_sha256, None);
-    assert!(report.sources[0]
-        .last_error
-        .as_deref()
-        .is_some_and(|error| error.contains("not applied")));
+    assert_eq!(report.sources[0].download, DownloadState::NeverFetched);
+    assert_eq!(report.sources[0].last_error, None);
+    h.stop().await;
+}
+
+fn named_source(base: &str, name: &str) -> SubscriptionSourceDto {
+    let mut source = desired(&format!("{base}/lists/{name}"), true)
+        .sources
+        .remove(0);
+    source.id = name.to_owned();
+    source
+}
+
+fn config_with(base: &str, names: &[&str], custom_rules: &str) -> ManagementConfig {
+    ManagementConfig {
+        sources: names.iter().map(|name| named_source(base, name)).collect(),
+        catalog: None,
+        selected_services: Vec::new(),
+        runtime: RuntimeSettingsDto {
+            custom_rules: Some(custom_rules.to_owned()),
+            ..Default::default()
+        },
+    }
+}
+
+fn request_refresh(control: &Control, id: &str, seq: u64, version: u64) {
+    control.0.lock().unwrap().pending = vec![json!({
+        "source_id": id, "refresh_seq": seq, "config_version": version,
+        "expires_at": Utc::now() + chrono::Duration::minutes(10)
+    })];
+}
+
+/// The reported status of one list plus the reported configuration error.
+fn reported(control: &Control, id: &str) -> (SourceStatusDto, Option<String>) {
+    let report = reports(control).pop().unwrap();
+    let source = report.sources.iter().find(|source| source.id == id);
+    (source.unwrap().clone(), report.applied.unwrap().last_error)
+}
+
+#[tokio::test]
+async fn an_edit_applies_without_downloading_while_an_existing_list_fails() {
+    let st = fixture("edit-while-failing");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let (list, list_ca, lists, _list_guard) = start_list_server().await;
+    lists.serve("ads", 200, "managed.block.test\n");
+    set_desired(&control, 1, &config_with(&list, &["ads"], ""));
+    let h = harness(&st, &list, &list_ca, &mgmt, &ca).await;
+    h.sync().await;
+    let checked_at = reported(&control, "ads").0.checked_at;
+    assert_eq!(lists.hits_of("ads"), 1);
+
+    lists.serve("ads", 500, "");
+    set_desired(
+        &control,
+        2,
+        &config_with(&list, &["ads"], "||other.block.test^"),
+    );
+    h.sync().await;
+    assert_eq!(h.server.management_state().unwrap().config_version, 2);
+    assert!(blocked(&h.server, "other.block.test.", false).await);
+    assert!(blocked(&h.server, "managed.block.test.", false).await);
+    assert_eq!(lists.hits_of("ads"), 1, "an unchanged list was downloaded");
+    let (ads, error) = reported(&control, "ads");
+    assert_eq!((ads.download, error), (DownloadState::Fresh, None));
+    assert_eq!(ads.checked_at, checked_at);
+
+    // A failing refresh is the list's own problem and backs off, even for a
+    // forced request that is delivered again on every poll.
+    request_refresh(&control, "ads", 1, 2);
+    for _ in 0..3 {
+        h.sync().await;
+    }
+    assert_eq!(
+        lists.hits_of("ads"),
+        2,
+        "the failed refresh did not back off"
+    );
+    let (ads, error) = reported(&control, "ads");
+    assert_eq!(ads.download, DownloadState::FailedWithLastGood);
+    assert!(ads.last_error.is_some());
+    assert_eq!(error, None);
+
+    // The next edit neither waits for it nor forgets it.
+    set_desired(
+        &control,
+        3,
+        &config_with(&list, &["ads"], "||new.block.test^"),
+    );
+    h.sync().await;
+    assert_eq!(h.server.management_state().unwrap().config_version, 3);
+    assert!(blocked(&h.server, "new.block.test.", false).await);
+    assert!(blocked(&h.server, "managed.block.test.", false).await);
+    assert_eq!(lists.hits_of("ads"), 2);
+    assert!(reported(&control, "ads").0.last_error.is_some());
+
+    lists.serve("ads", 200, "changed.block.test\n");
+    request_refresh(&control, "ads", 2, 3);
+    h.sync().await;
+    h.runtime.refresh_once(&h.server, false).await;
+    let (ads, error) = reported(&control, "ads");
+    assert_eq!(ads.download, DownloadState::Fresh);
+    assert_eq!((ads.last_error, error), (None, None));
+    assert!(blocked(&h.server, "changed.block.test.", false).await);
+
+    // Receipt-only commits keep the applied lists for the commits after them.
+    for seq in 3..5 {
+        request_refresh(&control, "ads", seq, 3);
+        h.sync().await;
+        let receipts = h.server.management_state().unwrap().receipts;
+        assert_eq!(receipts.last().unwrap().refresh_seq, seq);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_list_that_cannot_be_downloaded_does_not_hold_back_the_rest() {
+    let st = fixture("new-list-failing");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let (list, list_ca, lists, _list_guard) = start_list_server().await;
+    lists.serve("ads", 200, "managed.block.test\n");
+    lists.serve("broken", 500, "");
+    set_desired(&control, 1, &config_with(&list, &["ads"], ""));
+    let h = harness(&st, &list, &list_ca, &mgmt, &ca).await;
+    h.sync().await;
+
+    set_desired(
+        &control,
+        2,
+        &config_with(&list, &["ads", "broken"], "||other.block.test^"),
+    );
+    for _ in 0..3 {
+        h.sync().await;
+        h.runtime.refresh_once(&h.server, false).await;
+    }
+    assert_eq!(h.server.management_state().unwrap().config_version, 2);
+    assert!(blocked(&h.server, "managed.block.test.", false).await);
+    assert!(blocked(&h.server, "other.block.test.", false).await);
+    assert_eq!((lists.hits_of("ads"), lists.hits_of("broken")), (1, 1));
+    let (broken, error) = reported(&control, "broken");
+    assert_eq!(broken.download, DownloadState::Unavailable);
+    assert!(broken.last_error.is_some());
+    assert_eq!((broken.rule_count, error), (None, None));
+    assert_eq!(reported(&control, "ads").0.download, DownloadState::Fresh);
+
+    // The gap is part of the durable bundle: a local reload and a restart with
+    // everything offline still work.
+    fs::write(&st.config, dns_config(0, 3)).unwrap();
+    h.server
+        .reload(&fs::read(&st.config).unwrap(), Utc::now())
+        .unwrap();
+    h.stop().await;
+    let runtime = build_runtime(&st, &list_ca, 60_000);
+    let server = DnsServer::start_durable_with_subscriptions(
+        DurableOptions {
+            state_path: st.state.clone(),
+            worker_id: WORKER.to_owned(),
+            config_path: Some(st.config.clone()),
+            now: Utc::now(),
+            hooks: None,
+        },
+        Some(runtime.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(blocked(&server, "managed.block.test.", false).await);
+
+    lists.serve("broken", 200, "changed.block.test\n");
+    runtime.refresh_once(&server, true).await;
+    assert!(blocked(&server, "changed.block.test.", false).await);
+    let (sources, applied) = server.subscription_status().unwrap();
+    let broken = sources.iter().find(|source| source.id == "broken").unwrap();
+    assert_eq!(broken.download, "fresh");
+    assert_eq!((&broken.last_error, applied.last_error), (&None, None));
+    server.stop_shared().await;
+}
+
+#[tokio::test]
+async fn a_changed_list_url_never_keeps_the_rules_of_the_old_one() {
+    let st = fixture("changed-url");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let (list, list_ca, lists, _list_guard) = start_list_server().await;
+    lists.serve("ads", 200, "managed.block.test\n");
+    lists.serve("moved", 500, "");
+    set_desired(&control, 1, &config_with(&list, &["ads"], ""));
+    let h = harness(&st, &list, &list_ca, &mgmt, &ca).await;
+    h.sync().await;
+
+    let mut moved = config_with(&list, &["ads"], "||other.block.test^");
+    moved.sources[0].url = format!("{list}/lists/moved");
+    set_desired(&control, 2, &moved);
+    h.sync().await;
+    assert!(blocked(&h.server, "other.block.test.", false).await);
+    assert!(!blocked(&h.server, "managed.block.test.", false).await);
+    let (ads, _) = reported(&control, "ads");
+    assert_eq!(ads.download, DownloadState::Unavailable);
+    assert_eq!(ads.downloaded_sha256, None);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn retrying_a_rejected_config_keeps_its_downloads() {
+    let st = fixture("rejected-config");
+    let (mgmt, ca, control, _mgmt_guard) = start_control().await;
+    let (list, list_ca, lists, _list_guard) = start_list_server().await;
+    lists.serve("ads", 200, "managed.block.test\n");
+    lists.serve("extra", 200, "changed.block.test\n");
+    set_desired(&control, 1, &config_with(&list, &["ads"], ""));
+    let h = harness(&st, &list, &list_ca, &mgmt, &ca).await;
+    h.sync().await;
+
+    set_desired(
+        &control,
+        2,
+        &config_with(&list, &["ads", "extra"], BAD_RULES),
+    );
+    for _ in 0..4 {
+        h.sync().await;
+        let (ads, error) = reported(&control, "ads");
+        assert!(error.is_some(), "the waiting config must stay visible");
+        assert_eq!((ads.download, ads.last_error), (DownloadState::Fresh, None));
+    }
+    assert_eq!(h.server.management_state().unwrap().config_version, 1);
+    assert_eq!((lists.hits_of("ads"), lists.hits_of("extra")), (1, 1));
+
+    // Correcting the edit applies at once, without waiting for the backoff.
+    set_desired(&control, 3, &config_with(&list, &["ads", "extra"], ""));
+    h.sync().await;
+    assert_eq!(h.server.management_state().unwrap().config_version, 3);
+    assert!(blocked(&h.server, "changed.block.test.", false).await);
+    assert_eq!((lists.hits_of("ads"), lists.hits_of("extra")), (1, 1));
+    assert_eq!(reported(&control, "ads").1, None);
     h.stop().await;
 }
 
@@ -1938,16 +2210,12 @@ async fn active_cache_locator_write_failure_is_reported_without_freshening() {
     assert!(blocked(&h.server, "managed.block.test.", false).await);
     let state = h.server.management_state().unwrap();
     let generation = h.server.status().bundle_generation;
-    let diagnostic = h.runtime.status().1.last_error.unwrap();
+    let diagnostic = h.runtime.status().1.cache_error.unwrap();
     assert!(diagnostic.starts_with("active cache locator write failed:"));
     assert!(diagnostic.len() <= 200);
+    // The configuration itself is applied, so that is what the server is told.
     let report = reports(&control).pop().unwrap();
-    assert!(report
-        .applied
-        .unwrap()
-        .last_error
-        .unwrap()
-        .contains("locator write failed"));
+    assert_eq!(report.applied.unwrap().last_error, None);
     h.sync().await;
     assert_eq!(
         h.server.management_state().unwrap().applied_at,
@@ -1973,13 +2241,10 @@ async fn active_cache_locator_removal_failure_is_reported() {
     h.sync().await;
     assert_eq!(h.server.management_state().unwrap().config_version, 2);
     let report = reports(&control).pop().unwrap();
-    assert!(report
-        .applied
-        .unwrap()
-        .last_error
-        .unwrap()
-        .contains("locator removal failed"));
-    assert!(h.runtime.status().1.last_error.unwrap().len() <= 200);
+    assert_eq!(report.applied.unwrap().last_error, None);
+    let diagnostic = h.runtime.status().1.cache_error.unwrap();
+    assert!(diagnostic.starts_with("active cache locator removal failed:"));
+    assert!(diagnostic.len() <= 200);
     h.stop().await;
 }
 

@@ -4,6 +4,7 @@ use crate::auth::secrets;
 use axum::body::to_bytes;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
@@ -165,6 +166,122 @@ async fn handler_multiple_devices_missing_and_deterministic_latest_window(db: Pg
         .await
         .unwrap();
     assert_eq!(total, 1);
+}
+
+/// `device` online since `connected`, with its window and system info as an agent sent them.
+async fn online(s: &AppState, device: Uuid, connected: DateTime<Utc>) {
+    let _ = crate::test_support::control::connect(s, device, 8);
+    s.agents
+        .connections
+        .lock()
+        .get_mut(&device)
+        .unwrap()
+        .connected_at = connected;
+}
+
+async fn last_window(s: &Arc<AppState>, device: Uuid) -> Value {
+    let (_, result) = get(s.clone(), &[device]).await;
+    result["agents"][device.to_string()]["last_window"].clone()
+}
+
+#[sqlx::test]
+async fn an_online_device_only_shows_a_window_it_can_still_be_in(db: PgPool) {
+    let s = fixture(db).await;
+    let device = add_agent(&s, "a").await;
+    let now = Utc::now();
+    let ago = |minutes: i64| now - TimeDelta::minutes(minutes);
+    let info = |booted: i64| json!({"ts": now.timestamp(), "uptime_secs": booted * 60});
+    sqlx::query(
+        "INSERT INTO window_events(agent_id,app,title,ts,created) VALUES ($1,'app','t',$2,$2)",
+    )
+    .bind(device)
+    .bind(ago(60))
+    .execute(&s.db)
+    .await
+    .unwrap();
+    let report = |value: Value, at: DateTime<Utc>| {
+        sqlx::query("INSERT INTO agent_info VALUES ($1,$2,$3) ON CONFLICT (agent_id) DO UPDATE SET info=EXCLUDED.info, updated_at=EXCLUDED.updated_at")
+            .bind(device).bind(value).bind(at).execute(&s.db)
+    };
+    let sessions = |rows: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)>| {
+        let s = s.clone();
+        async move {
+            sqlx::query("DELETE FROM agent_sessions")
+                .execute(&s.db)
+                .await
+                .unwrap();
+            for (from, to) in rows {
+                sqlx::query("INSERT INTO agent_sessions(agent_id,connected_at,disconnected_at) VALUES ($1,$2,$3)")
+                    .bind(device).bind(from).bind(to).execute(&s.db).await.unwrap();
+            }
+        }
+    };
+
+    // Offline: the last window seen is still worth showing.
+    assert_eq!(last_window(&s, device).await["app"], "app");
+
+    // Same connection, running since before the window.
+    report(info(120), now).await.unwrap();
+    sessions(vec![(ago(90), None)]).await;
+    online(&s, device, ago(90)).await;
+    assert_eq!(last_window(&s, device).await["app"], "app");
+
+    // The server restarted: one short gap, and an old agent does not repeat the window.
+    sessions(vec![(ago(90), Some(ago(12))), (ago(10), None)]).await;
+    online(&s, device, ago(10)).await;
+    assert_eq!(last_window(&s, device).await["app"], "app");
+
+    // Nothing is known about this connection yet.
+    report(info(120), ago(30)).await.unwrap();
+    assert!(last_window(&s, device).await.is_null());
+
+    // Restarted since the window, however short the gap was.
+    report(info(20), now).await.unwrap();
+    assert!(last_window(&s, device).await.is_null());
+
+    // Away for a while: Windows can shut down without resetting its uptime. A short gap
+    // later does not bring the window back.
+    report(info(120), now).await.unwrap();
+    sessions(vec![
+        (ago(90), Some(ago(50))),
+        (ago(30), Some(ago(11))),
+        (ago(10), None),
+    ])
+    .await;
+    assert!(last_window(&s, device).await.is_null());
+
+    // Reported again on this connection.
+    sqlx::query(
+        "INSERT INTO window_events(agent_id,app,title,ts,created) VALUES ($1,'new','t',$2,$2)",
+    )
+    .bind(device)
+    .bind(ago(5))
+    .execute(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(last_window(&s, device).await["app"], "new");
+}
+
+#[sqlx::test]
+async fn a_machine_account_is_nobody_in_stored_info(db: PgPool) {
+    let s = fixture(db).await;
+    let device = add_agent(&s, "a").await;
+    sqlx::query("INSERT INTO agent_info VALUES ($1,$2,NOW())")
+        .bind(device)
+        .bind(json!({"current_user": "DESKTOP-1$", "hostname": "DESKTOP-1"}))
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, result) = get(s.clone(), &[device]).await;
+    assert_eq!(
+        result["agents"][device.to_string()]["info"]["current_user"],
+        ""
+    );
+    let info = crate::agents::db::get_agent_info(&s.db, device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info["current_user"], "");
 }
 
 #[sqlx::test]

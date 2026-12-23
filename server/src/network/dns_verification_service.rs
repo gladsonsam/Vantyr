@@ -32,11 +32,7 @@ fn transport_from_row(raw: &str) -> ApiResult<endpoint_dto::Transport> {
     })
 }
 
-/// Metadata outcome plus the worker response. Scope ids come only from the
-/// authenticated credential, never from the worker's claimed body.
 pub struct ChallengeReadOutcome {
-    pub household_id: Uuid,
-    pub gateway_id: Uuid,
     pub response: dto::ChallengeReadResponse,
 }
 
@@ -244,8 +240,6 @@ pub async fn read_challenges(
     }
     tx.commit().await?;
     Ok(ChallengeReadOutcome {
-        household_id: worker.household_id,
-        gateway_id: worker.gateway_id,
         response: dto::ChallengeReadResponse {
             server_time: final_now,
             challenges,

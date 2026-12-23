@@ -25,7 +25,11 @@ export function ActivityCell({ row, className }: { row: FleetRow; className?: st
         {empty ? (
           <>
             <div className="truncate text-[13px] text-muted-foreground">
-              {row.online ? "Nothing reported yet" : "No recent activity"}
+              {!row.online
+                ? "No recent activity"
+                : row.enrichmentStatus === "loading"
+                  ? "Loading…"
+                  : "Nothing open"}
             </div>
           </>
         ) : (

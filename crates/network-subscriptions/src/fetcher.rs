@@ -316,6 +316,7 @@ impl<V: CandidateValidator> Fetcher<V> {
         state.checked_at = Some(now);
         state.last_success_at = Some(now);
         state.consecutive_failures = 0;
+        state.last_error = None;
         state.cooldown_until = None;
         state.backoff_attempt = 0;
         state.next_due_at = Some(self.scheduler.after_success(state.source.interval));
@@ -393,6 +394,7 @@ impl<V: CandidateValidator> Fetcher<V> {
         state.checked_at = Some(now);
         state.last_success_at = Some(now);
         state.consecutive_failures = 0;
+        state.last_error = None;
         state.cooldown_until = None;
         state.backoff_attempt = 0;
         state.next_due_at = Some(self.scheduler.after_success(state.source.interval));
@@ -472,6 +474,49 @@ impl<V: CandidateValidator> Fetcher<V> {
         if enabled {
             state.next_due_at = None;
         }
+        Ok(())
+    }
+
+    /// Take over the last good content, due time and backoff of another fetcher
+    /// for the same URL, and store the content in this fetcher's own cache. The
+    /// caller guarantees that both validate the same list format. A shorter
+    /// interval brings the next check forward.
+    pub fn adopt(&self, id: &str, donor: &Self) -> Result<(), Error> {
+        let unknown = || Error::UnknownSource(id.to_owned());
+        let from = donor
+            .states
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(unknown)?;
+        let source = self
+            .states
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|state| state.source.clone())
+            .ok_or_else(unknown)?;
+        if from.source.url != source.url {
+            return Err(Error::CacheUrlMismatch(id.to_owned()));
+        }
+        if let Some(snapshot) = &from.snapshot {
+            cache::write_snapshot(&self.root, snapshot, &self.limits, self.hooks)?;
+        }
+        let next_due_at = match (from.next_due_at, from.checked_at) {
+            (Some(due), Some(checked)) if from.consecutive_failures == 0 => {
+                Some(due.min(checked + source.interval))
+            }
+            (due, _) => due,
+        };
+        self.states.lock().unwrap().insert(
+            id.to_owned(),
+            ListState {
+                source,
+                next_due_at,
+                ..from
+            },
+        );
         Ok(())
     }
 

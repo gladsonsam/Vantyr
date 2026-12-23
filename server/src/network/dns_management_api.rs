@@ -24,7 +24,7 @@ use super::dns_management_dto::{
     CacheClearBody, CacheClearResult, PatchBody, RefreshResult, WorkerReadBody, WorkerReadResponse,
     WorkerStatusBody,
 };
-use super::{api, authz, dns_management_service, gateway_api};
+use super::{api, authz, dns_management_service};
 
 async fn require_status_read(
     pool: &sqlx::PgPool,
@@ -168,7 +168,6 @@ pub async fn status_get(
 pub async fn worker_read(
     State(s): State<Arc<AppState>>,
     headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Result<Json<WorkerReadBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let body = body.map_err(reject_json)?.0;
@@ -177,25 +176,12 @@ pub async fn worker_read(
         .and_then(|v| v.to_str().ok());
     let result: WorkerReadResponse =
         dns_management_service::worker_read(&s.db, bearer, body, Utc::now()).await?;
-    let ip = audit_ip(&headers, addr);
-    gateway_api::audit_worker(
-        &s,
-        result.household_id,
-        ip.as_deref(),
-        "network_dns_management_read",
-        json!({
-            "gateway_id": result.gateway_id,
-            "config_version": result.config_version,
-        }),
-    )
-    .await;
     Ok(Json(json!(result)))
 }
 
 pub async fn worker_status(
     State(s): State<Arc<AppState>>,
     headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Result<Json<WorkerStatusBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let body = body.map_err(reject_json)?.0;
@@ -203,17 +189,5 @@ pub async fn worker_status(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let outcome = dns_management_service::worker_status(&s.db, bearer, body, Utc::now()).await?;
-    let ip = audit_ip(&headers, addr);
-    gateway_api::audit_worker(
-        &s,
-        outcome.household_id,
-        ip.as_deref(),
-        "network_dns_status_report",
-        json!({
-            "gateway_id": outcome.gateway_id,
-            "report_id": outcome.report_id,
-        }),
-    )
-    .await;
     Ok(Json(json!({ "ok": true, "report_id": outcome.report_id })))
 }

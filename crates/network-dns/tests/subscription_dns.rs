@@ -36,8 +36,10 @@ use vantyr_network_dns::{
     DnsServer, DurableOptions, FormatValidator, ListFormatSpec, ReloadError, SubscriptionRuntime,
     SubscriptionSettings, WriteHooks,
 };
+use vantyr_network_filter::MAX_TOTAL_SOURCE_BYTES;
 use vantyr_network_subscriptions::config::{
     Limits, QueryPolicy, SourceMetadata, SubscriptionConfig, SubscriptionSource,
+    MAX_CANDIDATE_BYTES,
 };
 use vantyr_network_subscriptions::fetcher::Fetcher;
 use vantyr_network_subscriptions::transport::{HttpTransport, ReqwestTransport};
@@ -685,11 +687,12 @@ async fn bad_downloads_and_outages_keep_the_working_filter_and_report_errors() {
     assert_blocked(&answer(&server, false, "blocked.sub.test.").await);
     assert_eq!(on_disk(&st), committed);
     assert_eq!(server.status(), applied);
+    let (sources, state) = runtime.status();
     assert!(
-        runtime.status().1.last_error.is_some(),
-        "download error must be visible: {:?}",
-        runtime.status()
+        sources[0].last_error.is_some(),
+        "download error must be visible on the list: {sources:?}"
     );
+    assert_eq!(state.last_error, None, "the applied filter has no problem");
     assert_eq!(
         runtime.status().0[0]
             .content_version
@@ -703,7 +706,7 @@ async fn bad_downloads_and_outages_keep_the_working_filter_and_report_errors() {
     // the same applied filter and the same durable bytes.
     *mock.body.lock().unwrap() = Vec::new();
     runtime.refresh_once(&server, true).await;
-    *mock.body.lock().unwrap() = vec![b'a'; 8 * 1024 * 1024 + 1];
+    *mock.body.lock().unwrap() = vec![b'a'; MAX_CANDIDATE_BYTES as usize + 1];
     runtime.refresh_once(&server, true).await;
     *mock.status.lock().unwrap() = 500;
     runtime.refresh_once(&server, true).await;
@@ -719,7 +722,7 @@ async fn bad_downloads_and_outages_keep_the_working_filter_and_report_errors() {
     let before = mock.requests.load(Ordering::SeqCst);
     runtime.refresh_once(&server, true).await;
     assert_eq!(mock.requests.load(Ordering::SeqCst), before + 1);
-    assert!(runtime.status().1.last_error.is_some());
+    assert!(runtime.status().0[0].last_error.is_some());
     assert_eq!(server.status(), applied);
     server.stop_shared().await;
 }
@@ -820,6 +823,7 @@ async fn offline_restart_and_persist_failure_keep_the_applied_bytes_and_age() {
     FAIL_RENAME.store(0, Ordering::SeqCst);
     runtime.refresh_once(&server, true).await;
     assert_blocked(&answer(&server, false, "other.sub.test.").await);
+    assert_eq!(runtime.status().1.last_error, None);
     let applied_after_retry = server.status();
     server.stop_shared().await;
 
@@ -934,33 +938,49 @@ async fn concurrent_same_source_refreshes_are_serialized_and_idempotent() {
 }
 
 #[tokio::test]
-async fn combined_aggregate_over_bound_keeps_the_working_filter() {
+async fn combined_aggregate_over_bound_holds_back_only_the_list_that_does_not_fit() {
     let (base, ca, mock, _guard) = spawn_list_server().await;
     *mock.body.lock().unwrap() = b"blocked.sub.test\n".to_vec();
     let st = fixture("combined-aggregate");
-    fs::write(&st.config, st.config_multi(2, &["a-list", "b-list"], &base)).unwrap();
-    let runtime = runtime_for_many(&st, &base, &ca, &["a-list", "b-list"]);
+    let ids = ["a-list", "b-list", "c-list", "d-list", "e-list"];
+    fs::write(&st.config, st.config_multi(2, &ids, &base)).unwrap();
+    let runtime = runtime_for_many(&st, &base, &ca, &ids);
     runtime.refresh_downloads(true).await;
     let server =
         DnsServer::start_durable_with_subscriptions(st.options(None), Some(runtime.clone()))
             .await
             .unwrap();
-    let committed = on_disk(&st);
-    let applied = server.status();
 
-    // Each download is individually within the 8 MiB fetcher bound; their
-    // combined material is not. The combined compile rejects the whole update.
+    // Each download is within the per-list bound, all together are not. The
+    // first ones are applied; the last keeps its previous content and says why.
     let bulky = {
-        let mut bytes = vec![b'#'; 5 * 1024 * 1024];
-        bytes.extend_from_slice(b"\nblocked.sub.test\n");
+        let mut bytes = vec![b'#'; MAX_TOTAL_SOURCE_BYTES * 7 / 32];
+        bytes.extend_from_slice(b"\nother.sub.test\n");
         bytes
     };
     *mock.body.lock().unwrap() = bulky;
     runtime.refresh_once(&server, true).await;
-    assert_eq!(on_disk(&st), committed);
-    assert_eq!(server.status(), applied);
-    assert!(runtime.status().1.last_error.is_some());
+    assert_blocked(&answer(&server, false, "other.sub.test.").await);
     assert_blocked(&answer(&server, false, "blocked.sub.test.").await);
+    let (sources, state) = server.subscription_status().unwrap();
+    assert_eq!(state.last_error, None);
+    assert!(sources[..4]
+        .iter()
+        .all(|source| source.download == "fresh" && source.last_error.is_none()));
+    assert_eq!(sources[4].download, "failed_with_last_good");
+    assert!(sources[4]
+        .last_error
+        .as_ref()
+        .unwrap()
+        .contains("too large"));
+    assert_eq!(sources[4].bytes, b"blocked.sub.test\n".len() as u64);
+
+    // It is picked up as soon as it fits.
+    *mock.body.lock().unwrap() = b"other.sub.test\n".to_vec();
+    runtime.refresh_once(&server, true).await;
+    let (sources, _) = server.subscription_status().unwrap();
+    assert!(sources.iter().all(|source| source.last_error.is_none()));
+    assert_open(&answer(&server, false, "blocked.sub.test.").await);
     server.stop_shared().await;
 }
 

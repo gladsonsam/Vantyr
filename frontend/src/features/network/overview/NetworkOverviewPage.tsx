@@ -3,49 +3,42 @@ import { Link } from "react-router-dom";
 import { ChevronRight, Filter, MonitorSmartphone, Router, Users } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
-import type { DnsStatusView } from "@/api/types";
-import { dnsKeys } from "@/api/queries/dnsManagement";
-import { networkQueries, useGatewayStatuses } from "@/api/queries/network";
+import { useDnsManagement } from "@/api/queries/dnsManagement";
+import { networkQueries } from "@/api/queries/network";
+import { useSession } from "@/app/providers/useSession";
 import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
-import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
+import { SectionCard } from "@/components/common/SectionCard";
 import { StatCard } from "@/components/common/StatCard";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
-import { GatewayList } from "@/features/network/gateways/GatewayList";
+import { blockingStatus } from "@/features/network/gateways/gatewayStatus";
+import { useDnsGateways } from "@/features/network/gateways/useGatewayStatus";
+import { blockedTrend, coveredSeries, statsSpanLabel } from "@/features/network/runtime/statsSpan";
 import { useDnsStatsQuery } from "@/features/network/runtime/useRuntimeQueries";
 import { SettingsPageHeader } from "@/features/settings/components/SettingsLayout";
 import { cn } from "@/lib/utils";
 import { LocalDnsSetup } from "./LocalDnsSetup";
 
-const FRESH_MS = 120_000;
-
-/** Blocking is on once a DNS gateway runs the newest settings with at least one usable block list. */
-function blockingIsActive(view: DnsStatusView, now: number): boolean {
-  return view.gateways.some(
-    (server) =>
-      server.status?.applied?.config_version === view.desired_version &&
-      !server.status.applied.last_error &&
-      now - Date.parse(server.status.received_at) < FRESH_MS &&
-      server.status.sources.some(
-        (list) =>
-          ["fresh", "stale", "failed_with_last_good"].includes(list.download) &&
-          (list.rule_count ?? 0) > 0,
-      ),
+/** Whether blocking works right now, by the same status every gateway screen shows. */
+function BlockingRow({ household, isAdmin }: { household: string; isAdmin: boolean }) {
+  const { status, gateways } = useDnsGateways(household);
+  const management = useDnsManagement(household, { enabled: isAdmin });
+  const config = management.data?.desired?.config;
+  const otherRules = Boolean(config?.selected_services.length || config?.runtime.custom_rules);
+  const blocking = gateways
+    ? blockingStatus(gateways, status.data?.desired_version ?? null, otherRules)
+    : null;
+  return (
+    <StateRow
+      to={isAdmin ? "/network/dns/blocking" : "/network/dns"}
+      icon={Filter}
+      label="Blocking"
+      tone={blocking?.tone}
+    >
+      {blocking?.label ?? (status.isError ? "Unavailable" : "Checking…")}
+      {blocking?.note ? <span className="text-warning">, {blocking.note}</span> : null}
+    </StateRow>
   );
-}
-
-function useBlockingState(household: string): { label: string; tone: string } {
-  const status = useQuery({
-    queryKey: dnsKeys.status(household),
-    queryFn: () => api.dnsStatus(household),
-    refetchInterval: 15000,
-  });
-  if (status.isPending) return { label: "Checking…", tone: "text-muted-foreground" };
-  if (status.isError) return { label: "Unavailable", tone: "text-warning" };
-  if (!status.data.desired_version) return { label: "Not set up", tone: "text-warning" };
-  return blockingIsActive(status.data, status.dataUpdatedAt)
-    ? { label: "On", tone: "text-success" }
-    : { label: "Not running yet", tone: "text-warning" };
 }
 
 /** One thing in the home and how it is doing; opens the page where it is managed. */
@@ -103,54 +96,37 @@ function routerText(failed: boolean, names: string[]): string {
   return names.length === 1 ? "Connected" : names.join(", ");
 }
 
-/** What the last day of DNS looked like. Left out until there is something to count. */
+/** The last day of DNS, or as much of it as is kept. Left out until there is something to count. */
 function TrafficStats() {
-  const stats = useDnsStatsQuery({ range: "24h" });
+  const stats = useDnsStatsQuery({ range: "24h" }, true);
   const data = stats.data?.state === "ready" ? stats.data.data : null;
   if (!data || data.observations === 0) return null;
   const share = Math.round((data.blockedObservations / data.observations) * 100);
+  const series = coveredSeries(data.series, data.window);
   return (
     <div className="grid gap-4 sm:grid-cols-2">
       <StatCard
-        label="Lookups, last 24 hours"
+        label={statsSpanLabel("Lookups", data.window)}
         value={data.observations.toLocaleString()}
-        trend={data.series.map((point) => point.total)}
+        trend={series.length > 1 ? series.map((point) => point.total) : undefined}
         hue="text-info"
       />
       <StatCard
-        label="Blocked, last 24 hours"
+        label={statsSpanLabel("Blocked", data.window)}
         value={data.blockedObservations.toLocaleString()}
         delta={`${share}%`}
-        trend={data.series.map((point) => point.blocked ?? 0)}
+        trend={blockedTrend(series)}
         hue="text-destructive"
       />
     </div>
   );
 }
 
-function Gateways({ household, isAdmin }: { household: string; isAdmin: boolean }) {
-  const { statuses, isPending, isError } = useGatewayStatuses(household);
-  if (isPending || isError) return null;
-  return (
-    <SectionCard
-      rows
-      title="Gateways"
-      action={isAdmin ? <LocalDnsSetup household={household} advanced /> : null}
-    >
-      {statuses.length ? (
-        <GatewayList statuses={statuses} />
-      ) : (
-        <SectionEmpty>No gateways yet</SectionEmpty>
-      )}
-    </SectionCard>
-  );
-}
-
-/** How the home is doing at a glance: traffic, blocking, router, who and what is on it, gateways. */
+/** How the home is doing at a glance: traffic, blocking, router, who and what is on it. */
 export function NetworkOverviewPage() {
   const household = useNetworkHousehold();
   const isAdmin = useNetworkAdmin(household.id);
-  const blocking = useBlockingState(household.id);
+  const { user } = useSession();
   const persons = useQuery(networkQueries.persons(household.id));
   const devices = useQuery(networkQueries.devices(household.id));
   const names = (persons.data?.persons ?? []).map((person) => person.display_name);
@@ -170,27 +146,19 @@ export function NetworkOverviewPage() {
       ) : null}
       <TrafficStats />
       <SectionCard rows label="Your home">
-        <StateRow
-          to={isAdmin ? "/network/dns/blocking" : "/network/dns"}
-          icon={Filter}
-          label="Blocking"
-          tone={blocking.tone}
-        >
-          {blocking.label}
-        </StateRow>
+        <BlockingRow household={household.id} isAdmin={isAdmin} />
         {isAdmin ? <RouterRow household={household.id} /> : null}
-        <StateRow
-          to={isAdmin ? "/network/clients" : "/network/household"}
-          icon={MonitorSmartphone}
-          label="Devices"
-        >
+        <StateRow to="/" icon={MonitorSmartphone} label="Devices">
           {devices.data ? deviceCount : null}
         </StateRow>
-        <StateRow to="/network/household" icon={Users} label="People">
+        <StateRow
+          to={user?.role === "admin" ? "/users" : "/network/household"}
+          icon={Users}
+          label="People"
+        >
           {persons.data ? names.join(", ") || "Nobody yet" : null}
         </StateRow>
       </SectionCard>
-      <Gateways household={household.id} isAdmin={isAdmin} />
     </div>
   );
 }

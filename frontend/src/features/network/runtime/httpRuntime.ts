@@ -36,6 +36,10 @@ import type {
   NetworkEvent,
 } from "./types";
 
+/** The server only offers new sign-ins while someone is signed in through a linked account. */
+const NO_LINKED_SIGN_IN =
+  "To add a sign-in, someone at home must first sign in to Vantyr with a linked account.";
+
 /** The most rows one request may ask for (the server rejects more). */
 const MAX_LIMIT = 200;
 
@@ -77,6 +81,8 @@ function mapDnsEvent(row: DnsEventRow): NetworkEvent {
       ? "unknown"
       : (effect ?? (allow === undefined ? "unknown" : allow ? "allow" : "deny"));
   const clientAddress = sanitizeDnsClientAddress(row.client_addr);
+  const deviceId = row.device_id ?? row.address_device_id ?? null;
+  const deviceLabel = row.device_id === null ? row.address_device_label : row.device_label;
   const responseRcode = sanitizeDnsRcode(row.response_rcode);
   const responseOutcome = sanitizeDnsOutcome(row.response_outcome);
   const responseError = sanitizeDnsError(row.response_error);
@@ -93,9 +99,8 @@ function mapDnsEvent(row: DnsEventRow): NetworkEvent {
     id: row.event_id,
     at: row.observed_at,
     source: "dns",
-    deviceId: row.device_id,
-    deviceLabel:
-      row.device_id === null ? UNRECOGNISED_DEVICE : (row.device_label ?? UNLABELLED_DEVICE),
+    deviceId,
+    deviceLabel: deviceId === null ? UNRECOGNISED_DEVICE : (deviceLabel ?? UNLABELLED_DEVICE),
     personLabel: null,
     // DNS identifies a device, never a person: even `person_label` is ignored.
     evidence: "observed",
@@ -210,8 +215,10 @@ function mapDnsStats(res: DnsStatsResponse, requested: DnsStatsQuery["range"]): 
       requestedStart: res.window_start,
       requestedEnd: res.window_end,
     },
-    // The server reports a total per bucket and nothing per-bucket about blocked queries.
-    series: res.time_series.map((b) => ({ at: b.bucket, total: b.count })),
+    series: res.time_series.map((b) => {
+      const blocked = sanitizeDnsCount(b.blocked);
+      return { at: b.bucket, total: b.count, ...(blocked === undefined ? {} : { blocked }) };
+    }),
     topDomains: res.top_domains.map((d) => ({ domain: d.name, count: d.count })),
     topBlocked: res.top_blocked.map((d) => ({ domain: d.name, count: d.count })),
     allowed: res.allowed,
@@ -300,7 +307,7 @@ export function createHttpRuntime(householdId: string): NetworkRuntimeSource {
       sessions: res.sessions.map((s) => ({ ...s, evidence: "proxy sign-in" as const })),
       enrollment: res.enrollment.available
         ? { available: true }
-        : { available: false, reason: res.enrollment.reason },
+        : { available: false, reason: NO_LINKED_SIGN_IN },
     });
   }
 

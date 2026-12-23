@@ -63,8 +63,8 @@ export const demoLiveStatus: Record<string, AgentLiveStatus> = {
   },
   laptop: {
     activity: "afk",
-    idleSecs: 940,
-    idleSinceMs: now - 940_000,
+    idleSecs: 9_400,
+    idleSinceMs: now - 9_400_000,
     app: "outlook.exe",
     window: "Inbox - Outlook",
     url: "https://outlook.office.com/mail/",
@@ -395,6 +395,15 @@ export const demoInternetBlockRules: InternetBlockRule[] = [
       { day_of_week: 1, start_minute: 0, end_minute: 7 * 60 },
     ],
   },
+  // Keeps the Office PC blocked, so its page shows a block its own switch can't undo.
+  {
+    id: 23,
+    name: "Homework time",
+    enabled: true,
+    created_at: isoHoursAgo(6),
+    scopes: [{ kind: "group", group_id: "grp-family" }],
+    schedules: [],
+  },
 ];
 
 export const demoScheduledScripts: ScheduledScript[] = [
@@ -463,6 +472,34 @@ export const demoScheduledScripts: ScheduledScript[] = [
   },
 ];
 
+/** Minutes since anyone used the device: nothing new is recorded after that. */
+function quietMinutes(agentId: string): number {
+  const live = demoLiveStatus[agentId];
+  if (live?.idleSinceMs) return (now - live.idleSinceMs) / 60_000;
+  const seen = demoAgents.find((a) => a.id === agentId && !a.online)?.last_seen;
+  return seen ? (now - Date.parse(seen)) / 60_000 : 0;
+}
+
+const BREAK = { first: 45, every: 240, minutes: 35 };
+/** The device was off for these hours before it last connected; the connection log agrees. */
+export const DEMO_NIGHT = { from: 16, to: 7 };
+
+/** The time `minutes` before the device went quiet, leaving out the night it was off. */
+function minutesBefore(agentId: string, minutes: number): string {
+  const agent = demoAgents.find((a) => a.id === agentId);
+  const connected = agent?.last_connected_at ? Date.parse(agent.last_connected_at) : now;
+  const ago = quietMinutes(agentId) + minutes;
+  const nightAgo = (now - connected) / 60_000 + DEMO_NIGHT.to * 60;
+  return isoMinutesAgo(ago < nightAgo ? ago : ago + (DEMO_NIGHT.from - DEMO_NIGHT.to) * 60);
+}
+
+/** The same for minutes of use, which leave out the breaks as well. */
+function usageBefore(agentId: string, minutes: number): string {
+  const { first, every, minutes: length } = BREAK;
+  const breaks = Math.max(0, Math.floor((minutes - first) / (every - length)) + 1);
+  return minutesBefore(agentId, minutes + breaks * length);
+}
+
 export function demoWindows(agentId: string, count = 24): WindowEvent[] {
   const titles = [
     "Vantyr - Visual Studio Code",
@@ -471,13 +508,15 @@ export function demoWindows(agentId: string, count = 24): WindowEvent[] {
     "Pull request #482 - GitHub",
     "Task Manager",
   ];
+  // One window stays in front for a good while, like a film or a long document.
+  const ago = (i: number) => usageBefore(agentId, i * 11 + 2 + (i > 6 ? 95 : 0));
   return range(count).map((i) => ({
     title: titles[(i + agentId.length) % titles.length],
     app: ["Code.exe", "explorer.exe", "outlook.exe", "chrome.exe", "Taskmgr.exe"][i % 5],
     app_display: ["Code", "File Explorer", "Outlook", "Chrome", "Task Manager"][i % 5],
     hwnd: 1000 + i,
-    ts: isoMinutesAgo(i * 11 + 2),
-    created: isoMinutesAgo(i * 11 + 2),
+    ts: ago(i),
+    created: ago(i),
     user: demoUserFor(agentId),
   }));
 }
@@ -508,7 +547,7 @@ export function demoUrls(agentId: string, count = 24): UrlVisit[] {
           ? "Garden chairs — summer sale"
           : ["GitHub", "Tokio docs", "Cloudscape", "Hacker News", "Outlook"][i % 5],
     browser: i % 2 === 0 ? "Chrome" : "Edge",
-    ts: isoMinutesAgo(i * 13 + 4),
+    ts: usageBefore(agentId, i * 13 + 4),
     user: demoUserFor(agentId),
     category_key: i % 4 === 0 ? "productivity" : "information",
     category: i % 4 === 0 ? "Productivity" : "Information",
@@ -526,19 +565,24 @@ export function demoKeys(agentId: string, count = 12): KeySession[] {
           "Meeting notes for the quarterly review: budget, hiring plan and roadmap. ".repeat(6) +
           "[⌫][⌫]\nNext steps:\n- send summary\n- book follow-up\n- archive the old board"
         : "[demo keystroke session redacted]",
-    started_at: isoMinutesAgo(i * 17 + 5),
-    updated_at: isoMinutesAgo(i * 17 + 2),
+    started_at: usageBefore(agentId, i * 17 + 5),
+    updated_at: usageBefore(agentId, i * 17 + 2),
     user: demoUserFor(agentId),
   }));
 }
 
 export function demoActivity(agentId: string, count = 18): ActivityEvent[] {
-  return range(count).map((i) => ({
-    event_type: i % 4 === 0 ? "afk" : "active",
-    idle_secs: i % 4 === 0 ? 300 + i * 20 : null,
-    ts: isoMinutesAgo(i * 9 + agentId.length),
+  const row = (event_type: string, minutes: number) => ({
+    event_type,
+    idle_secs: event_type === "afk" ? 60 : null,
+    ts: minutesBefore(agentId, minutes),
     user: demoUserFor(agentId),
-  }));
+  });
+  // Newest first: the absence going on now, if any, then the breaks.
+  const rows = demoLiveStatus[agentId]?.activity === "afk" ? [row("afk", 0)] : [];
+  for (let start = BREAK.first; rows.length < count; start += BREAK.every)
+    rows.push(row("active", start), row("afk", start + BREAK.minutes));
+  return rows;
 }
 
 const DEMO_SOFTWARE: Array<[string, string, string, string]> = [

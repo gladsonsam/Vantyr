@@ -1,12 +1,11 @@
 import { prettyAppLabel } from "@/lib/appNames";
-import { IDLE_APP } from "./appColor";
+import { isAbsent } from "./absence";
 import type { Session } from "./sessionAggregator";
-import { isLockScreenApp, mergeAdjacentByApp } from "./sessionTimeline";
+import { AWAY_MIN_SECS, isLockScreenApp, mergeAdjacentByApp } from "./sessionTimeline";
 
 // Turns the raw stream of foreground windows into what someone actually did: the app they were in,
 // for how long, and on what. Passing through a window for a second is not an activity.
 
-const AWAY_MIN_SECS = 5 * 60;
 const QUICK_MAX_SECS = 10;
 
 /** Windows' own surfaces: the taskbar search, Start, notifications and the bare desktop. */
@@ -87,7 +86,7 @@ export function mainTitle(session: Session): string {
 
 /** The day's activity for a summary: one entry per stretch in an app, newest first. */
 export function activityBlocks(newestFirst: Session[]): Session[] {
-  const active = newestFirst.filter((s) => s.appName !== IDLE_APP && !isLockScreenApp(s.appName));
+  const active = newestFirst.filter((s) => !isAbsent(s.appName) && !isLockScreenApp(s.appName));
   const settled = active.filter((s) => !isPassing(s));
   // A device that was only ever tapped awake still has something to show.
   return mergeAdjacentByApp(settled.length > 0 ? settled : active);
@@ -96,19 +95,19 @@ export function activityBlocks(newestFirst: Session[]): Session[] {
 type Indexed = { session: Session; idx: number };
 export type TimelineItem =
   | ({ kind: "session" } & Indexed)
-  | ({ kind: "away" } & Indexed)
+  | ({ kind: "absent" } & Indexed)
   | { kind: "quick"; id: string; items: Indexed[] };
 
 /**
  * The full history, with its noise folded: windows that were only passed through collapse into one
- * line that opens, and only a real absence counts as being away. Nothing is left out.
+ * line that opens, and only a real absence gets a line. Nothing is left out.
  */
 export function foldTimeline(items: Indexed[]): TimelineItem[] {
   const out: TimelineItem[] = [];
   for (const item of items) {
     const { session } = item;
-    if (session.appName === IDLE_APP && !hasContent(session)) {
-      if (session.duration >= AWAY_MIN_SECS) out.push({ kind: "away", ...item });
+    if (isAbsent(session.appName) && !hasContent(session)) {
+      if (session.duration >= AWAY_MIN_SECS) out.push({ kind: "absent", ...item });
       continue;
     }
     if (!isPassing(session)) {

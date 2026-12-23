@@ -5,36 +5,17 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@vantyr/ui/compone
 import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { SectionCard, SectionEmpty } from "@/components/common/SectionCard";
 import { SegmentToggle } from "@/components/common/SegmentToggle";
-import { ActivityTable } from "@/features/network/activity/ActivityTable";
 import { sourceSupported } from "@/features/network/activity/evidenceLib";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
-import { useOptionalDnsManagement } from "@/features/network/dns/useDnsConfig";
 import { useDebouncedCommit } from "@/features/network/lib/useDebouncedCommit";
 import { useEventsQuery } from "@/features/network/runtime/useRuntimeQueries";
-import type {
-  Effect,
-  EventsPage,
-  EventSource,
-  NetworkEvent,
-} from "@/features/network/runtime/types";
+import type { Effect, EventsPage, NetworkEvent } from "@/features/network/runtime/types";
 
 const PAGE = 15;
 type ResultFilter = "all" | Effect;
 
-const COPY = {
-  dns: { title: "Recent lookups", empty: "No lookups", failed: "Couldn’t load lookups" },
-  proxy: { title: "Recent requests", empty: "No requests", failed: "Couldn’t load requests" },
-} as const;
-
-/** Every DNS (or proxy) decision for this device, newest first, searchable and filterable. */
-export function QueryLog({
-  deviceId,
-  source = "dns",
-}: {
-  deviceId: string;
-  source?: Extract<EventSource, "dns" | "proxy">;
-}) {
-  const copy = COPY[source];
+/** Every proxy decision for this device, newest first, searchable and filterable. */
+export function RequestLog({ deviceId }: { deviceId: string }) {
   const [search, setSearch] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
   const [result, setResult] = useState<ResultFilter>("all");
@@ -46,22 +27,22 @@ export function QueryLog({
   });
   const query = useEventsQuery({
     deviceId,
-    source,
+    source: "proxy",
     search: appliedSearch.trim() || undefined,
     decision: result,
     limit: PAGE,
     cursor: cursors[cursors.length - 1],
   });
   if (query.isError)
-    return <LoadFailedCard message={copy.failed} onRetry={() => void query.refetch()} />;
+    return <LoadFailedCard message="Couldn’t load requests" onRetry={() => void query.refetch()} />;
   if (query.data?.state === "unavailable") return null;
   const data = query.data?.data;
-  if (data && !sourceSupported(data.capabilities, source)) return null;
+  if (data && !sourceSupported(data.capabilities, "proxy")) return null;
 
   return (
     <SectionCard
       rows
-      title={copy.title}
+      title="Recent requests"
       action={
         <>
           <SegmentToggle<ResultFilter>
@@ -89,7 +70,7 @@ export function QueryLog({
                 commitSearch(event.target.value);
               }}
               placeholder="Search"
-              aria-label={`Search ${copy.title.toLowerCase()}`}
+              aria-label="Search recent requests"
             />
           </InputGroup>
         </>
@@ -98,28 +79,16 @@ export function QueryLog({
       {!data ? (
         <div className="h-52" />
       ) : data.events.length === 0 ? (
-        <SectionEmpty>{copy.empty}</SectionEmpty>
+        <SectionEmpty>No requests</SectionEmpty>
       ) : (
-        <Rows events={data.events} source={source} busy={query.isFetching} />
+        <Rows events={data.events} busy={query.isFetching} />
       )}
       {data ? <Pages data={data} cursors={cursors} setCursors={setCursors} /> : null}
     </SectionCard>
   );
 }
 
-function Rows({
-  events,
-  source,
-  busy,
-}: {
-  events: NetworkEvent[];
-  source: "dns" | "proxy";
-  busy: boolean;
-}) {
-  const canAct = useOptionalDnsManagement() !== null;
-  if (source === "dns")
-    return <ActivityTable events={events} busy={busy} canAct={canAct} oneDevice />;
-  // Proxy rows have no DNS details to expand and no DNS rule to change.
+function Rows({ events, busy }: { events: NetworkEvent[]; busy: boolean }) {
   return (
     <ul className="divide-y divide-border/50" aria-busy={busy}>
       {events.map((event) => (

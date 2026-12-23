@@ -157,7 +157,7 @@ pub async fn touch_gateway_from_report(
     sqlx::query(
         r"
         UPDATE network_gateways
-        SET capabilities = $3, last_seen_at = $4, updated_at = NOW()
+        SET capabilities = $3, last_seen_at = GREATEST(last_seen_at, $4), updated_at = NOW()
         WHERE household_id = $1 AND id = $2
         ",
     )
@@ -165,6 +165,27 @@ pub async fn touch_gateway_from_report(
     .bind(gateway_id)
     .bind(capabilities)
     .bind(observed_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Any authenticated call shows the gateway is alive. The caller holds the
+/// gateway lock; at most one write a minute.
+pub async fn touch_gateway_seen(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    gateway_id: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r"
+        UPDATE network_gateways SET last_seen_at = NOW()
+        WHERE household_id = $1 AND id = $2
+          AND (last_seen_at IS NULL OR last_seen_at < NOW() - INTERVAL '1 minute')
+        ",
+    )
+    .bind(household_id)
+    .bind(gateway_id)
     .execute(conn)
     .await?;
     Ok(())

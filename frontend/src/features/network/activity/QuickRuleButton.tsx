@@ -47,11 +47,11 @@ export function QuickRuleButton({
   };
   return (
     <>
-      {done ? <span className="text-sm text-muted-foreground max-sm:hidden">{done}</span> : null}
+      {done ? <span className="text-sm text-muted-foreground max-sm:mr-3">{done}</span> : null}
       <Button
         variant="ghost"
         size="sm"
-        className="text-muted-foreground group-hover:text-foreground last:-mr-2.5"
+        className="text-muted-foreground group-hover:text-foreground max-sm:border max-sm:border-border sm:last:-mr-2.5"
         aria-label={
           done ? `Undo, ${offer.domain} is ${done.toLowerCase()}` : `${label} ${offer.domain}`
         }

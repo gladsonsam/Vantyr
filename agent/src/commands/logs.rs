@@ -1,5 +1,7 @@
 //! Log viewer commands: list the readable log sources and tail one of them.
 
+use std::path::PathBuf;
+
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -8,10 +10,14 @@ use super::send_reply;
 use crate::outbound::replies::{LogSources, LogTail};
 use crate::permissions::Generation;
 
-pub(super) fn list_log_sources(
+/// Maps a log's id to its file. It also decides which logs this process offers at all.
+pub(crate) type ResolveLog = fn(&str) -> Result<PathBuf, String>;
+
+pub(crate) fn list_log_sources(
     cmd: ListLogSources,
     generation: Option<Generation>,
     out_tx: mpsc::Sender<Message>,
+    resolve: ResolveLog,
 ) {
     let request_id = cmd.request_id.trim().to_string();
     if request_id.is_empty() {
@@ -21,6 +27,7 @@ pub(super) fn list_log_sources(
     crate::permissions::spawn_for_command(generation, async move {
         let sources: Vec<serde_json::Value> = crate::host::log_sources::list_log_sources()
             .into_iter()
+            .filter(|source| resolve(&source.id).is_ok())
             .filter_map(|s| serde_json::to_value(s).ok())
             .collect();
 
@@ -32,10 +39,11 @@ pub(super) fn list_log_sources(
     });
 }
 
-pub(super) fn read_log_tail(
+pub(crate) fn read_log_tail(
     cmd: ReadLogTail,
     generation: Option<Generation>,
     out_tx: mpsc::Sender<Message>,
+    resolve: ResolveLog,
 ) {
     const MAX_LOG_KIND_CHARS: usize = 64;
     const MAX_KB_DEFAULT: u32 = 512;
@@ -64,7 +72,7 @@ pub(super) fn read_log_tail(
 
     let out = out_tx;
     crate::permissions::spawn_for_command(generation, async move {
-        let path = match crate::host::log_sources::resolve_log_kind(kind.as_str()) {
+        let path = match resolve(kind.as_str()) {
             Ok(p) => p,
             Err(e) => {
                 let reply = LogTail {
@@ -97,4 +105,54 @@ pub(super) fn read_log_tail(
         };
         send_reply(&out, generation, &reply).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn only_local(kind: &str) -> Result<PathBuf, String> {
+        match kind {
+            "local_agent" => Ok(PathBuf::from("/nonexistent/vantyr-test.log")),
+            _ => Err(format!("unknown log source: {kind}")),
+        }
+    }
+
+    async fn reply(rx: &mut mpsc::Receiver<Message>) -> serde_json::Value {
+        let Some(Message::Text(text)) = rx.recv().await else {
+            panic!("expected a text reply")
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_logs_the_resolver_knows_are_listed_or_read() {
+        let (tx, mut rx) = mpsc::channel(4);
+        list_log_sources(ListLogSources::new("a"), None, tx.clone(), only_local);
+        let sources = reply(&mut rx).await["sources"].clone();
+        let ids: Vec<_> = sources
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| &source["id"])
+            .collect();
+        assert_eq!(ids, ["local_agent"]);
+
+        read_log_tail(
+            ReadLogTail::new("b", "env", 1),
+            None,
+            tx.clone(),
+            only_local,
+        );
+        let text = reply(&mut rx).await["text"].clone();
+        assert!(text.as_str().unwrap().contains("unknown log source: env"));
+        read_log_tail(
+            ReadLogTail::new("c", "local_agent", 1),
+            None,
+            tx,
+            only_local,
+        );
+        let text = reply(&mut rx).await["text"].clone();
+        assert!(text.as_str().unwrap().contains("vantyr-test.log"));
+    }
 }

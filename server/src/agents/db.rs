@@ -9,6 +9,8 @@ use sqlx::PgPool;
 use ts_rs::TS;
 use uuid::Uuid;
 
+use super::signed_in_user::{hide_machine_accounts, is_machine_account};
+
 /// Final credential revalidation after the WebSocket upgrade. Match both UUID
 /// and the hash authenticated by the HTTP handler; name alone is insufficient.
 /// Record the touch and session in one transaction, only if that credential is
@@ -161,11 +163,37 @@ async fn preserve_monitors(
 
 /// Fetch the latest stored system/specs snapshot for an agent (if any).
 pub async fn get_agent_info(pool: &PgPool, agent_id: Uuid) -> Result<Option<serde_json::Value>> {
-    Ok(
-        sqlx::query_scalar!("SELECT info FROM agent_info WHERE agent_id = $1", agent_id)
-            .fetch_optional(pool)
-            .await?,
+    let mut info = sqlx::query_scalar!("SELECT info FROM agent_info WHERE agent_id = $1", agent_id)
+        .fetch_optional(pool)
+        .await?;
+    if let Some(info) = &mut info {
+        hide_machine_accounts(info);
+    }
+    Ok(info)
+}
+
+/// The user the agent named in its `agent_info`, if that was reported at or after `since`.
+/// Empty when it said that nobody is signed in.
+pub async fn signed_in_user_since(
+    pool: &PgPool,
+    agent_id: Uuid,
+    since: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let user = sqlx::query_scalar!(
+        "SELECT info->>'current_user' FROM agent_info WHERE agent_id = $1 AND updated_at >= $2",
+        agent_id,
+        since,
     )
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(user.map(|user| {
+        if is_machine_account(&user) {
+            String::new()
+        } else {
+            user.trim().to_owned()
+        }
+    }))
 }
 
 /// Fetch latest stored agent versions in batch (best-effort; missing entries omitted).
@@ -208,6 +236,79 @@ pub async fn end_agent_session(pool: &PgPool, session_id: i64) -> Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Every connection ends with the server: called while it shuts down, because the per-device
+/// cleanup no longer gets to run.
+pub async fn end_all_sessions(pool: &PgPool) -> Result<()> {
+    sqlx::query!("UPDATE agent_sessions SET disconnected_at = NOW() WHERE disconnected_at IS NULL")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Close sessions left open by a server that stopped without [`end_all_sessions`]. Must run
+/// before agents can connect. They end at the last sign of life the device gave before its next
+/// connection, so the time it was gone is not counted as connected.
+pub async fn end_abandoned_sessions(pool: &PgPool) -> Result<u64> {
+    Ok(sqlx::query!(
+        r"
+        UPDATE agent_sessions s
+        SET disconnected_at = GREATEST(
+            o.connected_at,
+            (SELECT MAX(m.ts) FROM agent_metrics m
+             WHERE m.agent_id = o.agent_id AND m.ts BETWEEN o.connected_at AND o.until),
+            (SELECT MAX(w.ts) FROM window_events w
+             WHERE w.agent_id = o.agent_id AND w.ts BETWEEN o.connected_at AND o.until)
+        )
+        FROM (
+            SELECT a.id, a.agent_id, a.connected_at, COALESCE(
+                (SELECT MIN(n.connected_at) FROM agent_sessions n
+                 WHERE n.agent_id = a.agent_id AND n.connected_at > a.connected_at),
+                NOW()) AS until
+            FROM agent_sessions a
+            WHERE a.disconnected_at IS NULL
+        ) o
+        WHERE o.id = s.id
+        ",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Which of these devices were disconnected for longer than `gap` in one go since the moment
+/// paired with them.
+pub async fn disconnected_longer_than(
+    pool: &PgPool,
+    since: &[(Uuid, DateTime<Utc>)],
+    gap: chrono::TimeDelta,
+) -> Result<Vec<Uuid>> {
+    if since.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (ids, moments): (Vec<Uuid>, Vec<DateTime<Utc>>) = since.iter().copied().unzip();
+    Ok(sqlx::query_scalar!(
+        r#"
+        SELECT DISTINCT c.agent_id AS "agent_id!"
+        FROM (
+            SELECT s.agent_id, s.connected_at, w.moment,
+                   LAG(s.disconnected_at) OVER (PARTITION BY s.agent_id ORDER BY s.connected_at)
+                       AS previous_end
+            FROM UNNEST($1::uuid[], $2::timestamptz[]) AS w(agent_id, moment)
+            JOIN agent_sessions s ON s.agent_id = w.agent_id
+             AND (s.disconnected_at IS NULL OR s.disconnected_at >= w.moment)
+        ) c
+        WHERE c.connected_at > c.moment
+          AND (c.previous_end IS NULL
+               OR c.connected_at - c.previous_end > make_interval(secs => $3))
+        "#,
+        &ids,
+        &moments,
+        gap.num_seconds() as f64,
+    )
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Session timestamps for many agents in one round-trip.
@@ -349,4 +450,58 @@ pub async fn list_recent_sessions(pool: &PgPool, limit: i64) -> Result<Vec<Agent
     )
     .fetch_all(pool)
     .await?)
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[sqlx::test]
+    async fn sessions_left_open_end_at_the_last_sign_of_life(db: PgPool) {
+        let (s, agent, _) = crate::test_support::state(db).await.unwrap();
+        let at =
+            |text: &str| -> DateTime<Utc> { format!("2026-05-01T{text}:00Z").parse().unwrap() };
+        for (from, to) in [
+            ("06:00", None),
+            ("08:00", Some("09:00")),
+            ("10:00", None),
+            ("12:00", None),
+        ] {
+            sqlx::query("INSERT INTO agent_sessions (agent_id, connected_at, disconnected_at) VALUES ($1,$2,$3)")
+                .bind(agent).bind(at(from)).bind(to.map(at)).execute(&s.db).await.unwrap();
+        }
+        for ts in ["07:30", "10:20", "12:45"] {
+            sqlx::query("INSERT INTO agent_metrics VALUES ($1,$2,0,0,0,0,0,0,0)")
+                .bind(agent)
+                .bind(at(ts))
+                .execute(&s.db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO window_events (agent_id, ts) VALUES ($1,$2)")
+            .bind(agent)
+            .bind(at("10:40"))
+            .execute(&s.db)
+            .await
+            .unwrap();
+        assert_eq!(end_abandoned_sessions(&s.db).await.unwrap(), 3);
+        let ends = || {
+            sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT disconnected_at FROM agent_sessions ORDER BY connected_at",
+            )
+            .fetch_all(&s.db)
+        };
+        let closed = ["07:30", "09:00", "10:40", "12:45"].map(|t| Some(at(t)));
+        assert_eq!(ends().await.unwrap(), closed);
+
+        sqlx::query("INSERT INTO agent_sessions (agent_id) VALUES ($1)")
+            .bind(agent)
+            .execute(&s.db)
+            .await
+            .unwrap();
+        end_all_sessions(&s.db).await.unwrap();
+        let ends = ends().await.unwrap();
+        assert_eq!(ends[..4], closed);
+        assert!(ends[4].is_some());
+    }
 }

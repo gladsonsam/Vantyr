@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { Monitor, type LucideIcon } from "lucide-react";
 import {
   Command,
@@ -11,53 +11,44 @@ import {
   CommandSeparator,
   CommandShortcut,
 } from "@vantyr/ui/components/command";
-import type { Agent } from "@/api/types";
 import { searchAgentTabs, type TabKey } from "@/features/agent-detail/lib/agentTabNav";
-import { OPEN_COMMAND_MENU_EVENT } from "./openCommandMenu";
+import { matchScore, type CommandDevice, type CommandTarget } from "./commandItems";
 
-export interface CommandPage {
+/** A tool of the device being viewed, e.g. Terminal or Websites. */
+export interface CommandTool {
+  id: TabKey;
   label: string;
+  /** One line shown beside the name. */
+  hint: string;
   icon: LucideIcon;
   onSelect: () => void;
 }
 
-/** A tool of the device being viewed, e.g. Terminal or Websites. */
-export interface CommandTool extends CommandPage {
-  id: TabKey;
-  /** One line shown beside the name. */
-  hint: string;
-}
-
 const TOOL_PREFIX = "tool:";
+/** Devices listed before anything is typed; the rest are a search away. */
+const FIRST_DEVICES = 6;
 
-/**
- * Tools are matched like the in-page tool switcher (whole words, best match first, no fuzzy hits such as
- * "logs" finding Recall); devices and pages must contain every typed word.
- */
-function filterItems(value: string, search: string): number {
+/** Tools are matched like the in-page tool switcher; the first keyword of anything else is its name. */
+function filterItems(value: string, search: string, keywords: string[] = []): number {
   if (!search.trim()) return 1;
   if (value.startsWith(TOOL_PREFIX)) {
     const rank = searchAgentTabs(search).indexOf(value.slice(TOOL_PREFIX.length) as TabKey);
     return rank < 0 ? 0 : 1 / (rank + 1);
   }
-  const haystack = value.toLowerCase();
-  return search
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean)
-    .every((word) => haystack.includes(word))
-    ? 0.5
-    : 0;
+  const [label = "", ...others] = keywords;
+  return matchScore(search, label, others);
 }
 
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  pages: CommandPage[];
+  pages: CommandTarget[];
+  actions: CommandTarget[];
   /** Offered first, only while a device is open; `heading` names it. */
   tools?: { heading: string; items: CommandTool[]; onOverview: () => void };
-  agents?: Agent[];
-  onSelectAgent?: (agentId: string) => void;
+  devices: CommandDevice[];
+  onSelectDevice: (key: string) => void;
+  onNavigate: (to: string) => void;
 }
 
 /** Global ⌘K / Ctrl+K palette: jump to a tool of the open device, a page or straight to a device. */
@@ -65,12 +56,19 @@ export function CommandMenu({
   open,
   onOpenChange,
   pages,
+  actions,
   tools,
-  agents = [],
-  onSelectAgent,
+  devices,
+  onSelectDevice,
+  onNavigate,
 }: Props) {
-  const toggleOpen = useEffectEvent(() => onOpenChange(!open));
-  const requestOpen = useEffectEvent(() => onOpenChange(true));
+  const [search, setSearch] = useState("");
+  const typed = search.trim() !== "";
+  const changeOpen = (next: boolean) => {
+    setSearch("");
+    onOpenChange(next);
+  };
+  const toggleOpen = useEffectEvent(() => changeOpen(!open));
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       // A focused surface that already handled the chord (the remote desktop forwarding Ctrl+K)
@@ -81,35 +79,40 @@ export function CommandMenu({
         toggleOpen();
       }
     };
-    const onOpenRequest = () => requestOpen();
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener(OPEN_COMMAND_MENU_EVENT, onOpenRequest);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener(OPEN_COMMAND_MENU_EVENT, onOpenRequest);
-    };
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   const run = (action: () => void) => {
-    onOpenChange(false);
+    changeOpen(false);
     action();
   };
-  const sorted = [...agents].sort(
-    (a, b) => Number(b.online) - Number(a.online) || (a.name ?? a.id).localeCompare(b.name ?? b.id),
+  const target = (item: CommandTarget) => (
+    <CommandItem
+      key={item.label}
+      value={`page:${item.label}`}
+      keywords={[item.label, ...(item.keywords ?? [])]}
+      onSelect={() => run(() => onNavigate(item.to))}
+    >
+      <item.icon />
+      {item.label}
+    </CommandItem>
   );
 
   return (
     <CommandDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={changeOpen}
       title="Command palette"
-      description="Jump to a tool, page or device"
+      description="Jump to a device, page or tool"
       // Short screens (landscape phones): sit near the top so the list never runs off the bottom.
       className="[@media(max-height:560px)]:top-2"
     >
       <Command filter={filterItems}>
         <CommandInput
-          placeholder={tools ? "Search tools, pages and devices…" : "Search pages and devices…"}
+          value={search}
+          onValueChange={setSearch}
+          placeholder={tools ? "Search tools, devices and pages…" : "Search devices and pages…"}
         />
         <CommandList className="max-h-[min(18rem,calc(100dvh-6rem))]">
           <CommandEmpty>No results.</CommandEmpty>
@@ -117,7 +120,8 @@ export function CommandMenu({
             <>
               <CommandGroup heading={tools.heading}>
                 <CommandItem
-                  value="Overview live screen remote control desktop"
+                  value="overview"
+                  keywords={["Overview", "live", "screen", "remote", "control", "desktop"]}
                   onSelect={() => run(tools.onOverview)}
                 >
                   <Monitor />
@@ -143,18 +147,19 @@ export function CommandMenu({
               <CommandSeparator />
             </>
           )}
-          {onSelectAgent && sorted.length > 0 && (
+          {devices.length > 0 && (
             <>
               <CommandGroup heading="Devices">
-                {sorted.map((agent) => (
+                {(typed ? devices : devices.slice(0, FIRST_DEVICES)).map((device) => (
                   <CommandItem
-                    key={agent.id}
-                    value={`${agent.name ?? ""} ${agent.id}`}
-                    onSelect={() => run(() => onSelectAgent(agent.id))}
+                    key={device.key}
+                    value={`device:${device.key}`}
+                    keywords={[device.label, ...device.keywords]}
+                    onSelect={() => run(() => onSelectDevice(device.key))}
                   >
-                    <span className="truncate">{agent.name?.trim() || agent.id}</span>
+                    <span className="truncate">{device.label}</span>
                     <CommandShortcut>
-                      {agent.online ? <span className="sr-only">online</span> : "offline"}
+                      {device.online ? <span className="sr-only">online</span> : "offline"}
                     </CommandShortcut>
                   </CommandItem>
                 ))}
@@ -163,13 +168,11 @@ export function CommandMenu({
             </>
           )}
           <CommandGroup heading="Pages">
-            {pages.map((page) => (
-              <CommandItem key={page.label} onSelect={() => run(page.onSelect)}>
-                <page.icon />
-                {page.label}
-              </CommandItem>
-            ))}
+            {pages.filter((page) => typed || !page.searchOnly).map(target)}
           </CommandGroup>
+          {actions.length > 0 && (
+            <CommandGroup heading="Actions">{actions.map(target)}</CommandGroup>
+          )}
         </CommandList>
       </Command>
     </CommandDialog>

@@ -10,4 +10,8 @@ describe("shortUserName", () => {
     expect(shortUserName("sam")).toBe("sam");
     expect(shortUserName(null)).toBe("");
   });
+  test("the computer's own account is nobody", () => {
+    expect(shortUserName("WORKGROUP\\SITTING-ROOM$")).toBe("");
+    expect(shortUserName("SITTING-ROOM$ ")).toBe("");
+  });
 });

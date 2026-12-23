@@ -85,6 +85,7 @@ pub(super) async fn authorize_worker_on_conn(
     {
         return Err(worker_auth_error());
     }
+    gateway_db::touch_gateway_seen(conn, cred.household_id, cred.gateway_id).await?;
     Ok(AuthorizedWorker {
         id: cred.id,
         household_id: cred.household_id,
@@ -92,10 +93,7 @@ pub(super) async fn authorize_worker_on_conn(
     })
 }
 
-/// Metadata only: no secret, digest or claimed ids beyond the worker's own scope.
 pub struct HeartbeatOutcome {
-    pub household_id: Uuid,
-    pub gateway_id: Uuid,
     pub report_id: i64,
 }
 
@@ -346,9 +344,5 @@ pub async fn heartbeat(
     .await?;
     gateway_db::mark_credential_used(&mut tx, cred.id).await?;
     tx.commit().await?;
-    Ok(HeartbeatOutcome {
-        household_id: cred.household_id,
-        gateway_id: cred.gateway_id,
-        report_id,
-    })
+    Ok(HeartbeatOutcome { report_id })
 }

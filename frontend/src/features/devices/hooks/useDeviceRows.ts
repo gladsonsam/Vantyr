@@ -9,6 +9,7 @@ import { networkQueries } from "@/api/queries/network";
 import { useAgents } from "@/app/providers/useAgents";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
 import { buildDeviceRows, type DeviceRow } from "@/features/devices/lib/deviceModel";
+import { nameDevices } from "@/features/devices/lib/deviceName";
 
 const NO_AGENTS: never[] = [];
 
@@ -19,10 +20,12 @@ const NO_AGENTS: never[] = [];
 export function useDeviceRows(): {
   rows: DeviceRow[];
   loading: boolean;
+  /** The agents could not be loaded at all, so a device missing from `rows` may well exist. */
+  failed: boolean;
   hasHousehold: boolean;
   partialError: boolean;
 } {
-  const { agents, initialized } = useAgents();
+  const { agents, initialized, loadFailed } = useAgents();
   const now = useNow();
   const access = useNetworkAccess();
   const household = access.state === "ready" ? access.household.id : null;
@@ -146,27 +149,31 @@ export function useDeviceRows(): {
   const grouped = useMemo(() => mergeDeviceRows(rows, links.data?.links ?? []), [rows, links.data]);
   const combined = useMemo(
     () =>
-      combineAgentNetwork(
-        grouped,
-        (agentNetwork.data?.bindings ?? []).filter(
-          (b) =>
-            now - agentNetwork.dataUpdatedAt < 660000 &&
-            Date.parse(agentNetwork.data!.server_as_of) +
-              Math.max(0, now - agentNetwork.dataUpdatedAt) -
-              Date.parse(b.observed_at) <=
-              660000,
+      nameDevices(
+        combineAgentNetwork(
+          grouped,
+          (agentNetwork.data?.bindings ?? []).filter(
+            (b) =>
+              now - agentNetwork.dataUpdatedAt < 660000 &&
+              Date.parse(agentNetwork.data!.server_as_of) +
+                Math.max(0, now - agentNetwork.dataUpdatedAt) -
+                Date.parse(b.observed_at) <=
+                660000,
+          ),
+          agentNetwork.data
+            ? Date.parse(agentNetwork.data.server_as_of) +
+                Math.max(0, now - agentNetwork.dataUpdatedAt)
+            : now,
+          agentNetwork.data?.identities ?? [],
         ),
-        agentNetwork.data
-          ? Date.parse(agentNetwork.data.server_as_of) +
-              Math.max(0, now - agentNetwork.dataUpdatedAt)
-          : now,
-        agentNetwork.data?.identities ?? [],
+        agents,
       ),
-    [grouped, agentNetwork.data, agentNetwork.dataUpdatedAt, now],
+    [grouped, agentNetwork.data, agentNetwork.dataUpdatedAt, now, agents],
   );
   return {
     rows: combined,
-    loading: !initialized || inventoryLoading,
+    loading: (!initialized && !loadFailed) || inventoryLoading,
+    failed: !initialized && loadFailed,
     hasHousehold: enabled,
     partialError:
       access.state === "error" ||

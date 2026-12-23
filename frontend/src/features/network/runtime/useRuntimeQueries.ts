@@ -48,7 +48,7 @@ export function useDnsStatsQuery(query: DnsStatsQuery, live = false) {
   return useQuery({
     queryKey: runtimeKey(runtime.scope, "dns-stats", query),
     queryFn: () => runtime.dnsStats(query),
-    refetchInterval: live ? 3000 : false,
+    refetchInterval: live ? 30_000 : false,
   });
 }
 

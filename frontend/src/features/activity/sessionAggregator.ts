@@ -2,6 +2,15 @@
 // Combines windows, URLs, and keystrokes into logical sessions
 
 import { prettyAppLabel } from "@/lib/appNames";
+import {
+  absences,
+  isAbsent,
+  OFF_APP,
+  subtractSpans,
+  type Absence,
+  type PresenceInput,
+  type Span,
+} from "./absence";
 
 interface WindowEvent {
   id: number;
@@ -67,12 +76,13 @@ interface AggregateSessionsOptions {
   windows: WindowEvent[];
   urls: URLEvent[];
   keystrokes: KeystrokeEvent[];
-  gapThresholdSeconds?: number;
-  /**
-   * If the time between consecutive foreground window events exceeds this,
-   * insert an explicit "Away" segment to keep the timeline continuous.
-   */
-  idleThresholdSeconds?: number;
+  /** The agent's idle and active reports. */
+  activity?: PresenceInput["activity"];
+  connections?: PresenceInput["connections"];
+  /** Whether the device is connected now, when known. */
+  online?: boolean;
+  lastDisconnectedAt?: number | null;
+  now?: number;
 }
 
 function normalizeSpace(s: string | undefined | null): string {
@@ -193,265 +203,213 @@ function isTaskSwitchingNoiseEvent(win: WindowEvent): boolean {
   );
 }
 
-/**
- * Redistribute all URLs so they only appear in browser sessions.
- *
- * Strategy (in order of preference for each URL):
- *  1. The browser session whose time range contains the URL's timestamp.
- *  2. The browser session closest in time (by distance to its [start, end] interval).
- *
- * If there are no browser sessions at all the URLs stay where the
- * time-range pass already put them (graceful fallback).
- */
-function redistributeUrlsToBrowserSessions(
-  sessions: Session[],
-  allUrls: URLEvent[],
-  gapMs: number,
-): void {
-  const browserSessions = sessions.filter((s) => isBrowser(s.appName));
-  if (browserSessions.length === 0) return;
-
-  // Clear URLs from every session — we'll re-assign from scratch.
-  for (const s of sessions) {
-    s.urls = [];
-    s.hasUrls = false;
+/** The session nearest in time to `at`, and how far away it is (0 inside it). */
+function nearestSession(sessions: Session[], at: number): { session: Session; distance: number } {
+  let nearest = { session: sessions[0], distance: Infinity };
+  for (const session of sessions) {
+    const start = session.startTime.getTime();
+    const end = session.endTime.getTime();
+    const distance = at < start ? start - at : at > end ? at - end : 0;
+    if (distance < nearest.distance) nearest = { session, distance };
   }
+  return nearest;
+}
 
-  for (const url of allUrls) {
-    const urlMs = new Date(url.timestamp).getTime();
+/** Each page goes to the browser session it was opened in, or the one nearest in time. */
+function attachUrls(sessions: Session[], urls: URLEvent[]): void {
+  const browsers = sessions.filter((s) => isBrowser(s.appName));
+  if (browsers.length === 0) return;
+  for (const url of urls)
+    nearestSession(browsers, Date.parse(url.timestamp)).session.urls.push(url);
+  for (const s of browsers) s.hasUrls = s.urls.length > 0;
+}
 
-    // 1. Find a browser session whose range brackets this URL.
-    const containing = browserSessions.find((s) => {
-      const startMs = s.startTime.getTime();
-      const endMs = s.endTime.getTime();
-      return urlMs >= startMs && urlMs <= endMs + gapMs;
-    });
+/** Typed text arrives in batches, so a batch may be stamped just after its app was left. */
+const LATE_KEYS_MS = 5 * 60_000;
 
-    if (containing) {
-      containing.urls.push(url);
-      continue;
-    }
-
-    // 2. Fall back to the nearest browser session by interval distance.
-    let nearest = browserSessions[0];
-    let nearestDist = Infinity;
-    for (const s of browserSessions) {
-      const startMs = s.startTime.getTime();
-      const endMs = s.endTime.getTime();
-      // Distance = 0 if inside the interval, otherwise gap to nearest edge.
-      const dist = urlMs < startMs ? startMs - urlMs : urlMs > endMs ? urlMs - endMs : 0;
-      if (dist < nearestDist) {
-        nearestDist = dist;
-        nearest = s;
-      }
-    }
-    nearest.urls.push(url);
-  }
-
-  // Recompute hasUrls flag.
+function attachKeystrokes(sessions: Session[], keystrokes: KeystrokeEvent[]): void {
+  const byApp = new Map<string, Session[]>();
   for (const s of sessions) {
-    s.hasUrls = s.urls.length > 0;
+    const same = byApp.get(s.appName);
+    if (same) same.push(s);
+    else byApp.set(s.appName, [s]);
+  }
+  for (const batch of keystrokes) {
+    const same = byApp.get(batch.exe_name);
+    if (!same || !batch.keys.trim()) continue;
+    const { session, distance } = nearestSession(same, Date.parse(batch.timestamp));
+    if (distance > LATE_KEYS_MS) continue;
+    session.keystrokes.push(batch);
+    session.keystrokeCount += batch.keys.length;
+    session.hasKeystrokes = true;
   }
 }
 
+const secondsBetween = (from: number, to: number) => Math.max(0, Math.floor((to - from) / 1000));
+
+function emptySession(id: string, appName: string, span: Span): Session {
+  return {
+    id,
+    user: null,
+    appName,
+    appDisplayName: "",
+    windowTitle: "",
+    startTime: new Date(span.from),
+    endTime: new Date(span.to),
+    duration: secondsBetween(span.from, span.to),
+    keystrokeCount: 0,
+    urls: [],
+    keystrokes: [],
+    windows: [],
+    hasKeystrokes: false,
+    hasUrls: false,
+  };
+}
+
+/** Nothing in front for less than this is only the moment between two windows. */
+const BLANK_MIN_MS = 30_000;
+
+/** Each window with the time until the next one came to the front. */
+function windowSpans(windows: WindowEvent[], now: number): { window: WindowEvent; span: Span }[] {
+  const sorted = windows
+    .filter((w) => !isTaskSwitchingNoiseEvent(w))
+    .map((window) => ({ window, at: Date.parse(window.timestamp) }))
+    .sort((a, b) => a.at - b.at);
+  const focus = sorted.filter(({ window, at }, index) => {
+    if (!isBlankWindowEvent(window)) return true;
+    return (sorted[index + 1]?.at ?? now) - at >= BLANK_MIN_MS;
+  });
+  return focus
+    .map(({ window, at }, index) => ({
+      window,
+      span: { from: at, to: Math.max(at, focus[index + 1]?.at ?? now) },
+    }))
+    .filter(({ window }) => !isBlankWindowEvent(window));
+}
+
+/**
+ * The parts of a window's time that somebody was there. It is still in front when they come back
+ * from being away, but not after the device was off: it reports its windows again when it connects.
+ */
+function usedSpans(span: Span, absent: Absence[]): Span[] {
+  const off = absent.find((a) => a.app === OFF_APP && a.from >= span.from && a.from < span.to);
+  const used = subtractSpans(off ? { from: span.from, to: off.from } : span, absent);
+  return used.length > 0 ? used : [{ from: span.from, to: span.from }];
+}
+
+/**
+ * What was in front, from the raw events. A device reports a window only when it changes, so a
+ * window stays in use until the next one, or until the person leaves or the device goes off.
+ */
 export function aggregateSessions({
   windows,
   urls,
   keystrokes,
-  gapThresholdSeconds = 300,
-  idleThresholdSeconds = 30,
+  activity = [],
+  connections = [],
+  online,
+  lastDisconnectedAt,
+  now = Date.now(),
 }: AggregateSessionsOptions): Session[] {
-  if (windows.length === 0) return [];
+  const focus = windowSpans(windows, now);
+  if (focus.length === 0) return [];
+  const absent = absences({
+    events: [
+      ...focus.map(({ span }) => span.from),
+      ...urls.map((url) => Date.parse(url.timestamp)),
+    ],
+    keys: keystrokes.map((batch) => Date.parse(batch.timestamp)),
+    activity,
+    connections,
+    online,
+    lastDisconnectedAt,
+    now,
+  });
 
   const sessions: Session[] = [];
-  let currentSession: Session | null = null;
-
-  const sortedWindows = [...windows]
-    .filter((w) => !isBlankWindowEvent(w))
-    .filter((w) => !isTaskSwitchingNoiseEvent(w))
-    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-
-  for (const window of sortedWindows) {
-    const windowTime = new Date(window.timestamp);
-
-    const shouldStartNew =
-      !currentSession ||
-      currentSession.appName !== window.exe_name ||
-      (windowTime.getTime() - currentSession.endTime.getTime()) / 1000 > gapThresholdSeconds;
-
-    if (shouldStartNew) {
-      if (currentSession) {
-        sessions.push(currentSession);
-      }
-
-      currentSession = {
-        id: `session-${window.id}-${windowTime.getTime()}`,
-        user: window.user ?? null,
-        appName: window.exe_name,
-        appDisplayName: deriveAppDisplayName(window),
-        windowTitle: window.window_title,
-        startTime: windowTime,
-        endTime: windowTime,
-        duration: 0,
-        keystrokeCount: 0,
-        urls: [],
-        keystrokes: [],
-        windows: [window],
-        hasKeystrokes: false,
-        hasUrls: false,
-      };
-    } else if (currentSession) {
-      currentSession.endTime = windowTime;
-      currentSession.windowTitle = window.window_title;
-      // Some executables host multiple "real" apps (e.g. ApplicationFrameHost.exe).
-      // Keep the display name aligned with the most recent foreground title.
-      currentSession.appDisplayName = deriveAppDisplayName(window);
-      if (!currentSession.user && window.user) currentSession.user = window.user;
-      currentSession.windows.push(window);
-    }
-  }
-
-  if (currentSession) {
-    sessions.push(currentSession);
-  }
-
-  const gapMs = gapThresholdSeconds * 1000;
-  const idleMs = idleThresholdSeconds * 1000;
-
-  // Build a continuous timeline:
-  // - If the next window event comes soon, extend the current session to it.
-  // - If there's a long gap, insert an explicit Idle segment.
-  const timeline: Session[] = [];
-  for (let i = 0; i < sessions.length; i++) {
-    const s = sessions[i];
-    const next = sessions[i + 1];
-    if (!next) {
-      timeline.push(s);
-      break;
-    }
-
-    const gap = next.startTime.getTime() - s.endTime.getTime();
-    if (gap > 0 && gap <= idleMs) {
-      // "Continuous" foreground: stretch to the next event.
-      s.endTime = new Date(next.startTime);
-      timeline.push(s);
-      continue;
-    }
-
-    if (gap > idleMs) {
-      // Large gap: keep session end at its last observed event,
-      // and insert an explicit idle segment for the gap.
-      timeline.push(s);
-      timeline.push({
-        id: `idle-${s.endTime.getTime()}-${next.startTime.getTime()}`,
-        appName: "__idle__",
-        user: s.user ?? null,
-        appDisplayName: "Away",
-        windowTitle: "",
-        startTime: new Date(s.endTime),
-        endTime: new Date(next.startTime),
-        duration: 0,
-        keystrokeCount: 0,
-        urls: [],
-        keystrokes: [],
-        windows: [],
-        hasKeystrokes: false,
-        hasUrls: false,
-      });
-      continue;
-    }
-
-    // Overlapping/duplicate timestamps: just push.
-    timeline.push(s);
-  }
-
-  // Extend the tail to "now" (or insert idle if we've gone quiet).
-  const last = timeline[timeline.length - 1];
-  if (last) {
-    let maxEventMs = 0;
-    if (sortedWindows.length > 0) {
-      maxEventMs = new Date(sortedWindows[sortedWindows.length - 1].timestamp).getTime();
-    }
-    for (const u of urls) {
-      const t = new Date(u.timestamp).getTime();
-      if (t > maxEventMs) maxEventMs = t;
-    }
-    for (const k of keystrokes) {
-      const t = new Date(k.timestamp).getTime();
-      if (t > maxEventMs) maxEventMs = t;
-    }
-    const nowMs = Date.now();
-    const tailGap = nowMs - Math.max(last.endTime.getTime(), maxEventMs);
-    if (tailGap > idleMs) {
-      // Add an explicit idle segment up to now.
-      timeline.push({
-        id: `idle-${Math.max(last.endTime.getTime(), maxEventMs)}-${nowMs}`,
-        appName: "__idle__",
-        user: last.user ?? null,
-        appDisplayName: "Away",
-        windowTitle: "",
-        startTime: new Date(Math.max(last.endTime.getTime(), maxEventMs)),
-        endTime: new Date(nowMs),
-        duration: 0,
-        keystrokeCount: 0,
-        urls: [],
-        keystrokes: [],
-        windows: [],
-        hasKeystrokes: false,
-        hasUrls: false,
-      });
-    } else {
-      // Still “current”: stretch last segment to now.
-      if (nowMs > last.endTime.getTime()) {
-        last.endTime = new Date(nowMs);
+  for (const { window, span } of focus) {
+    for (const part of usedSpans(span, absent)) {
+      const last = sessions[sessions.length - 1];
+      if (last?.appName === window.exe_name && last.endTime.getTime() === part.from) {
+        last.endTime = new Date(part.to);
+        last.duration = secondsBetween(last.startTime.getTime(), part.to);
+        last.windowTitle = window.window_title;
+        // Some executables host several apps (ApplicationFrameHost.exe), so follow the title.
+        last.appDisplayName = deriveAppDisplayName(window);
+        last.user ||= window.user ?? null;
+        last.windows.push(window);
+      } else {
+        sessions.push({
+          ...emptySession(`session-${window.id}-${part.from}`, window.exe_name, part),
+          user: window.user ?? null,
+          appDisplayName: deriveAppDisplayName(window),
+          windowTitle: window.window_title,
+          windows: [window],
+        });
       }
     }
   }
 
-  for (const session of timeline) {
-    const startMs = session.startTime.getTime();
-    const endMs = session.endTime.getTime();
+  attachKeystrokes(sessions, keystrokes);
+  attachUrls(sessions, urls);
+  for (const session of sessions)
+    session.user ||=
+      session.keystrokes.find((k) => k.user)?.user ??
+      session.urls.find((u) => u.user)?.user ??
+      null;
 
-    // Keystrokes: still attributed by time range + matching exe (correct as-is).
-    // Skip events with no actual captured text — they would otherwise render as
-    // an empty keystroke box and inflate the "N sessions" count.
-    session.keystrokes = keystrokes.filter((key) => {
-      const keyTime = new Date(key.timestamp).getTime();
-      return (
-        (key.keys ?? "").trim().length > 0 &&
-        keyTime >= startMs &&
-        keyTime <= endMs + gapMs &&
-        key.exe_name === session.appName
-      );
+  const first = focus[0].span.from;
+  for (const { app, from, to } of absent) {
+    if (to <= first) continue;
+    const start = Math.max(from, first);
+    sessions.push({
+      ...emptySession(`${app === OFF_APP ? "off" : "idle"}-${start}`, app, { from: start, to }),
+      appDisplayName: app === OFF_APP ? "Off" : "Away",
     });
-
-    session.keystrokeCount = session.keystrokes.reduce((sum, ks) => sum + ks.keys.length, 0);
-
-    session.duration = Math.max(
-      0,
-      Math.floor((session.endTime.getTime() - session.startTime.getTime()) / 1000),
-    );
-
-    session.hasKeystrokes = session.keystrokes.length > 0;
-    if (!session.user) {
-      const u =
-        session.keystrokes.find((k) => k.user)?.user ??
-        session.urls.find((u) => u.user)?.user ??
-        session.windows.find((w) => w.user)?.user ??
-        null;
-      if (u) session.user = u;
-    }
   }
+  return sessions.sort((a, b) => a.startTime.getTime() - b.startTime.getTime());
+}
 
-  // Redistribute URLs to browser sessions only.
-  redistributeUrlsToBrowserSessions(timeline, urls, gapMs);
-
-  return timeline;
+/** The part of each session inside `span`, so that a day only counts its own hours. */
+export function clipSessions(sessions: Session[], span: Span): Session[] {
+  return sessions.flatMap((session) => {
+    const start = session.startTime.getTime();
+    const end = session.endTime.getTime();
+    if (start >= span.from && end <= span.to) return start < span.to ? [session] : [];
+    const from = Math.max(start, span.from);
+    const to = Math.min(end, span.to);
+    if (to <= from) return [];
+    // Whatever happened before midnight stays with the first part, and so on.
+    const inside = (timestamp: string) => {
+      const at = Date.parse(timestamp);
+      return (at >= from || from === start) && (at < to || to === end);
+    };
+    const keystrokes = session.keystrokes.filter((k) => inside(k.timestamp));
+    const urls = session.urls.filter((u) => inside(u.timestamp));
+    const windows = session.windows.filter((w) => inside(w.timestamp));
+    return [
+      {
+        ...session,
+        id: from === start ? session.id : `${session.id}-from-${from}`,
+        startTime: new Date(from),
+        endTime: new Date(to),
+        duration: secondsBetween(from, to),
+        // The window already in front when this part began still names it.
+        windows: windows.length > 0 ? windows : session.windows.slice(0, 1),
+        keystrokes,
+        keystrokeCount: keystrokes.reduce((sum, k) => sum + k.keys.length, 0),
+        hasKeystrokes: keystrokes.length > 0,
+        urls,
+        hasUrls: urls.length > 0,
+        alertEvents: session.alertEvents?.filter((e) => inside(e.created_at)),
+      },
+    ];
+  });
 }
 
 /**
  * Map each alert event to the activity session whose time range best contains `created_at`.
- * Uses the same boundary rule as the timeline highlight: ties go to real activity over `__idle__`.
+ * Uses the same boundary rule as the timeline highlight: ties go to real activity over absence.
  */
 export function attachAlertEventsToSessions(
   sessions: Session[],
@@ -471,8 +429,8 @@ export function attachAlertEventsToSessions(
       const start = s.startTime.getTime();
       const end = s.endTime.getTime();
       const dist = targetMs < start ? start - targetMs : targetMs > end ? targetMs - end : 0;
-      const isIdle = s.appName === "__idle__";
-      const bestIdle = withAlerts[best].appName === "__idle__";
+      const isIdle = isAbsent(s.appName);
+      const bestIdle = isAbsent(withAlerts[best].appName);
       if (dist < bestDist) {
         bestDist = dist;
         best = i;

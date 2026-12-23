@@ -8,10 +8,12 @@ import { onAgentRemoved } from "@/api/agentEvents";
 import { agentKeys } from "@/api/queries/agents";
 import { createWsBus } from "@/api/wsBus";
 import { disconnectedAgent } from "@/features/fleet/lib/agentLifecycle";
+import { isCurrentWindow } from "@/features/fleet/lib/liveStatus";
 import { api } from "@/api";
 import type { Agent, AgentLiveStatus, WsEvent } from "@/api/types";
 import { AgentsContext, type AgentsContextValue } from "./useAgents";
 import { notify } from "./notifications";
+import { useFleetFeed } from "./fleetFeed";
 import { useSession } from "./useSession";
 import { WsBusContext } from "./useWsEvent";
 
@@ -53,7 +55,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const { authenticated, refresh: refreshSession } = useSession();
   const location = useLocation();
   const navigate = useNavigate();
-  const [wsInitReceived, setWsInitReceived] = useState(false);
   // Typed fan-out of every viewer socket event/status to feature screens (see `useWsEvent`).
   const [wsBus] = useState(createWsBus);
   const {
@@ -87,6 +88,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => onAgentRemoved(handleAgentRemoved), [handleAgentRemoved]);
 
+  const loadAgents = useCallback(async () => {
+    const res = await api.agentsOverview();
+    const list = Array.isArray(res?.agents) ? res.agents : [];
+    setAllAgents(toAgentMap(list));
+    return list;
+  }, [setAllAgents]);
+  const feed = useFleetFeed(authenticated === true, loadAgents);
+  const { onSnapshot, onStatus } = feed;
+
   const refresh = useCallback(async () => {
     // One place to emulate a browser refresh: re-check auth + refetch the main caches we normally
     // seed on load (agents list + last-known telemetry + agent info).
@@ -94,20 +104,19 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
 
     let nextAgents: Agent[];
     try {
-      const res = await api.agentsOverview();
-      nextAgents = Array.isArray(res?.agents) ? res.agents : [];
+      nextAgents = await loadAgents();
     } catch {
       return;
     }
-
-    setAllAgents(toAgentMap(nextAgents));
 
     const ids = nextAgents.map((a) => a.id);
     if (ids.length === 0) {
       return;
     }
 
+    const connectedSince = new Map(nextAgents.map((a) => [a.id, a.connected_at]));
     await withConcurrency(ids, 8, async (id) => {
+      const connectedAt = connectedSince.get(id);
       // Accumulate only the fields we actually fetched into a patch; the hook merges it onto the
       // latest snapshot, so we never clobber concurrent live events with a stale render snapshot.
       const patch: Partial<AgentLiveStatus> = {};
@@ -126,7 +135,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         const row = Array.isArray(winRes?.rows) ? winRes.rows[0] : null;
         const title = typeof row?.title === "string" ? row.title : null;
         const app = typeof row?.app === "string" ? row.app : null;
-        if (title && title.trim() !== "") {
+        if (isCurrentWindow(row?.ts, connectedAt) && title && title.trim() !== "") {
           patch.window = title;
           if (app) patch.app = app;
         }
@@ -149,7 +158,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       // Commit the merged patch (no-op merge is harmless when nothing was fetched).
       updateAgentLiveStatus(id, patch);
     });
-  }, [refreshSession, setAllAgents, updateAgentInfo, updateAgentLiveStatus]);
+  }, [refreshSession, loadAgents, updateAgentInfo, updateAgentLiveStatus]);
 
   const wsEnabled = authenticated === true;
 
@@ -166,7 +175,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       switch (event.event) {
         case "init": {
           setAllAgents(toAgentMap(event.agents));
-          setWsInitReceived(true);
+          onSnapshot();
           break;
         }
 
@@ -187,6 +196,12 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
               last_connected_at: event.connected_at,
               last_disconnected_at: null,
             }));
+            // It reports what is open again as it connects; until then nothing is known.
+            updateAgentLiveStatus(event.agent_id, {
+              window: undefined,
+              app: undefined,
+              activity: undefined,
+            });
           }
           break;
 
@@ -261,8 +276,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     [
       agents,
       handleAgentRemoved,
+      onSnapshot,
       setAllAgents,
-      setWsInitReceived,
       updateAgent,
       updateAgentInfo,
       updateAgentLiveStatus,
@@ -271,28 +286,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   );
   const { send } = useConnection({
     enabled: wsEnabled,
-    onStatusChange: wsBus.emitStatus,
+    onStatusChange: (status) => {
+      wsBus.emitStatus(status);
+      onStatus(status);
+    },
     onMessage: handleViewerMessage,
   });
 
   // Agent versions now come from the server's WS init payload (`agent_version` per agent),
   // so we don't need an N+1 `/agents/:id/info` prefetch here.
-
-  // Background poll every 30 s to keep online/offline state fresh in case WS events are missed.
-  useEffect(() => {
-    if (authenticated !== true) return;
-    const poll = async () => {
-      try {
-        const res = await api.agentsOverview();
-        const nextAgents = Array.isArray(res?.agents) ? res.agents : [];
-        setAllAgents(toAgentMap(nextAgents));
-      } catch {
-        /* ignore */
-      }
-    };
-    const id = window.setInterval(poll, 30_000);
-    return () => window.clearInterval(id);
-  }, [authenticated, setAllAgents]);
 
   const value = useMemo<AgentsContextValue>(
     () => ({
@@ -300,9 +302,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       liveStatus,
       agentInfo,
       agentInfoReceivedAtMs,
-      // A signed-out shell never counts as initialized, even before the next
-      // `init` clears the stale flag — derived so no reset effect is needed.
-      initialized: wsInitReceived && authenticated === true,
+      initialized: feed.ready,
+      liveOff: feed.liveOff,
+      loadFailed: feed.failed,
+      retry: feed.retry,
       setSelectedAgentId,
       send,
       refresh,
@@ -312,8 +315,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       liveStatus,
       agentInfo,
       agentInfoReceivedAtMs,
-      wsInitReceived,
-      authenticated,
+      feed.ready,
+      feed.liveOff,
+      feed.failed,
+      feed.retry,
       setSelectedAgentId,
       send,
       refresh,

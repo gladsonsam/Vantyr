@@ -1,4 +1,4 @@
-import type { AppBlockRule } from "@/api/types";
+import type { AgentGroupMembership, AppBlockRule, InternetBlockRule } from "@/api/types";
 
 export type RuleScopeKind = "agent" | "group" | "all";
 
@@ -14,11 +14,43 @@ export function scopeLabel(kind: RuleScopeKind): string {
   return "This device";
 }
 
-/** Who set a block that this page can't undo (null: set for this device alone, so it can be changed here). */
-export function blockSourceLabel(source: string | null): string | null {
-  if (source === "all") return "an all-devices rule";
-  if (source === "group") return "a group rule";
-  return null;
+/** A rule elsewhere that keeps a device offline, so the device's own switch can't undo it. */
+export interface InternetBlocker {
+  /** "“Weekend pause”", or what kind of rule it is when it can't be told. */
+  rule: string;
+  /** Who the rule is for. */
+  appliesTo: string;
+  /** The page with the rule on it. */
+  to: string;
+}
+
+const INTERNET_RULES = "/rules?tab=internet-access";
+
+/** Finds the rule behind a block the server reports as coming from `source`. */
+export function internetBlocker(
+  source: "all" | "group",
+  rules: InternetBlockRule[],
+  groups: Pick<AgentGroupMembership, "id" | "name">[],
+): InternetBlocker {
+  const names = new Map(groups.map((group) => [group.id, group.name]));
+  for (const rule of rules) {
+    // Scheduled rules are applied by the device itself; the switch only follows always-on ones.
+    if (!rule.enabled || rule.schedules.length > 0) continue;
+    const scope = rule.scopes.find(
+      ({ kind, group_id }) =>
+        kind === source && (kind === "all" || (group_id != null && names.has(group_id))),
+    );
+    if (!scope) continue;
+    const group = scope.group_id ? names.get(scope.group_id) : undefined;
+    return {
+      rule: `“${rule.name || "Internet block"}”`,
+      appliesTo: group ? `everything in ${group}` : "every device",
+      to: `${INTERNET_RULES}&rule=${rule.id}`,
+    };
+  }
+  return source === "all"
+    ? { rule: "a rule for all devices", appliesTo: "every device", to: INTERNET_RULES }
+    : { rule: "a group rule", appliesTo: "everything in the group", to: INTERNET_RULES };
 }
 
 /** What deleting a rule changes, including where else it stops applying. */

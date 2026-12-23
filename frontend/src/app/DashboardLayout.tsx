@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { matchPath, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { preloadPages } from "@/app/lazyPage";
 import { AppShell } from "@/app/shell/AppShell";
@@ -7,9 +7,7 @@ import { pageCommitted } from "@/app/shell/sharedNavigation";
 import { agentTabFromParam } from "@/features/agent-detail/lib/agentTabNav";
 import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
 import { useDeviceRows } from "@/features/devices/hooks/useDeviceRows";
-import { deviceHrefForAgent } from "@/features/devices/lib/agentHref";
-import { connectedCount } from "@/features/devices/lib/deviceModel";
-import { useAgents } from "@/app/providers/useAgents";
+import { hasAgentTools } from "@/features/devices/lib/findDeviceRow";
 import { useSession } from "@/app/providers/useSession";
 import { PageHeaderContext, type PageHeader } from "@/app/shell/usePageHeader";
 
@@ -29,18 +27,12 @@ function pageOf(pathname: string): string {
  */
 export function DashboardLayout() {
   const { navUser, logout } = useSession();
-  const { agents } = useAgents();
   const network = useNetworkAccess();
-  // Same rows the Devices page lists, so the badge counts every kind of device, once each.
-  const { rows: deviceRows, loading: devicesLoading } = useDeviceRows();
-  const onlineDevices = devicesLoading
-    ? undefined
-    : deviceRows.filter((row) => connectedCount(row) > 0).length;
+  const { rows: devices, loading: devicesLoading } = useDeviceRows();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const [header, setHeader] = useState<PageHeader>({ title: "" });
-  const agentList = useMemo(() => Object.values(agents), [agents]);
 
   useLayoutEffect(pageCommitted, [location]);
   useEffect(preloadPages, []);
@@ -74,14 +66,14 @@ export function DashboardLayout() {
         showNetwork={network.state === "ready" || network.state === "setup"}
         onOpenActivityLog={() => navigate("/logs")}
         onOpenNotifications={navUser?.role === "admin" ? () => navigate("/rules") : undefined}
-        agents={agentList}
-        onlineDevices={onlineDevices}
-        totalDevices={devicesLoading ? undefined : deviceRows.length}
+        devices={devices}
+        devicesLoading={devicesLoading}
         // Switching devices from an agent page keeps the open tab.
-        onSelectAgent={(agentId) => {
-          const tab = onAgentPage ? agentTabFromParam(searchParams.get("tab")) : "activity";
-          const href = deviceHrefForAgent(agentId, deviceRows, { search: `?tab=${tab}` });
-          if (href) navigate(href);
+        onSelectDevice={(row) => {
+          const tab = agentTabFromParam(searchParams.get("tab"));
+          navigate(
+            `/devices/${row.key}${onAgentPage && hasAgentTools(row) ? `/agent?tab=${tab}` : ""}`,
+          );
         }}
       >
         <PageOutlet page={pageOf(location.pathname)} className="flex flex-col gap-8" />

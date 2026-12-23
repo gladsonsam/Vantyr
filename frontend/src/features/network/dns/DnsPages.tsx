@@ -2,7 +2,8 @@ import { useHref } from "react-router-dom";
 import { CopyTextButton } from "@/components/common/CopyTextButton";
 import { SettingsSection } from "@/features/network/components/SettingsSection";
 import { DnsStatusPanel } from "@/features/network/dns-status/DnsStatusPanel";
-import { GATEWAY_STATE, useGatewayProgress } from "@/features/network/dns-status/gatewayState";
+import { gatewayLook } from "@/features/network/gateways/gatewayStatus";
+import { useGatewayProgress } from "@/features/network/gateways/useGatewayStatus";
 import { useNetworkHousehold } from "@/features/network/access/networkScope";
 import { useNetworkAdmin } from "@/features/network/access/useNetworkAdmin";
 import { useDnsQuery } from "@/features/network/runtime/useRuntimeQueries";
@@ -88,7 +89,7 @@ function DnsSettings({ householdId, desired, supported, editor }: DnsManagement)
   return (
     <div className="space-y-6">
       <SettingsSection>
-        <GatewayRow householdId={householdId} version={desired?.config_version ?? 0} />
+        <GatewayRow householdId={householdId} />
       </SettingsSection>
       {supported.upstream_settings ? <DnsUpstreamsCard desired={desired} editor={editor} /> : null}
       {supported.safe_search ? <DnsSafeSearchCard desired={desired} editor={editor} /> : null}
@@ -109,12 +110,12 @@ function DnsSettings({ householdId, desired, supported, editor }: DnsManagement)
   );
 }
 
-function GatewayRow({ householdId, version }: { householdId: string; version: number }) {
-  const { state } = useGatewayProgress(householdId, version);
-  const shown = state && state !== "none" ? GATEWAY_STATE[state] : null;
+function GatewayRow({ householdId }: { householdId: string }) {
+  const { state } = useGatewayProgress(householdId);
+  const shown = state && state !== "none" ? gatewayLook(state) : null;
   return (
     <LinkRow to="/network/dns/status" label="Gateway status">
-      <span className={cn("text-sm", shown?.text ?? "text-muted-foreground")}>
+      <span className={cn("text-sm", shown?.tone ?? "text-muted-foreground")}>
         {state === "none" ? "Not connected" : shown?.label}
       </span>
     </LinkRow>

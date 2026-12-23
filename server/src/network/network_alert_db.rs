@@ -142,6 +142,12 @@ pub(super) async fn note_capacity_skip(
     Ok(())
 }
 
+pub async fn has_rules(conn: &mut PgConnection, hid: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_alert_rules WHERE household_id=$1)")
+        .bind(hid)
+        .fetch_one(conn)
+        .await
+}
 pub async fn list_rules(conn: &mut PgConnection, hid: Uuid) -> sqlx::Result<Vec<RuleRow>> {
     // Fetch one past the cap so corruption/mis-wiring fails closed.
     sqlx::query_as("SELECT id,revision,body FROM network_alert_rules WHERE household_id=$1 ORDER BY id LIMIT 65")
@@ -280,14 +286,22 @@ pub async fn insert_admission(
         .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).bind(digest).bind(observed).bind(until).execute(conn).await?;
     Ok(())
 }
+/// Most identities forgotten in one call.
+pub const ADMISSION_PRUNE_BATCH: u64 = 1024;
+/// Forget up to [`ADMISSION_PRUNE_BATCH`] identities whose replay window has
+/// passed. One that alert history still refers to stays until that history expires.
 pub async fn prune_expired_admissions(
     conn: &mut PgConnection,
     hid: Uuid,
+    source: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<u64> {
     // Never count-evict still-eligible IDs. Bounded sweep, then backpressure.
-    Ok(sqlx::query("DELETE FROM network_alert_admissions WHERE (household_id,source,source_gateway,event_id) IN (SELECT household_id,source,source_gateway,event_id FROM network_alert_admissions WHERE household_id=$1 AND dedupe_until<=$2 ORDER BY dedupe_until,source,source_gateway,event_id LIMIT 1024)")
-        .bind(hid).bind(now).execute(conn).await?.rows_affected())
+    // `dedupe_until` is stored as observed_at + 30 days + 60 seconds for every source.
+    let expired = now + chrono::Duration::days(30) + chrono::Duration::seconds(60)
+        - super::network_alert_service::guard_lifetime(source);
+    Ok(sqlx::query("DELETE FROM network_alert_admissions WHERE household_id=$1 AND source=$2 AND (source_gateway,event_id) IN (SELECT a.source_gateway,a.event_id FROM network_alert_admissions a WHERE a.household_id=$1 AND a.source=$2 AND a.dedupe_until<=$3 AND NOT EXISTS(SELECT 1 FROM network_alert_history h WHERE h.household_id=a.household_id AND h.source=a.source AND h.source_gateway=a.source_gateway AND h.event_id=a.event_id) ORDER BY a.dedupe_until LIMIT $4)")
+        .bind(hid).bind(source).bind(expired).bind(ADMISSION_PRUNE_BATCH as i64).execute(conn).await?.rows_affected())
 }
 pub async fn insert_evaluation(
     conn: &mut PgConnection,

@@ -58,7 +58,7 @@ function Alerts({ home, admin }: { home: string; admin: boolean }) {
   };
   return (
     <div className="space-y-6">
-      {admin ? <WatchedAlerts home={home} /> : <SettingsPageHeader title="Alerts" />}
+      {admin ? <WatchedAlerts home={home} /> : <SettingsPageHeader title="Website alerts" />}
       <AlertMatches history={history} cursor={cursor} onCursor={setCursor} onRefresh={refresh} />
     </div>
   );
@@ -187,7 +187,7 @@ function WatchedAlerts({ home }: { home: string }) {
   return (
     <>
       <SettingsPageHeader
-        title="Alerts"
+        title="Website alerts"
         actions={
           rules.data ? (
             <AddAlertDialog

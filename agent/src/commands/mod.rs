@@ -18,7 +18,7 @@ mod capture;
 mod files;
 mod info;
 mod input;
-mod logs;
+pub(crate) mod logs;
 mod policy;
 mod power;
 pub mod protocol;
@@ -44,6 +44,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 
 use crate::config::Config;
+use crate::host::log_sources::resolve_log_kind;
 
 pub use protocol::ServerCommand;
 
@@ -188,8 +189,12 @@ pub fn handle_server_command(args: ServerCommandArgs<'_>) {
         ServerCommand::StopCapture => capture::stop_capture(capture_stop),
         ServerCommand::StartAudio => capture::start_audio(generation, frame_tx, audio_stop),
         ServerCommand::StopAudio => capture::stop_audio(audio_stop),
-        ServerCommand::ListLogSources(cmd) => logs::list_log_sources(cmd, generation, out_tx),
-        ServerCommand::ReadLogTail(cmd) => logs::read_log_tail(cmd, generation, out_tx),
+        ServerCommand::ListLogSources(cmd) => {
+            logs::list_log_sources(cmd, generation, out_tx, resolve_log_kind)
+        }
+        ServerCommand::ReadLogTail(cmd) => {
+            logs::read_log_tail(cmd, generation, out_tx, resolve_log_kind)
+        }
         ServerCommand::Mkdir(cmd) => files::mkdir(cmd, generation, out_tx),
         ServerCommand::RenamePath(cmd) => files::rename_path(cmd, generation, out_tx),
         ServerCommand::DeletePath(cmd) => files::delete_path(cmd, generation, out_tx),

@@ -93,12 +93,22 @@ export function driveUsage(drive: Pick<Drive, "total_gb" | "available_gb">): Dri
   };
 }
 
-/** "C:" and "C:\" are the same drive: only show the mount point when it adds something. */
+/**
+ * Only show the mount point when it adds something: a drive mounted at "C:\" can also be named "C:",
+ * "c:\", "\\?\C:\" or "Local Disk (C:)".
+ */
 export function mountAddsInfo(drive: Pick<Drive, "name" | "mount_point">): boolean {
   const mount = (drive.mount_point ?? "").trim();
   if (!mount) return false;
-  const strip = (value: string) => value.replace(/[\\/]+$/, "").toLowerCase();
-  return strip(mount) !== strip(drive.name ?? "");
+  const strip = (value: string) =>
+    value
+      .replace(/[\p{Cc}\p{Cf}]/gu, "")
+      .trim()
+      .replace(/^[\\/]{2}[?.][\\/]/, "")
+      .replace(/[\\/]+$/, "")
+      .toLowerCase();
+  const [at, name] = [strip(mount), strip(drive.name ?? "")];
+  return at !== name && !(/^[a-z]:$/.test(at) && name.includes(at));
 }
 
 export function formatDisplays(monitors: readonly Monitor[] | undefined): string {

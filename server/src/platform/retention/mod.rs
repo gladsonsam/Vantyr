@@ -30,6 +30,35 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
 }
 
+const ENV_AUDIT_DAYS: &str = "VANTYR_AUDIT_DAYS";
+const MIN_AUDIT_DAYS: i64 = 30;
+/// 100 years; keeps the value well inside a Postgres interval.
+const MAX_AUDIT_DAYS: i64 = 36_500;
+
+/// Days of audit history to keep. `None` keeps everything: that is the default, and
+/// also what a value that cannot be understood means, because deletion is final.
+fn audit_days(raw: Option<&str>) -> Option<i64> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<i64>() {
+        Ok(days) if days >= MIN_AUDIT_DAYS => Some(days.min(MAX_AUDIT_DAYS)),
+        Ok(days) if days > 0 => {
+            tracing::warn!(
+                days,
+                "{ENV_AUDIT_DAYS} is below {MIN_AUDIT_DAYS}; keeping {MIN_AUDIT_DAYS} days of audit history"
+            );
+            Some(MIN_AUDIT_DAYS)
+        }
+        Ok(0) => None,
+        _ => {
+            tracing::warn!("{ENV_AUDIT_DAYS} is not a number of days; keeping all audit history");
+            None
+        }
+    }
+}
+
 /// Optional extra pruning (alert history + old software rows + script executions,
 /// gateway reports and BYOD enrollment history). Telemetry uses
 /// [`db::prune_telemetry_by_retention`]. Called once at startup and on every
@@ -66,6 +95,13 @@ pub async fn prune_auxiliary_retention(
         let n = telemetry_db::metrics::prune_metrics_by_age(pool, d).await?;
         if n > 0 {
             tracing::info!(rows = n, "pruned old agent_metrics by retention");
+        }
+    }
+    if let Some(days) = audit_days(std::env::var(ENV_AUDIT_DAYS).ok().as_deref()) {
+        match db::prune_audit(pool, days).await {
+            Ok(rows) if rows > 0 => tracing::info!(rows, "pruned old audit rows by retention"),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "audit history prune failed"),
         }
     }
     // Gateway reports are privacy-minimal observations: bound by age and count
@@ -176,4 +212,41 @@ pub fn spawn_prune_task(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_history_is_kept_unless_a_clear_number_of_days_is_set() {
+        for kept in [None, Some(""), Some("0"), Some("-5"), Some("six months")] {
+            assert_eq!(audit_days(kept), None, "{kept:?}");
+        }
+        assert_eq!(audit_days(Some("180")), Some(180));
+        assert_eq!(audit_days(Some(" 7 ")), Some(30));
+    }
+
+    #[sqlx::test]
+    async fn audit_prune_removes_only_old_rows_from_both_logs(pool: PgPool) {
+        let home: uuid::Uuid =
+            sqlx::query_scalar("INSERT INTO network_households(name) VALUES('Home') RETURNING id")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        for age in [1, 179, 181, 400] {
+            sqlx::query("INSERT INTO audit_log(ts,actor,action,status,detail) VALUES(NOW()-make_interval(days=>$1),'a','x','ok','{}')")
+                .bind(age).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO network_audit(ts,household_id,actor,action) VALUES(NOW()-make_interval(days=>$1),$2,'a','x')")
+                .bind(age).bind(home).execute(&pool).await.unwrap();
+        }
+        assert_eq!(db::prune_audit(&pool, 180).await.unwrap(), 4);
+        let left: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM audit_log),(SELECT count(*) FROM network_audit)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, (2, 2));
+    }
 }

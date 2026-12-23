@@ -41,6 +41,7 @@ mock.module(source("features/remote/components/ScreenTab.tsx"), () => ({
 mock.module(source("features/devices/lib/devicePicture.ts"), () => ({
   useDevicePicture: () => picture,
   rememberPicture: () => {},
+  markPictureMissing: () => {},
 }));
 mock.module(source("components/common/AppIcon.tsx"), () => ({ AppIcon: () => null }));
 mock.module(source("features/agent-detail/components/AgentVitals.tsx"), () => ({

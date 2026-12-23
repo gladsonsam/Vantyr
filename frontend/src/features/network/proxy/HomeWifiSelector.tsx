@@ -12,7 +12,7 @@ import {
 } from "@vantyr/ui/components/select";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { api } from "@/api";
-import { errorText } from "@/api/client";
+import { errorText, isApiError } from "@/api/client";
 import {
   homeWebProtection,
   homeWifiKey,
@@ -136,6 +136,15 @@ function useChooseWifi({
   });
 }
 
+/** The router was connected with a key that can't read its Wi-Fi. Trying again would not help. */
+function needsPasswordLogin(error: unknown): boolean {
+  return (
+    isApiError(error) &&
+    error.status === 409 &&
+    (error.payload as { code?: unknown } | undefined)?.code === "router_needs_password_login"
+  );
+}
+
 function WifiPicker({
   networks,
   selected,
@@ -146,6 +155,15 @@ function WifiPicker({
   onChange: (id: string) => void;
 }) {
   if (networks.isFetching) return <Spinner />;
+  if (needsPasswordLogin(networks.error))
+    return (
+      <div className="space-y-3">
+        <p className="text-sm">
+          Reconnect the router with a username and password to manage Wi-Fi here.
+        </p>
+        <RouterLink>Go to Router</RouterLink>
+      </div>
+    );
   if (networks.isError)
     return <LoadError what="Wi-Fi from your router" onRetry={() => void networks.refetch()} />;
   if (!networks.data) return null;
@@ -188,13 +206,17 @@ function WifiForm(props: WifiFormProps) {
 function SaveRow({
   choose,
   ready,
+  impossible,
   onCancel,
 }: {
   choose: ReturnType<typeof useChooseWifi>;
   ready: boolean;
+  /** Nothing can be chosen until the router is connected another way. */
+  impossible: boolean;
   /** Null when there is no earlier choice to go back to. */
   onCancel: (() => void) | null;
 }) {
+  if (impossible && !onCancel) return null;
   return (
     <>
       {choose.isError ? (
@@ -320,6 +342,7 @@ function WifiChoices({
       <SaveRow
         choose={choose}
         ready={selected !== undefined && !networks.isFetching}
+        impossible={needsPasswordLogin(networks.error)}
         onCancel={scope ? onDone : null}
       />
     </div>

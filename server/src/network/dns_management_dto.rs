@@ -59,7 +59,8 @@ pub const MIN_INTERVAL_SECS: u64 = 300;
 pub const MAX_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 pub const MIN_STALE_SECS: u64 = 60 * 60;
 pub const MAX_STALE_SECS: u64 = 7 * 24 * 60 * 60;
-pub const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+/// Mirrors the worker: one list may use its whole 32 MiB and 1,000,000 rules.
+pub const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_RULE_COUNT: u64 = 1_000_000;
 pub const MAX_ERROR_LEN: usize = 200;
 /// Keep the newest 16 deliveries per gateway plus fixed pins.
@@ -1548,6 +1549,28 @@ mod tests {
                 .to_rfc3339(),
             "2024-01-01T00:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn a_report_may_describe_the_largest_list_the_worker_accepts() {
+        let now = "2026-11-26T12:00:00Z".parse().unwrap();
+        let check = |bytes: u64, rule_count: u64| {
+            let mut report: Value = serde_json::from_str(include_str!(
+                "../../../tests/network-contracts/dns-management/report.json"
+            ))
+            .unwrap();
+            report["sources"] = json!([{
+                "id": "big",
+                "download": "fresh",
+                "bytes": bytes,
+                "rule_count": rule_count,
+                "last_error": "3 rules were skipped",
+            }]);
+            validate_worker_status(&serde_json::from_value(report).unwrap(), now)
+        };
+        check(32 * 1024 * 1024, 1_000_000).unwrap();
+        assert!(check(32 * 1024 * 1024 + 1, 1).is_err());
+        assert!(check(1, 1_000_001).is_err());
     }
 
     #[test]

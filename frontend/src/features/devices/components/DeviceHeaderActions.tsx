@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { EllipsisVertical, Link2, Search, Trash2, UsersRound } from "lucide-react";
+import { EllipsisVertical, Link2, Trash2, UsersRound } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import {
   AlertDialog,
@@ -19,14 +19,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@vantyr/ui/components/dropdown-menu";
-import { Kbd, KbdGroup } from "@vantyr/ui/components/kbd";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { api, errorText } from "@/api";
 import { ruleKeys, ruleQueries } from "@/api/queries/rules";
 import { useAgents } from "@/app/providers/useAgents";
 import { notify } from "@/app/providers/notifications";
 import { useSession } from "@/app/providers/useSession";
-import { openCommandMenu } from "@/app/shell/openCommandMenu";
 import {
   AgentDetailActions,
   AgentInternetAction,
@@ -35,7 +33,9 @@ import { useWake } from "@/features/devices/wake/useWake";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
 import type { AgentAction } from "@/features/agent-detail/lib/agentStatus";
 import { useResolvedAgentInfo } from "@/features/agent-detail/useResolvedAgentInfo";
+import { useInternetBlocker } from "@/features/remote/hooks/useInternetBlocker";
 import type { DeviceRow } from "@/features/devices/lib/deviceModel";
+import { agentName } from "@/features/devices/lib/deviceName";
 import {
   useCanAssignPeople,
   useCanMergeDevices,
@@ -44,9 +44,6 @@ import {
 import { DevicePeopleDialog } from "./DevicePeople";
 import { MergeDevicesDialog } from "./MergeDevices";
 import { RemoveDeviceDialog } from "./RemoveDevice";
-
-const MOD_KEY =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 type Dialogs = "people" | "merge" | "remove" | null;
 
@@ -58,47 +55,11 @@ type Dialogs = "people" | "merge" | "remove" | null;
 export function DeviceHeaderActions({ device, rows }: { device: DeviceRow; rows: DeviceRow[] }) {
   const base = `/devices/${device.key}`;
   const [dialog, setDialog] = useState<Dialogs>(null);
-  const canAssign = useCanAssignPeople(device);
-  const canMerge = useCanMergeDevices(device);
-  const canRemove = useCanRemoveDevice(device);
   const agentId = device.agentId;
   return (
     <div className="flex flex-wrap items-center gap-2">
       {agentId ? <AgentActions agentId={agentId} base={base} /> : null}
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          render={<Button variant="ghost" size="icon" aria-label="More device actions" />}
-        >
-          <EllipsisVertical />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-56">
-          {canAssign ? (
-            <DropdownMenuItem onClick={() => setDialog("people")}>
-              <UsersRound /> Assign people…
-            </DropdownMenuItem>
-          ) : null}
-          {canMerge ? (
-            <DropdownMenuItem onClick={() => setDialog("merge")}>
-              <Link2 /> {device.members ? "Device connections…" : "Merge devices…"}
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuItem onClick={openCommandMenu}>
-            <Search /> Search tools
-            <KbdGroup className="ml-auto">
-              <Kbd>{MOD_KEY}</Kbd>
-              <Kbd>K</Kbd>
-            </KbdGroup>
-          </DropdownMenuItem>
-          {canRemove ? (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onClick={() => setDialog("remove")}>
-                <Trash2 /> Remove device…
-              </DropdownMenuItem>
-            </>
-          ) : null}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <DeviceMenu device={device} onOpen={setDialog} />
       {dialog === "people" ? (
         <DevicePeopleDialog device={device} open onOpenChange={() => setDialog(null)} />
       ) : null}
@@ -109,6 +70,43 @@ export function DeviceHeaderActions({ device, rows }: { device: DeviceRow; rows:
         <RemoveDeviceDialog device={device} open onOpenChange={() => setDialog(null)} />
       ) : null}
     </div>
+  );
+}
+
+/** The ⋯ menu; absent for someone who can do none of it. */
+function DeviceMenu({ device, onOpen }: { device: DeviceRow; onOpen: (dialog: Dialogs) => void }) {
+  const canAssign = useCanAssignPeople(device);
+  const canMerge = useCanMergeDevices(device);
+  const canRemove = useCanRemoveDevice(device);
+  if (!canAssign && !canMerge && !canRemove) return null;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={<Button variant="ghost" size="icon" aria-label="More device actions" />}
+      >
+        <EllipsisVertical />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-56">
+        {canAssign ? (
+          <DropdownMenuItem onClick={() => onOpen("people")}>
+            <UsersRound /> Assign people…
+          </DropdownMenuItem>
+        ) : null}
+        {canMerge ? (
+          <DropdownMenuItem onClick={() => onOpen("merge")}>
+            <Link2 /> {device.members ? "Device connections…" : "Merge devices…"}
+          </DropdownMenuItem>
+        ) : null}
+        {canRemove ? (
+          <>
+            {canAssign || canMerge ? <DropdownMenuSeparator /> : null}
+            <DropdownMenuItem variant="destructive" onClick={() => onOpen("remove")}>
+              <Trash2 /> Remove device…
+            </DropdownMenuItem>
+          </>
+        ) : null}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -125,10 +123,12 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
   const [confirmAction, setConfirmAction] = useState<AgentAction | null>(null);
   const [confirmBlock, setConfirmBlock] = useState(false);
 
-  const internet = useQuery({
-    ...ruleQueries.internetBlocked(agentId),
-    select: (res) => Boolean(res.blocked),
-  });
+  const internet = useQuery(ruleQueries.internetBlocked(agentId));
+  const blocker = useInternetBlocker(
+    agentId,
+    internet.data?.blocked ? internet.data.source : null,
+    role === "admin",
+  );
   const policy = useMutation({
     mutationFn: (blocked: boolean) => api.agentInternetBlockedPut(agentId, { blocked }),
     onSuccess: (result) => queryClient.setQueryData(ruleKeys.internetBlocked(agentId), result),
@@ -136,7 +136,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
     onSettled: () => setConfirmBlock(false),
   });
 
-  const agentName = agent?.name ?? "";
+  const name = agent ? agentName(agent, resolvedInfo) : "";
   const agentOnline = agent?.online ?? false;
   const runAction = useCallback(
     (action: AgentAction) => {
@@ -146,11 +146,11 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
         return;
       }
       if (action === "wake-lan") {
-        void wake({ id: agentId, name: agentName });
+        void wake({ id: agentId, name });
         return;
       }
       if (!agentOnline) {
-        notify.warning(`Can’t reach ${agentName}`, "It has to be online for this.");
+        notify.warning(`Can’t reach ${name}`, "It has to be online for this.");
         return;
       }
       const settle = () =>
@@ -166,13 +166,13 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       } else if (action === "lock-host") {
         setPendingAction(action);
         send({ type: "control", agent_id: agentId, cmd: { type: "LockHost" } });
-        notify.info(`Locking ${agentName}`);
+        notify.info(`Locking ${name}`);
         settle();
       } else if (action === "restart-host" || action === "shutdown-host") {
         setConfirmAction(action);
       }
     },
-    [agentId, agentName, agentOnline, role, send, wake],
+    [agentId, name, agentOnline, role, send, wake],
   );
 
   const confirmAndRun = () => {
@@ -184,7 +184,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       return;
     }
     if (!agentOnline) {
-      notify.warning(`Can’t reach ${agentName}`, "It has to be online for this.");
+      notify.warning(`Can’t reach ${name}`, "It has to be online for this.");
       return;
     }
     const restart = action === "restart-host";
@@ -194,7 +194,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       agent_id: agentId,
       cmd: { type: restart ? "RestartHost" : "ShutdownHost" },
     });
-    notify.info(`${restart ? "Restarting" : "Shutting down"} ${agentName}`);
+    notify.info(`${restart ? "Restarting" : "Shutting down"} ${name}`);
     setTimeout(() => setPendingAction((prev) => (prev === action ? null : prev)), 800);
   };
 
@@ -204,7 +204,8 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
     <>
       <AgentInternetAction
         base={base}
-        blocked={internet.data ?? null}
+        blocked={internet.data ? Boolean(internet.data.blocked) : null}
+        blocker={blocker}
         canChange={role === "admin"}
         pending={policy.isPending}
         onRequestBlock={() => setConfirmBlock(true)}
@@ -227,9 +228,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {confirmAction === "restart-host"
-                ? `Restart ${agentName}?`
-                : `Shut down ${agentName}?`}
+              {confirmAction === "restart-host" ? `Restart ${name}?` : `Shut down ${name}?`}
             </AlertDialogTitle>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -243,7 +242,7 @@ function AgentActions({ agentId, base }: { agentId: string; base: string }) {
       <AlertDialog open={confirmBlock} onOpenChange={setConfirmBlock}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Block internet on {agentName}?</AlertDialogTitle>
+            <AlertDialogTitle>Block internet on {name}?</AlertDialogTitle>
             {agentOnline ? null : (
               <AlertDialogDescription>
                 It’s offline, so this applies when it reconnects.

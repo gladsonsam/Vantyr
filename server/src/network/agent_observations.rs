@@ -20,7 +20,9 @@ use std::{
 };
 use uuid::Uuid;
 
-async fn observations(s: &AppState, hid: Uuid) -> ApiResult<Vec<Value>> {
+/// Addresses that connected agents currently hold, without the ones that are
+/// shared or that the router attributes to different hardware.
+pub(super) async fn bindings(s: &AppState, hid: Uuid) -> ApiResult<Vec<Value>> {
     let rows: Vec<(Uuid,Value)> = sqlx::query_as("SELECT agent_id,info FROM agent_info WHERE updated_at>clock_timestamp()-interval '660 seconds'").fetch_all(&s.db).await?;
     let active: HashMap<Uuid, Uuid> = s
         .agents
@@ -60,7 +62,11 @@ async fn observations(s: &AppState, hid: Uuid) -> ApiResult<Vec<Value>> {
                 .iter()
                 .any(|(ip, mac)| ip == address && r["mac"].as_str() != Some(mac.as_str()))
     });
-    let seen: Vec<(String,DateTime<Utc>)> = sqlx::query_as("SELECT e.client_addr,max(e.observed_at) FROM network_dns_events e JOIN jsonb_to_recordset($2) AS b(address text,since timestamptz) ON e.client_addr=b.address AND e.observed_at>=b.since WHERE e.household_id=$1 AND e.observed_at>clock_timestamp()-interval '24 hours' GROUP BY e.client_addr")
+    Ok(candidates)
+}
+async fn observations(s: &AppState, hid: Uuid) -> ApiResult<Vec<Value>> {
+    let mut candidates = bindings(s, hid).await?;
+    let seen: Vec<(String,DateTime<Utc>)> = sqlx::query_as("SELECT b.address,max(e.observed_at) FROM jsonb_to_recordset($2) AS b(address text,since timestamptz) CROSS JOIN LATERAL (SELECT observed_at FROM network_dns_events WHERE household_id=$1 AND client_addr=b.address AND observed_at>=GREATEST(b.since,clock_timestamp()-interval '24 hours') ORDER BY observed_at DESC,id DESC LIMIT 1) e GROUP BY b.address")
         .bind(hid).bind(json!(candidates)).fetch_all(&s.db).await?;
     for row in &mut candidates {
         row["last_dns_seen"] = seen
@@ -101,7 +107,7 @@ async fn dns(
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     authz::require_network_admin(&s.db, user.user_id, hid).await?;
-    let rows: Vec<Value> = observations(&s, hid)
+    let rows: Vec<Value> = bindings(&s, hid)
         .await?
         .into_iter()
         .filter(|r| r["agent_id"].as_str() == Some(aid.to_string().as_str()))
@@ -117,7 +123,7 @@ async fn dns(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let mut events: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('domain',name,'allow',allow,'reason',reason_code,'observed_at',observed_at) FROM network_dns_events e WHERE household_id=$1 AND observed_at>clock_timestamp()-interval '24 hours' AND EXISTS(SELECT 1 FROM jsonb_to_recordset($2) AS b(address text,since timestamptz) WHERE e.client_addr=b.address AND e.observed_at>=b.since) ORDER BY observed_at DESC,event_id DESC LIMIT 41")
+    let mut events: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('domain',name,'allow',allow,'reason',reason_code,'observed_at',observed_at) FROM jsonb_to_recordset($2) AS b(address text,since timestamptz) CROSS JOIN LATERAL (SELECT * FROM network_dns_events e WHERE e.household_id=$1 AND e.client_addr=b.address AND e.observed_at>=GREATEST(b.since,clock_timestamp()-interval '24 hours') ORDER BY e.observed_at DESC,e.id DESC LIMIT 41) recent ORDER BY observed_at DESC,id DESC LIMIT 41")
         .bind(hid).bind(json!(rows)).fetch_all(&s.db).await?;
     let truncated = events.len() > 40;
     events.truncate(40);

@@ -10,6 +10,7 @@ import {
   Power,
   Shapes,
   UserRound,
+  UsersRound,
   Wifi,
   WifiOff,
   type LucideIcon,
@@ -36,11 +37,13 @@ import {
   useAgentUpdateRequests,
 } from "@/features/agent-update/agentUpdates";
 import { primaryIp } from "@/features/fleet/lib/agentNetwork";
+import { shortUserName } from "@/features/fleet/lib/fleetUtils";
 import { useNow } from "@/features/network/lib/useNow";
 import { cn } from "@/lib/utils";
 import { agentIcon, devicePresentation } from "../lib/deviceIcons";
 import { connectedCount, type DeviceRow } from "../lib/deviceModel";
 import { deviceLastSeen } from "../lib/devicePriority";
+import { agentName } from "../lib/deviceName";
 import { closeDevice } from "../lib/deviceTransition";
 import { DeviceHeaderActions } from "./DeviceHeaderActions";
 import { DeviceMark, type MarkPower, type MarkShape } from "./DeviceMark";
@@ -195,6 +198,7 @@ function DeviceFacts({
 }) {
   const address = agent ? primaryIp(info) : (row.router?.address ?? row.agentNetwork?.[0]?.address);
   const people = row.people.map(({ person }) => person.display_name).join(", ");
+  const signedIn = agent?.online && info ? shortUserName(info.current_user) : null;
   return (
     <>
       {address ? (
@@ -209,8 +213,13 @@ function DeviceFacts({
           {devicePresentation(row.type, row.label).label}
         </Fact>
       )}
-      {people ? (
-        <Fact icon={UserRound} label="Used by">
+      {signedIn !== null ? (
+        <Fact icon={UserRound} label="Signed in">
+          {signedIn || "Nobody signed in"}
+        </Fact>
+      ) : null}
+      {people && people.toLowerCase() !== signedIn?.toLowerCase() ? (
+        <Fact icon={UsersRound} label="Used by">
           {people}
         </Fact>
       ) : null}
@@ -270,7 +279,7 @@ function VersionFact({
       {version}
       <AgentUpdateAction
         state={state}
-        name={agent.name}
+        name={agentName(agent, info)}
         canOperate={user?.role !== "viewer"}
         onUpdate={() => void requestAgentUpdate(agent.id, version)}
       />

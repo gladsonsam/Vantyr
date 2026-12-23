@@ -190,7 +190,7 @@ and its own source id and line, independent of upstream debug information.
 
 ## Bounds and failure behaviour
 
-Defaults: 8 MiB aggregate raw bytes, at most 32 lists, 250 000 accepted rules,
+Defaults: 32 MiB aggregate raw bytes, at most 32 lists, 1 000 000 accepted rules,
 at most 64 retained diagnostics, 64 services, 512 domains per service, and an
 additional global cap of 512 accepted typed DNS rewrites across all sources.
 Accepted rewrites, duplicates included, count toward `total_rules`; the cap is
@@ -203,10 +203,15 @@ per query. Counts, source material hashes and every `evaluate` decision are
 unchanged by rewrite selection. `compile_with_limits` lets callers lower the
 general bounds.
 
+Measured with a release build (`tests/capacity.rs`), over the size of the raw
+source: 500 000 ABP rules (13 MB) compile in 1.7 s, hold 49 MiB and peak at
+125 MiB; 1 000 000 (27 MB) take 3.2 s, 99 MiB and 252 MiB. Plain host names are
+faster but hold more: 90 MiB for 500 000 and 179 MiB for 1 000 000.
+
 Each hostname regex pattern is bounded to 200 bytes of text, 256 KiB of
 compiled program, 256 KiB of DFA cache and 32 levels of nesting. Because every
 regex rule is tested on each supported query and the general `max_rules` bound
-(250 000) is far too loose for linear regex scanning, three additional limits
+(1 000 000) is far too loose for linear regex scanning, three additional limits
 are charged **globally across all ABP sources**, before any pattern is
 compiled:
 

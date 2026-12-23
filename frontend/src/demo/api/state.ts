@@ -29,10 +29,13 @@ export function createDemoState() {
   >();
   // Shared synthetic always-on quick-toggle configuration (not actual enforcement).
   const internetConfiguration = new Map<string, boolean>([["laptop", true]]);
-  const configuredInternet = (id: string) => ({
-    blocked: internetConfiguration.get(id) ?? false,
-    source: internetConfiguration.get(id) ? ("agent" as const) : null,
-  });
+  const configuredInternet = (id: string) =>
+    id === "office"
+      ? { blocked: true, source: "group" as const }
+      : {
+          blocked: internetConfiguration.get(id) ?? false,
+          source: internetConfiguration.get(id) ? ("agent" as const) : null,
+        };
   // Ephemeral simulated clipboard, never persisted or sent to a real device.
   const clipboard = new Map<string, string>();
   const moduleReports = new Map<string, DeviceModuleStatus>();

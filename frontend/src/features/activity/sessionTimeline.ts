@@ -1,5 +1,6 @@
 import { fmtDayLabel, parseTimestamp } from "@/lib/utils";
-import type { Session, SessionAlertEvent } from "./sessionAggregator";
+import { IDLE_APP, isAbsent } from "./absence";
+import { clipSessions, type Session, type SessionAlertEvent } from "./sessionAggregator";
 
 // Pure helpers behind the activity timeline: day grouping, merging adjacent sessions, and the
 // per-session stream of window / URL / alert rows.
@@ -260,12 +261,31 @@ export function isHttpUrl(url: string): boolean {
 
 // ── Feed preparation ─────────────────────────────────────────────────────────
 
-/** Newest-first feed: adjacent same-app sessions merged, duplicate window rows dropped. */
+/** Being away for less than this is left out of the list; its time still does not count as use. */
+export const AWAY_MIN_SECS = 5 * 60;
+
+/** Sessions cut at midnight, so each day holds only its own hours. */
+function splitByDay(sessions: Session[]): Session[] {
+  return sessions.flatMap((session) => {
+    const parts: Session[] = [];
+    const end = session.endTime.getTime();
+    let from = session.startTime.getTime();
+    do {
+      const day = new Date(from);
+      const midnight = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime();
+      parts.push(...clipSessions([session], { from, to: midnight }));
+      from = midnight;
+    } while (from < end);
+    return parts;
+  });
+}
+
+/** Newest-first feed: adjacent same-app sessions of a day merged, duplicate window rows dropped. */
 export function prepareTimelineSessions(sessions: Session[]): Session[] {
-  return mergeAdjacentByApp([...sessions].reverse()).map((s) => ({
-    ...s,
-    windows: dedupeWindowsByTimestampAndTitle(s.windows),
-  }));
+  const listed = sessions.filter((s) => s.appName !== IDLE_APP || s.duration >= AWAY_MIN_SECS);
+  return groupSessionsByDay(splitByDay(listed).reverse())
+    .flatMap((day) => mergeAdjacentByApp(day.items.map((item) => item.session)))
+    .map((s) => ({ ...s, windows: dedupeWindowsByTimestampAndTitle(s.windows) }));
 }
 
 export type TimelineFilter = {
@@ -314,8 +334,8 @@ export function findHighlightIndex(
     const start = s.startTime.getTime();
     const end = s.endTime.getTime();
     const dist = targetMs < start ? start - targetMs : targetMs > end ? targetMs - end : 0;
-    const isIdle = s.appName === "__idle__";
-    const bestIdle = sessions[best].appName === "__idle__";
+    const isIdle = isAbsent(s.appName);
+    const bestIdle = isAbsent(sessions[best].appName);
     if (dist < bestDist) {
       bestDist = dist;
       best = i;

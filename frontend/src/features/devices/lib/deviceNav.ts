@@ -7,7 +7,7 @@ import {
   agentNavTab,
   agentTabFromParam,
 } from "@/features/agent-detail/lib/agentTabNav";
-import type { DeviceRow } from "@/features/devices/lib/deviceModel";
+import { hasDnsPage, type DeviceRow } from "@/features/devices/lib/deviceModel";
 import { hasAgentTools } from "@/features/devices/lib/findDeviceRow";
 
 interface NavItem {
@@ -27,9 +27,7 @@ export function deviceNav(row: DeviceRow): NavGroup[] {
   const base = `/devices/${row.key}`;
   const overview: NavItem = { id: "overview", label: "Overview", icon: LayoutDashboard, to: base };
   const network: NavItem[] = [
-    ...(row.connections.dns.state !== "none"
-      ? [{ id: "dns", label: "DNS", icon: Globe, to: `${base}/dns` }]
-      : []),
+    ...(hasDnsPage(row) ? [{ id: "dns", label: "DNS", icon: Globe, to: `${base}/dns` }] : []),
     ...(row.connections.proxy.state !== "none"
       ? [{ id: "proxy", label: "Proxy", icon: Waypoints, to: `${base}/proxy` }]
       : []),

@@ -36,8 +36,8 @@ export function AuditTab({ agentId, title = "Audit log" }: AuditTabProps) {
         onQuery={filters.setQuery}
         status={filters.status}
         onStatus={filters.setStatus}
-        showViews={filters.showViews}
-        onShowViews={filters.setShowViews}
+        showSystem={filters.showSystem}
+        onShowSystem={filters.setShowSystem}
         newestFirst={filters.newestFirst}
         onToggleOrder={filters.toggleOrder}
         refreshing={auditQuery.isFetching}
@@ -92,11 +92,12 @@ function AuditRecords({
 }
 
 /** The one control that brings records back, for whatever narrowed the list. */
-function wayBack({ filters, hiddenViews }: ReturnType<typeof useAuditView>) {
+function wayBack({ filters, hiddenSystem }: ReturnType<typeof useAuditView>) {
   if (filters.query.trim()) return { label: "Clear search", run: () => filters.setQuery("") };
   if (filters.status !== "all")
     return { label: "Show all outcomes", run: () => filters.setStatus("all") };
-  if (hiddenViews > 0) return { label: "Show page views", run: () => filters.setShowViews(true) };
+  if (hiddenSystem > 0)
+    return { label: "Show system activity", run: () => filters.setShowSystem(true) };
   return null;
 }
 
@@ -109,7 +110,7 @@ function NoRecords({ view }: { view: ReturnType<typeof useAuditView> }) {
       role="status"
       className="flex flex-col items-center gap-3 px-5 py-8 text-sm text-muted-foreground"
     >
-      {emptyMessage({ query, status, hiddenViews: view.hiddenViews })}
+      {emptyMessage({ query, status, hiddenSystem: view.hiddenSystem })}
       {action && (
         <Button variant="outline" size="sm" onClick={action.run}>
           {action.label}

@@ -1661,7 +1661,7 @@ async fn stale_clear_ack_is_not_resent_after_new_cycle_and_failed_apply(pool: Pg
     let st = fixture("stale-ack");
     let origin = CountingUpstream::start().await;
     let (base, ca_pem, _server_guard) = spawn_server(pool.clone()).await;
-    let (list_base, list_ca, list_state, _list_guard) = start_list_server().await;
+    let (list_base, list_ca, _list_state, _list_guard) = start_list_server().await;
 
     let user = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, user, "admin").await;
@@ -1684,7 +1684,17 @@ async fn stale_clear_ack_is_not_resent_after_new_cycle_and_failed_apply(pool: Pg
     let digest_v1 = body["desired"]["body_sha256"].as_str().unwrap().to_owned();
 
     let published = published_at();
-    let (server, worker) = start_worker(
+    // The gateway's own config already defines a service the dashboard does not
+    // know about, so a desired version reusing that id cannot be applied.
+    let mut local: Value =
+        serde_json::from_slice(&dns_config(0, 2, published, Some(origin.addr))).unwrap();
+    local["filter"] = json!({"catalog": {"version": "local-1", "services": [{
+        "id": "local-service",
+        "label": "Local service",
+        "version": "1",
+        "domains": [{"type":"exact","value":"local.block.test"}]
+    }]}});
+    let (server, worker) = start_worker_with_config(
         &st,
         hid,
         gid,
@@ -1693,7 +1703,7 @@ async fn stale_clear_ack_is_not_resent_after_new_cycle_and_failed_apply(pool: Pg
         &mgmt_base,
         &ca_pem,
         &bearer,
-        origin.addr,
+        &serde_json::to_vec(&local).unwrap(),
     )
     .await;
     worker.start(Arc::downgrade(&server));
@@ -1731,18 +1741,28 @@ async fn stale_clear_ack_is_not_resent_after_new_cycle_and_failed_apply(pool: Pg
     })
     .await;
 
-    // New desired version with a brand-new source, then a new clear cycle.
-    // The new source has no cached last-good, so making the list server fail
-    // forces apply of v2 to fail after a real fetch attempt.
-    *list_state.fail.lock().unwrap() = true;
-    let failing_ops = vec![json!({"op":"add_list", "source": {
-        "id": "failing-list",
-        "url": list_url,
-        "format": "hosts",
-        "enabled": true,
-        "interval_secs": 300,
-        "max_stale_secs": 3600,
-        "metadata": {"title":"E2E failing list","publisher":"Operator","license":"asserted"}
+    // New desired version that collides with the gateway's own service, then a
+    // new clear cycle. A failing list download would not do: it no longer
+    // holds an edit back.
+    let failing_ops = vec![json!({"op":"set_catalog", "catalog": {
+        "version": "e2e-2",
+        "services": [{
+            "id": "remote-service",
+            "label": "Remote service",
+            "version": "1",
+            "domains": [{"type":"exact","value":"svc.block.test"}],
+            "source": null,
+            "evidence": null,
+            "license": null
+        }, {
+            "id": "local-service",
+            "label": "Colliding service",
+            "version": "1",
+            "domains": [{"type":"exact","value":"local.block.test"}],
+            "source": null,
+            "evidence": null,
+            "license": null
+        }]
     }})];
     let (status, body) = http.patch(&mgmt_path, patch_with(1, failing_ops)).await;
     assert_eq!(status, 200, "PATCH v2 failed: {body}");
@@ -1822,7 +1842,6 @@ async fn stale_clear_ack_is_not_resent_after_new_cycle_and_failed_apply(pool: Pg
     assert_eq!(state.digest, digest_v1);
     assert_eq!(state.applied_at, lkg.applied_at);
 
-    *list_state.fail.lock().unwrap() = false;
     worker.shutdown().await;
     server.stop_shared().await;
 }

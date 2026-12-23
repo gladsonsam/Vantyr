@@ -20,7 +20,7 @@ export const dnsKeys = {
   clearRequest: (household: string) => [...dnsKeys.root(household), "clear-request"] as const,
 };
 
-const dnsQueries = {
+export const dnsQueries = {
   management: (household: string) =>
     queryOptions({
       queryKey: dnsKeys.management(household),

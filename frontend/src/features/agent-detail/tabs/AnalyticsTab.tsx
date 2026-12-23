@@ -14,6 +14,7 @@ import { AssignCategoryDialog } from "@/features/agent-detail/components/AssignC
 import {
   categorySlices,
   formatShare,
+  mergeSites,
   msToHuman,
   stripWww,
   summarizeAnalytics,
@@ -146,7 +147,7 @@ function useBrowsingAnalytics(
     placeholderData: keepAgentRows,
   });
   const categories = categoriesQuery.data?.rows ?? NO_ROWS;
-  const sites = sitesQuery.data?.rows ?? NO_ROWS;
+  const sites = useMemo(() => mergeSites(sitesQuery.data?.rows ?? NO_ROWS), [sitesQuery.data]);
   const sessions = sessionsQuery.data?.rows ?? NO_ROWS;
   const loading = categoriesQuery.isFetching || sessionsQuery.isFetching;
   const sitesLoading = sitesQuery.isFetching;

@@ -13,7 +13,9 @@ import { useServerVersionPayload } from "@/api/serverVersionStore";
 import type { OsKind } from "@/components/common/OsBadge";
 import type { FleetStatus } from "@/features/fleet/types";
 import type { FleetRow } from "@/features/fleet/types";
-import { shortUserName } from "@/features/fleet/lib/fleetUtils";
+import { isNobody, shortUserName } from "@/features/fleet/lib/fleetUtils";
+import { isCurrentWindow } from "@/features/fleet/lib/liveStatus";
+import { agentName } from "@/features/devices/lib/deviceName";
 import { agentUpdateState, useAgentUpdateRequests } from "@/features/agent-update/agentUpdates";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 
@@ -196,8 +198,7 @@ export function useFleetTable({
       const summary = entry?.status === "ready" ? entry.summary : null;
       const info = agentInfo[id] ?? summary?.info ?? null;
       const status = liveStatus[id];
-      const displayName =
-        agent.name?.trim() || info?.config_agent_name?.trim() || info?.hostname?.trim() || id;
+      const displayName = agentName(agent, info);
       // The live report first: the inventory's copy is not refreshed when an updated agent reconnects.
       const version =
         agentInfo[id]?.agent_version ?? agent.agent_version ?? info?.agent_version ?? null;
@@ -225,16 +226,19 @@ export function useFleetTable({
       const isActive = agent.online && !isAfk;
       const rowStatus: FleetStatus = isAfk ? "afk" : isActive ? "active" : "offline";
 
+      const reportedLive = status?.app !== undefined || status?.window !== undefined;
+      const stored = summary?.last_window;
+      const lastWindow =
+        stored &&
+        (!agent.online ||
+          (isCurrentWindow(stored.reported_at, agent.connected_at) &&
+            !isNobody(info?.current_user)))
+          ? stored
+          : null;
       const effectiveLiveStatus = {
         ...status,
-        app:
-          status?.app !== undefined || status?.window !== undefined
-            ? status.app
-            : summary?.last_window?.app,
-        window:
-          status?.app !== undefined || status?.window !== undefined
-            ? status.window
-            : summary?.last_window?.title,
+        app: reportedLive ? status.app : lastWindow?.app,
+        window: reportedLive ? status.window : lastWindow?.title,
       };
 
       return {
@@ -243,10 +247,7 @@ export function useFleetTable({
         appBlockExamples: null,
         enrichmentStatus: entry?.status ?? "loading",
         infoReportedAt: agentInfo[id] ? null : (summary?.info_reported_at ?? null),
-        windowReportedAt:
-          status?.app !== undefined || status?.window !== undefined
-            ? null
-            : (summary?.last_window?.reported_at ?? null),
+        windowReportedAt: reportedLive ? null : (lastWindow?.reported_at ?? null),
         displayName,
         effectiveUptimeSecs,
         idleSecs,

@@ -104,6 +104,7 @@ pub async fn run_agent_loop(
                                 capture_stop: &mut capture_stop,
                                 audio_stop: &mut audio_stop,
                                 recall: recall.clone(),
+                                status: status.clone(),
                                 shared_cfg: shared_cfg.clone(),
                                 config_tx: config_tx.clone(),
                                 shared_rules: shared_rules.clone(),

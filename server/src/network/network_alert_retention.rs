@@ -18,7 +18,7 @@ pub(super) async fn shorten_dns(
     let days = days.clamp(1, 30);
     sqlx::query("DELETE FROM network_alert_history WHERE household_id=$1 AND source='dns' AND LEAST(expires_at,observed_at+make_interval(days=>$3::integer))<=$2")
         .bind(hid).bind(now).bind(days as i32).execute(&mut *conn).await?;
-    sqlx::query("UPDATE network_alert_history SET expires_at=LEAST(expires_at,observed_at+make_interval(days=>$2::integer)) WHERE household_id=$1 AND source='dns'")
+    sqlx::query("UPDATE network_alert_history SET expires_at=observed_at+make_interval(days=>$2::integer) WHERE household_id=$1 AND source='dns' AND expires_at>observed_at+make_interval(days=>$2::integer)")
         .bind(hid).bind(days as i32).execute(&mut *conn).await?;
     sqlx::query("UPDATE network_alert_outbox o SET expires_at=h.expires_at FROM network_alert_history h WHERE o.household_id=$1 AND h.household_id=o.household_id AND h.id=o.history_id AND o.expires_at>h.expires_at")
         .bind(hid).execute(conn).await?;
@@ -112,16 +112,17 @@ pub(super) async fn sweep(
     .bind(kind)
     .fetch_one(&mut *tx)
     .await?;
-    let households:Vec<Uuid>=sqlx::query_scalar(r"SELECT household_id FROM (
-      SELECT DISTINCT household_id FROM network_dns_events WHERE $1='dns_events'
-      UNION SELECT DISTINCT household_id FROM network_dns_event_batches WHERE $1='dns_batches'
-      UNION SELECT DISTINCT household_id FROM network_proxy_events WHERE $1='proxy'
-      UNION SELECT DISTINCT household_id FROM network_proxy_event_batches WHERE $1='proxy'
-      UNION SELECT DISTINCT household_id FROM network_alert_admissions WHERE $1='dns_events' AND dedupe_until<=CURRENT_TIMESTAMP
-      UNION SELECT DISTINCT household_id FROM network_alert_cooldowns WHERE $1='dns_events' AND next_allowed_at<=CURRENT_TIMESTAMP
-      UNION SELECT DISTINCT household_id FROM network_alert_history WHERE $1='dns_events' AND expires_at<=CURRENT_TIMESTAMP
-    ) h ORDER BY (household_id>$2) DESC,household_id LIMIT 64")
-        .bind(kind).bind(cursor).fetch_all(&mut *tx).await?;
+    let households:Vec<Uuid>=sqlx::query_scalar(r"SELECT h.id FROM network_households h WHERE
+      ($1='dns_events' AND (EXISTS(SELECT 1 FROM network_dns_events e WHERE e.household_id=h.id)
+        OR EXISTS(SELECT 1 FROM network_alert_admissions a WHERE a.household_id=h.id AND a.dedupe_until<=CURRENT_TIMESTAMP)
+        OR EXISTS(SELECT 1 FROM network_alert_admissions a WHERE a.household_id=h.id AND a.source='dns' AND a.dedupe_until<=$3)
+        OR EXISTS(SELECT 1 FROM network_alert_cooldowns c WHERE c.household_id=h.id AND c.next_allowed_at<=CURRENT_TIMESTAMP)
+        OR EXISTS(SELECT 1 FROM network_alert_history t WHERE t.household_id=h.id AND t.expires_at<=CURRENT_TIMESTAMP)))
+      OR ($1='dns_batches' AND EXISTS(SELECT 1 FROM network_dns_event_batches b WHERE b.household_id=h.id))
+      OR ($1='proxy' AND (EXISTS(SELECT 1 FROM network_proxy_events e WHERE e.household_id=h.id)
+        OR EXISTS(SELECT 1 FROM network_proxy_event_batches b WHERE b.household_id=h.id)))
+      ORDER BY (h.id>$2) DESC,h.id LIMIT 64")
+        .bind(kind).bind(cursor).bind(Utc::now() + chrono::Duration::days(30) + chrono::Duration::seconds(60) - super::network_alert_service::guard_lifetime("dns")).fetch_all(&mut *tx).await?;
     let mut events_left = 5000_i64;
     let mut batches_left = 1000_i64;
     let mut removed = 0;
@@ -140,8 +141,10 @@ pub(super) async fn sweep(
             // are all gone. Eligible guards and earned live cooldowns survive.
             // Do not let admission FK cascade bypass the one history-selection
             // budget. Referenced expired guards wait for bounded history expiry.
-            sqlx::query("DELETE FROM network_alert_admissions a WHERE a.household_id=$1 AND (a.source,a.source_gateway,a.event_id) IN (SELECT g.source,g.source_gateway,g.event_id FROM network_alert_admissions g WHERE g.household_id=$1 AND g.dedupe_until<=$2 AND NOT EXISTS(SELECT 1 FROM network_alert_history h WHERE h.household_id=g.household_id AND h.source=g.source AND h.source_gateway=g.source_gateway AND h.event_id=g.event_id) ORDER BY g.dedupe_until,g.source,g.source_gateway,g.event_id LIMIT 1024)")
-                .bind(hid).bind(Utc::now()).execute(&mut *tx).await?;
+            for source in ["dns", "proxy"] {
+                super::network_alert_db::prune_expired_admissions(&mut tx, hid, source, Utc::now())
+                    .await?;
+            }
             let now = Utc::now();
             let (dns_cutoff, dns_event_cap) = if kind == "dns_events" || kind == "dns_batches" {
                 let cfg =
@@ -166,8 +169,11 @@ pub(super) async fn sweep(
             };
             super::network_alert_db::prune_cooldowns(&mut tx, hid, Utc::now()).await?;
             if kind == "dns_events" {
-                let n=sqlx::query("DELETE FROM network_dns_events WHERE household_id=$1 AND id IN (SELECT id FROM network_dns_events WHERE household_id=$1 AND (observed_at<$2 OR id NOT IN (SELECT id FROM network_dns_events WHERE household_id=$1 ORDER BY observed_at DESC,id DESC LIMIT $3)) ORDER BY observed_at,id LIMIT $4)")
-                    .bind(hid).bind(dns_cutoff).bind(dns_event_cap).bind(events_left).execute(&mut *tx).await?.rows_affected();
+                let cutoff = (dns_cutoff, 0);
+                let bound = super::dns_events_db::count_bound(&mut tx, hid, dns_event_cap)
+                    .await?
+                    .map_or(cutoff, |row| row.max(cutoff));
+                let n = super::dns_events_db::evict_batch(&mut tx, hid, bound, events_left).await?;
                 events_left -= n as i64;
                 removed += n;
             } else if kind == "dns_batches" {

@@ -2,20 +2,15 @@ import { Link } from "react-router-dom";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
 import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
-import type { useGatewayProgress } from "./gatewayState";
+import type { useGatewayProgress } from "@/features/network/gateways/useGatewayStatus";
 
 type Progress = ReturnType<typeof useGatewayProgress>;
 
-const PROBLEM: Partial<Record<NonNullable<Progress["state"]>, { title: string; to: string }>> = {
-  failed: {
-    title: "The DNS gateway couldn’t apply the latest changes",
-    to: "/network/dns/status",
-  },
-  silent: {
-    title: "The DNS gateway isn’t reporting, so changes may not be in use",
-    to: "/network/dns/status",
-  },
-  none: { title: "No DNS gateway is connected yet", to: "/network/gateways" },
+const PROBLEM: Partial<Record<NonNullable<Progress["state"]>, string>> = {
+  failed: "The DNS gateway couldn’t apply the latest changes",
+  detached: "The DNS gateway isn’t picking up changes",
+  silent: "The DNS gateway isn’t reporting, so changes may not be in use",
+  none: "No DNS gateway is connected yet",
 };
 
 /** Says so when saved DNS settings are not working on a gateway; nothing when they are. */
@@ -34,9 +29,14 @@ export function GatewayNotice({ progress }: { progress: Progress }) {
   return (
     <ActionNotice
       tone="warning"
-      title={problem.title}
+      title={problem}
       action={
-        <Button variant="outline" size="sm" nativeButton={false} render={<Link to={problem.to} />}>
+        <Button
+          variant="outline"
+          size="sm"
+          nativeButton={false}
+          render={<Link to="/network/gateways" />}
+        >
           View gateways
         </Button>
       }

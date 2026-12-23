@@ -13,7 +13,8 @@ import { activityBlocks, appNameOf, mainTitle } from "@/features/activity/activi
 import { AppMark } from "@/features/activity/AppMark";
 import { DayStrip } from "@/features/activity/DayStrip";
 import { computeDayStats } from "@/features/activity/dayStats";
-import { formatDuration, type Session } from "@/features/activity/sessionAggregator";
+import { isAbsent } from "@/features/activity/absence";
+import { clipSessions, formatDuration, type Session } from "@/features/activity/sessionAggregator";
 import { RecallImage } from "@/features/recall/components/RecallImage";
 import { useRecallPreferenceKey } from "@/features/recall/hooks/useRecallPreferenceKey";
 import {
@@ -168,9 +169,9 @@ function hasCaptures(days: HistoryDaysResponse["days"] | undefined, day: string)
 function useDaySessions(sessions: Session[], bounds: Range, appFilter: string | null) {
   const daySessions = useMemo(
     () =>
-      sessions
-        .filter((s) => s.endTime.getTime() > bounds.fromMs && s.startTime.getTime() < bounds.toMs)
-        .sort((a, b) => b.startTime.getTime() - a.startTime.getTime()),
+      clipSessions(sessions, { from: bounds.fromMs, to: bounds.toMs }).sort(
+        (a, b) => b.startTime.getTime() - a.startTime.getTime(),
+      ),
     [sessions, bounds],
   );
   const stats = useMemo(() => computeDayStats(daySessions), [daySessions]);
@@ -217,11 +218,12 @@ function lastRecordedDay(
   timezone: string | null,
   today: string,
 ): string {
-  const lastEnd = Math.max(...sessions.map((s) => s.endTime.getTime()));
+  const used = sessions.filter((s) => !isAbsent(s.appName));
+  const lastEnd = Math.max(...used.map((s) => s.endTime.getTime()));
   const captured = (recorded ?? [])
     .filter((d) => d.frame_count > 0 && d.day <= today)
     .map((d) => d.day);
-  const days = sessions.length > 0 ? [...captured, dayIn(timezone, lastEnd)] : captured;
+  const days = used.length > 0 ? [...captured, dayIn(timezone, lastEnd)] : captured;
   return days.sort().pop() ?? today;
 }
 

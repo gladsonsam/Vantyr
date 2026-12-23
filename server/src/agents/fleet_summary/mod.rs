@@ -44,7 +44,14 @@ pub async fn fleet_summary(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<Json<Value>> {
     let ids = parse_ids(&q.ids).map_err(ApiError::bad_request)?;
-    let agents = db::fleet_summary_batch(&s.db, &ids).await?;
+    let connected = s
+        .agents
+        .connections
+        .lock()
+        .iter()
+        .map(|(id, connection)| (*id, connection.connected_at))
+        .collect();
+    let agents = db::fleet_summary_batch(&s.db, &ids, &connected).await?;
     let missing: Vec<_> = ids.iter().filter(|id| !agents.contains_key(id)).collect();
     let ip = crate::http::client_ip_for_audit(&headers, connect.map(|Extension(c)| c.0));
     let detail = serde_json::json!({ "requested": ids.len(), "returned": agents.len() });

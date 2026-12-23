@@ -14,6 +14,7 @@ use super::history_ingest::ingest_history_frame;
 use super::policy_push::push_initial_policies;
 use super::{MAX_KEYS_TEXT_CHARS, MAX_URL_STR_BYTES, MAX_WINDOW_APP_CHARS, MAX_WINDOW_TITLE_CHARS};
 use crate::agents::db as agents_db;
+use crate::agents::signed_in_user::hide_machine_accounts;
 use crate::agents::telemetry::db as telemetry_db;
 use crate::agents::telemetry::ingest as telemetry_ingest;
 use crate::policy::alert_rules;
@@ -24,7 +25,7 @@ use crate::state::AppState;
 use crate::web_activity;
 
 async fn dispatch_val(
-    val: serde_json::Value,
+    mut val: serde_json::Value,
     message: AgentMessage,
     agent_id: uuid::Uuid,
     conn_id: Uuid,
@@ -32,6 +33,7 @@ async fn dispatch_val(
     state: &Arc<AppState>,
     lease: &IngestionLease,
 ) {
+    hide_machine_accounts(&mut val);
     let kind = val["type"].as_str().unwrap_or("");
     if matches!(
         message,

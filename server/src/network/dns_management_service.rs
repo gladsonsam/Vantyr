@@ -823,16 +823,11 @@ pub async fn worker_status(
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;
     tx.commit().await?;
     Ok(StatusOutcome {
-        household_id: worker.household_id,
-        gateway_id: worker.gateway_id,
         report_id: body.report_id,
     })
 }
 
-/// Metadata only: safe to pass to the household-scoped audit writer.
 pub struct StatusOutcome {
-    pub household_id: Uuid,
-    pub gateway_id: Uuid,
     pub report_id: Uuid,
 }
 

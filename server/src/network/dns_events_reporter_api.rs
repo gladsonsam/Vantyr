@@ -4,24 +4,22 @@
 //!
 //! Nothing here reports online/offline, coverage, probes or enforcement.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Extension, Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
-use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
-use crate::http::{audit_ip, AuthUser};
+use crate::http::AuthUser;
 use crate::state::AppState;
 
+use super::authz;
 use super::dns_events_reporter_dto::{ReporterAck, ReporterStatusBody, ReportersView};
 use super::dns_events_reporter_service;
-use super::{authz, gateway_api};
 
 fn reject_json(rejection: JsonRejection) -> ApiError {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -66,7 +64,6 @@ pub async fn reporters_list(
 pub async fn worker_status(
     State(s): State<Arc<AppState>>,
     headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Result<Json<ReporterStatusBody>, JsonRejection>,
 ) -> ApiResult<Json<ReporterAck>> {
     let body = body.map_err(reject_json)?.0;
@@ -74,19 +71,6 @@ pub async fn worker_status(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let ack = dns_events_reporter_service::ingest_status(&s.db, bearer, body, Utc::now()).await?;
-
-    let ip = audit_ip(&headers, addr);
-    gateway_api::audit_worker(
-        &s,
-        ack.household_id,
-        ip.as_deref(),
-        "network_dns_reporter_status",
-        json!({
-            "gateway_id": ack.gateway_id,
-            "boot_id": ack.boot_id,
-        }),
-    )
-    .await;
 
     Ok(Json(ack))
 }

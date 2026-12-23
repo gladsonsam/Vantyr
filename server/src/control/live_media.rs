@@ -45,6 +45,18 @@ pub async fn agent_screen(
     }
 }
 
+/// When the newest frame of the running capture (MJPEG or H.264) was received; `null` while
+/// nothing is captured or before the first frame. Never starts a capture. An agent sends the
+/// screen at least once a second even when it does not change, so an old time means that the
+/// capture or the connection is stuck, not that the screen is still.
+pub async fn agent_screen_age(
+    Path(id): Path<Uuid>,
+    State(s): State<Arc<AppState>>,
+    Extension(_user): Extension<AuthUser>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "captured_at": s.media.newest_frame_at(id) }))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct MjpegQuery {
     /// Per-tab stream id from the dashboard; required so `POST .../mjpeg/leave` can end the
@@ -699,5 +711,61 @@ mod tests {
         drop(body);
         assert_eq!(kind(new_queue.try_recv().unwrap()), "stop_audio");
         assert!(state.media.audio_viewers.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_screen_age_is_that_of_the_running_captures_newest_frame() {
+        let state = offline_state();
+        let agent = Uuid::new_v4();
+        assert_eq!(state.media.newest_frame_at(agent), None);
+        let before = chrono::Utc::now();
+        let (conn, _queue, _) = connect(&state, agent, 32);
+        let received = state.media.newest_frame_at(agent).unwrap();
+        assert!((received - before).num_milliseconds().abs() < 1000);
+
+        // Nothing new arrives: the time stands still instead of following the clock.
+        state
+            .media
+            .frames
+            .lock()
+            .get_mut(&agent)
+            .unwrap()
+            .last_update -= Duration::from_secs(300);
+        let stuck = state.media.newest_frame_at(agent).unwrap();
+        assert!((295..=305).contains(&(chrono::Utc::now() - stuck).num_seconds()));
+
+        let body = agent_screen_age(
+            Path(agent),
+            State(state.clone()),
+            Extension(crate::test_support::control::user()),
+        )
+        .await;
+        assert!(body.0["captured_at"].is_string());
+
+        // Left over from the capture before this one.
+        let frame = state.media.frames.lock()[&agent].jpeg.clone();
+        let old: Uuid = crate::control::capture_arbitration::frame_geometry(&frame).unwrap()
+            ["capture_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        state
+            .media
+            .mjpeg_active_capture
+            .lock()
+            .get_mut(&agent)
+            .unwrap()
+            .retired_capture_ids[0] = Some(old);
+        assert_eq!(state.media.newest_frame_at(agent), None);
+        let mut video = b"H264".to_vec();
+        video.extend([0; 32]);
+        state.media.store_frame(agent, Bytes::from(video));
+        assert!(state.media.newest_frame_at(agent).is_some());
+
+        let control = state.control.lock();
+        state.clear_capture_connection_locked(agent, conn);
+        drop(control);
+        assert_eq!(state.media.newest_frame_at(agent), None);
     }
 }

@@ -1,11 +1,15 @@
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { Navigate, useLocation, useParams } from "react-router-dom";
 import { Menu } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
+import { useAgents } from "@/app/providers/useAgents";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { PageOutlet } from "@/app/shell/PageOutlet";
 import { useMobileNavOpener } from "@/app/shell/useMobileNavOpener";
 import { usePageHeader } from "@/app/shell/usePageHeader";
+import { useNetworkAccess } from "@/features/network/access/useNetworkAccess";
+import { HouseholdRuntime } from "@/features/network/runtime/HouseholdRuntime";
 import { DeviceHeader } from "./components/DeviceHeader";
 import { useOpenDevicePage } from "./lib/deviceNav";
 import { DeviceContext } from "./deviceContext";
@@ -19,7 +23,8 @@ import { findDeviceRow } from "./lib/findDeviceRow";
  */
 export function DeviceLayout() {
   const { deviceKey = "" } = useParams();
-  const { rows, loading } = useDeviceRows();
+  const { rows, loading, failed } = useDeviceRows();
+  const { retry } = useAgents();
   const { pathname, search, hash } = useLocation();
   const row = findDeviceRow(rows, deviceKey);
 
@@ -29,6 +34,17 @@ export function DeviceLayout() {
   });
 
   if (!row) {
+    if (failed && !loading) {
+      return (
+        <div className="p-5 md:p-10">
+          <LoadFailedCard
+            message="Couldn’t load this device"
+            detail="The server didn’t answer."
+            onRetry={() => void retry()}
+          />
+        </div>
+      );
+    }
     return loading ? (
       <div className="flex items-center justify-center gap-2 rounded-xl bg-card py-12 text-sm text-muted-foreground">
         <Spinner /> Loading…
@@ -48,8 +64,9 @@ export function DeviceLayout() {
     );
   const present = CONNECTION_KINDS.filter((kind) => row.connections[kind].state !== "none");
   const section = pathname.slice(base.length).replace(/^\//, "").split("/")[0];
-  // A sub-page only exists for a connection the device has.
-  if (section && !present.some((kind) => kind === section)) {
+  // A sub-page only exists for a connection the device has. DNS always opens: it can be asked for
+  // before the network data is here, and an empty log says more than being sent elsewhere.
+  if (section && section !== "dns" && !present.some((kind) => kind === section)) {
     return <Navigate to={base} replace />;
   }
 
@@ -61,10 +78,19 @@ export function DeviceLayout() {
           <DeviceHeader row={row} rows={rows} />
           <PhoneMenuButton row={row} />
         </header>
-        <PageOutlet page={`${pathname} ${new URLSearchParams(search).get("tab") ?? ""}`} />
+        <NetworkData>
+          <PageOutlet page={`${pathname} ${new URLSearchParams(search).get("tab") ?? ""}`} />
+        </NetworkData>
       </div>
     </DeviceContext.Provider>
   );
+}
+
+/** The pages below read lookups and statistics of the home this device is in. */
+function NetworkData({ children }: { children: ReactNode }) {
+  const access = useNetworkAccess();
+  if (access.state !== "ready") return children;
+  return <HouseholdRuntime householdId={access.household.id}>{children}</HouseholdRuntime>;
 }
 
 /** The browser tab and history list name the open page and the device. */

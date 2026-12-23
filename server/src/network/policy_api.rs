@@ -24,7 +24,6 @@ use crate::http::pagination::{validate_page_params, PageParams};
 use crate::http::{audit_ip, AuthUser};
 use crate::state::AppState;
 
-use super::gateway_api::audit_worker;
 use super::gateway_db;
 use super::policy_dto::{
     DesiredPolicyBody, DisableDeviceProfilesBody, PolicyDraft, ReadPolicyBody, RollbackBody,
@@ -178,22 +177,12 @@ pub async fn desired_set(
 pub async fn worker_read(
     State(s): State<Arc<AppState>>,
     headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(body): Json<ReadPolicyBody>,
 ) -> ApiResult<Json<Value>> {
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let result = policy_service::read_policy(&s.db, bearer, body, Utc::now()).await?;
-    let ip = audit_ip(&headers, addr);
-    audit_worker(
-        &s,
-        result.policy.household_id,
-        ip.as_deref(),
-        "network_gateway_policy_read",
-        json!({ "gateway_id": result.gateway_id, "revision": result.revision }),
-    )
-    .await;
     // No token, secret, digest-of-secret or applied/enforced flag is logged.
     Ok(Json(json!(result)))
 }

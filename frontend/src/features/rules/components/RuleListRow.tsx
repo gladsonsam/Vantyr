@@ -53,12 +53,15 @@ export function RuleTable({
   );
 }
 
+const scrollToRow = (row: HTMLLIElement | null) => row?.scrollIntoView({ block: "nearest" });
+
 /**
  * One rule on one line: name, its facts under the matching column, then the switch and actions. The
  * switch shows what the server last confirmed, never a hopeful guess.
  */
 export function RuleRow({
   enabled,
+  linked = false,
   icon: Icon,
   switchLabel,
   switchDisabled,
@@ -68,6 +71,8 @@ export function RuleRow({
   actions,
 }: {
   enabled: boolean;
+  /** The address points at this rule, so it is brought into view and marked. */
+  linked?: boolean;
   icon: Icon;
   switchLabel: string;
   switchDisabled: boolean;
@@ -79,10 +84,13 @@ export function RuleRow({
 }) {
   return (
     <li
+      ref={linked ? scrollToRow : undefined}
+      aria-current={linked || undefined}
       className={cn(
         ROW_GRID,
         COLUMN_GRID[facts.length],
         "py-2.5 text-sm transition-colors hover:bg-muted/40",
+        linked && "bg-primary/10",
       )}
     >
       <div className="flex min-w-0 items-center gap-3">

@@ -320,6 +320,7 @@ export function ScreenTab({
 
   return (
     <ScreenViewport
+      agentId={agentId}
       containerRef={containerRef}
       onFocusLeave={releaseHeldInput}
       frames={frames}

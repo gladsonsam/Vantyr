@@ -6,7 +6,7 @@ import {
   parseRecallFilters,
   recallContextKnown,
 } from "@/features/recall/lib/recallContext";
-import { demoAgents } from "@/demo/data";
+import { demoAgents, demoLiveStatus } from "@/demo/data";
 import { asRecord } from "./helpers";
 import {
   DEMO_FRAME_STEP_MS,
@@ -66,8 +66,11 @@ export function demoRecallApi(state: DemoState): Partial<ApiClient> {
         next_cursor: hasMore ? `demo:${frames[frames.length - 1].id}` : null,
       };
     },
-    historyFrameAt: async (_id, atIso) => {
-      const at = typeof atIso === "string" ? new Date(atIso).getTime() : Date.now();
+    historyFrameAt: async (id, atIso) => {
+      // Like a real device, one left alone or switched off has recorded nothing since.
+      const off = demoAgents.find((agent) => agent.id === id)?.last_disconnected_at;
+      const newest = off ? Date.parse(off) : (demoLiveStatus[id]?.idleSinceMs ?? Date.now());
+      const at = typeof atIso === "string" ? new Date(atIso).getTime() : newest;
       const t = Math.round(at / DEMO_FRAME_STEP_MS) * DEMO_FRAME_STEP_MS;
       return { frame: demoFrame(t) };
     },

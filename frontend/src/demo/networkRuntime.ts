@@ -278,6 +278,31 @@ const DEMO_EVENT_CAPABILITIES: EventsCapabilities = {
   unrecognisedFilter: true,
 };
 
+const DNS_BURST = ["A", "AAAA", "A", "AAAA", "A", "AAAA"];
+const DEMO_ADDRESS: Record<string, string> = {
+  "dev-desktop": "192.168.1.20",
+  "dev-laptop": "192.168.1.21",
+  "dev-tv": "192.168.1.35",
+  "dev-tablet": "192.168.1.42",
+};
+
+function demoDnsDetail(
+  row: Pick<NetworkEvent, "deviceId" | "effect">,
+): NonNullable<NetworkEvent["dns"]> {
+  return {
+    receivedAt: new Date().toISOString(),
+    queryType: "A",
+    protocol: "udp",
+    appliedRule: null,
+    filterBlocked: false,
+    filterSourceId: null,
+    filterSourceKind: null,
+    deniedAliasTarget: null,
+    clientAddress: DEMO_ADDRESS[row.deviceId ?? ""] ?? "192.168.1.77",
+    responseOutcome: row.effect === "deny" ? "denied" : "answered",
+  };
+}
+
 export function buildEvents(): NetworkEvent[] {
   const rows: Omit<NetworkEvent, "id" | "at" | "correlationId" | "observations">[][] = [];
   const visit = (
@@ -385,19 +410,27 @@ export function buildEvents(): NetworkEvent[] {
   ]);
   visit("MacBook", "Jo", "verified", "search.example", "allow", "Household default", ["proxy"]);
   const events: NetworkEvent[] = [];
-  // 54 groups (69 events) spread over almost 14 days: dense recently, sparse further back.
+  // 54 groups spread over almost 14 days: dense recently, sparse further back.
   for (let i = 0; i < 54; i++) {
     const group = rows[i % rows.length];
     const correlationId = `cor-${i}`;
-    group.forEach((row, k) =>
-      events.push({
-        ...row,
-        id: `evt-${i}-${k}`,
-        at: ago(i * 7 + i * i * 7 + k),
-        correlationId,
-        observations: 1,
-      }),
-    );
+    group.forEach((row, k) => {
+      const minutesAgo = i * 7 + i * i * 7 + k;
+      const event = { ...row, correlationId, observations: 1 };
+      if (row.source !== "dns") {
+        events.push({ ...event, id: `evt-${i}-${k}`, at: ago(minutesAgo) });
+        return;
+      }
+      // Browsers ask for both address types at once, and some apps keep asking.
+      DNS_BURST.slice(0, i % 4 === 2 ? 6 : 2).forEach((queryType, n) =>
+        events.push({
+          ...event,
+          id: `evt-${i}-${k}${n ? `-${n}` : ""}`,
+          at: ago(minutesAgo + n * 0.02),
+          dns: { ...demoDnsDetail(row), ...row.dns, queryType },
+        }),
+      );
+    });
   }
   return events.sort((a, b) => b.at.localeCompare(a.at));
 }

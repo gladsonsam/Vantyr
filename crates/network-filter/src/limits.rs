@@ -1,12 +1,13 @@
 //! Explicit resource bounds. All bounds are caller-visible and can be lowered
-//! in tests or by a future fetch layer; the defaults are deliberately small.
+//! in tests or by a future fetch layer; the defaults fit the large public lists
+//! (adult content, gambling) on a small home machine.
 
-/// Aggregate raw bytes accepted across all list sources (8 MiB).
-pub const MAX_TOTAL_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+/// Aggregate raw bytes accepted across all list sources (32 MiB).
+pub const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of list sources in one candidate snapshot.
 pub const MAX_LISTS: usize = 32;
 /// Maximum number of accepted domain rules across lists and services.
-pub const MAX_RULES: usize = 250_000;
+pub const MAX_RULES: usize = 1_000_000;
 /// Maximum number of retained bounded diagnostics.
 pub const MAX_DIAGNOSTICS: usize = 64;
 /// Maximum number of services in an operator-provided catalog.

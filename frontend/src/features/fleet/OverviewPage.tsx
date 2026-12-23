@@ -11,6 +11,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { FleetOverview } from "@/features/fleet/components/FleetOverview";
 import { PendingApprovalsCard } from "@/features/enrollment/PendingApprovalsCard";
 import { ActionNotice, RetryButton } from "@/components/common/ActionNotice";
+import { LoadFailedCard } from "@/components/common/LoadFailedCard";
 import { Button } from "@vantyr/ui/components/button";
 import {
   useFleetPreferenceScope,
@@ -31,8 +32,17 @@ const NO_CLAIMS: PendingAgentClaim[] = [];
 export function OverviewPage() {
   const navigate = useNavigate();
   const { user: currentUser } = useSession();
-  const { agents, liveStatus, agentInfo, agentInfoReceivedAtMs, initialized, refresh } =
-    useAgents();
+  const {
+    agents,
+    liveStatus,
+    agentInfo,
+    agentInfoReceivedAtMs,
+    initialized,
+    liveOff,
+    loadFailed,
+    retry,
+    refresh,
+  } = useAgents();
   const fleetActions = useFleetActions();
   const { wake } = useWake();
   const { rows: deviceRows, partialError } = useDeviceRows();
@@ -47,13 +57,6 @@ export function OverviewPage() {
     await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["network"] })]);
   };
   const isAdmin = currentUser?.role === "admin";
-  const claimsQuery = useQuery({
-    ...enrollmentQueries.claims(),
-    enabled: isAdmin,
-  });
-  const enrollClaims: PendingAgentClaim[] = claimsQuery.isError
-    ? NO_CLAIMS
-    : (claimsQuery.data?.claims ?? NO_CLAIMS);
   const preferenceScope = useFleetPreferenceScope();
   const [preferences, updatePreferences] = useFleetPreferences(preferenceScope);
   // Drop favorites for devices that no longer exist.
@@ -67,24 +70,6 @@ export function OverviewPage() {
   }, [agents, loadingAgents, preferences.favorites, updatePreferences]);
   useEffect(preloadDevicePages, []);
   const canOperate = currentUser?.role !== "viewer";
-
-  const loadEnrollmentClaims = async () => {
-    if (!isAdmin) return;
-    await queryClient.invalidateQueries({ queryKey: enrollmentKeys.claims() });
-  };
-
-  const approveEnrollmentClaim = async (claim: PendingAgentClaim, agentName: string) => {
-    if (!isAdmin) return;
-    await api.approveAgentEnrollmentClaim(claim.id, { agent_name: agentName });
-    await loadEnrollmentClaims();
-    void refresh();
-  };
-
-  const rejectEnrollmentClaim = async (claim: PendingAgentClaim) => {
-    if (!isAdmin) return;
-    await api.rejectAgentEnrollmentClaim(claim.id);
-    await loadEnrollmentClaims();
-  };
 
   // The status tabs and the sidebar badge already carry the counts.
   usePageHeader({
@@ -125,48 +110,92 @@ export function OverviewPage() {
           action={<RetryButton onClick={() => void refreshDevices()} />}
         />
       )}
-      {isAdmin && claimsQuery.isError && (
-        <ActionNotice
-          title="Couldn’t check for devices waiting for approval"
-          action={<RetryButton onClick={() => void loadEnrollmentClaims()} />}
+      {isAdmin && <Approvals onApproved={() => void refresh()} />}
+      {initialized && liveOff ? <LiveOff failed={loadFailed} onRetry={() => void retry()} /> : null}
+      {!initialized && loadFailed ? (
+        <LoadFailedCard
+          message="Couldn’t load your devices"
+          detail="The server didn’t answer."
+          onRetry={() => void retry()}
+        />
+      ) : (
+        <FleetOverview
+          preferenceScope={preferenceScope}
+          agents={agents}
+          liveStatus={liveStatus}
+          agentInfo={agentInfo}
+          agentInfoReceivedAtMs={agentInfoReceivedAtMs}
+          loadingAgents={loadingAgents}
+          otherDevices={agentless}
+          onSelectAgent={openAgent}
+          onRefresh={refreshDevices}
+          onBatchWake={(ids) => {
+            for (const id of ids) void wake({ id, name: agents[id]?.name ?? "the device" });
+          }}
+          onBulkScript={() => {}}
+          onBulkAddToGroup={isAdmin ? () => {} : undefined}
+          onBatchLock={fleetActions.lock}
+          onBatchRestart={fleetActions.restart}
+          onBatchShutdown={fleetActions.shutdown}
+          canOperate={canOperate}
+          onAddAgent={isAdmin ? () => setAddAgentOpen(true) : undefined}
+          onDeleteAgents={
+            isAdmin
+              ? async (ids) => {
+                  await api.deleteAgents(ids);
+                }
+              : undefined
+          }
         />
       )}
-      {isAdmin && (
-        <PendingApprovalsCard
-          claims={enrollClaims}
-          onApprove={approveEnrollmentClaim}
-          onReject={rejectEnrollmentClaim}
-        />
-      )}
-      <FleetOverview
-        preferenceScope={preferenceScope}
-        agents={agents}
-        liveStatus={liveStatus}
-        agentInfo={agentInfo}
-        agentInfoReceivedAtMs={agentInfoReceivedAtMs}
-        loadingAgents={loadingAgents}
-        otherDevices={agentless}
-        onSelectAgent={openAgent}
-        onRefresh={refreshDevices}
-        onBatchWake={(ids) => {
-          for (const id of ids) void wake({ id, name: agents[id]?.name ?? "the device" });
-        }}
-        onBulkScript={() => {}}
-        onBulkAddToGroup={isAdmin ? () => {} : undefined}
-        onBatchLock={fleetActions.lock}
-        onBatchRestart={fleetActions.restart}
-        onBatchShutdown={fleetActions.shutdown}
-        canOperate={canOperate}
-        onAddAgent={isAdmin ? () => setAddAgentOpen(true) : undefined}
-        onDeleteAgents={
-          isAdmin
-            ? async (ids) => {
-                await api.deleteAgents(ids);
-              }
-            : undefined
-        }
-      />
       <AddAgentModal visible={addAgentOpen} onDismiss={() => setAddAgentOpen(false)} />
     </>
+  );
+}
+
+/** Devices that asked to join and wait for a yes. */
+function Approvals({ onApproved }: { onApproved: () => void }) {
+  const queryClient = useQueryClient();
+  const { data, isError } = useQuery(enrollmentQueries.claims());
+  const reload = () => queryClient.invalidateQueries({ queryKey: enrollmentKeys.claims() });
+  if (isError)
+    return (
+      <ActionNotice
+        title="Couldn’t check for devices waiting for approval"
+        action={<RetryButton onClick={() => void reload()} />}
+      />
+    );
+  return (
+    <PendingApprovalsCard
+      claims={data?.claims ?? NO_CLAIMS}
+      onApprove={async (claim: PendingAgentClaim, agentName: string) => {
+        await api.approveAgentEnrollmentClaim(claim.id, { agent_name: agentName });
+        await reload();
+        onApproved();
+      }}
+      onReject={async (claim: PendingAgentClaim) => {
+        await api.rejectAgentEnrollmentClaim(claim.id);
+        await reload();
+      }}
+    />
+  );
+}
+
+/** The devices are on screen, but no longer change by themselves. */
+function LiveOff({ failed, onRetry }: { failed: boolean; onRetry: () => void }) {
+  if (failed)
+    return (
+      <ActionNotice
+        tone="warning"
+        title="Can’t reach the server"
+        action={<RetryButton onClick={onRetry} />}
+      >
+        This is what it last reported.
+      </ActionNotice>
+    );
+  return (
+    <p role="status" className="-my-4 text-sm text-muted-foreground">
+      Live updates are off. Refreshing every 30 seconds.
+    </p>
   );
 }

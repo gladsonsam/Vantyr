@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 #[sqlx::test]
-async fn dns_immediately_age_pruned_source_keeps_only_guard_and_spends_no_cooldown(pool: PgPool) {
+async fn dns_immediately_age_pruned_source_keeps_no_guard_and_spends_no_cooldown(pool: PgPool) {
     let f = Fixture::new(pool).await;
     sqlx::query("UPDATE network_alert_rules SET body=jsonb_set(body,'{cooldown_secs}','300') WHERE household_id=$1 AND id=$2").bind(f.hid).bind(f.rule).execute(&f.pool).await.unwrap();
     // Outside every configured retention <=30 only at the hard boundary is not
@@ -27,7 +27,7 @@ async fn dns_immediately_age_pruned_source_keeps_only_guard_and_spends_no_cooldo
     .unwrap();
     let s = f.snapshot().await;
     assert!(s["dns"].as_array().unwrap().is_empty());
-    assert_eq!(s["guard"].as_array().unwrap().len(), 1);
+    assert!(s["guard"].as_array().unwrap().is_empty());
     assert!(s["history"].as_array().unwrap().is_empty());
     assert!(s["cooldown"].as_array().unwrap().is_empty());
     f.ingest_dns(f.dns_batch(vec![f.dns_event(
@@ -41,7 +41,7 @@ async fn dns_immediately_age_pruned_source_keeps_only_guard_and_spends_no_cooldo
     assert_eq!(positive["cooldown"].as_array().unwrap().len(), 1);
     assert_eq!(positive["history"].as_array().unwrap().len(), 1);
     assert_eq!(positive["outbox"].as_array().unwrap().len(), 1);
-    assert_eq!(positive["guard"].as_array().unwrap().len(), 2);
+    assert_eq!(positive["guard"].as_array().unwrap().len(), 1);
 }
 #[sqlx::test]
 async fn actual_count_eviction_deletes_matching_history_jobs_but_preserves_guards(pool: PgPool) {
@@ -57,14 +57,16 @@ async fn actual_count_eviction_deletes_matching_history_jobs_but_preserves_guard
     }
     let mut tx = f.pool.begin().await.unwrap();
     super::db::lock_household(&mut tx, f.hid).await.unwrap();
-    super::dns_events_db::prune_household_events(
-        &mut tx,
-        f.hid,
-        Utc::now() - Duration::days(30),
-        1,
-    )
-    .await
-    .unwrap();
+    let bound = super::dns_events_db::count_bound(&mut tx, f.hid, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        super::dns_events_db::evict_batch(&mut tx, f.hid, bound, 100)
+            .await
+            .unwrap(),
+        1
+    );
     tx.commit().await.unwrap();
     let s = f.snapshot().await;
     assert_eq!(s["dns"].as_array().unwrap().len(), 1);
@@ -1132,4 +1134,60 @@ async fn catalog_page_is_bounded_and_keeps_each_hosts_candidates_isolated(pool: 
     )
     .await
     .is_err());
+}
+
+/// A home's lookups would pass the guard cap in under three weeks if each were
+/// remembered for the 30 days a proxy event is.
+#[sqlx::test]
+async fn dns_replay_guards_last_a_day_but_never_outlive_alert_history(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let late = Uuid::new_v4();
+    let batch = |id, at| f.dns_batch(vec![f.dns_event(id, "example.test", at)]);
+    let two_days_ago = Utc::now() - Duration::days(2);
+    let old_guard = || {
+        sqlx::query("INSERT INTO network_alert_admissions(household_id,source,source_gateway,event_id,payload_sha256,observed_at,dedupe_until,digest_kind) VALUES($1,'dns','00000000-0000-0000-0000-000000000000',$2,repeat('a',64),$3,$4,'dns_typed_v1')")
+            .bind(f.hid).bind(Uuid::new_v4()).bind(two_days_ago).bind(two_days_ago + Duration::days(30) + Duration::seconds(60)).execute(&f.pool)
+    };
+    old_guard().await.unwrap();
+    assert_eq!(
+        f.ingest_dns(batch(late, two_days_ago))
+            .await
+            .unwrap()
+            .inserted,
+        1
+    );
+    let s = f.snapshot().await;
+    assert_eq!(s["dns"].as_array().unwrap().len(), 1);
+    assert!(
+        s["guard"].as_array().unwrap().is_empty(),
+        "the first ingest prunes the old guard and a late lookup adds none"
+    );
+    assert!(s["history"].as_array().unwrap().is_empty());
+    // Still not stored twice while the row is there.
+    assert_eq!(
+        f.ingest_dns(batch(late, two_days_ago))
+            .await
+            .unwrap()
+            .inserted,
+        0
+    );
+
+    // Two guards past their day: the one alert history refers to has to stay.
+    f.ingest_dns(batch(Uuid::new_v4(), Utc::now()))
+        .await
+        .unwrap();
+    old_guard().await.unwrap();
+    let mut conn = f.pool.acquire().await.unwrap();
+    let removed = super::network_alert_db::prune_expired_admissions(
+        &mut conn,
+        f.hid,
+        "dns",
+        Utc::now() + Duration::days(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed, 1);
+    let s = f.snapshot().await;
+    assert_eq!(s["guard"].as_array().unwrap().len(), 1);
+    assert_eq!(s["history"].as_array().unwrap().len(), 1);
 }

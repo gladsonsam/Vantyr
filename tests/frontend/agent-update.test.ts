@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { agentUpdateState, UPDATE_TIMEOUT_MS } from "../../frontend/src/features/agent-update/agentUpdates";
+import {
+  agentUpdateState,
+  UPDATE_TIMEOUT_MS,
+} from "../../frontend/src/features/agent-update/agentUpdates";
 
 const base = {
   version: "0.2.1",

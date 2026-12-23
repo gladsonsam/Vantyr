@@ -23,6 +23,7 @@ mod list;
 mod logs;
 pub mod modules;
 pub(crate) mod network_evidence;
+pub(crate) mod signed_in_user;
 pub mod telemetry;
 pub mod wol;
 

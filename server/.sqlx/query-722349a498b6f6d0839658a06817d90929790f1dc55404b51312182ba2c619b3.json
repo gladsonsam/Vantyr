@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT a.id AS agent_id, f.blob_ref AS \"blob_ref!\"\n        FROM agents a\n        CROSS JOIN LATERAL (\n            SELECT blob_ref FROM screen_frames\n            WHERE agent_id = a.id AND captured_at > NOW() - INTERVAL '7 days'\n            ORDER BY captured_at DESC LIMIT 3\n        ) f\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "blob_ref!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "screen_frames",
+            "name": "blob_ref"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "722349a498b6f6d0839658a06817d90929790f1dc55404b51312182ba2c619b3"
+}

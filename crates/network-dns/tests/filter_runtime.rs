@@ -1667,3 +1667,62 @@ async fn any_guard_preserves_list_answers_and_suppressions() {
     }
     server.stop().await;
 }
+
+#[cfg(target_os = "linux")]
+fn status_mib(field: &str) -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|value| value.trim().trim_end_matches(" kB").parse::<u64>().ok())
+        .unwrap()
+        / 1024
+}
+
+/// Whole-worker memory near the rule bound, which the fixture's own few rules
+/// also count toward. Run it alone in a release build:
+/// `RULES=990000 cargo test --release -p vantyr-network-dns --test
+/// filter_runtime -- --ignored --nocapture large_filter`
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "capacity measurement"]
+async fn large_filter_memory_through_start_reload_and_restart() {
+    use std::fmt::Write;
+    let rules: usize = std::env::var("RULES").map_or(990_000, |value| value.parse().unwrap());
+    let now = Utc::now();
+    let st = fixture("capacity");
+    {
+        let mut text = String::new();
+        for index in 0..rules {
+            writeln!(text, "||{:07x}-site{}.example^", index * 7919, index % 97).unwrap();
+        }
+        st.write_lists("blocked.filter.example\n", &text);
+    }
+    let base = status_mib("VmRSS:");
+    let report = |step: &str, started: std::time::Instant| {
+        println!(
+            "{rules} rules, {step}: {:?}, now {} MiB, peak {} MiB over {base} MiB",
+            started.elapsed(),
+            status_mib("VmRSS:").saturating_sub(base),
+            status_mib("VmHWM:").saturating_sub(base),
+        );
+    };
+    fs::write(&st.config, st.config(1, Some(policy_stamp()))).unwrap();
+    let started = std::time::Instant::now();
+    let server = DnsServer::start_durable(st.options(now)).await.unwrap();
+    report("first start", started);
+    fs::write(&st.hosts, "other.filter.example\n").unwrap();
+    fs::write(&st.config, st.config(2, Some(policy_stamp()))).unwrap();
+    let started = std::time::Instant::now();
+    server.reload(&fs::read(&st.config).unwrap(), now).unwrap();
+    report("reload", started);
+    println!(
+        "bundle {} MiB",
+        fs::metadata(&st.state).unwrap().len() / (1024 * 1024)
+    );
+    server.stop().await;
+    let started = std::time::Instant::now();
+    let server = DnsServer::start_durable(st.options(now)).await.unwrap();
+    report("restart", started);
+    server.stop().await;
+}

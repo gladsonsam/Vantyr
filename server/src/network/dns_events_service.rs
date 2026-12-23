@@ -14,12 +14,13 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 
-use super::dns_events_db::{self, EventFilter, EventRow};
+use super::dns_client_devices::AddressDevice;
+use super::dns_events_db::{self, DeviceScope, EventFilter, EventRow};
 use super::dns_events_dto::{
     validate_batch, EventBatchBody, EventQueryParams, StatsQueryParams, StatsWindow, MAX_OFFSET,
     MAX_PAGE_LIMIT, MAX_TOP_N,
 };
-use super::dns_events_retention::DnsEventRetention;
+use super::dns_events_retention::{self, DnsEventRetention};
 use super::{gateway_auth, gateway_db, gateway_dto, gateway_service};
 
 fn worker_auth_error() -> ApiError {
@@ -130,29 +131,31 @@ pub async fn ingest(
         });
     }
 
-    let mut inserted = 0usize;
-    let mut novel = Vec::new();
+    let mut candidates = Vec::with_capacity(events.len());
     for (event, raw) in events.iter().zip(&body.events) {
-        let key = super::network_alert_dto::NetworkSourceKey::Dns {
-            household_id: worker.household_id,
-            event_id: event.event_id,
-        };
-        let digest = super::dns_events_dto::event_digest(raw)?;
-        let Some(token) =
-            super::network_alert_intake::reserve(&mut tx, key, &digest, event.observed_at, now)
-                .await?
-        else {
-            continue;
-        };
-        if !dns_events_db::insert_event(&mut tx, worker.household_id, worker.gateway_id, event)
-            .await?
-        {
-            return Err(ApiError::conflict(
-                "source insert disagrees with novel identity",
-            ));
-        }
-        inserted += 1;
-        novel.push(token);
+        candidates.push(super::network_alert_intake::Candidate {
+            key: super::network_alert_dto::NetworkSourceKey::Dns {
+                household_id: worker.household_id,
+                event_id: event.event_id,
+            },
+            digest: super::dns_events_dto::event_digest(raw)?,
+            observed: event.observed_at,
+        });
+    }
+    let tokens = super::network_alert_intake::reserve_all(&mut tx, candidates, now).await?;
+    let fresh: Vec<_> = events
+        .iter()
+        .zip(&tokens)
+        .filter_map(|(event, token)| token.as_ref().map(|_| event))
+        .collect();
+    let inserted = fresh.len();
+    let stored =
+        dns_events_db::insert_events(&mut tx, worker.household_id, worker.gateway_id, &fresh)
+            .await?;
+    if stored != inserted as u64 {
+        return Err(ApiError::conflict(
+            "source insert disagrees with novel identity",
+        ));
     }
     dns_events_db::insert_receipt(
         &mut tx,
@@ -165,15 +168,8 @@ pub async fn ingest(
     )
     .await?;
 
-    // Hard caps on every write, including concurrent batches in this household.
     let cfg = DnsEventRetention::for_household(&mut tx, worker.household_id).await?;
-    dns_events_db::prune_household_events(
-        &mut tx,
-        worker.household_id,
-        cfg.cutoff(now),
-        cfg.max_per_household,
-    )
-    .await?;
+    dns_events_retention::expire_on_ingest(&mut tx, worker.household_id, cfg, now).await?;
     dns_events_db::prune_household_batches(
         &mut tx,
         worker.household_id,
@@ -181,19 +177,24 @@ pub async fn ingest(
         cfg.max_batches_per_household,
     )
     .await?;
-    for token in novel {
-        super::network_alert_intake::evaluate_dns(
-            &mut tx,
-            &alert_ctx,
-            token,
-            worker.gateway_id,
-            cfg.max_age_days,
-            now,
-        )
-        .await?;
+    // Matching takes several statements per lookup, so a home without alert rules
+    // skips it. Rules cannot change here: saving one takes the household lock too.
+    if super::network_alert_db::has_rules(&mut tx, worker.household_id).await? {
+        for token in tokens.into_iter().flatten() {
+            super::network_alert_intake::evaluate_dns(
+                &mut tx,
+                &alert_ctx,
+                token,
+                worker.gateway_id,
+                cfg.max_age_days,
+                now,
+            )
+            .await?;
+        }
     }
     gateway_db::mark_credential_used(&mut tx, worker.id).await?;
     tx.commit().await?;
+    dns_events_retention::enforce_limits_if_due(pool, worker.household_id).await;
 
     Ok(IngestOutcome {
         household_id: worker.household_id,
@@ -304,6 +305,10 @@ pub struct EventView {
     pub source: &'static str,
     pub device_id: Option<Uuid>,
     pub device_label: Option<String>,
+    /// Household device that holds `client_addr` now and has since this lookup.
+    /// Resolved at read time, only when `device_id` is null; never a person.
+    pub address_device_id: Option<Uuid>,
+    pub address_device_label: Option<String>,
     pub person_label: Option<String>,
     pub evidence: &'static str,
     /// NULL when the question was withheld before policy evaluation. Never a
@@ -365,6 +370,8 @@ impl From<EventRow> for EventView {
             source: "dns",
             device_id: row.device_id,
             device_label: row.device_label,
+            address_device_id: None,
+            address_device_label: None,
             person_label: None,
             evidence: "network_observation",
             domain: row.name,
@@ -424,7 +431,7 @@ pub struct SearchOutcome {
     pub unsupported_sources: Vec<&'static str>,
     pub retention: RetentionView,
     /// Latest server clock at which this household actually ingested an
-    /// authenticated event batch (MAX(received_at) over retained rows). Null
+    /// authenticated event batch (the newest batch receipt). Null
     /// when nothing is stored. This is a truthful report-freshness signal from
     /// real ingest, not container health or an enforcement claim.
     pub last_ingest_at: Option<DateTime<Utc>>,
@@ -467,12 +474,32 @@ fn decode_cursor(raw: &str) -> ApiResult<(DateTime<Utc>, i64)> {
     Ok((at, id))
 }
 
+/// Everything the log may record this device under, including its merged connections.
+async fn device_scope(
+    conn: &mut sqlx::PgConnection,
+    hid: Uuid,
+    device_id: Uuid,
+    holders: &[AddressDevice],
+) -> ApiResult<DeviceScope> {
+    let device_ids = super::device_links::members(conn, hid, device_id).await?;
+    let addresses = holders
+        .iter()
+        .filter(|holder| device_ids.contains(&holder.device_id))
+        .map(|holder| (holder.address.clone(), holder.since))
+        .collect();
+    Ok(DeviceScope {
+        device_ids,
+        addresses,
+    })
+}
+
 /// Paginated search inside one REPEATABLE READ snapshot, so `total` and `rows`
 /// cannot contradict each other under concurrent ingestion.
 pub async fn search(
     pool: &PgPool,
     hid: Uuid,
     params: &EventQueryParams,
+    holders: &[AddressDevice],
     now: DateTime<Utc>,
 ) -> ApiResult<SearchOutcome> {
     // Explicit source honesty: this foundation ingests DNS observations only.
@@ -538,31 +565,27 @@ pub async fn search(
         Some(raw) => Some(decode_cursor(raw)?),
         None => None,
     };
-    let filter = EventFilter {
-        household_id: hid,
-        domain: domain.as_deref(),
-        device_id,
-        reason: reason.as_deref(),
-        allow,
-        from,
-        to,
-    };
 
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
-    // Privacy shortening/count eviction and alert payload retirement share H.
-    super::db::lock_household(&mut tx, hid).await?;
-    let privacy = DnsEventRetention::for_household(&mut tx, hid).await?;
-    let cfg = privacy;
-    dns_events_db::prune_household_events(
-        &mut tx,
-        hid,
-        privacy.cutoff(now),
-        privacy.max_per_household,
-    )
-    .await?;
+    let cfg = DnsEventRetention::for_household(&mut tx, hid).await?;
+    let cutoff = cfg.cutoff(now);
+    let device = match device_id {
+        Some(id) => Some(device_scope(&mut tx, hid, id, holders).await?),
+        None => None,
+    };
+    let filter = EventFilter {
+        household_id: hid,
+        domain: domain.as_deref(),
+        device: device.as_ref(),
+        reason: reason.as_deref(),
+        allow,
+        // Rows past the household's limit are hidden before they are deleted.
+        from: from.max(cutoff),
+        to,
+    };
     let total = dns_events_db::count_events(&mut tx, &filter).await?;
     let (raw_rows, has_more) = match cursor {
         Some((at, id)) => {
@@ -578,7 +601,13 @@ pub async fn search(
             (fetched, remaining > 0)
         }
     };
-    let state = dns_events_db::retention_state(&mut tx, hid, None).await?;
+    let stored_count = dns_events_retention::stored_count(&mut tx, hid, cutoff).await?;
+    let (oldest, _) = dns_events_db::coverage(&mut tx, hid, None, cutoff).await?;
+    let last_ingest_at = if stored_count > 0 {
+        dns_events_db::last_ingest_at(&mut tx, hid).await?
+    } else {
+        None
+    };
     // Only names already authorized for this household/page are classified.
     // Withheld questions never gain a category; no catalog URL or domain entry
     // is exposed. The event rows and current catalog use this same snapshot.
@@ -616,6 +645,8 @@ pub async fn search(
     let next = next_cursor
         .clone()
         .or_else(|| next_offset.map(|n| n.to_string()));
+    let holder_of: std::collections::HashMap<&str, &AddressDevice> =
+        holders.iter().map(|h| (h.address.as_str(), h)).collect();
     let rows: Vec<EventView> = raw_rows
         .into_iter()
         .map(|row| {
@@ -628,10 +659,21 @@ pub async fn search(
             if let Some(category) = category {
                 view.current_category = category;
             }
+            if view.device_id.is_none() {
+                if let Some(holder) = view
+                    .client_addr
+                    .as_deref()
+                    .and_then(|address| holder_of.get(address))
+                    .filter(|holder| view.observed_at >= holder.since)
+                {
+                    view.address_device_id = Some(holder.device_id);
+                    view.address_device_label = Some(holder.label.clone());
+                }
+            }
             view
         })
         .collect();
-    let truncated = pagination_limited || state.stored_count >= cfg.max_per_household;
+    let truncated = pagination_limited || stored_count >= cfg.max_per_household;
 
     Ok(SearchOutcome {
         rows,
@@ -641,18 +683,18 @@ pub async fn search(
         next_offset,
         next_cursor,
         pagination_limited,
-        from: filter.from,
-        to: filter.to,
+        from,
+        to,
         observed_only: true,
         sources: SUPPORTED_SOURCES.to_vec(),
         unsupported_sources: UNSUPPORTED_SOURCES.to_vec(),
         retention: RetentionView {
             keep_days: cfg.max_age_days,
-            oldest_stored: state.oldest,
-            stored_count: state.stored_count,
+            oldest_stored: oldest,
+            stored_count,
             cap_count: cfg.max_per_household,
         },
-        last_ingest_at: state.last_ingest_at,
+        last_ingest_at,
         truncated,
     })
 }
@@ -672,14 +714,14 @@ pub struct StatsOutcome {
     pub oldest_stored: Option<DateTime<Utc>>,
     pub newest_stored: Option<DateTime<Utc>>,
     /// Truthful report freshness: latest server clock at which this household
-    /// actually ingested an authenticated batch (MAX(received_at)). Derived
+    /// actually ingested an authenticated batch. Derived
     /// only from real ingest, never from container health or enforcement.
     pub last_ingest_at: Option<DateTime<Utc>>,
     pub stored_count: i64,
     pub cap_count: i64,
-    /// True when the requested window is not fully covered by retained data —
-    /// because it is empty, retention removed older rows, or count-cap
-    /// evictions dropped observations. Age alone is not the whole story.
+    /// True when the household's log starts inside the requested window: older
+    /// lookups were removed by a limit, or were never recorded. A log at its limit
+    /// that still reaches back past the window is not shortened.
     pub shortened: bool,
     pub device_id: Option<Uuid>,
     pub total_queries: i64,
@@ -708,6 +750,7 @@ pub async fn stats(
     hid: Uuid,
     params: &StatsQueryParams,
     device_id_in_household: bool,
+    holders: &[AddressDevice],
     now: DateTime<Utc>,
 ) -> ApiResult<StatsOutcome> {
     let window = match params.window.as_deref() {
@@ -730,42 +773,37 @@ pub async fn stats(
         }
     };
     let from = now - chrono::Duration::seconds(window.seconds());
-    let filter = EventFilter {
-        household_id: hid,
-        domain: None,
-        device_id,
-        reason: None,
-        allow: None,
-        from,
-        to: now,
-    };
 
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
-    // Privacy shortening/count eviction and alert payload retirement share H.
-    super::db::lock_household(&mut tx, hid).await?;
-    let privacy = DnsEventRetention::for_household(&mut tx, hid).await?;
-    dns_events_db::prune_household_events(
+    let cfg = DnsEventRetention::for_household(&mut tx, hid).await?;
+    let cutoff = cfg.cutoff(now);
+    let device = match device_id {
+        Some(id) => Some(device_scope(&mut tx, hid, id, holders).await?),
+        None => None,
+    };
+    let filter = EventFilter {
+        household_id: hid,
+        domain: None,
+        device: device.as_ref(),
+        reason: None,
+        allow: None,
+        from: from.max(cutoff),
+        to: now,
+    };
+    let series = dns_events_db::time_series(
         &mut tx,
-        hid,
-        privacy.cutoff(now),
-        privacy.max_per_household,
+        &filter,
+        from,
+        window.bucket_seconds(),
+        window.bucket_count(),
     )
     .await?;
-    let total = dns_events_db::count_events(&mut tx, &filter).await?;
-    let allow_rows = dns_events_db::allow_counts(&mut tx, &filter).await?;
-    let mut allowed = 0i64;
-    let mut blocked = 0i64;
-    let mut unknown_decision = 0i64;
-    for row in allow_rows {
-        match row.allow {
-            Some(true) => allowed = row.count,
-            Some(false) => blocked = row.count,
-            None => unknown_decision = row.count,
-        }
-    }
+    let total: i64 = series.iter().map(|bucket| bucket.count).sum();
+    let blocked: i64 = series.iter().map(|bucket| bucket.blocked).sum();
+    let unknown_decision: i64 = series.iter().map(|bucket| bucket.unknown).sum();
     let mut domains = dns_events_db::top_domains(&mut tx, &filter).await?;
     let top_domains_truncated = domains.len() > MAX_TOP_N;
     domains.truncate(MAX_TOP_N);
@@ -774,33 +812,29 @@ pub async fn stats(
     let mut blocked_domains = dns_events_db::top_domains(&mut tx, &blocked_filter).await?;
     let top_blocked_truncated = blocked_domains.len() > MAX_TOP_N;
     blocked_domains.truncate(MAX_TOP_N);
-    let (mut devices, unknown) = dns_events_db::top_devices(&mut tx, &filter).await?;
+    let (mut devices, unknown) = dns_events_db::top_devices(&mut tx, &filter, holders).await?;
     let top_devices_truncated = devices.len() > MAX_TOP_N;
     devices.truncate(MAX_TOP_N);
-    let series = dns_events_db::time_series(
-        &mut tx,
-        &filter,
-        window.bucket_seconds(),
-        window.bucket_count(),
-    )
-    .await?;
-    let cfg = privacy;
-    let scoped = dns_events_db::retention_state(&mut tx, hid, device_id).await?;
-    let household = dns_events_db::retention_state(&mut tx, hid, None).await?;
+    let (oldest, newest) = dns_events_db::coverage(&mut tx, hid, device.as_ref(), cutoff).await?;
+    let log_start = if device.is_some() {
+        dns_events_db::coverage(&mut tx, hid, None, cutoff).await?.0
+    } else {
+        oldest
+    };
+    let stored_count = dns_events_retention::stored_count(&mut tx, hid, cutoff).await?;
+    let last_ingest_at = if stored_count > 0 {
+        dns_events_db::last_ingest_at(&mut tx, hid).await?
+    } else {
+        None
+    };
     tx.commit().await?;
 
-    // Honest coverage: the requested window can be shortened by age pruning,
-    // by count-cap eviction, or simply by having no observations at one end.
-    let cap_reached = household.stored_count >= cfg.max_per_household;
-    let shortened = household.stored_count == 0
-        || cap_reached
-        || scoped.oldest.map(|t| t > from).unwrap_or(true)
-        || scoped
-            .newest
-            .map(|t| t < now - chrono::Duration::seconds(60))
-            .unwrap_or(true);
-    let actual_start = scoped.oldest.map(|t| t.max(from)).unwrap_or(from);
-    let actual_end = scoped.newest.map(|t| t.min(now)).unwrap_or(now);
+    // Limits remove the oldest lookups first and for the whole home at once, so the
+    // log covers the window when any of it is older. A quiet minute at the end, or
+    // a device that made its first lookup halfway, does not make it incomplete.
+    let shortened = log_start.is_none_or(|t| t > from);
+    let actual_start = log_start.map(|t| t.max(from)).unwrap_or(from);
+    let actual_end = newest.map(|t| t.min(now)).unwrap_or(now);
 
     Ok(StatsOutcome {
         window: window.as_str(),
@@ -810,15 +844,15 @@ pub async fn stats(
         actual_window_start: actual_start,
         actual_window_end: actual_end,
         retention_days: cfg.max_age_days,
-        oldest_stored: scoped.oldest,
-        newest_stored: scoped.newest,
-        last_ingest_at: household.last_ingest_at,
-        stored_count: household.stored_count,
+        oldest_stored: oldest,
+        newest_stored: newest,
+        last_ingest_at,
+        stored_count,
         cap_count: cfg.max_per_household,
         shortened,
         device_id,
         total_queries: total,
-        allowed,
+        allowed: total - blocked - unknown_decision,
         blocked,
         unknown_decision,
         top_domains: domains,

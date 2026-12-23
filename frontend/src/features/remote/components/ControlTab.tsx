@@ -6,6 +6,7 @@ import { api, errorText } from "@/api";
 import { ruleKeys, ruleQueries } from "@/api/queries/rules";
 import type { AgentInfo, AppBlockRule } from "@/api/types";
 import { capabilityAvailable } from "@/features/agent-detail/lib/agentCapabilities";
+import { useInternetBlocker } from "@/features/remote/hooks/useInternetBlocker";
 import { AppBlockModal } from "./AppBlockModal";
 import { AppRulesSection, DeleteRuleDialog, InternetNotice } from "./BlockingSections";
 
@@ -25,6 +26,11 @@ export function ControlTab({ agentId, agentName, isAdmin, agentInfo }: ControlTa
   const queryClient = useQueryClient();
   // Same key as the internet switch in the device header, which is where it is changed.
   const netQuery = useQuery(ruleQueries.internetBlocked(agentId));
+  const blocker = useInternetBlocker(
+    agentId,
+    netQuery.data?.blocked ? netQuery.data.source : null,
+    isAdmin,
+  );
 
   const rulesQuery = useQuery({ ...ruleQueries.appBlockRulesForAgent(agentId), select: toRules });
   const rules = rulesQuery.data ?? NO_RULES;
@@ -87,8 +93,7 @@ export function ControlTab({ agentId, agentName, isAdmin, agentInfo }: ControlTa
     <div className="flex flex-col gap-4">
       <InternetNotice
         failed={netQuery.isError}
-        blocked={netQuery.data?.blocked ?? false}
-        source={netQuery.data?.source ?? null}
+        blocker={blocker}
         info={agentInfo}
         onReload={() => void netQuery.refetch()}
       />

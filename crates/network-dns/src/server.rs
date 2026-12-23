@@ -44,7 +44,7 @@ use crate::endpoint::{
 use crate::events::EventQueue;
 use crate::filter::{
     compile_from_material, empty_filter, material_identity, no_remote, prepare as prepare_filter,
-    FilterMaterial, MAX_FILTER_BUNDLE_BYTES,
+    prepare_over, FilterMaterial, MissingContent, MAX_FILTER_BUNDLE_BYTES,
 };
 use crate::handler::FilteringHandler;
 use crate::management::ManagementClient;
@@ -266,9 +266,7 @@ impl DnsServer {
     /// authoritative: an existing state file is loaded and validated before a
     /// listener exists, and the config file is never used as a newer policy.
     pub async fn start_durable(options: DurableOptions) -> Result<Self> {
-        Self::start_durable_inner(options, None, None)
-            .await
-            .map(|(server, _)| server)
+        Self::start_durable_inner(options, None, None).await
     }
 
     /// Durable start with an operator-opted-in subscription runtime. No URL is
@@ -279,8 +277,7 @@ impl DnsServer {
         options: DurableOptions,
         subscriptions: Option<Arc<SubscriptionRuntime>>,
     ) -> Result<Arc<Self>> {
-        let (server, bootstrap_errors) =
-            Self::start_durable_inner(options, subscriptions, None).await?;
+        let server = Self::start_durable_inner(options, subscriptions, None).await?;
         // Rehydrate managed fetchers from the applied bundle BEFORE the
         // coordinator polls. No network: a cache fault quarantines only.
         if let (Some(runtime), Some(management)) =
@@ -297,9 +294,6 @@ impl DnsServer {
         let shared = Arc::new(server);
         if let Some(runtime) = &shared.subscriptions {
             runtime.initialize(&shared.status());
-            if !bootstrap_errors.is_empty() {
-                runtime.record_error(bootstrap_errors.join("; "));
-            }
             runtime.start(Arc::downgrade(&shared));
         }
         Ok(shared)
@@ -314,8 +308,7 @@ impl DnsServer {
         subscriptions: Option<Arc<SubscriptionRuntime>>,
         events: Arc<EventQueue>,
     ) -> Result<Arc<Self>> {
-        let (server, bootstrap_errors) =
-            Self::start_durable_inner(options, subscriptions, Some(events)).await?;
+        let server = Self::start_durable_inner(options, subscriptions, Some(events)).await?;
         if let (Some(runtime), Some(management)) =
             (server.subscriptions.clone(), server.management_state())
         {
@@ -330,9 +323,6 @@ impl DnsServer {
         let shared = Arc::new(server);
         if let Some(runtime) = &shared.subscriptions {
             runtime.initialize(&shared.status());
-            if !bootstrap_errors.is_empty() {
-                runtime.record_error(bootstrap_errors.join("; "));
-            }
             runtime.start(Arc::downgrade(&shared));
         }
         Ok(shared)
@@ -342,9 +332,8 @@ impl DnsServer {
         options: DurableOptions,
         subscriptions: Option<Arc<SubscriptionRuntime>>,
         events: Option<Arc<EventQueue>>,
-    ) -> Result<(Self, Vec<String>)> {
+    ) -> Result<Self> {
         let validator = BundleValidator;
-        let mut bootstrap_errors: Vec<String> = Vec::new();
         // Prepare TLS for BOTH encrypted listeners ONCE for whichever config is
         // actually selected, and pass the result into `serve`. On a cold start
         // that is the bootstrap config; on a restart it is the persisted
@@ -393,10 +382,12 @@ impl DnsServer {
                 // ONE bounded verified fetch before any listener exists; a
                 // valid restart never takes this branch and never waits on a
                 // download. Missing material below still fails closed.
-                bootstrap_errors = match &subscriptions {
-                    Some(runtime) => runtime.bootstrap_fetch().await,
-                    None => Vec::new(),
-                };
+                if let Some(runtime) = &subscriptions {
+                    // Also visible on each list's own status.
+                    for error in runtime.bootstrap_fetch().await {
+                        tracing::warn!("DNS list download failed: {error}");
+                    }
+                }
                 let remote_subscriptions = subscriptions.clone();
                 let remote = |id: &str| match &remote_subscriptions {
                     Some(runtime) => runtime.last_good(id),
@@ -462,7 +453,7 @@ impl DnsServer {
         )
         .await?;
         server.subscriptions = subscriptions;
-        Ok((server, bootstrap_errors))
+        Ok(server)
     }
 
     async fn serve(
@@ -624,12 +615,22 @@ impl DnsServer {
                 .map_err(|error| InvalidConfig(error.to_string()))?,
             None => config.filter.clone(),
         };
-        let (material, filter) = prepare_filter(&effective_filter, config.policy_revision, &remote)
-            .map_err(|error| FilterFailed(error.to_string()))?
-            .map_or_else(
-                || (None, empty_filter()),
-                |(material, filter)| (Some(material), filter),
-            );
+        let prepared = prepare_over(
+            &effective_filter,
+            config.policy_revision,
+            &remote,
+            active.filter_material.as_ref(),
+            MissingContent::Reject,
+        )
+        .map_err(|error| FilterFailed(error.to_string()))?;
+        let (material, filter, held_back) = match prepared {
+            Some(prepared) => (
+                Some(prepared.material),
+                prepared.snapshot,
+                prepared.held_back,
+            ),
+            None => (None, empty_filter(), BTreeMap::new()),
+        };
         let (filter_generation, identity) =
             self.next_filter_generation(&active, material.as_ref())?;
         let published_at = config.policy_published_at.unwrap_or(now);
@@ -641,7 +642,11 @@ impl DnsServer {
         );
         let bundle = self.next_bundle(&bundle, &active, filter_generation)?;
         let bundle = self.preserve_management(bundle, filter_generation)?;
-        self.publish_bundle(bundle, now, filter, material, identity)
+        let outcome = self.publish_bundle(bundle, now, filter, material, identity)?;
+        if let Some(runtime) = &self.subscriptions {
+            runtime.set_held_back(held_back);
+        }
+        Ok(outcome)
     }
 
     /// Rotate the TLS identities of ALL enabled encrypted listeners from the
@@ -870,7 +875,7 @@ impl DnsServer {
         Ok(())
     }
 
-    fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
+    pub(crate) fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.current
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1049,6 +1054,19 @@ impl DnsServer {
         expected_generation: u64,
         now: DateTime<Utc>,
     ) -> Result<MaterialOutcome, ReloadError> {
+        self.apply_compiled_material(material, None, expected_generation, now)
+    }
+
+    /// [`Self::apply_filter_material`] for a caller that compiled exactly this
+    /// material against the settings of `expected_generation`, so a large
+    /// filter is not compiled twice.
+    pub(crate) fn apply_compiled_material(
+        &self,
+        material: FilterMaterial,
+        compiled: Option<Arc<vantyr_network_filter::FilterSnapshot>>,
+        expected_generation: u64,
+        now: DateTime<Utc>,
+    ) -> Result<MaterialOutcome, ReloadError> {
         let _update = self.update.lock().unwrap_or_else(|p| p.into_inner());
         let active = self.active_snapshot();
         if active.state.generation != expected_generation {
@@ -1079,16 +1097,21 @@ impl DnsServer {
         // ONE authority: material is compiled against the CURRENT local +
         // applied-managed settings and the bundle always carries the CURRENT
         // management state. No material path may erase management.
-        let effective_filter = match &active.management {
-            Some(management) => {
-                crate::management_worker::merge_config(&active.config, &management.config)
+        let filter = match compiled {
+            Some(filter) => filter,
+            None => {
+                let effective_filter = match &active.management {
+                    Some(management) => {
+                        crate::management_worker::merge_config(&active.config, &management.config)
+                            .map_err(|error| ReloadError::FilterFailed(error.to_string()))?
+                    }
+                    None => active.config.filter.clone(),
+                };
+                compile_from_material(Some(&material), &effective_filter)
                     .map_err(|error| ReloadError::FilterFailed(error.to_string()))?
+                    .unwrap_or_else(empty_filter)
             }
-            None => active.config.filter.clone(),
         };
-        let filter = compile_from_material(Some(&material), &effective_filter)
-            .map_err(|error| ReloadError::FilterFailed(error.to_string()))?
-            .unwrap_or_else(empty_filter);
         // The policy and its original publication age are carried untouched.
         let bundle = Bundle::unchecked(
             active.config.clone(),
@@ -1190,7 +1213,7 @@ impl DnsServer {
         let bundle = Bundle {
             config: config.unwrap_or_else(|| active.config.clone()),
             policy: active.policy.clone(),
-            filter: material.clone().or_else(|| active.filter_material.clone()),
+            filter: material.or_else(|| active.filter_material.clone()),
             generation: None,
             policy_highwater: Some(active.state.policy_highwater),
             filter_generation: None,
@@ -1200,6 +1223,9 @@ impl DnsServer {
             .with_management(generation, filter_generation, management)
             .map_err(|error| BuildFailed(error.to_string()))?;
         let filter = filter.unwrap_or_else(|| active.filter.clone());
+        // A receipt-only commit carries no material of its own. The snapshot
+        // must keep the applied one or the next commit would lose it.
+        let material = bundle.filter.clone();
         self.publish_bundle(bundle, now, filter, material, identity)
     }
 
@@ -1251,7 +1277,10 @@ impl DnsServer {
     /// Download state versus what DNS actually applied, plus the last
     /// combined error. No badge or enforcement claim is made.
     pub fn subscription_status(&self) -> Option<(Vec<SourceStatus>, AppliedStatus)> {
-        self.subscriptions.as_ref().map(|runtime| runtime.status())
+        let active = self.active_snapshot();
+        self.subscriptions
+            .as_ref()
+            .map(|runtime| runtime.status_over(active.filter_material.as_ref()))
     }
 
     /// Request a bounded manual refresh of one configured source.

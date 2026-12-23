@@ -61,7 +61,10 @@ export interface DeviceRow {
   origin: DeviceOrigin;
   deviceId: string | null;
   agentId: string | null;
+  /** The name shown for it; see `nameDevices`. */
   label: string;
+  /** What the home network calls it, when that differs. Only for finding it. */
+  networkLabel?: string;
   createdAt?: string;
   type: NetworkDeviceType;
   people: DevicePerson[];
@@ -212,6 +215,25 @@ export function buildDeviceRows(input: DeviceInput): DeviceRow[] {
   }
 
   return rows.sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** Whether there is a DNS page for it. A quiet hour, or a device that is off, doesn't take it away. */
+export function hasDnsPage(row: DeviceRow): boolean {
+  return (
+    row.deviceId !== null || row.agentNetwork !== undefined || row.connections.dns.state !== "none"
+  );
+}
+
+const SILENT_MS = 24 * 3_600_000;
+
+/**
+ * Whether a running device hasn't looked anything up for a day. Computers go quiet for minutes or
+ * hours all the time, so anything shorter means nothing.
+ */
+export function dnsSilent(row: DeviceRow, now: number): boolean {
+  const { agent, dns } = row.connections;
+  const online = agent.state === "connected" || (row.router?.recent ?? false);
+  return online && dns.lastSeenAt !== null && now - Date.parse(dns.lastSeenAt) > SILENT_MS;
 }
 
 /** How many of the three connections are reporting right now. */

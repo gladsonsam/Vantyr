@@ -95,8 +95,13 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
     ));
 
     let live = host_commands::Live::default();
-    tokio::spawn(host_commands::run(from_ws_tx.subscribe(), live.clone()));
     let console_companions = companion::ConsoleCompanions::default();
+    tokio::spawn(host_commands::run(
+        from_ws_tx.subscribe(),
+        live.clone(),
+        console_companions.clone(),
+        to_ws_tx.clone(),
+    ));
 
     let mut session_processes = ConsoleSessionProcesses::default();
 

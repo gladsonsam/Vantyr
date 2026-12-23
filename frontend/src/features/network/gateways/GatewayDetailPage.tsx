@@ -23,9 +23,10 @@ import { GatewayEnabledRow, RenameGatewayDialog } from "./GatewayControls";
 import { GatewayCredentialsSection } from "./GatewayCredentialsSection";
 import { GatewayPolicyRow } from "./GatewayPolicyRow";
 import { GatewayReportsSection } from "./GatewayReportsSection";
-import { GATEWAY_KIND_LABEL, gatewayState } from "./gatewayStatusLib";
+import { GATEWAY_KIND_LABEL } from "./gatewayStatusLib";
 import { HoldAction } from "./HoldAction";
 import { IssuedTokenDialog, type IssuedToken } from "./IssuedTokenDialog";
+import { useGatewayView } from "./useGatewayStatus";
 
 /** One gateway: how it is doing, which policy it runs, its tokens and recent reports. */
 export function GatewayDetailPage() {
@@ -139,22 +140,22 @@ function GatewayStatusCard({
   canChange: boolean;
 }) {
   const { gateway } = status;
-  const state = gatewayState(status);
+  const state = useGatewayView(household)(status);
   return (
     <SectionCard rows label="Status">
       <SettingsRow
         label={GATEWAY_KIND_LABEL[gateway.kind]}
         description={
-          gateway.last_seen_at ? (
+          state?.lastSeen ? (
             <>
-              Last seen <TimeAgo iso={gateway.last_seen_at} />
+              Last seen <TimeAgo iso={state.lastSeen} />
             </>
           ) : undefined
         }
-        error={state.problem}
+        error={state?.problem}
         layout="switch"
       >
-        <span className={cn("text-sm font-medium", state.tone)}>{state.label}</span>
+        <span className={cn("text-sm font-medium", state?.tone)}>{state?.label}</span>
       </SettingsRow>
       <GatewayPolicyRow household={household} status={status} canAssign={canChange} />
       {canChange ? <GatewayEnabledRow household={household} gateway={gateway} /> : null}

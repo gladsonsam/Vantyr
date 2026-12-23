@@ -1,21 +1,28 @@
 //! Server commands the service carries out itself, because they must work at the
 //! sign-in screen too, where no user-session companion runs: Ctrl+Alt+Del,
-//! restart and shut down. Also remembers what is being watched, for a companion
-//! or capture worker that starts (or is replaced) while somebody watches.
+//! restart, shut down and reading the agent's own logs. Also remembers what is
+//! being watched, for a companion or capture worker that starts (or is replaced)
+//! while somebody watches.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 use windows::core::{s, w};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 
-use crate::commands::ServerCommand;
+use super::companion::ConsoleCompanions;
+use crate::commands::{logs, ServerCommand};
+use crate::connection::ws_client::OutboundFrame;
+use crate::host::log_sources::resolve_fixed_log_kind;
+use crate::permissions::Generation;
 
 /// The `start_capture` / `start_audio` commands in force, as the server sent them.
 #[derive(Clone, Default)]
@@ -69,7 +76,13 @@ impl Live {
 
 /// Handle commands from the WebSocket until it closes for good. They have already
 /// passed the device's module permissions.
-pub(super) async fn run(mut commands: broadcast::Receiver<String>, live: Live) {
+pub(super) async fn run(
+    mut commands: broadcast::Receiver<String>,
+    live: Live,
+    companions: ConsoleCompanions,
+    to_ws_tx: mpsc::Sender<OutboundFrame>,
+) {
+    let replies = reply_channel(to_ws_tx);
     loop {
         let text = match commands.recv().await {
             Ok(text) => text,
@@ -80,6 +93,16 @@ pub(super) async fn run(mut commands: broadcast::Receiver<String>, live: Live) {
             continue;
         };
         let command = ServerCommand::parse(&value);
+        if matches!(
+            command,
+            ServerCommand::ListLogSources(_) | ServerCommand::ReadLogTail(_)
+        ) {
+            // With a companion running, that one answers, including its own log.
+            if !companions.any() && crate::permissions::command_allowed(&value) {
+                answer_log_command(command, &value, replies.clone());
+            }
+            continue;
+        }
         let action: fn() -> Result<()> = match command {
             ServerCommand::CtrlAltDel => ctrl_alt_del,
             ServerCommand::RestartHost => crate::platform::system_control::restart_host,
@@ -97,6 +120,52 @@ pub(super) async fn run(mut commands: broadcast::Receiver<String>, live: Live) {
             Err(e) => warn!("{command:?} failed: {e:#}"),
         });
     }
+}
+
+fn answer_log_command(command: ServerCommand, value: &Value, replies: mpsc::Sender<Message>) {
+    // As for a companion, a command not bound to a permission is not carried out.
+    let Ok(generation) = serde_json::from_value::<Generation>(value["__module_generation"].clone())
+    else {
+        return;
+    };
+    match command {
+        ServerCommand::ListLogSources(cmd) => {
+            logs::list_log_sources(cmd, Some(generation), replies, readable_log);
+        }
+        ServerCommand::ReadLogTail(cmd) => {
+            logs::read_log_tail(cmd, Some(generation), replies, readable_log);
+        }
+        _ => {}
+    }
+}
+
+/// The logs SYSTEM reads for the server: the fixed files, never a path from the request or
+/// the environment, nor another file that a link in their place leads to.
+fn readable_log(kind: &str) -> Result<PathBuf, String> {
+    let path = resolve_fixed_log_kind(kind)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(file) if !file.is_file() => Err(format!("{} is not a regular file", path.display())),
+        _ => Ok(path),
+    }
+}
+
+/// Command handlers reply with WebSocket messages; the service's socket takes frames.
+fn reply_channel(to_ws_tx: mpsc::Sender<OutboundFrame>) -> mpsc::Sender<Message> {
+    let (tx, mut rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if let Message::Text(text) = message {
+                if to_ws_tx
+                    .send(OutboundFrame::Text(text.to_string()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+    tx
 }
 
 const SAS_POLICY_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";

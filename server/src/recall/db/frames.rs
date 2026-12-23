@@ -1,4 +1,4 @@
-//! Frame index rows: the ingest insert and single-frame reads/cleanup.
+//! Frame index rows: the ingest insert and single-frame reads.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -120,19 +120,4 @@ pub async fn screen_frame_blob_ref(
     .fetch_optional(pool)
     .await?;
     Ok(v)
-}
-
-/// Delete a single frame row whose blob file is missing on disk (orphaned by a prior
-/// retention run that dropped the blob dir but failed to drop the DB partition). Called
-/// from `history_blob` on a disk-read miss so orphans self-heal on next access instead
-/// of 404ing forever.
-pub async fn delete_orphaned_screen_frame(pool: &PgPool, agent_id: Uuid, id: i64) -> Result<()> {
-    sqlx::query!(
-        "DELETE FROM screen_frames WHERE id = $1 AND agent_id = $2",
-        id,
-        agent_id
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
 }

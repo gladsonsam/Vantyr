@@ -8,7 +8,7 @@ import { DnsManagementScope } from "./DnsManagementScope";
 
 /** `also` keeps a tab lit on the pages reached from it. Everything but the log is for administrators. */
 const TABS = [
-  { to: "/network/dns", label: "Query log", also: [] },
+  { to: "/network/dns", label: "Log", also: [] },
   { to: "/network/dns/redirects", label: "Redirects", also: [] },
   { to: "/network/dns/blocking", label: "Blocking", also: ["/network/dns/services"] },
   { to: "/network/dns/devices", label: "Devices", also: [] },

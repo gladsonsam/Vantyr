@@ -51,6 +51,12 @@ export interface DnsEventRow {
   device_id: string | null;
   /** Plain inventory label; `null` when `device_id` is null (or the label join found nothing). */
   device_label: string | null;
+  /**
+   * The household device currently holding `client_addr`, resolved at read time and only when
+   * `device_id` is null. It identifies a device, never a person. Absent on older servers.
+   */
+  address_device_id?: string | null;
+  address_device_label?: string | null;
   /** Always `null`: DNS identifies a device, never a person. */
   person_label: string | null;
   evidence: DnsEventEvidence;
@@ -240,6 +246,8 @@ export interface DnsSeriesBucket {
   /** Bucket start, RFC 3339. Includes the requested upper boundary in the final bucket. */
   bucket: string;
   count: number;
+  /** Lookups in this bucket that were blocked. Absent on older servers. */
+  blocked?: number;
 }
 
 export interface DnsStatsResponse {

@@ -223,6 +223,29 @@ async fn refresh(
     service::finish_read(&s.db, hid, user.user_id, &row).await?;
     Ok(Json(json!({"refreshed":true})))
 }
+/// Every address a fresh router snapshot shows a known device at, and since when.
+/// The same address can appear for more than one device; callers treat that as
+/// ambiguous.
+pub(super) async fn current_addresses(
+    pool: &sqlx::PgPool,
+    hid: Uuid,
+) -> sqlx::Result<Vec<(String, Uuid, chrono::DateTime<Utc>)>> {
+    sqlx::query_as(
+        r"SELECT client->>'address', d.id,
+                 COALESCE(client->>'address_since', o.observed_at::text)::timestamptz
+          FROM network_router_observations o
+          JOIN network_controller_connections c ON c.household_id=o.household_id AND c.id=o.connection_id
+          CROSS JOIN LATERAL jsonb_array_elements(o.snapshot->'clients') client
+          JOIN network_devices d ON d.household_id=o.household_id AND d.id::text=client->>'device_id' AND d.removed_at IS NULL
+          WHERE o.household_id=$1 AND o.connection_revision=c.revision AND c.site_allowlist ? o.site_id
+            AND o.observed_at>clock_timestamp()-interval '180 seconds'
+            AND client->'connected' IS DISTINCT FROM 'false'::jsonb
+            AND client->>'address' IS NOT NULL",
+    )
+    .bind(hid)
+    .fetch_all(pool)
+    .await
+}
 async fn dns(
     Path((hid, did)): Path<(Uuid, Uuid)>,
     State(s): State<Arc<AppState>>,
@@ -230,51 +253,40 @@ async fn dns(
 ) -> ApiResult<Json<Value>> {
     authz::require_network_admin(&s.db, user.user_id, hid).await?;
     let mut conn = s.db.acquire().await?;
-    let ids = super::device_links::members(&mut conn, hid, did)
-        .await?
-        .into_iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>();
+    let ids = super::device_links::members(&mut conn, hid, did).await?;
     drop(conn);
     // A source address shared by different device records is ambiguous. Do not
     // borrow another household/site's identity or attribute pre-lease history.
-    let bindings: Vec<(String, chrono::DateTime<Utc>)> = sqlx::query_as(r"
-        WITH clients AS (
-            SELECT client->>'address' AS address, client->>'device_id' AS device_id,
-                   COALESCE(client->>'address_since', o.observed_at::text)::timestamptz AS since
-            FROM network_router_observations o
-            JOIN network_controller_connections c ON c.household_id=o.household_id AND c.id=o.connection_id
-            CROSS JOIN LATERAL jsonb_array_elements(o.snapshot->'clients') client
-            JOIN network_devices d ON d.household_id=o.household_id AND d.id::text=client->>'device_id' AND d.removed_at IS NULL
-            WHERE o.household_id=$1 AND o.connection_revision=c.revision AND c.site_allowlist ? o.site_id
-              AND o.observed_at>clock_timestamp()-interval '180 seconds'
-              AND client->'connected' IS DISTINCT FROM 'false'::jsonb
-              AND client->>'address' IS NOT NULL
-        )
-        SELECT address, min(since) FROM clients candidate
-        WHERE device_id=ANY($2) AND NOT EXISTS (
-            SELECT 1 FROM clients other WHERE other.address=candidate.address AND other.device_id<>candidate.device_id
-        )
-        GROUP BY address ORDER BY address LIMIT 17
-    ").bind(hid).bind(ids).fetch_all(&s.db).await?;
-    let addresses: Vec<String> = bindings
-        .iter()
-        .map(|(address, _)| address.clone())
-        .collect();
+    let seen = current_addresses(&s.db, hid).await?;
+    let mut bindings: std::collections::BTreeMap<String, chrono::DateTime<Utc>> =
+        std::collections::BTreeMap::new();
+    for (address, device, since) in &seen {
+        if ids.contains(device)
+            && !seen
+                .iter()
+                .any(|(other, holder, _)| other == address && holder != device)
+        {
+            let start = bindings.entry(address.clone()).or_insert(*since);
+            *start = (*start).min(*since);
+        }
+    }
+    let addresses: Vec<String> = bindings.keys().cloned().collect();
     if addresses.is_empty() || addresses.len() > 16 {
         return Err(ApiError::conflict(
             "Refresh the router to check this device’s current address",
         ));
     }
     let address = &addresses[0];
-    let since: Vec<chrono::DateTime<Utc>> = bindings.iter().map(|(_, since)| *since).collect();
+    let since: Vec<chrono::DateTime<Utc>> = bindings.values().copied().collect();
     let mut events: Vec<Value> = sqlx::query_scalar(r"
         SELECT jsonb_build_object('domain',name,'allow',allow,'reason',reason_code,'observed_at',observed_at)
-        FROM network_dns_events e
-        WHERE household_id=$1 AND observed_at>clock_timestamp()-interval '24 hours'
-          AND EXISTS (SELECT 1 FROM unnest($2::text[], $3::timestamptz[]) b(address,since)
-                      WHERE e.client_addr=b.address AND e.observed_at>=b.since)
-        ORDER BY observed_at DESC,event_id DESC LIMIT 41
+        FROM unnest($2::text[], $3::timestamptz[]) b(address,since) CROSS JOIN LATERAL (
+            SELECT * FROM network_dns_events e
+            WHERE e.household_id=$1 AND e.client_addr=b.address
+              AND e.observed_at>=GREATEST(b.since,clock_timestamp()-interval '24 hours')
+            ORDER BY e.observed_at DESC,e.id DESC LIMIT 41
+        ) recent
+        ORDER BY observed_at DESC,id DESC LIMIT 41
     ").bind(hid).bind(&addresses).bind(&since).fetch_all(&s.db).await?;
     let truncated = events.len() > 40;
     events.truncate(40);

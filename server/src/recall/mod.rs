@@ -15,6 +15,7 @@ pub mod encryption;
 mod local_day;
 pub mod narrative;
 pub mod retention;
+pub mod storage_check;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()

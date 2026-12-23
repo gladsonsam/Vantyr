@@ -6,8 +6,14 @@ export interface AgentsContextValue {
   liveStatus: Record<string, AgentLiveStatus>;
   agentInfo: Record<string, AgentInfo | null>;
   agentInfoReceivedAtMs: Record<string, number>;
-  /** True once the WebSocket `init` snapshot has arrived for this session. */
+  /** True once the device list has arrived for this session, live or from a poll. */
   initialized: boolean;
+  /** The live feed isn't connected; the list is refreshed by the 30 s poll only. */
+  liveOff: boolean;
+  /** Neither the live feed nor the last poll brought the device list. */
+  loadFailed: boolean;
+  /** Asks for the device list again. */
+  retry: () => Promise<void>;
   setSelectedAgentId: (id: string | null) => void;
   /** Send a message over the dashboard WebSocket. */
   send: (msg: unknown) => void;

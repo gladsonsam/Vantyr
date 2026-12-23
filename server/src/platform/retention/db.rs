@@ -178,3 +178,54 @@ pub async fn prune_telemetry_by_retention(pool: &PgPool) -> Result<()> {
 
     Ok(())
 }
+
+/// Rows removed per statement and per run, so a first run on a large log neither
+/// holds a long transaction nor delays the rest of the retention work.
+const AUDIT_BATCH: i64 = 5_000;
+const AUDIT_BATCHES_PER_RUN: usize = 100;
+
+/// Delete audit rows older than `days` from the server log and every home's log.
+pub async fn prune_audit(pool: &PgPool, days: i64) -> Result<u64> {
+    let mut removed = 0;
+    for _ in 0..AUDIT_BATCHES_PER_RUN {
+        let rows = sqlx::query(
+            r"DELETE FROM audit_log WHERE id IN (
+                  SELECT id FROM audit_log WHERE ts < NOW() - make_interval(days => $1::integer)
+                  ORDER BY ts LIMIT $2)",
+        )
+        .bind(days as i32)
+        .bind(AUDIT_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        removed += rows;
+        if (rows as i64) < AUDIT_BATCH {
+            break;
+        }
+    }
+    // The home log is indexed per household.
+    let households: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM network_households ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    for household in households {
+        for _ in 0..AUDIT_BATCHES_PER_RUN {
+            let rows = sqlx::query(
+                r"DELETE FROM network_audit WHERE id IN (
+                      SELECT id FROM network_audit
+                      WHERE household_id = $1 AND ts < NOW() - make_interval(days => $2::integer)
+                      ORDER BY ts LIMIT $3)",
+            )
+            .bind(household)
+            .bind(days as i32)
+            .bind(AUDIT_BATCH)
+            .execute(pool)
+            .await?
+            .rows_affected();
+            removed += rows;
+            if (rows as i64) < AUDIT_BATCH {
+                break;
+            }
+        }
+    }
+    Ok(removed)
+}

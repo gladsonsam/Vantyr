@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT DISTINCT c.agent_id AS \"agent_id!\"\n        FROM (\n            SELECT s.agent_id, s.connected_at, w.moment,\n                   LAG(s.disconnected_at) OVER (PARTITION BY s.agent_id ORDER BY s.connected_at)\n                       AS previous_end\n            FROM UNNEST($1::uuid[], $2::timestamptz[]) AS w(agent_id, moment)\n            JOIN agent_sessions s ON s.agent_id = w.agent_id\n             AND (s.disconnected_at IS NULL OR s.disconnected_at >= w.moment)\n        ) c\n        WHERE c.connected_at > c.moment\n          AND (c.previous_end IS NULL\n               OR c.connected_at - c.previous_end > make_interval(secs => $3))\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "agent_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_sessions",
+            "name": "agent_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TimestamptzArray",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8431d82cbe7dc6709e4efdb3b68908c7269c7f93c454cae71fae74cc19a34105"
+}

@@ -5,7 +5,13 @@ import { Server } from "lucide-react";
 import { Button } from "@vantyr/ui/components/button";
 import { useDnsManagement, useDnsReporters, useDnsStatus } from "@/api/queries/dnsManagement";
 import { networkQueries } from "@/api/queries/network";
-import type { DnsDeliveryView, DnsGatewayStatus, DnsReporter, DnsSourceStatus } from "@/api/types";
+import type {
+  DnsDeliveryView,
+  DnsGatewayStatus,
+  DnsReporter,
+  DnsSourceStatus,
+  NetworkGateway,
+} from "@/api/types";
 import { EmptyState } from "@/components/common/EmptyState";
 import { SectionCard } from "@/components/common/SectionCard";
 import { PageLoading } from "@/features/network/components/PageLoading";
@@ -13,8 +19,8 @@ import { QueryError } from "@/features/network/components/QueryError";
 import { TimeAgo } from "@/features/network/components/TimeAgo";
 import { MoreRows } from "@/features/network/dns/SettingRow";
 import { listProblem } from "@/features/network/dns/listStatus";
+import { gatewayStatus } from "@/features/network/gateways/gatewayStatus";
 import { cn } from "@/lib/utils";
-import { GATEWAY_STATE, gatewayState } from "./gatewayState";
 
 /**
  * One card per DNS gateway: is it up to date, when was it last heard from, and how its block lists are
@@ -45,7 +51,7 @@ export function DnsStatusPanel({
     );
 
   const view = status.data;
-  const names = new Map((inventory.data?.gateways ?? []).map((g) => [g.id, g.label]));
+  const entries = new Map((inventory.data?.gateways ?? []).map((g) => [g.id, g]));
   const delivery = management.data?.delivery ?? [];
   const reports = reporters.data?.reporters ?? [];
   const titles = new Map(
@@ -76,7 +82,7 @@ export function DnsStatusPanel({
         <GatewayCard
           key={gateway.gateway_id}
           gateway={gateway}
-          name={names.get(gateway.gateway_id)}
+          entry={entries.get(gateway.gateway_id)}
           saved={view.desired_version}
           now={status.dataUpdatedAt}
           delivery={delivery.find((d) => d.gateway_id === gateway.gateway_id)}
@@ -106,13 +112,6 @@ function allGateways(
   return [...known.values()];
 }
 
-/** The newer of the two ways a gateway is heard from. */
-function lastSeen(gateway: DnsGatewayStatus, reporter: DnsReporter | undefined) {
-  return [gateway.status?.received_at, reporter?.last_reporter_report_at]
-    .filter((at): at is string => !!at)
-    .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
-}
-
 function lostQueries(reporter: DnsReporter | undefined): number {
   if (!reporter) return 0;
   const { rejected, dropped_retry, lost_queue, invalid } = reporter.counters;
@@ -121,7 +120,7 @@ function lostQueries(reporter: DnsReporter | undefined): number {
 
 function GatewayCard({
   gateway,
-  name,
+  entry,
   saved,
   now,
   delivery,
@@ -129,7 +128,8 @@ function GatewayCard({
   titles,
 }: {
   gateway: DnsGatewayStatus;
-  name: string | undefined;
+  /** Its inventory row, which only administrators may read. */
+  entry: NetworkGateway | undefined;
   saved: number | null;
   now: number;
   delivery: DnsDeliveryView | undefined;
@@ -137,26 +137,23 @@ function GatewayCard({
   titles: Map<string, string>;
 }) {
   const { status } = gateway;
-  const state = GATEWAY_STATE[gatewayState(gateway, saved, now, reporter)];
-  const seen = lastSeen(gateway, reporter);
+  const state = gatewayStatus({ gateway: entry, dns: { status, saved }, reporter }, now);
   const lost = lostQueries(reporter);
-  const error = status?.applied?.last_error;
   return (
     <SectionCard
       rows
-      title={name ?? "DNS gateway"}
+      title={entry?.label ?? "DNS gateway"}
       action={
         <span className="flex items-baseline gap-4 text-sm">
-          <span className={cn("font-medium", state.text)}>{state.label}</span>
-          {seen ? (
+          <span className={cn("font-medium", state.tone)}>{state.label}</span>
+          {state.lastSeen ? (
             <span className="text-muted-foreground max-sm:hidden">
-              Last seen <TimeAgo iso={seen} />
+              Last seen <TimeAgo iso={state.lastSeen} />
             </span>
           ) : null}
         </span>
       }
     >
-      {error ? <p className="px-5 py-3 text-sm break-words text-destructive">{error}</p> : null}
       {lost > 0 ? (
         <p className="px-5 py-3 text-sm text-warning">
           {reporter?.counters_saturated ? "At least " : ""}
@@ -251,11 +248,7 @@ function ListTableRow({ source, title }: { source: DnsSourceStatus; title: strin
         <div className="truncate font-medium" title={title}>
           {title}
         </div>
-        {source.last_error && problem ? (
-          <div className="truncate text-xs text-muted-foreground" title={source.last_error}>
-            {source.last_error}
-          </div>
-        ) : null}
+        {problem ? <div className="text-xs text-muted-foreground">{problem.detail}</div> : null}
       </td>
       <td className={cn(CELL, "text-right text-muted-foreground tabular-nums max-sm:hidden")}>
         {source.rule_count?.toLocaleString()}

@@ -86,11 +86,7 @@ pub(super) async fn validate_report_policy_on_conn(
     Ok(())
 }
 
-/// Metadata outcome plus the receipt. The scope ids come only from the
-/// authenticated credential, never from the worker's claimed body.
 pub struct EndpointReportOutcome {
-    pub household_id: Uuid,
-    pub gateway_id: Uuid,
     pub receipt: dto::EndpointReportReceipt,
 }
 
@@ -220,8 +216,6 @@ pub async fn report_endpoints(
     tx.commit().await?;
 
     Ok(EndpointReportOutcome {
-        household_id: worker.household_id,
-        gateway_id: worker.gateway_id,
         receipt: dto::EndpointReportReceipt {
             report_id,
             received_at: final_now,

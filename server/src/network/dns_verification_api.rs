@@ -19,9 +19,7 @@ use crate::{
     state::AppState,
 };
 
-use super::{
-    api, authz, dns_verification_dto as dto, dns_verification_service as service, gateway_api,
-};
+use super::{api, authz, dns_verification_dto as dto, dns_verification_service as service};
 
 fn reject_json(_: JsonRejection) -> ApiError {
     ApiError::bad_request("invalid or unsupported verification fields")
@@ -37,23 +35,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub async fn read_challenges(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     body: Result<Json<dto::ChallengeReadBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let body = body.map_err(reject_json)?.0;
     let outcome = service::read_challenges(&state.db, bearer(&headers), body, Utc::now()).await?;
-    let count = outcome.response.challenges.len();
-    gateway_api::audit_worker(
-        &state,
-        outcome.household_id,
-        audit_ip(&headers, addr).as_deref(),
-        "network_dns_verification_read",
-        json!({
-            "gateway_id": outcome.gateway_id,
-            "delivered": count,
-        }),
-    )
-    .await;
     Ok(Json(json!(outcome.response)))
 }
 

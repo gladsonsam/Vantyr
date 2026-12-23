@@ -74,7 +74,8 @@ pub fn read_file_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
     let start = len.saturating_sub(max_bytes as u64);
     f.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    // The log can grow meanwhile.
+    f.take(max_bytes as u64).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

@@ -177,9 +177,9 @@ export function NetworkAuditPage() {
   if (first.isError && !first.data && !badRequest) {
     return (
       <div className="space-y-6">
-        <SettingsPageHeader title="Audit" />
+        <SettingsPageHeader title="Change history" />
         <QueryError
-          title="Audit"
+          title="Change history"
           error={first.error}
           scope="network_admin"
           onRetry={() => void first.refetch()}
@@ -190,7 +190,7 @@ export function NetworkAuditPage() {
   const filtered = [filters.action, filters.actor, filters.from, filters.to].some(Boolean);
   return (
     <div className="space-y-6">
-      <SettingsPageHeader title="Audit" />
+      <SettingsPageHeader title="Change history" />
       <SectionCard rows label="Audit">
         <AuditFilters
           inputs={inputs}

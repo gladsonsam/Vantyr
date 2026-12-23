@@ -44,8 +44,8 @@ interface AuditToolbarProps {
   onQuery: (query: string) => void;
   status: string;
   onStatus: (status: string) => void;
-  showViews: boolean;
-  onShowViews: (show: boolean) => void;
+  showSystem: boolean;
+  onShowSystem: (show: boolean) => void;
   newestFirst: boolean;
   onToggleOrder: () => void;
   refreshing: boolean;
@@ -60,8 +60,8 @@ export function AuditToolbar({
   onQuery,
   status,
   onStatus,
-  showViews,
-  onShowViews,
+  showSystem,
+  onShowSystem,
   newestFirst,
   onToggleOrder,
   refreshing,
@@ -117,12 +117,12 @@ export function AuditToolbar({
           >
             <SlidersHorizontal />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuContent align="end" className="w-52">
             <DropdownMenuCheckboxItem
-              checked={showViews}
-              onCheckedChange={(checked) => onShowViews(checked)}
+              checked={!showSystem}
+              onCheckedChange={(checked) => onShowSystem(!checked)}
             >
-              Page views
+              Hide system activity
             </DropdownMenuCheckboxItem>
             <DropdownMenuCheckboxItem checked={!newestFirst} onCheckedChange={onToggleOrder}>
               Oldest first

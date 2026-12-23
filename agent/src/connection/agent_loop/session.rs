@@ -28,7 +28,7 @@ use super::history::{
 };
 use super::now_epoch_ms;
 use super::url_session::UrlTracker;
-use crate::config::Config;
+use crate::config::{AgentStatus, Config};
 use crate::input::remote::InputController;
 use crate::outbound::{self, telemetry};
 use crate::permissions::{Generation, Module};
@@ -65,6 +65,7 @@ pub(super) struct SessionHandles<'a> {
     pub(super) capture_stop: &'a mut Option<Arc<AtomicBool>>,
     pub(super) audio_stop: &'a mut Option<Arc<AtomicBool>>,
     pub(super) recall: RecallPipeline,
+    pub(super) status: Arc<Mutex<AgentStatus>>,
     pub(super) shared_cfg: Arc<Mutex<Config>>,
     pub(super) config_tx: tokio::sync::watch::Sender<Option<Config>>,
     pub(super) shared_rules: crate::policy::app_block::SharedRules,
@@ -77,6 +78,9 @@ struct Session<'a> {
     capture_stop: &'a mut Option<Arc<AtomicBool>>,
     audio_stop: &'a mut Option<Arc<AtomicBool>>,
     recall: RecallPipeline,
+    status: Arc<Mutex<AgentStatus>>,
+    /// Whether the server connection is up; `None` until it first is.
+    online: Option<bool>,
     shared_cfg: Arc<Mutex<Config>>,
     config_tx: tokio::sync::watch::Sender<Option<Config>>,
     shared_rules: crate::policy::app_block::SharedRules,
@@ -232,6 +236,7 @@ impl<'a> Session<'a> {
             capture_stop,
             audio_stop,
             recall,
+            status,
             shared_cfg,
             config_tx,
             shared_rules,
@@ -263,6 +268,8 @@ impl<'a> Session<'a> {
             capture_stop,
             audio_stop,
             recall,
+            status,
+            online: None,
             shared_cfg,
             config_tx,
             shared_rules,
@@ -331,6 +338,7 @@ impl<'a> Session<'a> {
     /// The 250 ms tick: notice grant changes, stop work whose module was revoked and
     /// send the queued telemetry.
     async fn on_flush_tick(&mut self) -> Result<()> {
+        self.repeat_window_after_reconnect();
         let next_idle = Generation::capture(Module::IdleActivity);
         if next_idle != self.idle_generation {
             self.idle_generation = next_idle;
@@ -364,6 +372,21 @@ impl<'a> Session<'a> {
         }
         // Time-based flush keeps the UI reasonably fresh without spamming frames.
         flush_events(&self.out_tx, &mut self.pending_events).await
+    }
+
+    /// This session outlives the server connection, and the server only trusts a window
+    /// reported since the device came back. Forget the last one so the next poll sends it.
+    fn repeat_window_after_reconnect(&mut self) {
+        let connected = matches!(
+            *self.status.lock().unwrap_or_else(|e| e.into_inner()),
+            AgentStatus::Connected
+        );
+        if connected && self.online == Some(false) {
+            self.win_tracker = WindowTracker::new();
+        }
+        if connected || self.online.is_some() {
+            self.online = Some(connected);
+        }
     }
 
     fn on_kill_event(&mut self, kill: crate::policy::app_block::KillEvent) {
