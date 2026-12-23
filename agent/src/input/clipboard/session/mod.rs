@@ -8,7 +8,7 @@ use uuid::Uuid;
 mod windows;
 #[cfg(windows)]
 pub use self::windows::{
-    active_console, console_current, execution_allowed, now_ms, pipe_user_session, process_session,
+    active_console, console_current, execution_allowed, now_ms, pipe_session, pipe_user_session,
 };
 
 pub fn matches(pinned: Option<u32>, client: Option<u32>, active: u32) -> bool {

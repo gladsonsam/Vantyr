@@ -1,55 +1,45 @@
-//! Linux clipboard: `wl-paste`/`wl-copy` on Wayland, `xclip` on X11.
+//! Linux clipboard: no change counter and no console sessions.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::Value;
-use tokio::process::Command;
-
-fn backend() -> Option<&'static str> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        (super::executable("wl-paste").is_some() && super::executable("wl-copy").is_some())
-            .then_some("wayland")
-    } else if std::env::var_os("DISPLAY").is_some() {
-        super::executable("xclip").map(|_| "x11")
-    } else {
-        None
-    }
-}
 
 pub(super) fn available() -> bool {
-    backend().is_some()
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
 }
 
-pub(super) fn command(write: bool) -> anyhow::Result<Command> {
-    let (name, args): (&str, &[&str]) = match (backend(), write) {
-        (Some("wayland"), false) => ("wl-paste", &["--no-newline", "--type", "text"]),
-        // Clipboard owners must survive to serve the selection. wl-copy/xclip
-        // fork their selection owner after consuming stdin; no text on argv.
-        (Some("wayland"), true) => ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
-        (Some("x11"), false) => (
-            "xclip",
-            &["-selection", "clipboard", "-out", "-target", "UTF8_STRING"],
-        ),
-        (Some("x11"), true) => (
-            "xclip",
-            &["-selection", "clipboard", "-in", "-target", "UTF8_STRING"],
-        ),
-        _ => anyhow::bail!("clipboard unavailable"),
-    };
-    let mut cmd = Command::new(
-        super::executable(name).ok_or_else(|| anyhow::anyhow!("clipboard unavailable"))?,
-    );
-    cmd.args(args);
-    Ok(cmd)
+/// Linux does not count changes, so the text itself stands for them. Pictures are
+/// not told apart: comparing them would mean fetching one every time.
+pub(super) fn revision() -> anyhow::Result<u64> {
+    let text = super::with_clipboard(|clipboard| match clipboard.get_text() {
+        Ok(text) => Ok(Some(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(e) => Err(e.into()),
+    })?;
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    // Browsers read JSON numbers exactly only up to 53 bits.
+    Ok(hasher.finish() >> 11)
 }
 
-/// No console sessions to pin on Linux.
-pub(super) fn execution_allowed(_value: &Value) -> bool {
+pub(super) const fn is_private() -> bool {
+    false
+}
+
+pub(super) const fn can_paste() -> bool {
     true
 }
 
-pub(super) fn reply_session_current(_value: &Value) -> bool {
+pub(super) const fn execution_allowed(_value: &Value) -> bool {
     true
 }
 
-pub(super) fn pin_request(_value: &mut Value) {}
+pub(super) const fn reply_session_current(_value: &Value) -> bool {
+    true
+}
 
-pub(super) fn pin_reply(_reply: &mut Value, _value: &Value) {}
+pub(super) const fn pin_request(_value: &mut Value) {}
+
+pub(super) const fn pin_reply(_reply: &mut Value, _value: &Value) {}

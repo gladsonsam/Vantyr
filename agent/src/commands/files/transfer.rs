@@ -13,6 +13,8 @@ use crate::permissions::Generation;
 
 /// An in-flight chunked upload from the dashboard (`WriteFileChunk`).
 struct FileUploadSession {
+    /// Where the file is written; the same for every chunk.
+    target: std::path::PathBuf,
     next_expected_chunk: usize,
     total_chunks: usize,
     bytes_written: u64,
@@ -119,6 +121,44 @@ pub(in crate::commands) fn read_file(
     });
 }
 
+/// Uploads named `__desktop__/<name>` land on the desktop of whoever is signed in,
+/// beside a file of the same name rather than over it. Other paths are taken as is.
+const DESKTOP_PREFIX: &str = "__desktop__/";
+
+fn upload_target(path: &str) -> Option<std::path::PathBuf> {
+    let Some(name) = path.strip_prefix(DESKTOP_PREFIX) else {
+        return Some(path.into());
+    };
+    // The name alone counts, so nothing can point elsewhere.
+    let name = name.rsplit(['/', '\\']).next()?;
+    Some(free_name(&desktop_dir()?, name))
+}
+
+fn desktop_dir() -> Option<std::path::PathBuf> {
+    // Linux names the folder in a settings file that not every desktop writes.
+    dirs::desktop_dir().or_else(|| {
+        dirs::home_dir()
+            .map(|home| home.join("Desktop"))
+            .filter(|p| p.is_dir())
+    })
+}
+
+/// `name` in `folder`, numbered when it is taken: `a.txt`, `a (2).txt`, …
+fn free_name(folder: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let first = folder.join(name);
+    if !first.exists() {
+        return first;
+    }
+    (2..1000)
+        .map(|n| folder.join(format!("{stem} ({n}){extension}")))
+        .find(|path| !path.exists())
+        .unwrap_or(first)
+}
+
 pub(in crate::commands) fn write_file_chunk(
     cmd: WriteFileChunk,
     generation: Option<Generation>,
@@ -168,9 +208,15 @@ pub(in crate::commands) fn write_file_chunk(
         .unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(std::collections::HashMap::new);
     if chunk_index == 0 {
+        let Some(target) = upload_target(&path) else {
+            drop(g);
+            push_result(path, false, "no desktop to put it on".to_string(), out_tx);
+            return;
+        };
         map.insert(
             path.clone(),
             FileUploadSession {
+                target,
                 next_expected_chunk: 0,
                 total_chunks,
                 bytes_written: 0,
@@ -179,13 +225,13 @@ pub(in crate::commands) fn write_file_chunk(
         );
     }
     // Validate this chunk against the open session for *this path* only.
-    let prior_bytes = match map.get(&path) {
+    let (target, prior_bytes) = match map.get(&path) {
         Some(s)
             if s.next_expected_chunk == chunk_index
                 && s.total_chunks == total_chunks
                 && s.generation == generation =>
         {
-            s.bytes_written
+            (s.target.clone(), s.bytes_written)
         }
         Some(_) => {
             map.remove(&path);
@@ -226,11 +272,11 @@ pub(in crate::commands) fn write_file_chunk(
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&path)?;
+                .open(&target)?;
             f.write_all(&decoded)?;
             f.sync_all()?;
         } else {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&target)?;
             f.write_all(&decoded)?;
             f.sync_all()?;
         }
@@ -255,5 +301,29 @@ pub(in crate::commands) fn write_file_chunk(
 
     if done {
         push_result(path, true, String::new(), out_tx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_uploads_keep_to_the_desktop_and_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(free_name(dir.path(), "a.txt"), dir.path().join("a.txt"));
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        std::fs::write(dir.path().join(".rc"), "").unwrap();
+        assert_eq!(free_name(dir.path(), "a.txt"), dir.path().join("a (2).txt"));
+        assert_eq!(free_name(dir.path(), ".rc"), dir.path().join(".rc (2)"));
+        for path in ["__desktop__/../../x.txt", "__desktop__/..\\x.txt"] {
+            let target = upload_target(path);
+            assert_eq!(target.is_some(), desktop_dir().is_some());
+            if let Some(target) = target {
+                assert_eq!(target.file_name().unwrap(), "x.txt");
+                assert_eq!(target.parent(), desktop_dir().as_deref());
+            }
+        }
+        assert_eq!(upload_target("/tmp/x"), Some("/tmp/x".into()));
     }
 }

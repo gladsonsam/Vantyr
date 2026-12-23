@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 mod command;
 
-use command::{special_key_to_enigo, ControlCommand};
+use command::{special_key_to_enigo, ControlCommand, KeyTarget};
 
 // Cursor placement and desktop notifications are the OS-specific parts.
 #[cfg(not(windows))]
@@ -33,7 +33,10 @@ use self::windows as imp;
 pub struct InputController {
     enigo: Enigo,
     held_keys: Vec<Key>,
+    keyboard: imp::Keyboard,
     held_buttons: Vec<Button>,
+    /// The device's own mouse and keyboard are ignored.
+    blocking: bool,
     generation: Option<crate::permissions::Generation>,
     lease: Option<crate::permissions::WorkerLease>,
 }
@@ -41,6 +44,11 @@ pub struct InputController {
 const MAX_TYPE_TEXT_CHARS: usize = 2_000;
 /// Clamp scroll delta to prevent runaway scrolling from a malformed payload.
 const MAX_SCROLL_NOTCHES: i32 = 20;
+
+/// Show a message from the dashboard on the device.
+pub fn notify(title: &str, message: &str) {
+    imp::notify(title, message);
+}
 
 fn release_held<T: Copy, E>(held: &mut Vec<T>, mut release: impl FnMut(T) -> Result<(), E>) {
     held.retain(|item| release(*item).is_err());
@@ -53,7 +61,9 @@ impl InputController {
         Ok(Self {
             enigo,
             held_keys: Vec::new(),
+            keyboard: imp::Keyboard::default(),
             held_buttons: Vec::new(),
+            blocking: false,
             generation: None,
             lease: None,
         })
@@ -65,18 +75,26 @@ impl InputController {
         release_held(&mut self.held_keys, |key| {
             self.enigo.key(key, Direction::Release)
         });
+        self.keyboard.release_all(&mut self.enigo);
         release_held(&mut self.held_buttons, |button| {
             self.enigo.button(button, Direction::Release)
         });
+        self.blocking = self.blocking && imp::block_local_input(false).is_err();
         self.generation = None;
-        if self.held_keys.is_empty() && self.held_buttons.is_empty() {
+        if self.is_idle() {
             self.lease = None;
         }
     }
+    /// Nothing is held or blocked on the device.
+    fn is_idle(&self) -> bool {
+        self.held_keys.is_empty()
+            && self.keyboard.is_idle()
+            && self.held_buttons.is_empty()
+            && !self.blocking
+    }
     pub fn cleanup_revoked(&mut self) {
         if self.generation.is_some_and(|g| !g.valid())
-            || self.generation.is_none()
-                && (!self.held_keys.is_empty() || !self.held_buttons.is_empty())
+            || self.generation.is_none() && !self.is_idle()
         {
             self.release_all();
         }
@@ -105,10 +123,7 @@ impl InputController {
         );
         if self.generation != generation {
             self.release_all();
-            anyhow::ensure!(
-                self.held_keys.is_empty() && self.held_buttons.is_empty(),
-                "previous input releases pending"
-            );
+            anyhow::ensure!(self.is_idle(), "previous input releases pending");
             self.generation = generation;
             self.lease = generation.map(crate::permissions::WorkerLease::new);
         }
@@ -202,46 +217,81 @@ impl InputController {
                     return Ok(());
                 }
                 info!("→ TypeText  len={}", chars);
-                self.enigo.text(&text).context("text injection failed")?;
+                imp::type_text(&mut self.enigo, &text)?;
             }
 
             // ── Special keys ──────────────────────────────────────────────────
+            // Keys are never logged: they may spell a password.
             ControlCommand::KeyPress { key } => {
-                info!("→ KeyPress  key={key:?}");
                 self.enigo
                     .key(special_key_to_enigo(key), Direction::Click)
                     .context("key press failed")?;
             }
 
-            ControlCommand::KeyDown { key } => {
-                info!("→ KeyDown  key={key:?}");
-                self.enigo
-                    .key(special_key_to_enigo(key), Direction::Press)
-                    .context("key down failed")?;
+            ControlCommand::KeyDown {
+                key: KeyTarget::Physical(key),
+                printed,
+                altgr,
+            } => self
+                .keyboard
+                .press(&mut self.enigo, key, printed, altgr)
+                .context("key down failed")?,
+
+            ControlCommand::KeyUp {
+                key: KeyTarget::Physical(key),
+            } => self
+                .keyboard
+                .release(&mut self.enigo, key)
+                .context("key up failed")?,
+
+            ControlCommand::KeyDown {
+                key: KeyTarget::Special(key),
+                ..
+            } => {
                 let key = special_key_to_enigo(key);
+                self.enigo
+                    .key(key, Direction::Press)
+                    .context("key down failed")?;
                 if !self.held_keys.contains(&key) {
                     self.held_keys.push(key);
                 }
             }
 
-            ControlCommand::KeyUp { key } => {
-                info!("→ KeyUp  key={key:?}");
+            ControlCommand::KeyUp {
+                key: KeyTarget::Special(key),
+            } => {
+                let key = special_key_to_enigo(key);
                 self.enigo
-                    .key(special_key_to_enigo(key), Direction::Release)
+                    .key(key, Direction::Release)
                     .context("key up failed")?;
-                self.held_keys.retain(|k| *k != special_key_to_enigo(key));
+                self.held_keys.retain(|k| *k != key);
             }
 
             // ── Character key press (respects held modifiers) ─────────────────
             ControlCommand::KeyChar { character } => {
-                info!("→ KeyChar  char={character:?}");
                 self.enigo
                     .key(Key::Unicode(character), Direction::Click)
                     .context("key char failed")?;
             }
 
+            ControlCommand::CtrlAltDel => {
+                let keys = [Key::Control, Key::Alt, Key::Delete];
+                for key in keys {
+                    self.enigo.key(key, Direction::Press)?;
+                }
+                for key in keys.into_iter().rev() {
+                    self.enigo.key(key, Direction::Release)?;
+                }
+            }
+
+            ControlCommand::BlockInput { enabled } => {
+                imp::block_local_input(enabled)?;
+                self.blocking = enabled;
+                info!("Local mouse and keyboard blocked: {enabled}");
+            }
+
             // ── Notifications ─────────────────────────────────────────────────
-            ControlCommand::Notify { title, message } => imp::notify(&title, &message),
+            ControlCommand::Notify { title, message } => notify(&title, &message),
         }
 
         Ok(())

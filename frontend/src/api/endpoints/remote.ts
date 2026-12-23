@@ -40,10 +40,17 @@ export function notifyMjpegViewerLeft(agentId: string, session: string): void {
 
 export type ClipboardRequest =
   | { action: "read"; control_token: string }
-  | { action: "write"; control_token: string; text: string };
+  | { action: "write"; control_token: string; text: string }
+  | { action: "write"; control_token: string; png: string }
+  /** Answers when the clipboard is no longer at revision `after`, or after a while anyway. */
+  | { action: "watch"; control_token: string; after?: number };
 export interface ClipboardReply {
   ok: true;
   text?: string;
+  /** A picture, as base64 PNG. */
+  png?: string;
+  /** Changes with the clipboard; missing from older devices. */
+  revision?: number;
 }
 
 export const remoteEndpoints = {

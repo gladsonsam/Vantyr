@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -19,7 +20,10 @@ pub(crate) mod video_relay;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/agents/{id}/clipboard", post(clipboard::http))
+        .route(
+            "/agents/{id}/clipboard",
+            post(clipboard::http).layer(DefaultBodyLimit::max(clipboard::MAX_BODY_BYTES)),
+        )
         .route("/agents/{id}/screen", get(live_media::agent_screen))
         .route("/agents/{id}/mjpeg", get(live_media::agent_mjpeg))
         .route("/agents/{id}/video", get(live_media::agent_video))

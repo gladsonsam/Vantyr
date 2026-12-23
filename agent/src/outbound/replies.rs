@@ -164,9 +164,10 @@ pub struct Notify {
     pub message: &'static str,
 }
 
-/// `clipboard_result`: the outcome of a `ClipboardRead` / `ClipboardWrite`. `text` is
-/// only present for a read that produced text. `request_id` is echoed exactly as the
-/// request carried it.
+/// `clipboard_result`: the outcome of a `ClipboardRead` / `ClipboardWrite`. A read
+/// carries the clipboard's `text` or its picture (`png`, base64); a watch may carry
+/// neither. `revision` names this state of the clipboard. `request_id` is echoed
+/// exactly as the request carried it.
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "clipboard_result")]
 pub struct ClipboardResult<'a> {
@@ -174,6 +175,10 @@ pub struct ClipboardResult<'a> {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 /// `module_disable_ack` for a disable that was processed (applied, replayed or stale).
@@ -348,14 +353,18 @@ mod tests {
                 request_id: &id,
                 ok: true,
                 text: Some("hi"),
+                png: None,
+                revision: Some(3),
             }),
-            json!({"type": "clipboard_result", "request_id": "0a0b", "ok": true, "text": "hi"}),
+            json!({"type": "clipboard_result", "request_id": "0a0b", "ok": true, "text": "hi", "revision": 3}),
         );
         same(
             to_value(&ClipboardResult {
                 request_id: &id,
                 ok: false,
                 text: None,
+                png: None,
+                revision: None,
             }),
             json!({"type": "clipboard_result", "request_id": "0a0b", "ok": false}),
         );
@@ -366,6 +375,8 @@ mod tests {
                 request_id: &missing,
                 ok: false,
                 text: None,
+                png: None,
+                revision: None,
             }),
             json!({"type": "clipboard_result", "request_id": null, "ok": false}),
         );

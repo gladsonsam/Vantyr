@@ -8,6 +8,7 @@
 //! - [`pipe_server`]: pipe listeners, DACLs and caller identification.
 //! - [`requests`]: the privileged request pipe ([`crate::host::ipc::ServiceRequest`]).
 //! - [`companion`]: one companion connection on the IPC pipe.
+//! - [`host_commands`]: commands that must work with nobody signed in.
 //! - [`session_launch`]: process launch into the console session.
 //! - [`msi_install`]: running a staged update MSI.
 
@@ -21,6 +22,7 @@ use tokio::sync::{broadcast, mpsc as tokio_mpsc};
 use tracing::{info, warn};
 
 mod companion;
+mod host_commands;
 mod msi_install;
 mod pipe_server;
 mod requests;
@@ -92,6 +94,10 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
         crate::connection::ws_client::WsClientOpts::default(),
     ));
 
+    let live = host_commands::Live::default();
+    tokio::spawn(host_commands::run(from_ws_tx.subscribe(), live.clone()));
+    let console_companions = companion::ConsoleCompanions::default();
+
     let mut session_processes = ConsoleSessionProcesses::default();
 
     // Create the next pipe instance synchronously after each accept so another client never
@@ -141,6 +147,8 @@ async fn serve(stop_rx: mpsc::Receiver<()>) {
                         shared_cfg: shared_cfg.clone(),
                         config_changed_tx: config_changed_tx.clone(),
                         ws_status: ws_status.clone(),
+                        live: live.clone(),
+                        console_companions: console_companions.clone(),
                         clipboard_routes: clipboard_routes.clone(),
                         clipboard_client: uuid::Uuid::new_v4(),
                         clipboard_trusted: pipe_caller_is_trusted_agent(&pipe),

@@ -16,6 +16,7 @@ tests). The agent is built separately and depends on it by path: `vantyr-protoco
 | `commands` | `ServerCommand`: every server -> agent command, tagged by `"type"`, with its payload structs and `ServerCommand::gate`, the one command -> authorization table (`Gate::Module(m)`, `Protocol`, `DisableModule`, `Denied`). The agent admits commands by it and the server authorizes sends by it. |
 | `agent_message` | `AgentMessage`: the agent -> server frames the server dispatches on, plus the few fields it reads to route or validate them. |
 | `recall_context` | The Recall foreground context (`Context`, `Status`, `Reason`, `Source`) and its limits, shared by the agent that builds it and the server that re-validates it. |
+| `keys` | `physical_key`: the keyboard keys remote input may press, by browser `KeyboardEvent.code`, with their scan and Linux codes. |
 | `frames` | Magic prefixes of binary frames (`HST\0` Recall keyframe, `AUD\0` audio). |
 | `lenient` | Field readers that treat a missing or wrongly-typed field as absent (shared with the server's ingest structs). |
 

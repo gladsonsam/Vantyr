@@ -1,35 +1,33 @@
-//! Windows clipboard: PowerShell `System.Windows.Forms.Clipboard`, pinned to the
-//! active console session.
+//! Windows clipboard: its change counter, and pinning requests to the active
+//! console session.
 
 use serde_json::Value;
-use tokio::process::Command;
+use windows::core::w;
+use windows::Win32::System::DataExchange::{
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+};
 
-pub(super) fn available() -> bool {
-    // The service forwards commands to the desktop companion. Availability
-    // describes the backend; execution additionally requires a user session.
-    super::executable("powershell.exe").is_some()
+/// The service forwards commands to the desktop companion, which always has one;
+/// execution additionally requires a user session.
+pub(super) const fn available() -> bool {
+    true
 }
 
-pub(super) fn command(write: bool) -> anyhow::Result<Command> {
-    anyhow::ensure!(
-        super::session::matches(
-            Some(super::session::active_console()),
-            super::session::process_session(std::process::id()),
-            super::session::active_console()
-        ),
-        "active console clipboard session required"
-    );
-    let mut cmd = Command::new(
-        super::executable("powershell.exe")
-            .ok_or_else(|| anyhow::anyhow!("clipboard unavailable"))?,
-    );
-    cmd.creation_flags(0x08000000);
-    cmd.args(["-NoProfile","-NonInteractive","-STA","-Command", if write {
-        "$ErrorActionPreference='Stop'; $OutputEncoding=[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $text=[Console]::In.ReadToEnd(); if ($text.Length -eq 0) { [System.Windows.Forms.Clipboard]::Clear() } else { [System.Windows.Forms.Clipboard]::SetText($text) }"
-    } else {
-        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; if (-not [System.Windows.Forms.Clipboard]::ContainsText()) { throw 'No text' }; [Console]::Write([System.Windows.Forms.Clipboard]::GetText())"
-    }]);
-    Ok(cmd)
+/// Changes whenever anybody copies something.
+pub(super) fn revision() -> anyhow::Result<u64> {
+    Ok(unsafe { GetClipboardSequenceNumber() }.into())
+}
+
+/// Whether the program that copied asked clipboard tools to leave this alone.
+pub(super) fn is_private() -> bool {
+    let format =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+/// The sign-in screen and admin prompts are on a desktop of their own.
+pub(super) fn can_paste() -> bool {
+    crate::capture::secure_desktop::input_desktop_name().is_some_and(|name| name == "Default")
 }
 
 /// The request must still target the active console session.

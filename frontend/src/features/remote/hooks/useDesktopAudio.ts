@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiUrl } from "@/api";
+import { ApiError, apiUrl, errorText, isApiError } from "@/api";
 
 /**
  * Plays the agent's desktop audio: a fetch stream with a 6-byte header (sample rate u32,
@@ -63,7 +63,12 @@ export function useDesktopAudio({
           signal: abort.signal,
         });
         if (abort.signal.aborted || audioAbortRef.current !== abort) return;
-        if (!resp.ok || !resp.body) throw new Error("audio unavailable");
+        if (!resp.ok) {
+          // Says so when sound is turned off on the device itself.
+          const reason = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new ApiError(reason.error ?? `HTTP ${resp.status}`, resp.status);
+        }
+        if (!resp.body) throw new Error("audio unavailable");
 
         const reader = resp.body.getReader();
         let metaBuf = new Uint8Array(0);
@@ -136,9 +141,9 @@ export function useDesktopAudio({
         }
         if (!silent && !abort.signal.aborted && audioAbortRef.current === abort)
           setError("Desktop audio disconnected. Turn sound on to reconnect.");
-      } catch {
+      } catch (e) {
         if (!silent && !abort.signal.aborted && audioAbortRef.current === abort)
-          setError("Couldn’t play desktop audio. Check device audio permission and try again.");
+          setError(isApiError(e) ? errorText(e) : "Couldn’t play desktop audio. Try again.");
       } finally {
         window.clearTimeout(connectionTimeout);
         // An old request must never stop a newer request started by another click.

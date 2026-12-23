@@ -26,6 +26,14 @@ fn mouse_buttons_are_a_fixed_set() {
 fn keys_and_text_are_bounded() {
     assert!(is_valid("KeyPress", &json!({"key": "enter"})));
     assert!(!is_valid("KeyPress", &json!({"key": "printscreen"})));
+    let press = json!({"code": "KeyQ", "char": "@", "altgr": true});
+    assert!(is_valid("KeyDown", &press));
+    assert!(is_valid("KeyUp", &json!({"code": "KeyQ"})));
+    assert!(!is_valid("KeyPress", &json!({"code": "KeyQ"})));
+    assert!(!is_valid("KeyDown", &json!({"code": "KeyQ", "char": "ab"})));
+    assert!(!is_valid("KeyDown", &json!({"code": "Power"})));
+    assert!(is_valid("BlockInput", &json!({"enabled": true})));
+    assert!(!is_valid("BlockInput", &json!({})));
     assert!(is_valid("KeyChar", &json!({"char": "é"})));
     assert!(!is_valid("KeyChar", &json!({"char": "ab"})));
     let fits = "a".repeat(MAX_TYPE_TEXT_CHARS);

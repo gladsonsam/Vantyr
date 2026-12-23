@@ -5,9 +5,8 @@ import {
   ChunkAssembler,
   base64ToBytes,
   saveDownloadedFile,
-  uint8ToBase64,
+  sendFileChunks,
   uploadChunkCount,
-  uploadChunkRange,
   uploadTimeoutMs,
 } from "./fileTransfer";
 import { useFolderListing, type FileItem } from "./useFolderListing";
@@ -297,20 +296,7 @@ export function useAgentFs({
     });
 
     try {
-      for (let i = 0; i < totalChunks; i++) {
-        const { start, end } = uploadChunkRange(i, file.size);
-        // The receiver requires ordered chunks; one read at a time bounds memory.
-        // react-doctor-disable-next-line react-doctor/async-await-in-loop
-        const buf = new Uint8Array(await file.slice(start, end).arrayBuffer());
-        send({
-          type: "WriteFileChunk",
-          path: destPath,
-          chunk_index: i,
-          total_chunks: totalChunks,
-          data: uint8ToBase64(buf),
-        });
-        setUploadProgress(Math.round(((i + 1) / totalChunks) * 100));
-      }
+      await sendFileChunks(file, destPath, send, setUploadProgress);
 
       const outcome = await Promise.race([done, timeout]);
       uploadWaiterRef.current = null;
@@ -333,6 +319,8 @@ export function useAgentFs({
   const uploadFiles = async (files: File[]) => {
     if (!canUpload) return;
     for (const f of files) {
+      // One file at a time: the device's answers are matched to a single waiting upload.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
       await runUpload(f);
     }
   };

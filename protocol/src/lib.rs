@@ -6,6 +6,7 @@
 pub mod agent_message;
 pub mod commands;
 pub mod frames;
+pub mod keys;
 /// The shared lenient reader set for agent JSON.
 pub mod lenient;
 pub mod modules;

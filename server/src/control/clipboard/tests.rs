@@ -4,6 +4,10 @@ fn setup() -> (Arc<AppState>, Uuid, Uuid, LeaseOwner, Uuid) {
     let s = offline_state();
     let agent = Uuid::new_v4();
     let (conn, _, _) = connect(&s, agent, 32);
+    let (owner, token) = lease(&s, agent, conn);
+    (s, agent, conn, owner, token)
+}
+fn lease(s: &AppState, agent: Uuid, conn: Uuid) -> (LeaseOwner, Uuid) {
     let owner = LeaseOwner {
         viewer_connection_id: Uuid::new_v4(),
         user_id: user().user_id,
@@ -17,7 +21,7 @@ fn setup() -> (Arc<AppState>, Uuid, Uuid, LeaseOwner, Uuid) {
         .result
         .unwrap()
         .token;
-    (s, agent, conn, owner, token)
+    (owner, token)
 }
 fn pending(
     s: &AppState,
@@ -30,7 +34,7 @@ fn pending(
         .agents
         .authorize_agent_command(
             agent,
-            &ServerCommand::ClipboardRead(ClipboardRequest::new(id)).to_value(),
+            &ServerCommand::ClipboardRead(ClipboardRead::now(id)).to_value(),
         )
         .unwrap();
     let (tx, rx) = oneshot::channel();
@@ -128,19 +132,7 @@ async fn http_roundtrip_is_private_and_revocation_cancels() {
     let s = offline_state();
     let agent = Uuid::new_v4();
     let (conn, mut commands, _shutdown) = connect(&s, agent, 32);
-    let owner = LeaseOwner {
-        viewer_connection_id: Uuid::new_v4(),
-        user_id: user().user_id,
-        agent_connection_id: conn,
-    };
-    let token = s
-        .control
-        .lock()
-        .sessions
-        .acquire(agent, owner, Duration::from_secs(10), Instant::now())
-        .result
-        .unwrap()
-        .token;
+    let (owner, token) = lease(&s, agent, conn);
     let mut broadcasts = s.tx.subscribe();
     let state = s.clone();
     let task = tokio::spawn(async move {
@@ -152,6 +144,8 @@ async fn http_roundtrip_is_private_and_revocation_cancels() {
                 action: "read".into(),
                 control_token: token,
                 text: None,
+                png: None,
+                after: None,
             }),
         )
         .await
@@ -190,6 +184,8 @@ async fn http_roundtrip_is_private_and_revocation_cancels() {
                 action: "write".into(),
                 control_token: token,
                 text: Some("private".into()),
+                png: None,
+                after: None,
             }),
         )
         .await
@@ -229,6 +225,14 @@ fn wire_validation_is_strict_and_counts_bytes() {
     assert!(parse(json!({"action":"read","control_token":token,"text":"unexpected"})).is_err());
     assert!(parse(json!({"action":"write","control_token":token,"text":"a\0b"})).is_err());
     assert!(parse(json!({"action":"sync","control_token":token})).is_err());
+    assert!(parse(json!({"action":"watch","control_token":token})).is_ok());
+    assert!(parse(json!({"action":"watch","control_token":token,"after":4})).is_ok());
+    assert!(parse(json!({"action":"read","control_token":token,"after":4})).is_err());
+    assert!(parse(json!({"action":"write","control_token":token,"png":"aGk="})).is_ok());
+    assert!(parse(json!({"action":"write","control_token":token,"png":"<svg>"})).is_err());
+    assert!(
+        parse(json!({"action":"write","control_token":token,"png":"aGk=","text":"x"})).is_err()
+    );
     assert!(serde_json::from_value::<Request>(
         json!({"action":"read","control_token":token,"viewer_id":Uuid::new_v4()})
     )
@@ -254,6 +258,7 @@ async fn audit_records_direction_length_and_outcome_but_never_text() {
         state: s,
         actor: user().username,
         agent,
+        watch: false,
         direction: "read",
         bytes: Some("private".len()),
         http_status: None,
@@ -282,4 +287,59 @@ async fn generic_commands_cannot_bypass_control_lease() {
             .code,
         "control_lease_required"
     );
+}
+
+#[test]
+fn answers_carry_only_what_was_asked_for() {
+    let read = json!({"type":"ClipboardRead"});
+    let watch = json!({"type":"ClipboardRead","watch":true});
+    let write = json!({"type":"ClipboardWrite"});
+    let picture = json!({"ok":true,"png":"aGk=","revision":7,"extra":"x"});
+    assert_eq!(
+        content(&read, &picture),
+        Some(json!({"ok":true,"png":"aGk=","revision":7}))
+    );
+    assert_eq!(content(&read, &json!({"ok":true})), None);
+    assert_eq!(content(&read, &json!({"ok":true,"png":"<svg>"})), None);
+    let unchanged = json!({"ok":true,"revision":7});
+    assert_eq!(content(&watch, &unchanged), Some(unchanged.clone()));
+    assert_eq!(
+        content(&write, &json!({"ok":true,"text":"private","revision":8})),
+        Some(json!({"ok":true,"revision":8}))
+    );
+}
+#[tokio::test]
+async fn a_watch_waits_while_a_read_goes_on_but_never_twice() {
+    let s = offline_state();
+    let agent = Uuid::new_v4();
+    let (conn, _commands, _shutdown) = connect(&s, agent, 32);
+    let (owner, token) = lease(&s, agent, conn);
+    let ask = |action: &str| {
+        let request = Request {
+            action: action.into(),
+            control_token: token,
+            text: None,
+            png: None,
+            after: None,
+        };
+        let state = s.clone();
+        tokio::spawn(http(
+            Path(agent),
+            State(state),
+            Extension(user()),
+            Json(request),
+        ))
+    };
+    let first = ask("watch");
+    tokio::task::yield_now().await;
+    let second = ask("watch");
+    assert_eq!(
+        second.await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let read = ask("read");
+    tokio::task::yield_now().await;
+    assert_eq!(s.control.lock().clipboard.len(), 2);
+    first.abort();
+    read.abort();
 }

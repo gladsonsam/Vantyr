@@ -12,6 +12,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use uuid::Uuid;
+use vantyr_protocol::ServerCommand;
 
 pub(crate) struct ControlRuntime {
     pub sessions: ControlSessions,
@@ -32,23 +33,9 @@ impl Default for ControlRuntime {
         }
     }
 }
+/// Whether `kind` needs the control lease.
 pub(crate) fn is_remote_input(kind: &str) -> bool {
-    matches!(
-        kind,
-        "MouseMove"
-            | "MouseClick"
-            | "MouseDoubleClick"
-            | "MouseDown"
-            | "MouseUp"
-            | "MouseScroll"
-            | "Scroll"
-            | "KeyPress"
-            | "KeyDown"
-            | "KeyUp"
-            | "KeyChar"
-            | "TypeText"
-            | "Notify"
-    )
+    ServerCommand::from_kind(kind).module() == Some(Module::RemoteInput)
 }
 fn lease_error(error: LeaseError) -> CommandDenied {
     let (code, message) = match error {

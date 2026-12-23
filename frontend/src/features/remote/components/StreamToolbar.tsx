@@ -61,6 +61,7 @@ type ToolbarProps = {
   clipboard: {
     ref: RefObject<HTMLButtonElement | null>;
     open: boolean;
+    /** In control, with a clipboard that does not follow by itself. */
     enabled: boolean;
     onOpen: () => void;
   };

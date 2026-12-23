@@ -3,6 +3,7 @@
 //! up to the service-owned WebSocket, server commands come back down, and the
 //! WebSocket status is mirrored to the companion.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,9 +13,51 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 
+use crate::commands::ServerCommand;
 use crate::config::{AgentStatus, Config};
 use crate::connection::ws_client::OutboundFrame;
 use crate::host::ipc::IpcLine;
+use crate::permissions::Module;
+
+/// Connections whose process runs as the user signed in on the console.
+///
+/// With fast user switching several users have a companion at once. Only the one
+/// on screen speaks and listens for the device; otherwise two would answer the
+/// same file or terminal request. While nobody is signed in on the console (for
+/// example during a Remote Desktop session) every companion counts.
+#[derive(Clone, Default)]
+pub(super) struct ConsoleCompanions(Arc<Mutex<HashSet<uuid::Uuid>>>);
+
+impl ConsoleCompanions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<uuid::Uuid>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Update this connection's entry; returns whether somebody else is on screen.
+    fn off_screen(&self, client: uuid::Uuid, pipe: &NamedPipeServer) -> bool {
+        use crate::input::clipboard::session;
+        if session::pipe_user_session(pipe).is_some() {
+            self.lock().insert(client);
+            return false;
+        }
+        let mut on_screen = self.lock();
+        on_screen.remove(&client);
+        // The capture worker is in the console session but is no user's process.
+        !on_screen.is_empty() && session::pipe_session(pipe) != Some(session::active_console())
+    }
+}
+
+/// Forgets a connection's [`ConsoleCompanions`] entry when it ends.
+struct ConsoleEntry<'a>(&'a CompanionLink);
+
+impl Drop for ConsoleEntry<'_> {
+    fn drop(&mut self) {
+        self.0
+            .console_companions
+            .lock()
+            .remove(&self.0.clipboard_client);
+    }
+}
 
 /// The service-side state one companion connection talks to.
 pub(super) struct CompanionLink {
@@ -22,6 +65,8 @@ pub(super) struct CompanionLink {
     pub shared_cfg: Arc<Mutex<Config>>,
     pub config_changed_tx: watch::Sender<u64>,
     pub ws_status: Arc<Mutex<AgentStatus>>,
+    pub live: super::host_commands::Live,
+    pub console_companions: ConsoleCompanions,
     pub clipboard_routes: Arc<Mutex<crate::input::clipboard::session::Routes>>,
     pub clipboard_client: uuid::Uuid,
     /// Whether the peer is one of our own agent binaries, decided while the
@@ -46,6 +91,9 @@ pub(super) async fn serve_companion(
     let mut status_ticker = tokio::time::interval(Duration::from_millis(900));
     status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_status_line = String::new();
+    let _console_entry = ConsoleEntry(&link);
+    // `None` until the first tick, which also replays what is being watched.
+    let mut off_screen: Option<bool> = None;
     loop {
         tokio::select! {
             // `read_until` appends, so keeping `buf` across iterations makes this
@@ -64,12 +112,16 @@ pub(super) async fn serve_companion(
                 if buf.is_empty() { continue; }
 
                 if let Some(line) = IpcLine::from_slice(&buf) {
-                    handle_companion_line(&link, line, reader.get_ref()).await;
+                    let muted = off_screen.unwrap_or(false);
+                    handle_companion_line(&link, line, reader.get_ref(), muted).await;
                 }
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Ok(text) => {
+                        if off_screen == Some(true) && !reaches_everyone(&text) {
+                            continue;
+                        }
                         if forward_server_command(&link, text, reader.get_mut()).await.is_break() {
                             break;
                         }
@@ -87,6 +139,9 @@ pub(super) async fn serve_companion(
                     .lock()
                     .map(|s| s.clone())
                     .unwrap_or_else(|e| e.into_inner().clone());
+                if !matches!(status_snapshot, AgentStatus::Connected) {
+                    link.live.clear();
+                }
                 let line = IpcLine::ws_status(&status_snapshot).to_line();
                 if line != last_status_line {
                     let pipe = reader.get_mut();
@@ -97,14 +152,51 @@ pub(super) async fn serve_companion(
                     let _ = pipe.flush().await;
                     last_status_line = line;
                 }
+
+                let now_off_screen =
+                    link.console_companions.off_screen(link.clipboard_client, reader.get_ref());
+                let before = off_screen.replace(now_off_screen);
+                if before == Some(now_off_screen) {
+                    continue;
+                }
+                let replay = if now_off_screen {
+                    vec![ServerCommand::StopAudio.to_value().to_string()]
+                } else {
+                    // A new worker needs the capture; a companion ignores it, and
+                    // one that merely came back on screen has nothing to restart.
+                    let capture = before.is_none().then(|| link.live.capture()).flatten();
+                    capture.into_iter().chain(link.live.audio()).collect()
+                };
+                for command in replay {
+                    if forward_server_command(&link, command, reader.get_mut()).await.is_break() {
+                        return;
+                    }
+                }
             }
         }
     }
 }
 
+/// Whether an off-screen companion still needs this command: the policies it
+/// enforces, and everything that only stops or configures something.
+fn reaches_everyone(text: &str) -> bool {
+    let command = serde_json::from_str(text)
+        .map(|value| ServerCommand::parse(&value))
+        .unwrap_or(ServerCommand::Unknown);
+    matches!(
+        command.module(),
+        None | Some(Module::AppPolicy | Module::NetworkPolicy)
+    )
+}
+
 /// Act on one line from the companion: config reload/persist requests, or a
 /// frame to forward to the server.
-async fn handle_companion_line(link: &CompanionLink, line: IpcLine, pipe: &NamedPipeServer) {
+async fn handle_companion_line(
+    link: &CompanionLink,
+    line: IpcLine,
+    pipe: &NamedPipeServer,
+    off_screen: bool,
+) {
     let CompanionLink {
         to_ws_tx,
         shared_cfg,
@@ -144,6 +236,7 @@ async fn handle_companion_line(link: &CompanionLink, line: IpcLine, pipe: &Named
                 Err(e) => warn!("Failed to persist config from user session: {e:#}"),
             }
         }
+        _ if off_screen => {}
         other => {
             if let Some(frame) = other.into_outbound() {
                 if let OutboundFrame::Text(ref text) = frame {

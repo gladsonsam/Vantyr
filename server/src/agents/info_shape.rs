@@ -65,7 +65,15 @@ pub struct AgentCapabilityInfo {
     pub screen_h264: Option<String>,
     pub audio_capture: Option<String>,
     pub remote_input: Option<String>,
+    /// Presses keys by their place on the keyboard, and Ctrl+Alt+Del.
+    pub remote_keyboard: Option<String>,
+    /// Can keep the person at the device from using its mouse and keyboard.
+    pub block_input: Option<String>,
     pub clipboard: Option<String>,
+    /// Pictures, and telling when the clipboard changes.
+    pub clipboard_sync: Option<String>,
+    /// Puts uploads named `__desktop__/<name>` on the desktop.
+    pub desktop_upload: Option<String>,
     pub keyboard_monitor: Option<String>,
     pub url_tracking: Option<String>,
     pub active_window: Option<String>,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { DisplayedRemoteFrame } from "@/features/remote/hooks/useMjpegFrames";
 import type { RemoteKeyboardHandle } from "@/features/remote/components/RemoteSoftwareKeyboard";
+import { pastedContent, type ClipboardSync } from "@/features/remote/lib/clipboardSync";
 import { controlGeometryAvailable } from "@/features/remote/lib/remoteFrame";
 import { RemoteHeldInput } from "@/features/remote/lib/remoteHeldInput";
 import {
@@ -9,6 +10,7 @@ import {
   isModifierKey,
   keyDownAction,
 } from "@/features/remote/lib/remoteKeys";
+import { isApplePlatform, RemoteKeyboard } from "@/features/remote/lib/remoteKeyboard";
 import { remoteImagePoint } from "@/features/remote/lib/remotePointer";
 import {
   clampPan,
@@ -49,6 +51,9 @@ function pointerToImageCoords(
   );
 }
 
+/** Some browsers send no paste event while their clipboard is empty. */
+const PASTE_EVENT_MS = 150;
+
 type Gesture = {
   id: number;
   start: Point;
@@ -79,6 +84,9 @@ export function useRemoteInput({
   beforeDisplayRef,
   layout,
   onScreenGesture,
+  physicalKeys,
+  clipboard,
+  onFiles,
 }: {
   agentId: string;
   sendWsMessage: (msg: unknown) => void;
@@ -96,6 +104,12 @@ export function useRemoteInput({
   layout: { fullscreen: boolean; pseudoFs: boolean; aspectRatio: string | null };
   /** A click on the screen: the user gesture a failed keyboard lock needs to be retried. */
   onScreenGesture?: () => void;
+  /** The device presses keys by their place on the keyboard; older ones take named keys and text. */
+  physicalKeys: boolean;
+  /** Pasting goes through the device's clipboard; null when it can only be typed. */
+  clipboard: ClipboardSync | null;
+  /** Files dropped or pasted on the screen; null when the device cannot take them. */
+  onFiles: ((files: File[]) => void) | null;
 }) {
   const { surface, inputStamp, verifiedNow } = frames;
   const lastPresentedIdentity = useRef<string | null>(null);
@@ -109,6 +123,10 @@ export function useRemoteInput({
   const pendingMoveRef = useRef<Point | null>(null);
   const [heldInputValue] = useState(() => new RemoteHeldInput());
   const heldInput = useRef(heldInputValue);
+  const [keyboard] = useState(() => new RemoteKeyboard(isApplePlatform()));
+  const pasteTimer = useRef<number>(undefined);
+  /** Keys typed while a paste is on its way to the device; they come after it. */
+  const waitingKeys = useRef<Record<string, unknown>[] | null>(null);
   const inputEnabledRef = useRef(false);
   const [touchMode, setTouchMode] = useState<TouchMode>("direct");
   const [touchAction, setTouchAction] = useState<TouchAction>("tap");
@@ -131,6 +149,7 @@ export function useRemoteInput({
     return () => {
       // Cancel any pending rAF move flush on unmount.
       if (rafMoveRef.current) cancelAnimationFrame(rafMoveRef.current);
+      window.clearTimeout(pasteTimer.current);
     };
   }, []);
 
@@ -178,9 +197,11 @@ export function useRemoteInput({
     if (rafMoveRef.current != null) cancelAnimationFrame(rafMoveRef.current);
     rafMoveRef.current = null;
     pendingMoveRef.current = null;
+    waitingKeys.current = null;
+    keyboard.releaseAll().forEach((cmd) => ctrl(cmd, true));
     heldInput.current.releaseAll().forEach((cmd) => ctrl(cmd, true));
     inputContext.current = null;
-  }, [ctrl, keyboardRef]);
+  }, [ctrl, keyboard, keyboardRef]);
   useLayoutEffect(() => {
     beforeDisplayRef.current = (frame) => {
       const g = frame?.geometry;
@@ -503,9 +524,72 @@ export function useRemoteInput({
     return () => el.removeEventListener("wheel", onWheelNative);
   }, [inputEnabled, touchAction, ctrl, overlayRef]);
 
+  const sendKeys = useCallback(
+    (commands: Record<string, unknown>[]) => {
+      if (waitingKeys.current) waitingKeys.current.push(...commands);
+      else commands.forEach((cmd) => ctrl(cmd));
+    },
+    [ctrl],
+  );
+
+  /** Bring this computer's clipboard to the device and paste it there, or type it. */
+  const paste = useCallback(
+    async (data: DataTransfer | null) => {
+      const pasted = data ? pastedContent(data) : ({ kind: "content", content: null } as const);
+      if (pasted.kind === "files") {
+        if (onFiles) onFiles(pasted.files);
+        else setInputError("This device can’t take pasted files.");
+        return;
+      }
+      const { content } = pasted;
+      const text = content && "text" in content ? content.text : "";
+      if (!clipboard || !physicalKeys) {
+        releaseHeldInput();
+        if (text) sendText(text);
+        else if (content) setInputError("This device can’t take pasted pictures.");
+        return;
+      }
+      if (waitingKeys.current) return;
+      const keys = keyboard.paste();
+      const waiting: Record<string, unknown>[] = [];
+      waitingKeys.current = waiting;
+      let shared = true;
+      try {
+        await clipboard.send(content);
+      } catch {
+        shared = false;
+      }
+      // Control ended meanwhile, and with it everything that was waiting.
+      if (waitingKeys.current !== waiting) return;
+      waitingKeys.current = null;
+      if (shared) keys.forEach((cmd) => ctrl(cmd));
+      else if (text) {
+        // The sign-in screen and admin prompts take typing only.
+        releaseHeldInput();
+        sendText(text);
+      } else setInputError("Couldn’t paste the picture.");
+      waiting.forEach((cmd) => ctrl(cmd));
+    },
+    [clipboard, ctrl, keyboard, onFiles, physicalKeys, releaseHeldInput, sendText],
+  );
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (!inputEnabledRef.current || e.nativeEvent.isComposing) return;
+      if (physicalKeys) {
+        // The browser answers with a paste event that carries the clipboard.
+        if (keyboard.isPaste(e.nativeEvent)) {
+          window.clearTimeout(pasteTimer.current);
+          pasteTimer.current = window.setTimeout(() => void paste(null), PASTE_EVENT_MS);
+          return;
+        }
+        const commands = keyboard.keyDown(e.nativeEvent);
+        if (commands) {
+          e.preventDefault();
+          sendKeys(commands);
+          return;
+        }
+      }
       // Let the browser deliver a paste event containing the text explicitly
       // pasted by the user. Do not forward Ctrl/Meta+V to the remote clipboard.
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
@@ -525,19 +609,20 @@ export function useRemoteInput({
         sendText(action.text);
       }
     },
-    [ctrl, sendText, releaseHeldInput],
+    [ctrl, keyboard, paste, physicalKeys, sendKeys, sendText, releaseHeldInput],
   );
 
   const handleKeyUp = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (!inputEnabledRef.current) return;
       e.preventDefault();
+      if (physicalKeys) sendKeys(keyboard.keyUp(e.nativeEvent));
       if (isModifierKey(e.key)) {
         if (heldInput.current.keyUp(e.key.toLowerCase()))
           ctrl({ type: "KeyUp", key: e.key.toLowerCase() });
       }
     },
-    [ctrl],
+    [ctrl, keyboard, physicalKeys, sendKeys],
   );
 
   return {
@@ -570,10 +655,16 @@ export function useRemoteInput({
       onPaste: (event: React.ClipboardEvent<HTMLDivElement>) => {
         if (!inputEnabledRef.current) return;
         event.preventDefault();
-        releaseHeldInput();
-        const text = event.clipboardData.getData("text/plain");
-        if (text) sendText(text);
-        else setInputError("Only text can be pasted here. Use file transfer for images and files.");
+        window.clearTimeout(pasteTimer.current);
+        void paste(event.clipboardData);
+      },
+      onDragOver: (event: React.DragEvent) => {
+        if (onFiles && event.dataTransfer.types.includes("Files")) event.preventDefault();
+      },
+      onDrop: (event: React.DragEvent) => {
+        if (!onFiles || event.dataTransfer.files.length === 0) return;
+        event.preventDefault();
+        onFiles([...event.dataTransfer.files]);
       },
       onKeyDown: handleKeyDown,
       onKeyUp: handleKeyUp,

@@ -1,21 +1,40 @@
-//! Windows remote input: physical cursor placement and toast notifications.
+//! Windows remote input: physical cursor placement, the keyboard, blocking local
+//! input and toast notifications.
 
 use anyhow::{Context, Result};
-use enigo::Enigo;
+use enigo::{Coordinate, Enigo, Mouse};
 use tracing::warn;
 
+mod keyboard;
 mod toast;
+
+pub(super) use keyboard::Keyboard;
 
 const MAX_NOTIFY_TITLE_CHARS: usize = 64;
 const MAX_NOTIFY_MESSAGE_CHARS: usize = 256;
 
 /// Place the cursor in physical pixels, bypassing per-monitor DPI scaling.
-pub(super) fn move_absolute(_enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+pub(super) fn move_absolute(enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)
             .context("physical cursor movement failed")?;
     }
-    Ok(())
+    // Placing the cursor is not input to Windows. A move by nothing is: it wakes
+    // a sleeping display and tells the window underneath.
+    enigo
+        .move_mouse(0, 0, Coordinate::Rel)
+        .context("mouse movement failed")
+}
+
+pub(super) fn type_text(_enigo: &mut Enigo, text: &str) -> Result<()> {
+    keyboard::type_text(text)
+}
+
+/// Ignore the device's own mouse and keyboard, or stop doing so. Windows ends it
+/// by itself when this thread ends or somebody there presses Ctrl+Alt+Del.
+pub(super) fn block_local_input(block: bool) -> Result<()> {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::BlockInput(block) }
+        .context("BlockInput failed")
 }
 
 /// Show the server's `Notify` message as a toast.

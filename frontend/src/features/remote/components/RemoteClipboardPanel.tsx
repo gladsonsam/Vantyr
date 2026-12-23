@@ -28,7 +28,7 @@ function authorized(status: DeviceModuleStatus): boolean {
 /** Never display arbitrary transport errors: clipboard providers may echo content. */
 function operationError(error: unknown): string {
   if (isApiError(error)) {
-    if (error.status === 413) return "Text exceeds 64 KiB.";
+    if (error.status === 413) return "That text is too long for the clipboard.";
     if (error.status === 403 || error.status === 409) return "Access denied or control ended.";
     if (error.status === 501 || error.status === 503) return "Device clipboard unavailable.";
   }
@@ -221,7 +221,7 @@ function ClipboardContent({ agentId, controlToken, supported }: ClipboardPanelPr
     }
     return true;
   };
-  const oversized = () => setError("Text exceeds 64 KiB.");
+  const oversized = () => setError("That text is too long for the clipboard.");
   const loadBrowser = () =>
     void run("Reading…", async (_signal, current) => {
       try {

@@ -22,8 +22,8 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(15);
 pub const MIN_LEASE_TTL: Duration = Duration::from_secs(1);
 pub const MAX_LEASE_TTL: Duration = Duration::from_secs(30);
 
-// Mirrors `viewer::ws`'s SpecialKey whitelist. Fixed bitset: client strings are never stored.
-const HELD_KEYS: &[&str] = &[
+/// The keys the agent knows by name (`"key"`): its `SpecialKey`.
+const SPECIAL_KEYS: &[&str] = &[
     "enter",
     "backspace",
     "tab",
@@ -57,20 +57,49 @@ const HELD_KEYS: &[&str] = &[
     "meta",
     "capslock",
 ];
-fn tracked_key(key: &str) -> bool {
-    HELD_KEYS.contains(&key)
+
+/// The key of a `KeyDown` / `KeyUp`: a special key by `"key"`, or any key of the
+/// keyboard by `"code"`. Known names only, so client strings are never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyName {
+    field: &'static str,
+    name: &'static str,
+}
+
+impl KeyName {
+    pub(crate) fn of(command: &Value) -> Option<Self> {
+        match (command.get("key"), command.get("code")) {
+            (Some(key), None) => {
+                let key = key.as_str()?;
+                let name = SPECIAL_KEYS.iter().find(|&&k| k == key)?;
+                Some(Self { field: "key", name })
+            }
+            (None, Some(code)) => {
+                let key = vantyr_protocol::keys::physical_key(code.as_str()?)?;
+                Some(Self {
+                    field: "code",
+                    name: key.code,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_special(self) -> bool {
+        self.field == "key"
+    }
 }
 
 /// Whether `command` is one of the releases this module can emit when draining held input:
-/// a `KeyUp` of a tracked key or a `MouseUp` of a known button at a valid position. Server-only
-/// cleanup delivery accepts nothing else.
+/// a `KeyUp` of a known key, a `MouseUp` of a known button at a valid position, or the end of
+/// blocking the device's own input. Server-only cleanup delivery accepts nothing else.
 pub(crate) fn is_cleanup_command(command: &Value) -> bool {
-    let key_ok = command["key"].as_str().is_some_and(tracked_key);
     let button_ok = command["button"]
         .as_str()
         .is_some_and(|b| BUTTONS.contains(&b));
     match command["type"].as_str() {
-        Some("KeyUp") => key_ok,
+        Some("KeyUp") => KeyName::of(command).is_some(),
+        Some("BlockInput") => command["enabled"] == false,
         Some("MouseUp") => {
             button_ok
                 && ["x", "y"].iter().all(|k| {
@@ -165,8 +194,11 @@ pub struct Transition<T> {
 
 #[derive(Debug, Default)]
 struct HeldInput {
-    keys: u64,
+    /// In the order they went down; each key at most once.
+    keys: Vec<KeyName>,
     buttons: [Option<(i32, i32)>; 3],
+    /// The device's own mouse and keyboard are blocked.
+    blocking: bool,
 }
 impl HeldInput {
     fn position(cmd: &Value) -> Result<(i32, i32), LeaseError> {
@@ -189,16 +221,16 @@ impl HeldInput {
     fn track(&mut self, cmd: &Value) -> Result<(), LeaseError> {
         match cmd["type"].as_str() {
             Some(kind @ ("KeyDown" | "KeyUp")) => {
-                let key = cmd["key"].as_str().ok_or(LeaseError::InvalidHeldInput)?;
-                let index = HELD_KEYS
-                    .iter()
-                    .position(|&k| k == key)
-                    .ok_or(LeaseError::InvalidHeldInput)?;
+                let key = KeyName::of(cmd).ok_or(LeaseError::InvalidHeldInput)?;
+                self.keys.retain(|held| *held != key);
                 if kind == "KeyDown" {
-                    self.keys |= 1u64 << index;
-                } else {
-                    self.keys &= !(1u64 << index);
+                    self.keys.push(key);
                 }
+            }
+            Some("BlockInput") => {
+                self.blocking = cmd["enabled"]
+                    .as_bool()
+                    .ok_or(LeaseError::InvalidHeldInput)?;
             }
             Some(kind @ ("MouseDown" | "MouseUp")) => {
                 // Validate before mutating, so a rejected command cannot alter cleanup.
@@ -226,15 +258,18 @@ impl HeldInput {
     }
     fn drain(self) -> Vec<Value> {
         let mut out = Vec::new();
-        for (index, key) in HELD_KEYS.iter().enumerate() {
-            if self.keys & (1u64 << index) != 0 {
-                out.push(json!({"type": "KeyUp", "key": key}));
-            }
+        for key in self.keys {
+            let mut release = json!({"type": "KeyUp"});
+            release[key.field] = key.name.into();
+            out.push(release);
         }
         for (index, point) in self.buttons.into_iter().enumerate() {
             if let Some((x, y)) = point {
                 out.push(json!({"type": "MouseUp", "button": BUTTONS[index], "x": x, "y": y}));
             }
+        }
+        if self.blocking {
+            out.push(json!({"type": "BlockInput", "enabled": false}));
         }
         out
     }

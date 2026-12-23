@@ -15,9 +15,13 @@ import {
   capabilityAvailable,
   capabilityFullySupported,
   capabilityStatus,
+  type CapabilityKey,
 } from "@/features/agent-detail/lib/agentCapabilities";
 import { useDeviceModuleGrants } from "@/features/agent-settings/useDeviceModuleGrants";
+import { useClipboardSync } from "@/features/remote/hooks/useClipboardSync";
+import type { ClipboardSync } from "@/features/remote/lib/clipboardSync";
 import { useDesktopAudio } from "@/features/remote/hooks/useDesktopAudio";
+import { useDesktopUpload } from "@/features/remote/hooks/useDesktopUpload";
 import { useFullscreen } from "@/features/remote/hooks/useFullscreen";
 import { useImmersiveChrome } from "@/features/remote/hooks/useImmersiveChrome";
 import type { DisplayedRemoteFrame } from "@/features/remote/hooks/useMjpegFrames";
@@ -36,13 +40,20 @@ import type { RemoteKeyboardHandle } from "./RemoteSoftwareKeyboard";
 import type { DevicePicture } from "@/features/devices/lib/devicePicture";
 import { ScreenViewport } from "./ScreenViewport";
 import { StreamToolbar } from "./StreamToolbar";
-import { StreamToolsSheet } from "./StreamToolsSheet";
+import { StreamToolsSheet, type SystemKey } from "./StreamToolsSheet";
 import "./screen-remote.css";
 
 /** A stream that has shown nothing by now is not going to. */
 const FIRST_PICTURE_MS = 12_000;
 const LIVE_SCREEN_OFF =
   "Live screen is off on this device. Turn it on in the Vantyr app there (Settings → Modules).";
+
+const SYSTEM_KEYS: Record<SystemKey, Record<string, unknown>[]> = {
+  "ctrl-alt-del": [{ type: "CtrlAltDel" }],
+  windows: keyCombination("MetaLeft"),
+  "alt-tab": keyCombination("AltLeft", "Tab"),
+  "task-manager": keyCombination("ControlLeft", "ShiftLeft", "Escape"),
+};
 
 interface ScreenTabProps {
   agentId: string;
@@ -132,13 +143,16 @@ export function ScreenTab({
     getCaptureStamp: frames.leaseStamp,
   });
   const inputEnabled = remoteControlAllowed && lease.token !== null;
-  const releaseLease = lease.release;
+  const { release: releaseLease, pause: pauseLease } = lease;
   const keyboardCapture = useRemoteKeyboardCapture({
     controlling: inputEnabled,
     canControl: remoteControlAllowed,
     nativeFullscreen: fullscreen,
     pseudoFs,
   });
+  const controlToken = inputEnabled ? lease.token : null;
+  const clipboard = useClipboardSync(agentId, controlToken, access.clipboardSync);
+  const desktopUpload = useDesktopUpload(agentId, sendWsMessage, access.desktopUpload);
   const input = useRemoteInput({
     agentId,
     sendWsMessage,
@@ -152,7 +166,16 @@ export function ScreenTab({
     beforeDisplayRef,
     layout: { fullscreen, pseudoFs, aspectRatio: stream.aspectRatio },
     onScreenGesture: keyboardCapture.retry,
+    physicalKeys: supports(agentInfo, "remote_keyboard"),
+    clipboard,
+    onFiles: desktopUpload.upload,
   });
+  const blockInput = useBlockInput(
+    agentId,
+    supports(agentInfo, "block_input"),
+    controlToken,
+    input.ctrl,
+  );
   const { ctrl, releaseHeldInput, setInputError, touchAction } = input;
   const pointerEnabled = inputEnabled && frames.verified;
   const audio = useDesktopAudio({
@@ -194,14 +217,15 @@ export function ScreenTab({
   const applyMonitor = useCallback(
     (next: number) => {
       abortStream();
-      releaseLease();
+      // The server switches displays only while nobody has control; it comes back on the new one.
+      pauseLease();
       changeMonitor(next);
     },
-    [abortStream, releaseLease, changeMonitor],
+    [abortStream, pauseLease, changeMonitor],
   );
   const reconnectStream = () => {
     abortStream();
-    releaseLease();
+    pauseLease();
     setInputError("");
     stream.restart();
   };
@@ -247,6 +271,8 @@ export function ScreenTab({
       stream={stream}
       lease={lease}
       input={input}
+      clipboard={clipboard}
+      blockInput={blockInput}
       audio={audio}
       sound={sound}
       fullscreenControl={{
@@ -322,6 +348,7 @@ export function ScreenTab({
         showCursor: showTrackpadCursor(input.touchMode, input.cursorPreview),
         cursorRef: input.cursorMarkerRef,
       }}
+      note={desktopUpload.note}
     >
       {remoteTools}
       <NotificationDialog
@@ -333,6 +360,49 @@ export function ScreenTab({
       />
     </ScreenViewport>
   );
+}
+
+function keyCombination(...codes: string[]) {
+  return [
+    ...codes.map((code) => ({ type: "KeyDown", code })),
+    ...[...codes].reverse().map((code) => ({ type: "KeyUp", code })),
+  ];
+}
+
+function systemKeys(info: AgentInfo | null | undefined): "windows" | "other" | null {
+  if (!supports(info, "remote_keyboard")) return null;
+  return capabilityStatus(info, "platform")?.toLowerCase() === "linux" ? "other" : "windows";
+}
+
+/** The panel is for moving text by hand, where the two clipboards are not kept the same. */
+function needsClipboardPanel(controlling: boolean, clipboard: ClipboardSync | null): boolean {
+  // Browsers offer theirs to secure pages only.
+  return controlling && !(clipboard && "clipboard" in navigator);
+}
+
+/** Whether the device says it can do this; older ones do not know the newer things. */
+function supports(info: AgentInfo | null | undefined, key: CapabilityKey): boolean {
+  return capabilityStatus(info, key)?.toLowerCase() === "supported";
+}
+
+/** Keeps the device's own mouse and keyboard blocked for as long as it is controlled. */
+function useBlockInput(
+  agentId: string,
+  supported: boolean,
+  token: string | null,
+  ctrl: (cmd: Record<string, unknown>) => void,
+) {
+  const [blockedOn, setBlockedOn] = useState<string | null>(null);
+  const enabled = blockedOn === agentId;
+  const change = (next: boolean) => {
+    setBlockedOn(next ? agentId : null);
+    if (!next) ctrl({ type: "BlockInput", enabled: false });
+  };
+  useEffect(() => {
+    // The device unblocks whenever control ends, so ask again each time it comes back.
+    if (supported && enabled && token) ctrl({ type: "BlockInput", enabled: true });
+  }, [supported, enabled, token, ctrl]);
+  return supported ? { enabled, onChange: change } : null;
 }
 
 /** The stream claims to be running but has shown nothing for too long. */
@@ -369,6 +439,12 @@ function useScreenAccess({
   const liveScreenOff = grants.granted("live_screen") === false;
   const remoteInputAvailable = remoteInputAllowed(agentInfo, grants.granted("remote_input"));
   const streamEnabled = streamActive && screenAvailable && !liveScreenOff;
+  const clipboardSync =
+    supports(agentInfo, "clipboard") &&
+    supports(agentInfo, "clipboard_sync") &&
+    grants.granted("clipboard") !== false;
+  const desktopUpload =
+    canOperate && supports(agentInfo, "desktop_upload") && grants.granted("files") !== false;
   return {
     canOperate,
     blockedByRole,
@@ -377,6 +453,8 @@ function useScreenAccess({
     liveScreenOff,
     remoteInputAvailable,
     streamEnabled,
+    clipboardSync,
+    desktopUpload,
   };
 }
 
@@ -501,6 +579,8 @@ interface ScreenToolsProps {
   stream: ReturnType<typeof useScreenStream>;
   lease: ReturnType<typeof useRemoteControlLease>;
   input: ReturnType<typeof useRemoteInput>;
+  clipboard: ClipboardSync | null;
+  blockInput: ReturnType<typeof useBlockInput>;
   audio: ReturnType<typeof useDesktopAudio>;
   sound: ReturnType<typeof useSoundPreference>;
   /** "Fullscreen also takes control" setting. */
@@ -550,6 +630,8 @@ function ScreenTools({
   stream,
   lease,
   input,
+  clipboard,
+  blockInput,
   audio,
   sound,
   fullscreenControl,
@@ -604,6 +686,13 @@ function ScreenTools({
   const closeTools = () => {
     setToolsOpen(false);
     setClipboardOpen(false);
+  };
+  const pressSystemKey = (key: SystemKey) => {
+    releaseHeldInput();
+    SYSTEM_KEYS[key].forEach((cmd) => ctrl(cmd));
+    closeTools();
+    // What comes next is typed there, once the sheet has given the focus back.
+    window.setTimeout(() => overlayRef.current?.focus());
   };
   const toggleAudio = () => {
     // Remember the choice: stopping means "off" from now on, starting means "on".
@@ -685,7 +774,7 @@ function ScreenTools({
         clipboard={{
           ref: clipboardTrigger,
           open: toolsOpen && clipboardOpen,
-          enabled: inputEnabled,
+          enabled: needsClipboardPanel(inputEnabled, clipboard),
           onOpen: () => {
             releaseHeldInput();
             setKeyboardOpen(false);
@@ -734,7 +823,7 @@ function ScreenTools({
           }}
           clipboard={{
             open: clipboardOpen,
-            supported: capabilityStatus(agentInfo, "clipboard")?.toLowerCase() === "supported",
+            supported: supports(agentInfo, "clipboard"),
           }}
           onKey={(key) => ctrl({ type: "KeyPress", key })}
           onClipboardShortcut={(key) => {
@@ -743,6 +832,9 @@ function ScreenTools({
             ctrl({ type: "KeyChar", char: key });
             ctrl({ type: "KeyUp", key: "control" });
           }}
+          systemKeys={systemKeys(agentInfo)}
+          onSystemKey={pressSystemKey}
+          blockInput={blockInput}
           view={{
             enabled: streamEnabled,
             zoom: input.zoom,

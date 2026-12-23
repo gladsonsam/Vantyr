@@ -1,4 +1,5 @@
-//! Explicit, private, connection- and lease-fenced text clipboard RPCs.
+//! Private, connection- and lease-fenced clipboard RPCs: read, write, and wait for a
+//! change, for text and pictures.
 use crate::platform::audit;
 use crate::{
     agents::modules::CommandDenied, control::runtime::ControlRuntime,
@@ -18,11 +19,18 @@ use std::{
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
-use vantyr_protocol::commands::{ClipboardRequest, ClipboardWrite};
+use vantyr_protocol::commands::{ClipboardRead, ClipboardRequest, ClipboardWrite};
 use vantyr_protocol::ServerCommand;
 
-pub const MAX_TEXT_BYTES: usize = 64 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// A picture as base64 PNG; the agent allows 6 MiB before encoding.
+const MAX_PNG_CHARS: usize = 8 * 1024 * 1024;
+/// The largest request: a picture, or text whose every byte JSON escapes.
+pub(super) const MAX_BODY_BYTES: usize = MAX_PNG_CHARS + 64 * 1024;
+/// Covers the picture's way over a slow line besides the agent's own few seconds.
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// The agent gives up on a watch a little earlier, answering "no change".
+const WATCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // No Debug: clipboard data must never enter logs through a pending request.
 pub(crate) struct PendingClipboard {
@@ -30,7 +38,7 @@ pub(crate) struct PendingClipboard {
     owner: LeaseOwner,
     token: Uuid,
     deadline: Instant,
-    /// Contains only command type, request id, and grant generation; never text.
+    /// The command without its content.
     fence: Value,
     sender: Option<oneshot::Sender<Value>>,
 }
@@ -40,6 +48,9 @@ pub struct Request {
     action: String,
     control_token: Uuid,
     text: Option<String>,
+    png: Option<String>,
+    /// `watch`: the clipboard revision already seen.
+    after: Option<u64>,
 }
 fn denied(message: &str) -> CommandDenied {
     CommandDenied::new(
@@ -48,15 +59,56 @@ fn denied(message: &str) -> CommandDenied {
         Some(crate::agents::modules::Module::Clipboard),
     )
 }
+fn text_ok(text: &str) -> bool {
+    text.len() <= MAX_TEXT_BYTES && !text.contains('\0')
+}
+fn png_ok(png: &str) -> bool {
+    png.len() <= MAX_PNG_CHARS
+        && png
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
 impl Request {
     fn command(&self, id: Uuid) -> Result<ServerCommand, CommandDenied> {
-        match (self.action.as_str(), self.text.as_deref()) {
-            ("read", None) => Ok(ServerCommand::ClipboardRead(ClipboardRequest::new(id))),
-            ("write", Some(text)) if text.len() <= MAX_TEXT_BYTES && !text.contains('\0') =>
-                Ok(ServerCommand::ClipboardWrite(ClipboardWrite::new(id, text))),
-            _ => Err(CommandDenied::new("invalid_request", "Use read without text, or write with text of at most 65,536 UTF-8 bytes and no NUL characters.", None)),
+        match (self.action.as_str(), &self.text, &self.png, self.after) {
+            ("read", None, None, None) => {
+                Ok(ServerCommand::ClipboardRead(ClipboardRead::now(id)))
+            }
+            ("watch", None, None, after) => {
+                Ok(ServerCommand::ClipboardRead(ClipboardRead::watch(id, after)))
+            }
+            ("write", Some(text), None, None) if text_ok(text) => {
+                Ok(ServerCommand::ClipboardWrite(ClipboardWrite::text(id, text)))
+            }
+            ("write", None, Some(png), None) if png_ok(png) => {
+                Ok(ServerCommand::ClipboardWrite(ClipboardWrite::png(id, png)))
+            }
+            _ => Err(CommandDenied::new(
+                "invalid_request",
+                "Use read or watch without content, or write with text of at most 1 MiB and no NUL characters, or with a base64 PNG of at most 8 MiB.",
+                None,
+            )),
         }
     }
+}
+/// What of the agent's answer goes to the dashboard: known fields within bounds, or
+/// `None` when they are not.
+fn content(command: &Value, answer: &Value) -> Option<Value> {
+    let mut reply = json!({"ok": true});
+    if let Some(revision) = answer["revision"].as_u64() {
+        reply["revision"] = revision.into();
+    }
+    if command["type"] != "ClipboardRead" {
+        return Some(reply);
+    }
+    match (answer["text"].as_str(), answer["png"].as_str()) {
+        (Some(text), None) if text_ok(text) => reply["text"] = text.into(),
+        (None, Some(png)) if png_ok(png) => reply["png"] = png.into(),
+        // Nothing new, or nothing that can be shared.
+        (None, None) if command["watch"] == true => {}
+        _ => return None,
+    }
+    Some(reply)
 }
 impl AppState {
     fn clipboard_valid_locked(&self, control: &mut ControlRuntime, p: &PendingClipboard) -> bool {
@@ -133,22 +185,12 @@ impl AppState {
         let reply = if !self.clipboard_valid_locked(&mut control, &p) {
             json!({"ok":false,"error":"Clipboard permission, connection, or control lease was revoked."})
         } else if value["ok"] == true {
-            if p.fence["type"] == "ClipboardRead" {
-                match value["text"]
-                    .as_str()
-                    .filter(|t| t.len() <= MAX_TEXT_BYTES && !t.contains('\0'))
-                {
-                    Some(text) => json!({"ok":true,"text":text}),
-                    None => {
-                        json!({"ok":false,"error":"Agent returned invalid or oversized clipboard text."})
-                    }
-                }
-            } else {
-                json!({"ok":true})
-            }
+            content(&p.fence, &value).unwrap_or_else(|| {
+                json!({"ok":false,"error":"Agent returned invalid or oversized clipboard content."})
+            })
         } else {
             // Fixed error vocabulary: never relay arbitrary clipboard-bearing agent strings.
-            json!({"ok":false,"error":"Agent could not access clipboard text; permission may have been revoked or the desktop clipboard may be unavailable."})
+            json!({"ok":false,"error":"Agent could not access the clipboard; permission may have been revoked or the desktop clipboard may be unavailable."})
         };
         if let Some(tx) = p.sender.take() {
             let _ = tx.send(reply);
@@ -176,8 +218,10 @@ impl Drop for WaiterGuard {
     }
 }
 /// One audit row per HTTP request, written on drop so a disconnected client is
-/// still recorded. Records direction and byte length only, never clipboard text.
+/// still recorded. Records direction and byte length only, never clipboard content.
+/// A watch that brought nothing leaves no row.
 struct ClipboardAudit {
+    watch: bool,
     state: Arc<AppState>,
     actor: String,
     agent: Uuid,
@@ -208,6 +252,9 @@ impl ClipboardAudit {
 }
 impl Drop for ClipboardAudit {
     fn drop(&mut self) {
+        if self.watch && self.bytes.is_none() {
+            return;
+        }
         let (status, detail) = self.detail();
         let pool = self.state.db.clone();
         let actor = std::mem::take(&mut self.actor);
@@ -238,13 +285,18 @@ pub async fn http(
         state: state.clone(),
         actor: user.username.clone(),
         agent,
+        watch: request.action == "watch",
         direction: match request.action.as_str() {
-            "read" => "read",
+            "read" | "watch" => "read",
             "write" => "write",
             _ => "invalid",
         },
         // Write length is known up front; read length is set from the reply.
-        bytes: request.text.as_ref().map(String::len),
+        bytes: request
+            .text
+            .as_ref()
+            .or(request.png.as_ref())
+            .map(String::len),
         http_status: None,
     };
     let response = exchange(agent, state, &user, request, &mut audit).await;
@@ -262,6 +314,7 @@ async fn exchange(
         return denied("Operator permission is required.").response();
     }
     let id = Uuid::new_v4();
+    let watch = request.action == "watch";
     let command = match request.command(id) {
         Ok(c) => c,
         Err(e) => return crate::error::api_json_error(StatusCode::BAD_REQUEST, e.code, &e.error),
@@ -284,12 +337,14 @@ async fn exchange(
             Err(e) => return e.response(),
         };
         let mut fence = authorized.clone();
-        fence.as_object_mut().unwrap().remove("text");
+        for content in ["text", "png"] {
+            fence.as_object_mut().unwrap().remove(content);
+        }
         let p = PendingClipboard {
             agent,
             owner,
             token: request.control_token,
-            deadline: Instant::now() + TIMEOUT,
+            deadline: Instant::now() + if watch { WATCH_TIMEOUT } else { TIMEOUT },
             fence,
             sender: Some(tx),
         };
@@ -297,7 +352,12 @@ async fn exchange(
             return denied("Control lease, connection, or device permission is no longer valid.")
                 .response();
         }
-        if control.clipboard.len() >= 128 || control.clipboard.values().any(|p| p.agent == agent) {
+        // One watch may wait while a read or write goes on.
+        let busy = control
+            .clipboard
+            .values()
+            .any(|p| p.agent == agent && (p.fence["watch"] == true) == watch);
+        if control.clipboard.len() >= 128 || busy {
             return crate::error::api_json_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "clipboard_busy",
@@ -318,7 +378,7 @@ async fn exchange(
         state: state.clone(),
         id,
     };
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut tick = tokio::time::interval(Duration::from_millis(if watch { 250 } else { 50 }));
     loop {
         tokio::select! {
             reply = &mut rx => {
@@ -330,12 +390,12 @@ async fn exchange(
                 if !valid { return denied("Clipboard request expired or its control lease, connection, or permission was revoked.").response(); }
                 return match reply {
                     Ok(value) if value["ok"] == true => {
-                        if let Some(text) = value["text"].as_str() {
-                            audit.bytes = Some(text.len());
+                        if let Some(content) = value["text"].as_str().or(value["png"].as_str()) {
+                            audit.bytes = Some(content.len());
                         }
                         Json(value).into_response()
                     }
-                    _ => crate::error::api_json_error(StatusCode::BAD_GATEWAY,"clipboard_failed","Agent could not access bounded clipboard text."),
+                    _ => crate::error::api_json_error(StatusCode::BAD_GATEWAY,"clipboard_failed","The device clipboard could not be used, or holds nothing that can be shared."),
                 };
             },
             _ = tick.tick() => {

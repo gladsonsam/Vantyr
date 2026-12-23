@@ -2,7 +2,8 @@
 //! ([`ControlCommand`]) and the mapping of its key names to `enigo` keys.
 
 use enigo::{Button, Key};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use vantyr_protocol::keys::PhysicalKey;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire types (deserialised from inbound JSON)
@@ -119,6 +120,22 @@ pub(super) fn special_key_to_enigo(k: SpecialKey) -> Key {
     }
 }
 
+/// The key of a `KeyDown` / `KeyUp`: `"key"` names one of the special keys,
+/// `"code"` any key of the keyboard by its browser `KeyboardEvent.code`.
+#[derive(Debug, Deserialize)]
+pub enum KeyTarget {
+    #[serde(rename = "key")]
+    Special(SpecialKey),
+    #[serde(rename = "code", deserialize_with = "physical_key")]
+    Physical(PhysicalKey),
+}
+
+fn physical_key<'de, D: Deserializer<'de>>(d: D) -> Result<PhysicalKey, D::Error> {
+    let code = String::deserialize(d)?;
+    vantyr_protocol::keys::physical_key(&code)
+        .ok_or_else(|| serde::de::Error::custom("unknown keyboard key"))
+}
+
 /// A control command received from the server over the WebSocket.
 ///
 /// Serde's **internally tagged** representation uses the `"type"` field to
@@ -181,12 +198,23 @@ pub enum ControlCommand {
     /// Press **and release** a special key in a single atomic operation.
     KeyPress { key: SpecialKey },
 
-    /// **Press** (hold) a special key — use `KeyUp` to release.
-    /// Primarily used to engage modifier keys before sending a `KeyChar`.
-    KeyDown { key: SpecialKey },
+    /// **Press** (hold) a key — use `KeyUp` to release.
+    KeyDown {
+        #[serde(flatten)]
+        key: KeyTarget,
+        /// What a physical key printed for the viewer, whose layout may differ.
+        #[serde(default, rename = "char")]
+        printed: Option<char>,
+        /// The viewer held AltGr for that character: it is no Ctrl+Alt shortcut.
+        #[serde(default)]
+        altgr: bool,
+    },
 
-    /// **Release** a previously held special key.
-    KeyUp { key: SpecialKey },
+    /// **Release** a previously held key.
+    KeyUp {
+        #[serde(flatten)]
+        key: KeyTarget,
+    },
 
     /// Press and release a **single Unicode character** as a physical key event.
     ///
@@ -199,7 +227,45 @@ pub enum ControlCommand {
         character: char,
     },
 
+    /// Keep the person at the device from using its mouse and keyboard until told
+    /// otherwise, or until control ends.
+    BlockInput { enabled: bool },
+
+    /// Ctrl+Alt+Del. Linux only: on Windows the service asks for it.
+    CtrlAltDel,
+
     // ── System ────────────────────────────────────────────────────────────────
     /// Display a Windows toast notification on the agent machine.
     Notify { title: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn keys_are_named_or_physical() {
+        let parse = |v| serde_json::from_value::<ControlCommand>(v);
+        assert!(matches!(
+            parse(json!({"type": "KeyDown", "key": "control", "x": 1})),
+            Ok(ControlCommand::KeyDown {
+                key: KeyTarget::Special(SpecialKey::Control),
+                printed: None,
+                altgr: false
+            })
+        ));
+        let Ok(ControlCommand::KeyDown {
+            key: KeyTarget::Physical(key),
+            printed: Some('@'),
+            altgr: true,
+        }) = parse(json!({"type": "KeyDown", "code": "KeyQ", "char": "@", "altgr": true}))
+        else {
+            panic!("not a physical key");
+        };
+        assert_eq!(key.code, "KeyQ");
+        assert!(parse(json!({"type": "KeyUp", "code": "KeyQ"})).is_ok());
+        assert!(parse(json!({"type": "KeyUp", "code": "nope"})).is_err());
+        assert!(parse(json!({"type": "KeyUp"})).is_err());
+    }
 }

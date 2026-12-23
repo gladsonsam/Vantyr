@@ -23,6 +23,9 @@ const REMOTE_KEYS: [label: string, key: string][] = [
   ["→", "arrowright"],
 ];
 
+/** Shortcuts the browser or this computer would act on itself. */
+export type SystemKey = "ctrl-alt-del" | "windows" | "alt-tab" | "task-manager";
+
 /** Native selects stay native inside the modal dialog; styled with the same tokens as ui/Input. */
 const SELECT_CLASS =
   "h-9 w-full min-w-0 rounded-lg border border-input bg-input/30 px-2.5 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50";
@@ -48,6 +51,11 @@ type StreamToolsProps = {
   clipboard: { open: boolean; supported: boolean };
   onKey: (key: string) => void;
   onClipboardShortcut: (key: "c" | "v") => void;
+  /** Ctrl+Alt+Del and the other keys this computer keeps to itself; null for older devices. */
+  systemKeys: "windows" | "other" | null;
+  onSystemKey: (key: SystemKey) => void;
+  /** Ignore the mouse and keyboard at the device; null where that is not possible. */
+  blockInput: { enabled: boolean; onChange: (enabled: boolean) => void } | null;
   view: {
     enabled: boolean;
     zoom: number;
@@ -80,6 +88,9 @@ export function StreamToolsSheet({
   clipboard,
   onKey,
   onClipboardShortcut,
+  systemKeys,
+  onSystemKey,
+  blockInput,
   view,
   stream,
   audioNote,
@@ -106,7 +117,14 @@ export function StreamToolsSheet({
             fullscreenControl={fullscreenControl}
           />
           {control.inputEnabled ? (
-            <KeyTools onKey={onKey} onClipboardShortcut={onClipboardShortcut} onNotify={onNotify} />
+            <KeyTools
+              onKey={onKey}
+              onClipboardShortcut={onClipboardShortcut}
+              systemKeys={systemKeys}
+              onSystemKey={onSystemKey}
+              blockInput={blockInput}
+              onNotify={onNotify}
+            />
           ) : null}
           <TouchTools control={control} touch={touch} />
         </>
@@ -234,10 +252,41 @@ function ViewTools({
 function KeyTools({
   onKey,
   onClipboardShortcut,
+  systemKeys,
+  onSystemKey,
+  blockInput,
   onNotify,
-}: Pick<StreamToolsProps, "onKey" | "onClipboardShortcut" | "onNotify">) {
+}: Pick<
+  StreamToolsProps,
+  "onKey" | "onClipboardShortcut" | "systemKeys" | "onSystemKey" | "blockInput" | "onNotify"
+>) {
   return (
     <RemoteToolGroup title="Send to the device">
+      {systemKeys ? (
+        <div className="remote-tool-buttons">
+          {systemKeys === "windows" ? (
+            <>
+              <Button variant="outline" type="button" onClick={() => onSystemKey("ctrl-alt-del")}>
+                Ctrl+Alt+Del
+              </Button>
+              <Button
+                variant="outline"
+                type="button"
+                title="Presses Ctrl+Shift+Esc on the device"
+                onClick={() => onSystemKey("task-manager")}
+              >
+                Task Manager
+              </Button>
+            </>
+          ) : null}
+          <Button variant="outline" type="button" onClick={() => onSystemKey("windows")}>
+            {systemKeys === "windows" ? "Windows key" : "Super key"}
+          </Button>
+          <Button variant="outline" type="button" onClick={() => onSystemKey("alt-tab")}>
+            Alt+Tab
+          </Button>
+        </div>
+      ) : null}
       <div className="remote-shortcuts">
         {REMOTE_KEYS.map(([label, key]) => (
           <Button
@@ -274,6 +323,15 @@ function KeyTools({
           </Button>
         ) : null}
       </div>
+      {blockInput ? (
+        <label className="remote-tool-row">
+          Block the device’s mouse and keyboard
+          <Switch
+            checked={blockInput.enabled}
+            onCheckedChange={(next) => blockInput.onChange(next)}
+          />
+        </label>
+      ) : null}
     </RemoteToolGroup>
   );
 }

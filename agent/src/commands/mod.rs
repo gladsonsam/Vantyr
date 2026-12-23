@@ -154,6 +154,10 @@ pub fn handle_server_command(args: ServerCommandArgs<'_>) {
         ServerCommand::TerminalClose(cmd) => terminal::close(cmd),
         ServerCommand::RequestInfo => info::request_info(generation, out_tx),
         ServerCommand::LockHost => power::lock_host(),
+        // The Windows service does these itself (`host::service::host_commands`),
+        // so that they also work while nobody is signed in.
+        ServerCommand::RestartHost | ServerCommand::ShutdownHost
+            if crate::host::role::role() == crate::host::role::AgentRole::Companion => {}
         ServerCommand::RestartHost => power::restart_host(),
         ServerCommand::ShutdownHost => power::shutdown_host(),
         // UI/grant authentication belongs to this device. The remote password
@@ -198,6 +202,13 @@ pub fn handle_server_command(args: ServerCommandArgs<'_>) {
         // Remote input (MouseMove/Click/Key*/TypeText/…) falls through here.
         // Unknown types were denied by command_allowed above; `history_frame_ack`
         // is consumed by the agent loop before dispatch.
+        // Windows shows notifications only to the user whose process asks.
+        ServerCommand::Notify if crate::host::role::suppresses_capture_and_input() => {
+            crate::input::remote::notify(
+                val["title"].as_str().unwrap_or_default(),
+                val["message"].as_str().unwrap_or_default(),
+            );
+        }
         _ if crate::host::role::suppresses_capture_and_input() => {
             // Service-managed companion: the SYSTEM capture worker injects input
             // (and can drive the lock/sign-in desktop). Ignore here.

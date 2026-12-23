@@ -1,4 +1,4 @@
-//! One interactive agent per machine (Windows): a named global mutex.
+//! One interactive agent per signed-in user (Windows): a named mutex in the session.
 
 use tracing::{info, warn};
 
@@ -10,14 +10,14 @@ unsafe impl Sync for HeldHandle {}
 
 static USER_AGENT_MUTEX: std::sync::OnceLock<HeldHandle> = std::sync::OnceLock::new();
 
-/// Exit if another interactive agent already holds the `Global\VantyrAgentMain`
+/// Exit if another interactive agent in this session already holds the `Local\VantyrAgentMain`
 /// mutex; otherwise hold it for the life of the process.
 pub fn enforce_single_instance() {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
     use windows::Win32::System::Threading::CreateMutexW;
 
-    let name = crate::host::service::to_wide_z("Global\\VantyrAgentMain");
+    let name = crate::host::service::to_wide_z("Local\\VantyrAgentMain");
     let h: HANDLE = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.unwrap_or_default();
     if h.is_invalid() {
         warn!("CreateMutexW failed; continuing without single-instance guard.");

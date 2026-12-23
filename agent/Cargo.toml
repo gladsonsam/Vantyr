@@ -46,6 +46,9 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 # ── Input injection ───────────────────────────────────────────────────────────
 enigo = "0.6.1"
 
+# ── Clipboard ─────────────────────────────────────────────────────────────────
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+
 ## ── Tauri (webview settings window) ─────────────────────────────────────────
 ## Keeping the settings UI under cfg(windows) prevents pulling Linux GTK/WebKit
 ## dependency trees into Linux agent builds.
@@ -109,6 +112,9 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
+    "Win32_System_DataExchange",
+    # Ctrl+Alt+Del through sas.dll (host/service/host_commands.rs).
+    "Win32_System_LibraryLoader",
     # Secure/lock-screen capture: attach the capture worker's threads to the
     # desktop that currently owns input (Default vs. Winlogon).
     "Win32_System_StationsAndDesktops",

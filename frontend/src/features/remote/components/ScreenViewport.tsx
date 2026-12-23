@@ -56,6 +56,7 @@ export function ScreenViewport({
   still,
   failed,
   input,
+  note,
   children,
 }: {
   containerRef: RefObject<HTMLDivElement | null>;
@@ -76,6 +77,8 @@ export function ScreenViewport({
   /** No live picture is coming; without a still the stage shrinks to its message. */
   failed: boolean;
   input: ViewportInput;
+  /** Shown over the picture, for example how far a file is; empty for none. */
+  note: string;
   children: ReactNode;
 }) {
   const onBlur = (event: React.FocusEvent<HTMLDivElement>) => {
@@ -119,6 +122,11 @@ export function ScreenViewport({
         )}
 
         <InputOverlay input={input} />
+        {note && (
+          <p role="status" className="remote-screen-note">
+            {note}
+          </p>
+        )}
       </div>
 
       {children}

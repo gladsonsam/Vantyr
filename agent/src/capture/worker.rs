@@ -176,14 +176,16 @@ async fn run_session(input_tx: &std::sync::mpsc::Sender<String>) -> anyhow::Resu
                     info!("Capture worker: capture stopped (no viewers).");
                 }
             }
-            // Everything else the worker cares about is remote input; hand the raw
-            // JSON to the desktop-following input thread. Non-input commands simply
-            // fail to deserialize there and are ignored.
-            _ => {
+            // The service asks Windows for the first; the user's companion shows the other.
+            ServerCommand::CtrlAltDel | ServerCommand::Notify => {}
+            // Remote input: hand the raw JSON to the desktop-following input thread.
+            command if command.module() == Some(crate::permissions::Module::RemoteInput) => {
                 let mut input = val.clone();
                 input["__input_session"] = INPUT_SESSION.load(Ordering::SeqCst).into();
                 let _ = input_tx.send(input.to_string());
             }
+            // The rest is for the companion.
+            _ => {}
         }
     };
 
@@ -198,37 +200,91 @@ async fn run_session(input_tx: &std::sync::mpsc::Sender<String>) -> anyhow::Resu
     result
 }
 
-/// Owns the `InputController`, re-attaching to the input desktop as it changes.
+/// The input controller on whichever desktop has the input.
 ///
 /// `SetThreadDesktop` is rejected once a thread owns windows, and `Enigo` may
 /// create a message window bound to its desktop — so on every desktop switch we
 /// drop the controller *before* re-attaching, then build a fresh one on the new
 /// desktop.
-fn input_thread(rx: std::sync::mpsc::Receiver<String>) {
-    let mut attachment: Option<crate::capture::secure_desktop::DesktopAttachment> = None;
-    let mut controller: Option<InputController> = None;
+#[derive(Default)]
+struct DesktopInput {
+    attachment: Option<crate::capture::secure_desktop::DesktopAttachment>,
+    controller: Option<InputController>,
+}
 
+impl DesktopInput {
+    /// Move to the desktop that has the input now. `false` when it changed since the
+    /// last command, or cannot be reached.
+    fn follow(&mut self) -> bool {
+        let current = crate::capture::secure_desktop::input_desktop_name();
+        if let (Some(attached), Some(current), Some(_)) =
+            (&self.attachment, &current, &self.controller)
+        {
+            if attached.name() == current {
+                return true;
+            }
+        }
+        let first = self.attachment.is_none();
+        if !first {
+            crate::capture::geometry::invalidate_current();
+        }
+        self.release_all();
+        // Controller first so no window keeps us bound to the old desktop.
+        self.controller = None;
+        self.attachment = None;
+        match crate::capture::secure_desktop::attach_current_thread_to_input_desktop() {
+            Ok(attachment) => {
+                info!(
+                    "Capture worker: input attached to desktop '{}'.",
+                    attachment.name()
+                );
+                self.attachment = Some(attachment);
+            }
+            Err(e) => {
+                warn!("Capture worker: cannot attach input desktop: {e:#}");
+                return false;
+            }
+        }
+        match InputController::new() {
+            Ok(controller) => self.controller = Some(controller),
+            Err(e) => warn!("Capture worker: input controller init failed: {e:#}"),
+        }
+        first && self.controller.is_some()
+    }
+
+    fn release_all(&mut self) {
+        if let Some(controller) = self.controller.as_mut() {
+            controller.release_all();
+        }
+    }
+}
+
+/// Carries out input commands, one after the other, on the desktop that has the input.
+fn input_thread(rx: std::sync::mpsc::Receiver<String>) {
+    let mut desktop = DesktopInput::default();
     let mut previous_session = INPUT_SESSION.load(Ordering::SeqCst);
     loop {
         let session = INPUT_SESSION.load(Ordering::SeqCst);
         if session != previous_session {
-            if let Some(c) = controller.as_mut() {
-                c.release_all();
-            }
+            desktop.release_all();
             previous_session = session;
         }
-        if let Some(c) = controller.as_mut() {
+        if let Some(c) = desktop.controller.as_mut() {
             c.cleanup_revoked();
         }
         let json = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(json) => json,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Follow a lock or an admin prompt as it appears, or the first key there is lost.
+                if desktop.attachment.is_some() {
+                    desktop.follow();
+                }
+                continue;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if json == "__input_disconnect" {
-            if let Some(c) = controller.as_mut() {
-                c.release_all();
-            }
+            desktop.release_all();
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) else {
@@ -237,55 +293,15 @@ fn input_thread(rx: std::sync::mpsc::Receiver<String>) {
         if v["__input_session"].as_u64() != Some(INPUT_SESSION.load(Ordering::SeqCst)) {
             continue;
         }
-        let current = crate::capture::secure_desktop::input_desktop_name();
-        let need_reattach = match (attachment.as_ref(), current.as_ref()) {
-            (Some(a), Some(cur)) => a.name() != cur.as_str(),
-            _ => true,
-        };
-
-        if need_reattach {
-            let desktop_changed = attachment.is_some();
-            if desktop_changed {
-                crate::capture::geometry::invalidate_current();
-                if let Some(c) = controller.as_mut() {
-                    c.release_all();
-                }
-            }
-            // Drop controller first so no window keeps us bound to the old desktop.
-            controller = None;
-            attachment = None;
-            match crate::capture::secure_desktop::attach_current_thread_to_input_desktop() {
-                Ok(a) => {
-                    info!("Capture worker: input attached to desktop '{}'.", a.name());
-                    attachment = Some(a);
-                    match InputController::new() {
-                        Ok(c) => controller = Some(c),
-                        Err(e) => {
-                            warn!("Capture worker: input controller init failed: {e:#}");
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    // No reachable input desktop this instant; drop the command.
-                    warn!("Capture worker: cannot attach input desktop: {e:#}");
-                    continue;
-                }
-            }
-        }
-
-        // This command may refer to pixels from the previous desktop. Recheck
-        // geometry in the controller after the supervisor publishes a new frame;
-        // the command triggering a desktop handoff is never replayed there.
-        if need_reattach {
+        // A command sent just as the desktop changed was meant for the previous one.
+        if !desktop.follow() {
             continue;
         }
-
-        if let Some(ctrl) = controller.as_mut() {
+        if let Some(controller) = desktop.controller.as_mut() {
             if !crate::permissions::allowed(crate::permissions::Module::RemoteInput) {
                 continue;
             }
-            if let Err(e) = ctrl.handle_command(&json) {
+            if let Err(e) = controller.handle_command(&json) {
                 warn!("Capture worker: control command error: {e:#}");
             }
         }

@@ -86,3 +86,30 @@ export function saveDownloadedFile(path: string, parts: Uint8Array[]): void {
   link.click();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
 }
+
+/** Files uploaded under this go to the desktop of whoever is signed in, never over another file. */
+export const DESKTOP_PATH = "__desktop__/";
+
+/** Send a file as `WriteFileChunk` commands; the device answers with one `file_upload_result`. */
+export async function sendFileChunks(
+  file: Blob,
+  destPath: string,
+  send: (cmd: Record<string, unknown>) => void,
+  onProgress: (percent: number) => void,
+): Promise<void> {
+  const totalChunks = uploadChunkCount(file.size);
+  for (let i = 0; i < totalChunks; i++) {
+    const { start, end } = uploadChunkRange(i, file.size);
+    // The receiver requires ordered chunks; one read at a time bounds memory.
+    // react-doctor-disable-next-line react-doctor/async-await-in-loop
+    const buf = new Uint8Array(await file.slice(start, end).arrayBuffer());
+    send({
+      type: "WriteFileChunk",
+      path: destPath,
+      chunk_index: i,
+      total_chunks: totalChunks,
+      data: uint8ToBase64(buf),
+    });
+    onProgress(Math.round(((i + 1) / totalChunks) * 100));
+  }
+}

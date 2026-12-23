@@ -5,6 +5,10 @@ name: agent-test-build
 # touches the updater feed: the only output is a short-lived workflow artifact
 # holding the unsigned agent .exe, its SHA256 and a provenance record.
 #
+# Afterwards the exe is tried out for real on the runner's own desktop: screen,
+# keyboard, mouse, clipboard, sound, lock screen and Ctrl+Alt+Del
+# (tools/windows_agent_smoke.ts). Pictures and logs of that are kept too.
+#
 # Run manually from Actions, selecting the branch to build.
 on:
   workflow_dispatch:
@@ -122,4 +126,52 @@ jobs:
           name: vantyr-agent-test-${{ github.sha }}
           path: ${{ env.ARTIFACT_DIR }}
           if-no-files-found: error
+          retention-days: 3
+
+      - name: Add a virtual sound card
+        # The runner has none. A failure only skips the sound check. Not VB-Cable: what
+        # Windows plays on it cannot be recorded, it gives only silence.
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP\sound"
+          curl.exe -sSfL -o "$dir.zip" https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
+          if ((Get-FileHash "$dir.zip").Hash -ne 'fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520') { throw 'another file' }
+          Expand-Archive "$dir.zip" $dir
+          $driver = "$dir\Install\driver\x64"
+          # Its own signature has lapsed; the runner is in test mode and takes any trusted one.
+          $signer = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Vantyr CI' -CertStoreLocation Cert:\LocalMachine\My
+          Export-Certificate -Cert $signer -FilePath "$dir\signer.cer" | Out-Null
+          foreach ($store in 'Root', 'TrustedPublisher') {
+            Import-Certificate -FilePath "$dir\signer.cer" -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+          }
+          Set-AuthenticodeSignature "$driver\scream.cat" $signer -HashAlgorithm SHA256 | Out-Null
+          & "$dir\Install\helpers\devcon-x64.exe" install "$driver\Scream.inf" '*Scream'
+          Start-Service audiosrv
+
+      - name: Try the agent on this desktop
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'agent-smoke'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          "SMOKE_DIR=$out" >> $env:GITHUB_ENV
+          & "C:\Program Files\Git\usr\bin\openssl.exe" req -x509 -newkey rsa:2048 -nodes -days 2 `
+            -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' `
+            -keyout "$out\key.pem" -out "$out\cert.pem"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Import-Certificate -FilePath "$out\cert.pem" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          $exe = (Get-ChildItem $env:ARTIFACT_DIR -Filter '*.exe' | Select-Object -First 1).FullName
+          npx bun tools/windows_agent_smoke.ts $exe $out
+          exit $LASTEXITCODE
+
+      - name: Upload pictures and logs
+        if: always() && env.SMOKE_DIR != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: vantyr-agent-smoke-${{ github.sha }}
+          path: ${{ env.SMOKE_DIR }}
           retention-days: 3

@@ -421,21 +421,22 @@ fn arbitrary_keys_buttons_and_invalid_coordinates_cannot_grow_held_state() {
 
 #[test]
 fn all_valid_held_keys_and_buttons_have_a_fixed_maximum_cleanup_size() {
-    assert!(HELD_KEYS.len() <= 64);
     let mut state = ControlSessions::default();
     let agent = Uuid::new_v4();
     let a = owner();
     let now = Instant::now();
     let lease = grant(&mut state, agent, a, now);
-    for key in HELD_KEYS {
-        track(
-            &mut state,
-            agent,
-            a,
-            lease.token,
-            json!({"type":"KeyDown","key":key}),
-            now,
-        );
+    for key in SPECIAL_KEYS {
+        for _repeat in 0..3 {
+            track(
+                &mut state,
+                agent,
+                a,
+                lease.token,
+                json!({"type":"KeyDown","key":key}),
+                now,
+            );
+        }
     }
     for button in BUTTONS {
         track(
@@ -451,7 +452,7 @@ fn all_valid_held_keys_and_buttons_have_a_fixed_maximum_cleanup_size() {
         state.release(agent, a, lease.token, now).cleanup[0]
             .commands
             .len(),
-        HELD_KEYS.len() + BUTTONS.len()
+        SPECIAL_KEYS.len() + BUTTONS.len()
     );
 }
 

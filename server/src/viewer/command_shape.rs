@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+use crate::control::sessions::KeyName;
+
 const MAX_TYPE_TEXT_CHARS: usize = 2_000;
 const MAX_NOTIFY_TITLE_CHARS: usize = 64;
 const MAX_NOTIFY_MESSAGE_CHARS: usize = 256;
@@ -38,45 +40,16 @@ pub(super) fn is_valid(cmd_type: &str, cmd: &Value) -> bool {
         "TypeText" => cmd["text"]
             .as_str()
             .is_some_and(|s| s.chars().count() <= MAX_TYPE_TEXT_CHARS),
-        "KeyPress" | "KeyDown" | "KeyUp" => cmd["key"].as_str().is_some_and(|k| {
-            matches!(
-                k,
-                "enter"
-                    | "backspace"
-                    | "tab"
-                    | "escape"
-                    | "delete"
-                    | "insert"
-                    | "space"
-                    | "home"
-                    | "end"
-                    | "pageup"
-                    | "pagedown"
-                    | "arrowup"
-                    | "arrowdown"
-                    | "arrowleft"
-                    | "arrowright"
-                    | "f1"
-                    | "f2"
-                    | "f3"
-                    | "f4"
-                    | "f5"
-                    | "f6"
-                    | "f7"
-                    | "f8"
-                    | "f9"
-                    | "f10"
-                    | "f11"
-                    | "f12"
-                    | "control"
-                    | "alt"
-                    | "shift"
-                    | "meta"
-                    | "capslock"
-            )
-        }),
+        "KeyPress" => KeyName::of(cmd).is_some_and(KeyName::is_special),
+        "KeyUp" => KeyName::of(cmd).is_some(),
+        "KeyDown" => {
+            let char_ok = cmd.get("char").is_none_or(is_char);
+            let altgr_ok = cmd.get("altgr").is_none_or(Value::is_boolean);
+            KeyName::of(cmd).is_some() && char_ok && altgr_ok
+        }
+        "BlockInput" => cmd["enabled"].is_boolean(),
         // Single Unicode character key press — used for modifier+key combos.
-        "KeyChar" => cmd["char"].as_str().is_some_and(|s| s.chars().count() == 1),
+        "KeyChar" => is_char(&cmd["char"]),
         "Notify" => {
             let title_ok = cmd["title"]
                 .as_str()
@@ -131,9 +104,14 @@ pub(super) fn is_valid(cmd_type: &str, cmd: &Value) -> bool {
             let data_ok = dv.as_str().is_some() || dv.is_null();
             path_ok && chunks_ok && data_ok
         }
-        "RequestInfo" | "RestartHost" | "ShutdownHost" | "LockHost" | "CollectSoftware" => true,
+        "RequestInfo" | "RestartHost" | "ShutdownHost" | "LockHost" | "CtrlAltDel"
+        | "CollectSoftware" => true,
         _ => false,
     }
+}
+
+fn is_char(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| s.chars().count() == 1)
 }
 
 #[cfg(test)]

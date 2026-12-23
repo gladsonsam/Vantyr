@@ -36,7 +36,7 @@ pub enum ServerCommand {
 
     // ── Clipboard (the agent reads the raw JSON in `crate::input::clipboard`) ─
     #[serde(rename = "ClipboardRead")]
-    ClipboardRead(ClipboardRequest),
+    ClipboardRead(ClipboardRead),
     #[serde(rename = "ClipboardWrite")]
     ClipboardWrite(ClipboardWrite),
     #[serde(rename = "ClipboardCancel")]
@@ -140,6 +140,12 @@ pub enum ServerCommand {
     KeyChar,
     #[serde(rename = "TypeText")]
     TypeText,
+    /// Keep the person at the device from using its mouse and keyboard.
+    #[serde(rename = "BlockInput")]
+    BlockInput,
+    /// Ctrl+Alt+Del, which no program can type: the Windows service asks for it.
+    #[serde(rename = "CtrlAltDel")]
+    CtrlAltDel,
     #[serde(rename = "Notify")]
     Notify,
 
@@ -184,6 +190,8 @@ impl ServerCommand {
             | Self::KeyPress
             | Self::KeyChar
             | Self::TypeText
+            | Self::BlockInput
+            | Self::CtrlAltDel
             | Self::Notify => Module::RemoteInput,
             Self::TerminalStart(_) | Self::TerminalInput(_) | Self::TerminalResize(_) => {
                 Module::Terminal
@@ -319,7 +327,43 @@ impl HistoryFrameAck {
     }
 }
 
-/// `ClipboardRead` / `ClipboardCancel`.
+/// `ClipboardRead`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ClipboardRead {
+    #[serde(flatten)]
+    pub request: ClipboardRequest,
+    /// Answer only once the clipboard no longer has revision `after`. Without
+    /// `after`, answer at once with the current revision and no content.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub after: Option<u64>,
+}
+
+impl ClipboardRead {
+    /// What is on the clipboard now.
+    pub fn now(request_id: uuid::Uuid) -> Self {
+        Self {
+            request: ClipboardRequest::new(request_id),
+            ..Self::default()
+        }
+    }
+
+    /// The next change after revision `after`.
+    pub fn watch(request_id: uuid::Uuid, after: Option<u64>) -> Self {
+        Self {
+            request: ClipboardRequest::new(request_id),
+            watch: true,
+            after,
+        }
+    }
+}
+
+/// `ClipboardCancel`, and the id every clipboard command carries.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ClipboardRequest {
     #[serde(
@@ -338,7 +382,8 @@ impl ClipboardRequest {
     }
 }
 
-/// `ClipboardWrite`. `Debug` hides the text: clipboard data must not reach logs.
+/// `ClipboardWrite`: `text`, or `png` (base64) for a picture. `Debug` hides both:
+/// clipboard data must not reach logs.
 #[derive(Default, Serialize, Deserialize)]
 pub struct ClipboardWrite {
     #[serde(
@@ -353,6 +398,12 @@ pub struct ClipboardWrite {
         skip_serializing_if = "Option::is_none"
     )]
     pub text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub png: Option<String>,
 }
 
 impl std::fmt::Debug for ClipboardWrite {
@@ -360,15 +411,25 @@ impl std::fmt::Debug for ClipboardWrite {
         f.debug_struct("ClipboardWrite")
             .field("request_id", &self.request_id)
             .field("text", &self.text.as_ref().map(|_| "<redacted>"))
+            .field("png", &self.png.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
 
 impl ClipboardWrite {
-    pub fn new(request_id: uuid::Uuid, text: &str) -> Self {
+    pub fn text(request_id: uuid::Uuid, text: &str) -> Self {
         Self {
             request_id: Some(request_id),
             text: Some(text.to_owned()),
+            png: None,
+        }
+    }
+
+    pub fn png(request_id: uuid::Uuid, base64: &str) -> Self {
+        Self {
+            request_id: Some(request_id),
+            text: None,
+            png: Some(base64.to_owned()),
         }
     }
 }
@@ -782,6 +843,8 @@ mod tests {
         ("KeyPress", Module::RemoteInput),
         ("KeyChar", Module::RemoteInput),
         ("TypeText", Module::RemoteInput),
+        ("BlockInput", Module::RemoteInput),
+        ("CtrlAltDel", Module::RemoteInput),
         ("Notify", Module::RemoteInput),
         ("TerminalStart", Module::Terminal),
         ("TerminalInput", Module::Terminal),
@@ -1018,12 +1081,20 @@ mod tests {
     #[test]
     fn clipboard_commands_carry_the_request_id() {
         pin(
-            ServerCommand::ClipboardRead(ClipboardRequest::new(ID)),
+            ServerCommand::ClipboardRead(ClipboardRead::now(ID)),
             json!({ "type": "ClipboardRead", "request_id": ID_STR }),
         );
         pin(
-            ServerCommand::ClipboardWrite(ClipboardWrite::new(ID, "hi")),
+            ServerCommand::ClipboardRead(ClipboardRead::watch(ID, Some(7))),
+            json!({ "type": "ClipboardRead", "request_id": ID_STR, "watch": true, "after": 7 }),
+        );
+        pin(
+            ServerCommand::ClipboardWrite(ClipboardWrite::text(ID, "hi")),
             json!({ "type": "ClipboardWrite", "request_id": ID_STR, "text": "hi" }),
+        );
+        pin(
+            ServerCommand::ClipboardWrite(ClipboardWrite::png(ID, "aGk=")),
+            json!({ "type": "ClipboardWrite", "request_id": ID_STR, "png": "aGk=" }),
         );
         pin(
             ServerCommand::ClipboardCancel(ClipboardRequest::new(ID)),

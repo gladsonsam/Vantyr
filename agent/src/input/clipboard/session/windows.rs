@@ -1,6 +1,8 @@
 //! Win32 lookups for clipboard session routing: the active console session, a
 //! process's session, and the user behind a named-pipe client.
 
+use tokio::net::windows::named_pipe::NamedPipeServer;
+
 pub fn active_console() -> u32 {
     unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() }
 }
@@ -19,13 +21,26 @@ pub fn console_current(value: &serde_json::Value) -> bool {
     super::matches(pinned, pinned, active_console())
 }
 
-pub fn pipe_user_session(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> Option<u32> {
+/// The process connected to `pipe`.
+fn pipe_client(pipe: &NamedPipeServer) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
+    let mut pid = 0;
+    let handle = windows::Win32::Foundation::HANDLE(pipe.as_raw_handle());
+    unsafe { windows::Win32::System::Pipes::GetNamedPipeClientProcessId(handle, &mut pid) }.ok()?;
+    Some(pid)
+}
+
+/// The session the process connected to `pipe` runs in.
+pub fn pipe_session(pipe: &NamedPipeServer) -> Option<u32> {
+    process_session(pipe_client(pipe)?)
+}
+
+/// The console session, if the process connected to `pipe` belongs to its user.
+pub fn pipe_user_session(pipe: &NamedPipeServer) -> Option<u32> {
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
         System::{
-            Pipes::GetNamedPipeClientProcessId,
             RemoteDesktop::WTSQueryUserToken,
             Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
         },
@@ -58,8 +73,7 @@ pub fn pipe_user_session(pipe: &tokio::net::windows::named_pipe::NamedPipeServer
         .ok()?;
         Some(buffer)
     }
-    let mut pid = 0;
-    unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.ok()?;
+    let pid = pipe_client(pipe)?;
     let session = process_session(pid)?;
     let active = active_console();
     if !super::matches(Some(active), Some(session), active) {

@@ -69,9 +69,9 @@ pub(super) async fn capability_denial(
 pub(super) fn command_capability(cmd_type: &str) -> Option<&'static str> {
     match cmd_type {
         "MouseMove" | "MouseClick" | "MouseDoubleClick" | "MouseDown" | "MouseUp"
-        | "MouseScroll" | "TypeText" | "KeyPress" | "KeyDown" | "KeyUp" | "KeyChar" | "Notify" => {
-            Some("remote_input")
-        }
+        | "MouseScroll" | "TypeText" | "KeyPress" | "KeyDown" | "KeyUp" | "KeyChar"
+        | "CtrlAltDel" | "Notify" => Some("remote_input"),
+        "BlockInput" => Some("block_input"),
         "RestartHost" | "ShutdownHost" | "LockHost" => Some("system_control"),
         "CollectSoftware" => Some("software_inventory"),
         _ => None,

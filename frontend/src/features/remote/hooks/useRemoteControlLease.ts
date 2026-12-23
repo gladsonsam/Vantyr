@@ -30,6 +30,15 @@ function sameScope(
     a.captureIdentity === b.captureIdentity
   );
 }
+/** Refusals that pass by themselves right after the picture changed (sign-in, admin prompt). */
+const passing = (code: unknown) => /^(capture_|agent_offline)/.test(String(code));
+const RESUME_TRIES = 20;
+
+/**
+ * The exclusive right to control a device. Once taken, control is kept until `release`: when the
+ * connection drops, the tab was hidden or the screen switches to a sign-in or admin prompt, it is
+ * asked for again as soon as there is a picture.
+ */
 export function useRemoteControlLease(
   agentId: string,
   enabled: boolean,
@@ -58,6 +67,8 @@ export function useRemoteControlLease(
   const rejectedCapture = useRef<string | null>(null);
   const [rejectedSession, setRejectedSession] = useState<string | null>(null);
   const cancelled = useRef(new Map<string, string>());
+  /** Tries left to get control back after losing it; 0 while nobody asked for control. */
+  const resumes = useRef(0);
   const cancelPending = () => {
     if (pending.current) cancelled.current.set(pending.current.id, pending.current.agentId);
     pending.current = null;
@@ -89,7 +100,8 @@ export function useRemoteControlLease(
       ),
     [],
   );
-  const release = useCallback(() => {
+  /** Let go for now; control comes back with the next picture. */
+  const pause = useCallback(() => {
     const previous = current.current;
     current.current = null;
     cancelPending();
@@ -103,7 +115,11 @@ export function useRemoteControlLease(
         request_id: crypto.randomUUID(),
       });
   }, []);
-  const acquire = useCallback(() => {
+  const release = useCallback(() => {
+    resumes.current = 0;
+    pause();
+  }, [pause]);
+  const ask = useCallback(() => {
     if (!allowed.current || pending.current || current.current) return;
     const session = capture.current;
     if (session && rejectedCapture.current === session) return;
@@ -141,8 +157,21 @@ export function useRemoteControlLease(
       request_id: id,
     });
   }, [setError]);
+  const acquire = useCallback(() => {
+    resumes.current = 0;
+    ask();
+  }, [ask]);
+  const resume = useCallback(() => {
+    const ready = !document.hidden && stampGetter.current?.() !== null;
+    if (resumes.current > 0 && ready) ask();
+  }, [ask]);
   useEffect(() => {
     const fail = (message: string) => setError(message, agentId, captureSession, captureIdentity);
+    /** Control that was held comes back by itself; only a failed first attempt needs telling. */
+    const lose = (message: string) => {
+      pause();
+      if (resumes.current === 0) fail(message);
+    };
     const ownsScope = (value: CaptureScope) =>
       sameScope(value, { agentId, captureSession, captureIdentity });
     // A click may read a newly committed display before React renders its
@@ -179,12 +208,7 @@ export function useRemoteControlLease(
         current.current &&
         message.lease_token === current.current.token
       ) {
-        release();
-        fail(
-          typeof message.error === "string"
-            ? message.error
-            : "Control ended. Take control again to continue.",
-        );
+        pause();
         return;
       }
       if (!request || message.request_id !== request.id) return;
@@ -206,8 +230,7 @@ export function useRemoteControlLease(
         duration <= 30000
       ) {
         if (request.kind === "heartbeat" && message.lease_token !== current.current?.token) {
-          release();
-          fail("Control session changed. Take control again.");
+          lose("Control session changed. Take control again.");
           return;
         }
         // Count transit time against the local deadline; never extend from receipt alone.
@@ -227,11 +250,11 @@ export function useRemoteControlLease(
               lease_token: next.token,
               request_id: crypto.randomUUID(),
             });
-          release();
-          fail("Control confirmation arrived too late. Try again.");
+          lose("Control confirmation arrived too late. Try again.");
           return;
         }
         current.current = next;
+        resumes.current = RESUME_TRIES;
         setGrant(next);
         fail("");
       } else {
@@ -246,6 +269,11 @@ export function useRemoteControlLease(
             lease_token: message.lease_token,
             request_id: crypto.randomUUID(),
           });
+        if (resumes.current > 1 && (request.kind === "heartbeat" || passing(message.code))) {
+          resumes.current -= 1;
+          pause();
+          return;
+        }
         release();
         const mustReconnect =
           message.code === "capture_geometry_stale" ||
@@ -265,29 +293,25 @@ export function useRemoteControlLease(
         );
       }
     };
-    const onBlur = () => release();
     const onVisibility = () => {
-      if (document.hidden) release();
+      if (document.hidden) pause();
     };
     const onStatus = (status: WsStatus) => {
-      if (status !== "connected") release();
+      if (status !== "connected") pause();
     };
     const unsubscribeEvents = wsBus.subscribe(onEvent);
     const unsubscribeStatus = wsBus.subscribeStatus(onStatus);
-    window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     const timer = window.setInterval(() => {
       const now = performance.now(),
         active = current.current,
         request = pending.current;
       if (active && now >= active.deadline) {
-        release();
-        fail("Control expired. Take control again.");
+        lose("Control expired. Take control again.");
         return;
       }
       if (request && now - request.sentAt >= 5000) {
-        release();
-        fail("Control confirmation timed out. Try again.");
+        lose("Control confirmation timed out. Try again.");
         return;
       }
       if (active && !request && !document.hidden && active.deadline - now <= 10000) {
@@ -308,12 +332,13 @@ export function useRemoteControlLease(
           request_id: id,
         });
       }
+      resume();
     }, 500);
+    resume();
     return () => {
       window.clearInterval(timer);
       unsubscribeEvents();
       unsubscribeStatus();
-      window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibility);
       const previous = current.current;
       if (pending.current && ownsScope(pending.current)) cancelPending();
@@ -327,22 +352,9 @@ export function useRemoteControlLease(
         });
       }
     };
-  }, [agentId, captureSession, captureIdentity, release, setError, wsBus]);
-  useEffect(
-    () => () => {
-      const previous = current.current;
-      current.current = null;
-      cancelPending();
-      if (previous)
-        sendRef.current({
-          type: "control_release",
-          agent_id: previous.agentId,
-          lease_token: previous.token,
-          request_id: crypto.randomUUID(),
-        });
-    },
-    [],
-  );
+  }, [agentId, captureSession, captureIdentity, pause, release, resume, setError, wsBus]);
+  // Another device, or gone: nothing to come back to.
+  useEffect(() => release, [agentId, release]);
   // No lease is valid while disabled: drop the lease state during render. The
   // effect below only notifies the server, which React must not touch during render.
   if (!enabled && (grant !== null || acquiringScope !== null)) {
@@ -386,5 +398,6 @@ export function useRemoteControlLease(
         : "",
     acquire,
     release,
+    pause,
   };
 }

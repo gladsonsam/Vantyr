@@ -469,6 +469,21 @@
   font-size: 11px;
   pointer-events: none;
 }
+.remote-screen-note {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  max-width: calc(100% - 24px);
+  transform: translateX(-50%);
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--card) 90%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
 .remote-tools-sheet::backdrop {
   background: color-mix(in srgb, var(--background) 70%, transparent);
   backdrop-filter: blur(5px);

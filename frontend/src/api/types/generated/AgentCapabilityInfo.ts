@@ -3,4 +3,20 @@
 /**
  * Per-platform feature availability, each `"supported"`, `"unavailable"` or a platform note.
  */
-export type AgentCapabilityInfo = { platform?: string, session_type?: string, desktop?: string, screen_capture?: string, screen_live_tuning?: string, screen_h264?: string, audio_capture?: string, remote_input?: string, clipboard?: string, keyboard_monitor?: string, url_tracking?: string, active_window?: string, software_inventory?: string, terminal?: string, script_execution?: string, app_blocking?: string, network_blocking?: string, system_control?: string, };
+export type AgentCapabilityInfo = { platform?: string, session_type?: string, desktop?: string, screen_capture?: string, screen_live_tuning?: string, screen_h264?: string, audio_capture?: string, remote_input?: string, 
+/**
+ * Presses keys by their place on the keyboard, and Ctrl+Alt+Del.
+ */
+remote_keyboard?: string, 
+/**
+ * Can keep the person at the device from using its mouse and keyboard.
+ */
+block_input?: string, clipboard?: string, 
+/**
+ * Pictures, and telling when the clipboard changes.
+ */
+clipboard_sync?: string, 
+/**
+ * Puts uploads named `__desktop__/<name>` on the desktop.
+ */
+desktop_upload?: string, keyboard_monitor?: string, url_tracking?: string, active_window?: string, software_inventory?: string, terminal?: string, script_execution?: string, app_blocking?: string, network_blocking?: string, system_control?: string, };
