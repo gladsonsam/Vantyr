@@ -19,11 +19,3 @@ export function isAdminRole(role: DashboardRole | null | undefined): boolean {
 export function isOperatorRole(role: DashboardRole | null | undefined): boolean {
   return role === "operator" || role === "admin";
 }
-
-export function canOperate(role: DashboardRole | null | undefined): boolean {
-  return isOperatorRole(role);
-}
-
-export function canAdmin(role: DashboardRole | null | undefined): boolean {
-  return isAdminRole(role);
-}

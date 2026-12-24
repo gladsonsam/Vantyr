@@ -304,11 +304,6 @@ export interface DnsRefreshResult {
   cooldown_secs: number;
 }
 
-export interface DnsCacheClearBody {
-  /** Must equal the saved config version (409 `expected_config_version is stale; …` otherwise). */
-  expected_config_version: number;
-}
-
 /**
  * A queued cache clear. Within the 60 second cooldown the existing token comes back with
  * `created: false`, possibly for an earlier `config_version`; poll status for exactly this

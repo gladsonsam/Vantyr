@@ -7,19 +7,19 @@
 pub mod eval;
 pub mod http_policy;
 pub mod model;
-pub mod store;
 
 pub use eval::{evaluate, requires_http_inspection, EvaluationContext};
 pub use model::*;
-pub use store::{Actor, AuthError, PolicyStore, PublicationStatus, PublishedPolicy};
+
+/// Longest retention of network events. Unlike other retention settings there is
+/// no `0 = unlimited` here.
+pub const MAX_NETWORK_EVENT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::thread;
     use uuid::Uuid;
 
     fn ts(s: &str) -> DateTime<Utc> {
@@ -41,7 +41,6 @@ mod tests {
     struct Fixture {
         household: Household,
         parent: Person,
-        child: Person,
         pc: Device,
         tablet: Device,
         tv: Device,
@@ -62,12 +61,6 @@ mod tests {
             household_id,
             display_name: "Parent".into(),
             login_links: vec!["oidc:parent".into()],
-        };
-        let child = Person {
-            id: Uuid::new_v4(),
-            household_id,
-            display_name: "Child".into(),
-            login_links: vec![],
         };
         let pc = Device {
             id: Uuid::new_v4(),
@@ -132,7 +125,6 @@ mod tests {
         Fixture {
             household,
             parent,
-            child,
             pc,
             tablet,
             tv,
@@ -522,32 +514,6 @@ mod tests {
         );
     }
 
-    fn actor(f: &Fixture, roles: &[Role]) -> Actor {
-        Actor {
-            id: Uuid::new_v4(),
-            household_id: f.household.id,
-            roles: roles.iter().copied().collect(),
-        }
-    }
-
-    fn credential(
-        f: &Fixture,
-        worker: &str,
-        commands: &[GatewayCommand],
-        now: DateTime<Utc>,
-    ) -> GatewayCredential {
-        GatewayCredential {
-            id: Uuid::new_v4(),
-            household_id: f.household.id,
-            gateway_id: worker.to_owned(),
-            secret_hash: "$argon2id$test".into(),
-            issued_at: now - chrono::Duration::minutes(1),
-            expires_at: now + chrono::Duration::hours(1),
-            revoked_at: None,
-            allowed_commands: commands.iter().copied().collect(),
-        }
-    }
-
     fn scheduled_policy(interval: &str, timezone: &str, at: DateTime<Utc>) -> (Fixture, Policy) {
         let f = fixture(at);
         let mut p = policy(&f, at, vec![], vec![]);
@@ -721,307 +687,6 @@ mod tests {
         let d = evaluate(&p, &ctx);
         assert!(!d.allow);
         assert_eq!(d.reason_code, "household_mismatch");
-    }
-
-    #[test]
-    fn publish_needs_privilege_and_runtime_ack_is_credential_only() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let initial = policy(&f, now, vec![], vec![]);
-        let store = PolicyStore::new(initial.clone()).unwrap();
-        let viewer = actor(&f, &[Role::Viewer]);
-        let admin = actor(&f, &[Role::NetworkAdmin]);
-        let events_reader = actor(&f, &[Role::NetworkEvents]);
-        let ack_cred = credential(&f, "dns-worker", &[GatewayCommand::AckPolicy], now);
-        let wrong_worker = credential(&f, "other-worker", &[GatewayCommand::AckPolicy], now);
-        let no_ack_command = credential(&f, "dns-worker", &[GatewayCommand::FetchPolicy], now);
-        let expired = GatewayCredential {
-            expires_at: now - chrono::Duration::seconds(1),
-            ..ack_cred.clone()
-        };
-        let revoked = GatewayCredential {
-            revoked_at: Some(now - chrono::Duration::seconds(1)),
-            ..ack_cred.clone()
-        };
-        let wrong_household = GatewayCredential {
-            household_id: Uuid::new_v4(),
-            ..ack_cred.clone()
-        };
-
-        let mut proposed = initial.clone();
-        proposed.revision = 2;
-        assert_eq!(
-            store.publish(&viewer, proposed.clone(), "dns-worker"),
-            Err(AuthError::Forbidden)
-        );
-        assert_eq!(store.publish(&admin, proposed.clone(), "dns-worker"), Ok(2));
-        assert_eq!(store.current().status, PublicationStatus::Proposed);
-        assert_eq!(
-            store.effective_policy().revision,
-            1,
-            "UI save alone is not enforcement"
-        );
-
-        assert_eq!(
-            store.ack(&ack_cred, now, 2, "dns-worker", false),
-            Err(AuthError::CanaryFailed)
-        );
-        assert_eq!(
-            store.ack(&wrong_worker, now, 2, "dns-worker", true),
-            Err(AuthError::WrongWorker)
-        );
-        assert_eq!(
-            store.ack(&no_ack_command, now, 2, "dns-worker", true),
-            Err(AuthError::InvalidCredential)
-        );
-        assert_eq!(
-            store.ack(&expired, now, 2, "dns-worker", true),
-            Err(AuthError::InvalidCredential)
-        );
-        assert_eq!(
-            store.ack(&revoked, now, 2, "dns-worker", true),
-            Err(AuthError::InvalidCredential)
-        );
-        assert_eq!(
-            store.ack(&wrong_household, now, 2, "dns-worker", true),
-            Err(AuthError::WrongHousehold)
-        );
-        assert_eq!(
-            store.ack(&ack_cred, now, 1, "dns-worker", true),
-            Err(AuthError::StaleRevision)
-        );
-        assert_eq!(
-            store.effective_policy().revision,
-            1,
-            "no bad ack may become effective"
-        );
-        store.ack(&ack_cred, now, 2, "dns-worker", true).unwrap();
-        assert_eq!(store.effective_policy().revision, 2);
-
-        // C1: rollback is propose-only; it cannot apply without the ack path.
-        let rolled = store
-            .rollback(&admin, now + chrono::Duration::minutes(2), "dns-worker")
-            .unwrap();
-        assert!(rolled > 2);
-        assert_eq!(store.current().status, PublicationStatus::RolledBack);
-        assert_eq!(
-            store.effective_policy().revision,
-            2,
-            "rollback must not self-apply"
-        );
-        store
-            .ack(&ack_cred, now, rolled, "dns-worker", true)
-            .unwrap();
-        assert_eq!(store.effective_policy().revision, rolled);
-
-        let event = Event {
-            id: Uuid::new_v4(),
-            occurred_at: now,
-            household_id: f.household.id,
-            device_id: f.pc.id,
-            person_id: None,
-            source: EventSource::Dns,
-            action: Action::DnsResolve {
-                name: "example.org".into(),
-            },
-            decision: evaluate(
-                &initial,
-                &EvaluationContext {
-                    now,
-                    device: &f.pc,
-                    session: None,
-                    assignments: &[],
-                    connections: &[],
-                    action: Action::DnsResolve {
-                        name: "example.org".into(),
-                    },
-                    heartbeat_ttl_secs: 90,
-                },
-            ),
-            evidence: EvidenceQuality::NetworkOnly,
-            correlation_id: None,
-            enforcing_component: "dns-worker".into(),
-        };
-        let report_cred = credential(&f, "dns-worker", &[GatewayCommand::ReportDecision], now);
-        assert_eq!(
-            store.record_event(&report_cred, now, f.household.id, event.clone()),
-            Ok(())
-        );
-        assert_eq!(
-            store.record_event(&ack_cred, now, f.household.id, event.clone()),
-            Err(AuthError::InvalidCredential)
-        );
-        assert_eq!(
-            store.record_event(&report_cred, now, Uuid::new_v4(), event),
-            Err(AuthError::WrongHousehold)
-        );
-        assert_eq!(store.events(&events_reader).unwrap().len(), 1);
-        assert!(store.events(&viewer).is_err());
-    }
-
-    #[test]
-    fn network_retention_is_bounded_at_bootstrap_and_publish() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let _ = &f.child;
-        let mut unlimited = policy(&f, now, vec![], vec![]);
-        unlimited.event_retention_secs = 0; // the server's "unlimited" convention
-        assert_eq!(
-            PolicyStore::new(unlimited.clone()).err(),
-            Some(AuthError::InvalidRetention)
-        );
-        let store = PolicyStore::new(policy(&f, now, vec![], vec![])).unwrap();
-        unlimited.revision = 2;
-        let admin = actor(&f, &[Role::NetworkAdmin]);
-        assert_eq!(
-            store.publish(&admin, unlimited, "dns-worker"),
-            Err(AuthError::InvalidRetention)
-        );
-    }
-
-    #[test]
-    fn household_scoped_grants_events_and_policies_are_isolated() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let other = fixture(now);
-        let store = PolicyStore::new(policy(&f, now, vec![], vec![])).unwrap();
-        let foreign_admin = actor(&other, &[Role::NetworkAdmin]);
-        let foreign_reader = actor(&other, &[Role::NetworkEvents]);
-
-        let mut foreign_policy = policy(&f, now, vec![], vec![]);
-        foreign_policy.revision = 2;
-        foreign_policy.household_id = other.household.id;
-        assert_eq!(
-            store.publish(
-                &actor(&f, &[Role::NetworkAdmin]),
-                foreign_policy,
-                "dns-worker"
-            ),
-            Err(AuthError::WrongHousehold)
-        );
-        let mut own_policy = policy(&f, now, vec![], vec![]);
-        own_policy.revision = 2;
-        assert_eq!(
-            store.publish(&foreign_admin, own_policy, "dns-worker"),
-            Err(AuthError::WrongHousehold)
-        );
-
-        let own_cred = credential(&f, "dns-worker", &[GatewayCommand::ReportDecision], now);
-        let foreign_cred = credential(&other, "dns-worker", &[GatewayCommand::ReportDecision], now);
-        let mut event = decision_event(&f, now);
-        event.household_id = other.household.id;
-        assert_eq!(
-            store.record_event(&own_cred, now, other.household.id, event.clone()),
-            Err(AuthError::WrongHousehold)
-        );
-        assert_eq!(
-            store.record_event(&foreign_cred, now, other.household.id, event),
-            Err(AuthError::WrongHousehold)
-        );
-
-        store
-            .record_event(&own_cred, now, f.household.id, decision_event(&f, now))
-            .unwrap();
-        assert_eq!(
-            store.events(&foreign_reader).err(),
-            Some(AuthError::WrongHousehold)
-        );
-    }
-
-    #[test]
-    fn rollback_revision_overflow_is_explicit() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let mut max = policy(&f, now, vec![], vec![]);
-        max.revision = u64::MAX;
-        let store = PolicyStore::new(max).unwrap();
-        assert_eq!(
-            store
-                .rollback(&actor(&f, &[Role::NetworkAdmin]), now, "dns-worker")
-                .err(),
-            Some(AuthError::RevisionOverflow)
-        );
-    }
-
-    #[test]
-    fn overlapping_publish_and_ack_keep_current_and_applied_consistent() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let store = Arc::new(PolicyStore::new(policy(&f, now, vec![], vec![])).unwrap());
-        let admin = actor(&f, &[Role::NetworkAdmin]);
-        let ack_cred = credential(&f, "race-worker", &[GatewayCommand::AckPolicy], now);
-        let writer_store = store.clone();
-        let writer = thread::spawn(move || {
-            for revision in 2..=200 {
-                let mut next = policy(&f, now, vec![], vec![]);
-                next.revision = revision;
-                writer_store
-                    .publish(&admin, next, "race-worker")
-                    .unwrap_or_else(|e| panic!("publish {revision}: {e:?}"));
-                writer_store
-                    .ack(&ack_cred, now, revision, "race-worker", true)
-                    .unwrap_or_else(|e| panic!("ack {revision}: {e:?}"));
-            }
-        });
-        let readers: Vec<_> = (0..3)
-            .map(|_| {
-                let s = store.clone();
-                thread::spawn(move || {
-                    let mut last = 0;
-                    for _ in 0..500 {
-                        let (current, applied) = s.snapshot();
-                        assert!(applied.revision >= last, "policy revision went backwards");
-                        last = applied.revision;
-                        assert!(
-                            applied.revision <= current.policy.revision,
-                            "applied newer than current"
-                        );
-                        if current.status == PublicationStatus::Applied {
-                            assert_eq!(applied.revision, current.policy.revision);
-                            if current.policy.revision > 1 {
-                                assert_eq!(current.expected_worker, "race-worker");
-                            }
-                        }
-                    }
-                })
-            })
-            .collect();
-        writer.join().unwrap();
-        for reader in readers {
-            reader.join().unwrap();
-        }
-        assert_eq!(store.effective_policy().revision, 200);
-    }
-
-    fn decision_event(f: &Fixture, now: DateTime<Utc>) -> Event {
-        Event {
-            id: Uuid::new_v4(),
-            occurred_at: now,
-            household_id: f.household.id,
-            device_id: f.pc.id,
-            person_id: None,
-            source: EventSource::Dns,
-            action: Action::DnsResolve {
-                name: "example.org".into(),
-            },
-            decision: evaluate(
-                &policy(f, now, vec![], vec![]),
-                &EvaluationContext {
-                    now,
-                    device: &f.pc,
-                    session: None,
-                    assignments: &[],
-                    connections: &[],
-                    action: Action::DnsResolve {
-                        name: "example.org".into(),
-                    },
-                    heartbeat_ttl_secs: 90,
-                },
-            ),
-            evidence: EvidenceQuality::NetworkOnly,
-            correlation_id: None,
-            enforcing_component: "dns-worker".into(),
-        }
     }
 
     fn path_rule(id: &str, effect: Effect, host: &str, path: &str, prefix: bool) -> Rule {
@@ -1440,10 +1105,6 @@ mod tests {
                 evaluate(&p, &http_ctx(&f, now, http_action("games.example", "/"))).reason_code,
                 "invalid_managed_device_profiles"
             );
-            assert!(matches!(
-                PolicyStore::new(p),
-                Err(AuthError::InvalidDeviceProfiles)
-            ));
         }
     }
 

@@ -88,27 +88,6 @@ pub struct CredentialScope {
     pub credential_version: u64,
 }
 
-/// Wi-Fi keys share maintained key custody, but cannot be substituted for a
-/// router credential or another creation plan's key.
-#[derive(Clone, Copy)]
-pub struct WifiKeyScope {
-    pub household_id: Uuid,
-    pub connection_id: Uuid,
-    pub plan_id: Uuid,
-}
-impl WifiKeyScope {
-    fn aad(self, key_id: Uuid) -> Result<Vec<u8>, CustodyError> {
-        if self.household_id.is_nil() || self.connection_id.is_nil() || self.plan_id.is_nil() {
-            return Err(CustodyError::InvalidScope);
-        }
-        let mut aad = b"vantyr/network-created-wifi-key/v1\0".to_vec();
-        for id in [self.household_id, self.connection_id, self.plan_id, key_id] {
-            aad.extend_from_slice(id.as_bytes());
-        }
-        Ok(aad)
-    }
-}
-
 impl CredentialScope {
     fn aad(self, key_id: Uuid) -> Result<Vec<u8>, CustodyError> {
         if self.household_id.is_nil()
@@ -235,14 +214,6 @@ impl ControllerCredentialStore {
 
     pub fn seal(&self, scope: CredentialScope, secret: &[u8]) -> Result<Vec<u8>, CustodyError> {
         self.seal_with_aad(scope.aad(self.key_id)?, secret)
-    }
-
-    pub fn unseal_wifi_key(
-        &self,
-        scope: WifiKeyScope,
-        envelope: &[u8],
-    ) -> Result<ControllerSecret, CustodyError> {
-        self.unseal_with_aad(scope.aad(self.key_id)?, envelope)
     }
 
     fn seal_with_aad(&self, aad: Vec<u8>, secret: &[u8]) -> Result<Vec<u8>, CustodyError> {
@@ -494,49 +465,6 @@ mod tests {
             connection_id: Uuid::new_v4(),
             credential_version: 1,
         }
-    }
-
-    #[test]
-    fn generated_wifi_keys_are_bound_to_plan_and_distinct_from_router_credentials() {
-        let directory = PrivateTestDirectory::new();
-        let store = ControllerCredentialStore::open_managed(&directory.0, &[]).unwrap();
-        let credential = scope();
-        let wifi = WifiKeyScope {
-            household_id: credential.household_id,
-            connection_id: credential.connection_id,
-            plan_id: Uuid::new_v4(),
-        };
-        let ciphertext = store
-            .seal_with_aad(
-                wifi.aad(store.key_id()).unwrap(),
-                b"random-generated-wifi-key",
-            )
-            .unwrap();
-        assert_eq!(
-            store.unseal_wifi_key(wifi, &ciphertext).unwrap().expose(),
-            b"random-generated-wifi-key"
-        );
-        assert!(store.unseal(credential, &ciphertext).is_err());
-        assert!(store
-            .unseal_wifi_key(
-                WifiKeyScope {
-                    plan_id: Uuid::new_v4(),
-                    ..wifi
-                },
-                &ciphertext
-            )
-            .is_err());
-        assert!(store
-            .unseal_wifi_key(
-                WifiKeyScope {
-                    household_id: Uuid::new_v4(),
-                    ..wifi
-                },
-                &ciphertext
-            )
-            .is_err());
-        let router = store.seal(credential, b"router-password").unwrap();
-        assert!(store.unseal_wifi_key(wifi, &router).is_err());
     }
 
     #[test]

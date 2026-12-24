@@ -9,18 +9,6 @@ publish = false
 name = "vantyr-dns"
 path = "src/bin/vantyr-dns.rs"
 
-[[bin]]
-name = "vantyr-dns-bundle-convert"
-path = "src/bin/vantyr-dns-bundle-convert.rs"
-
-[[bin]]
-name = "vantyr-dns-filter-repair"
-path = "src/bin/vantyr-dns-filter-repair.rs"
-
-[[bin]]
-name = "vantyr-dns-private-reverse-recover"
-path = "src/bin/vantyr-dns-private-reverse-recover.rs"
-
 [dependencies]
 vantyr-network-dns-settings = { path = "../network-dns-settings" }
 vantyr-network-policy          = { path = "../network-policy" }

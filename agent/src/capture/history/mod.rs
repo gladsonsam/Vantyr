@@ -7,7 +7,7 @@
 //! frames via an average-hash, extracts on-device OCR text (Windows.Media.Ocr),
 //! and hands each surviving frame to the agent loop for persistence on the server.
 //!
-//! Storage strategy (see docs/11-screen-history-plan.md): capture is *strategic*,
+//! Storage strategy: capture is *strategic*,
 //! not fixed-fps — the agent loop pauses this pipeline while the user is AFK by
 //! clearing the `active` flag, and the dedup step drops frames that didn't change.
 

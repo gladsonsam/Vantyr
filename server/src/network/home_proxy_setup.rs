@@ -164,25 +164,6 @@ async fn begin_inner(
     };
     make_link(state, home, issued, url)
 }
-pub(super) async fn begin_family(
-    state: &AppState,
-    family: &super::family_device_setup::FamilySession,
-    device: Uuid,
-    replace_existing: bool,
-) -> ApiResult<Created> {
-    let home = family.home();
-    super::home_network_scope::load(&state.db, home)
-        .await?
-        .ok_or_else(|| ApiError::conflict("Ask a parent to choose Home Wi-Fi first"))?;
-    let url = origin(state)?;
-    if !state.home_web_protection.can_setup(home) {
-        return Err(ApiError::conflict(
-            "Web protection needs a parent's attention",
-        ));
-    }
-    let issued = home_proxy::issue_family(&state.db, device, family, replace_existing).await?;
-    make_link(state, home, issued, url)
-}
 fn make_link(
     state: &AppState,
     home: Uuid,
@@ -308,9 +289,6 @@ async fn read_profile(
         &credential,
     )?;
     let saved = super::home_network_scope::load(&state.db, authorized.household_id).await?;
-    if authorized.family_setup && saved.is_none() {
-        return Err(ApiError::conflict("Home Wi-Fi needs a parent's attention"));
-    }
     let scope = saved.as_ref().map(|s| s.profile_scope()).transpose()?;
     Ok(private(
         Json(profile(&state, &connection, &credential, scope.as_ref())?).into_response(),
@@ -447,9 +425,6 @@ async fn handoff(
     }
     let connection = connection?;
     let saved = super::home_network_scope::load(&state.db, pending.home).await?;
-    if authorized.family_setup && saved.is_none() {
-        return Err(ApiError::conflict("Home Wi-Fi needs a parent's attention"));
-    }
     let (pending, continuation) = state
         .home_web_setup
         .consume(&request.token, pending.credential)

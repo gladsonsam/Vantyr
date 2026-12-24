@@ -442,26 +442,6 @@ impl<V: CandidateValidator> Fetcher<V> {
         }
     }
 
-    /// Refresh every enabled source that is due. This convenience path is
-    /// sequential (concurrency 1); the async worker uses the configured
-    /// semaphore for parallel refreshes up to `max_concurrency`.
-    pub async fn refresh_all(&self, force: bool) -> Vec<(String, Result<FetchOutcome, Error>)> {
-        let ids: Vec<String> = self
-            .states
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, s)| s.source.enabled)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut results = Vec::with_capacity(ids.len());
-        for id in ids {
-            let outcome = self.refresh(&id, force).await;
-            results.push((id, outcome));
-        }
-        results
-    }
-
     /// Explicit enable/disable. This returns immediately; it never waits for
     /// an in-flight refresh. A refresh already in flight re-checks `enabled`
     /// before promotion, so disabling cannot write new bytes afterwards.

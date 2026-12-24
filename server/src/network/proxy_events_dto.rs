@@ -82,8 +82,8 @@ fn bad(message: &'static str) -> ApiError {
 }
 
 fn max_observation_age() -> ChronoDuration {
-    let secs = i64::try_from(vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS)
-        .unwrap_or(i64::MAX);
+    let secs =
+        i64::try_from(vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS).unwrap_or(i64::MAX);
     ChronoDuration::seconds(secs)
 }
 

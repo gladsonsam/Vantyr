@@ -59,11 +59,6 @@ export function useDnsReporters(household: string) {
   return useQuery(dnsQueries.reporters(household));
 }
 
-/** The newest reported query receipt time, when the stats response carries one. */
-export function useDnsReportedStats(household: string) {
-  return useQuery(dnsQueries.reportedStats(household));
-}
-
 /** Desired DNS config + delivery + supported features. Requires `network_admin`. */
 export function useDnsManagement(household: string, opts?: { enabled?: boolean }) {
   return useQuery({ ...dnsQueries.management(household), enabled: opts?.enabled ?? true });

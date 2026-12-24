@@ -298,23 +298,7 @@ pub struct DestinationPolicy {
     pub pinned_hosts: BTreeMap<String, SocketAddr>,
 }
 
-impl DestinationPolicy {
-    /// Literals always require an explicit pin; only an approved hostname at
-    /// the exact approved port passes.
-    pub fn allows_host(&self, host: &str, port: u16) -> bool {
-        if IpAddr::from_str(host).is_ok() {
-            return false;
-        }
-        self.pinned_hosts
-            .get(&canonical_host(host))
-            .is_some_and(|addr| addr.port() == port)
-    }
-
-    /// Validate an actual socket candidate, not just resolver output.
-    pub fn allows_socket(&self, candidate: SocketAddr) -> bool {
-        candidate.ip().is_loopback() && self.pinned_hosts.values().any(|addr| *addr == candidate)
-    }
-}
+impl DestinationPolicy {}
 
 /// The only name the transport ever sees. Rama uses a candidate stream only
 /// when its target is this exact domain and port; for any other target it

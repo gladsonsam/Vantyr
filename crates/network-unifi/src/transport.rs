@@ -143,62 +143,6 @@ impl HttpTransport {
         })
     }
 
-    pub(crate) fn guest_controller(&self) -> &str {
-        &self.base_url
-    }
-
-    fn guest_url(&self, site: &str, client: &str, action: bool) -> Result<Url, Error> {
-        validate_resource_id(site)?;
-        validate_resource_id(client)?;
-        if !self.site_is_allowed(site) {
-            return Err(Error::SiteNotAllowed(site.to_owned()));
-        }
-        Url::parse(&format!(
-            "{}/v1/sites/{site}/clients/{client}{}",
-            self.base_url,
-            if action { "/actions" } else { "" }
-        ))
-        .map_err(|_| Error::InvalidConfig("guest request URL is invalid".into()))
-    }
-
-    async fn guest_response(&self, request: reqwest::RequestBuilder) -> Result<RawResponse, Error> {
-        let mut response = request
-            .header("x-api-key", self.api_key.expose())
-            .timeout(self.request_timeout)
-            .send()
-            .await
-            .map_err(|_| Error::Transport("guest access"))?;
-        let status = response.status().as_u16();
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Error::Transport("guest access"))?
-        {
-            if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
-                return Err(Error::LimitExceeded("guest access"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(RawResponse { status, body })
-    }
-
-    pub(crate) async fn guest_read(&self, site: &str, client: &str) -> Result<RawResponse, Error> {
-        let url = self.guest_url(site, client, false)?;
-        self.guest_response(self.client.get(url)).await
-    }
-
-    pub(crate) async fn guest_action(
-        &self,
-        site: &str,
-        client: &str,
-        action: crate::guest::GuestChange,
-    ) -> Result<RawResponse, Error> {
-        let body = action.body()?;
-        let url = self.guest_url(site, client, true)?;
-        self.guest_response(self.client.post(url).json(&body)).await
-    }
-
     fn url_for(&self, endpoint: &Endpoint<'_>) -> Result<Url, Error> {
         let mut url = Url::parse(&format!("{}{}", self.base_url, endpoint.path()))
             .map_err(|_| Error::InvalidConfig("request URL could not be built".into()))?;

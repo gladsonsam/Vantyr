@@ -146,8 +146,6 @@ pub enum DeleteConnectionOutcome {
     NotFound,
     /// Deletion refused: a running operation still holds the connection.
     RunningOperation,
-    UnrecoveredFirewallChanges,
-    UnrecoveredPersonalWifiChanges,
 }
 
 // ─── Locking ──────────────────────────────────────────────────────────────────
@@ -382,8 +380,6 @@ pub async fn delete_connection(
         r"
         DELETE FROM network_controller_connections c
         WHERE c.household_id = $1 AND c.id = $2
-          AND NOT EXISTS (SELECT 1 FROM network_controller_firewall_changes f WHERE f.household_id=c.household_id AND f.connection_id=c.id AND f.has_effects AND NOT f.recovered)
-          AND NOT EXISTS (SELECT 1 FROM network_controller_enterprise_changes e WHERE e.household_id=c.household_id AND e.connection_id=c.id AND e.has_effects AND NOT e.recovered)
           AND NOT EXISTS (
               SELECT 1 FROM network_controller_operations o
               WHERE o.household_id = $1
@@ -398,17 +394,6 @@ pub async fn delete_connection(
     .await?;
     if res.rows_affected() == 1 {
         return Ok(DeleteConnectionOutcome::Deleted);
-    }
-
-    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM network_controller_enterprise_changes WHERE household_id=$1 AND connection_id=$2 AND has_effects AND NOT recovered)")
-        .bind(household_id).bind(connection_id).fetch_one(&mut *conn).await? {
-        return Ok(DeleteConnectionOutcome::UnrecoveredPersonalWifiChanges);
-    }
-    let unrecovered = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM network_controller_firewall_changes WHERE household_id=$1 AND connection_id=$2 AND has_effects AND NOT recovered)",
-    ).bind(household_id).bind(connection_id).fetch_one(&mut *conn).await?;
-    if unrecovered {
-        return Ok(DeleteConnectionOutcome::UnrecoveredFirewallChanges);
     }
 
     // Distinguish an id that simply is not there from one held by a lease.
@@ -762,11 +747,7 @@ pub async fn count_operations(
 pub async fn required_key_ids(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar::<_, Uuid>(
         r"
-        SELECT credential_key_id FROM network_controller_connections
-        UNION
-        SELECT credential_key_id FROM network_controller_creations
-        UNION
-        SELECT credential_key_id FROM network_controller_enterprise_changes
+        SELECT DISTINCT credential_key_id FROM network_controller_connections
         ORDER BY credential_key_id
         LIMIT $1
         ",

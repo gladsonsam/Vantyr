@@ -1,11 +1,10 @@
 //! Vantyr Network worker-local runtime state.
 //!
-//! This crate owns two bounded, explicitly small pieces that Vantyr DNS and
-//! Vantyr Proxy workers can reuse:
+//! This crate owns one small piece that Vantyr DNS and Vantyr Proxy workers
+//! reuse:
 //!
 //! * [`persistence`] — a worker-local last-known-good (LKG) policy snapshot
 //!   that survives a controller-ack outage.
-//! * [`events`] — a bounded queue of decision events.
 //!
 //! # Trust boundary
 //!
@@ -19,15 +18,8 @@
 //! rename; this crate reaches it through the `vantyr-network-policy` alias so
 //! only that manifest line needs updating later.
 
-pub mod events;
 pub mod persistence;
-pub mod proxy_control;
-pub mod proxy_delivery;
 
-pub use events::{
-    EventError, EventQueue, EventQueueConfig, HARD_MAX_BYTES, HARD_MAX_EVENTS,
-    HARD_MAX_EVENT_BYTES, MAX_FUTURE_SKEW_SECS,
-};
 pub use persistence::{
     check_policy_shape, write_private_atomic, IoHook, LkgError, Persistable, TypedLkgStore,
     TypedSnapshot, Validator, WriteHooks, MAX_SNAPSHOT_BYTES, SNAPSHOT_SCHEMA,

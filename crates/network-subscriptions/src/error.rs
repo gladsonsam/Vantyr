@@ -2,7 +2,6 @@
 //! userinfo or query. Use [`crate::url::ValidatedUrl::safe_display`] whenever a
 //! URL is rendered into a message.
 
-use crate::url::ValidatedUrl;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -70,9 +69,5 @@ impl Error {
         // Diagnostics must not carry control characters that could fake a
         // new log line or a header.
         out.chars().filter(|c| !c.is_control()).collect()
-    }
-
-    pub fn for_url(_url: &ValidatedUrl, detail: impl Into<String>) -> Self {
-        Error::InvalidUrl(Self::bounded_detail(&detail.into(), 256))
     }
 }

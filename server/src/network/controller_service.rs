@@ -46,52 +46,6 @@ pub(super) fn controller_error(error: Error) -> ApiError {
     // credentials. Keep the upstream cause available when a guarded operation
     // deliberately returns a generic parent-facing error.
     tracing::warn!(controller_error = %error, "Controller action stopped");
-    if matches!(&error, Error::Unavailable("guest association pending")) {
-        return ApiError::coded(
-            StatusCode::CONFLICT,
-            "controller_association_pending",
-            "Your Wi-Fi connection is still being confirmed. Try again in a moment.",
-        );
-    }
-    if matches!(&error, Error::Unavailable("router address reservations")) {
-        return ApiError::coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "controller_reservations_unavailable",
-            "The router could not verify its reserved address ranges. Refresh and try again.",
-        );
-    }
-    if matches!(&error, Error::Conflict(field) if field=="router service subnet" || field=="network subnet")
-    {
-        return ApiError::coded(
-            StatusCode::CONFLICT,
-            "controller_subnet_reserved",
-            "That address range is already used or reserved by the router. Choose another range.",
-        );
-    }
-    if let Error::CreationRejected {
-        status,
-        reason,
-        diagnostic_code,
-    } = &error
-    {
-        tracing::warn!(
-            controller_status = *status,
-            rejection = *reason,
-            controller_code = diagnostic_code.as_deref().unwrap_or("not_provided"),
-            "Router rejected resource creation"
-        );
-        return ApiError::coded(
-            StatusCode::BAD_REQUEST,
-            "controller_creation_rejected",
-            match *reason {
-                "vlan_in_use" => "That VLAN is already in use. Review the network settings.",
-                "name_in_use" => "That name is already in use. Review the network settings.",
-                "permission_denied" => "The router account cannot create networks or Wi-Fi.",
-                "subnet_in_use" => "The router reserves that address range. Choose another range.",
-                _ => "The router rejected the network or Wi-Fi settings. Check the saved attempt before trying again.",
-            },
-        );
-    }
     let code = match error {
         Error::AuthDenied => "controller_auth_denied",
         Error::SiteNotAllowed(_) => "controller_site_not_selected",
@@ -123,11 +77,6 @@ pub(super) async fn require_idle(conn: &mut PgConnection, hid: Uuid, cid: Uuid) 
         .is_some()
     {
         return Err(ApiError::conflict("controller operation is running"));
-    }
-    if super::family_wifi_access_db::running(conn, hid, cid).await? {
-        return Err(ApiError::conflict(
-            "Check the pending family Wi-Fi access first",
-        ));
     }
     Ok(())
 }
@@ -376,8 +325,6 @@ pub async fn select_sites(
         return Err(ApiError::conflict("controller connection revision changed"));
     }
     require_idle(&mut tx, hid, cid).await?;
-    require_wifi_recovered(&mut tx, hid, cid).await?;
-    require_creation_recovered(&mut tx, hid, cid).await?;
     tx.commit().await?;
     let _permit = if body.site_ids.is_empty() {
         None
@@ -405,8 +352,6 @@ pub async fn select_sites(
         return Err(ApiError::conflict("controller connection revision changed"));
     }
     require_idle(&mut tx, hid, cid).await?;
-    require_wifi_recovered(&mut tx, hid, cid).await?;
-    require_creation_recovered(&mut tx, hid, cid).await?;
     if !controller_db::update_connection_config(
         &mut tx,
         hid,
@@ -527,22 +472,10 @@ pub async fn remove(
     controller_db::lock_connection(&mut tx, hid, cid)
         .await?
         .ok_or_else(|| ApiError::not_found("controller connection not found"))?;
-    require_wifi_recovered(&mut tx, hid, cid).await?;
-    require_creation_recovered(&mut tx, hid, cid).await?;
     require_idle(&mut tx, hid, cid).await?;
     match controller_db::delete_connection(&mut tx, hid, cid).await? {
         controller_db::DeleteConnectionOutcome::RunningOperation => {
             return Err(ApiError::conflict("controller operation is running"))
-        }
-        controller_db::DeleteConnectionOutcome::UnrecoveredPersonalWifiChanges => {
-            return Err(ApiError::conflict(
-                "Restore personal Wi-Fi before removing this router",
-            ))
-        }
-        controller_db::DeleteConnectionOutcome::UnrecoveredFirewallChanges => {
-            return Err(ApiError::conflict(
-                "Restore Vantyr's network access changes before removing this router",
-            ))
         }
         controller_db::DeleteConnectionOutcome::NotFound => {
             return Err(ApiError::not_found("controller connection not found"))
@@ -715,33 +648,4 @@ pub async fn clients(
             "client_addr":address,"canonical_key":canonical_key,"observation":"router","person_id":null})
     }).collect();
     Ok(json!({"clients":clients,"connection_revision":row.revision}))
-}
-
-pub(super) async fn require_wifi_recovered(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    cid: Uuid,
-) -> ApiResult<()> {
-    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM network_controller_enterprise_changes WHERE household_id=$1 AND connection_id=$2 AND has_effects AND NOT recovered)")
-        .bind(hid).bind(cid).fetch_one(&mut *conn).await? {
-        return Err(ApiError::conflict("Reconcile retired Wi-Fi changes before changing this router setup"));
-    }
-
-    if super::family_wifi_access_db::unrecovered(conn, hid, cid).await? {
-        return Err(ApiError::conflict(
-            "Revoke and check family Wi-Fi access before changing this router setup",
-        ));
-    }
-    Ok(())
-}
-
-async fn require_creation_recovered(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    cid: Uuid,
-) -> ApiResult<()> {
-    if super::controller_creation::unrecovered(conn, hid, cid).await? {
-        return Err(ApiError::conflict("Check the created network and Wi-Fi before removing or changing this router connection"));
-    }
-    Ok(())
 }

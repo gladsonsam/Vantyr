@@ -1166,137 +1166,10 @@ async fn discovery_only_lists_sites_but_scoped_reads_and_writes_have_zero_io() {
     );
 }
 
-fn combined_plan(mock: &MockController) -> SetupPlan {
-    use vantyr_network_unifi::proxy_discovery::{
-        ProxyEndpoint, ProxySetupInputs, WpadReplacementApproval,
-    };
-    let inputs = inputs_with(mock, vec![obs(gateway_detail(GATEWAY, true))]);
-    let proxy = ProxySetupInputs {
-        selected_network_id: GATEWAY.into(),
-        pac_url: "http://10.0.0.20/wpad.dat".into(),
-        proxy_endpoints: vec![ProxyEndpoint::new("fixture", "10.0.0.20", 3128)],
-        approved_wpad_replacement: Some(WpadReplacementApproval::new(
-            GATEWAY,
-            "http://proxy.local/wpad.dat",
-        )),
-        proxy_readiness_evidence: Some(
-            "explicit local fixture declaration; not traffic coverage".into(),
-        ),
-        trust_enrollment_evidence: Some(
-            "explicit local fixture declaration; not installed trust".into(),
-        ),
-        client_auth_readiness_evidence: Some(
-            "explicit local fixture declaration; not client coverage".into(),
-        ),
-    };
-    let plan = vantyr_network_unifi::planner::plan_with_proxy(&inputs, &proxy).unwrap();
-    assert_eq!(plan.disposition, PlanDisposition::Ready);
-    assert!(plan.changes.iter().any(|c| c.field_path == IPV4_DNS_PATH));
-    assert!(plan
-        .changes
-        .iter()
-        .any(|c| c.field_path == vantyr_network_unifi::proxy_discovery::WPAD_PATH));
-    assert!(plan_integrity_holds(&plan));
-    plan
-}
-
-#[tokio::test]
-async fn combined_dns_and_wpad_apply_and_rollback_use_one_put_each() {
-    let original = gateway_detail(GATEWAY, true);
-    let mock = MockController::spawn(vec![original.clone()], APP_VERSION).await;
-    let config = mock.config();
-    let transport = HttpTransport::new(&config).unwrap();
-    let plan = combined_plan(&mock);
-    let mut executor = RemoteExecutor::new(&config, &transport);
-    assert_eq!(
-        timed(executor.apply(&plan, now())).await.unwrap().state,
-        RemoteState::AppliedAndVerified
-    );
-    assert_eq!(mock.put_count(), 1);
-    let applied = mock.snapshot().networks[GATEWAY].clone();
-    for change in &plan.changes {
-        assert_eq!(
-            get_field(&applied, &change.field_path),
-            Some(&change.proposed)
-        );
-    }
-    assert_eq!(
-        timed(executor.rollback(&plan, now())).await.unwrap().state,
-        RemoteState::RestoredAndVerified
-    );
-    assert_eq!(mock.put_count(), 2);
-    let restored = mock.snapshot().networks[GATEWAY].clone();
-    for change in &plan.changes {
-        assert_eq!(
-            get_field(&restored, &change.field_path),
-            get_field(&original, &change.field_path)
-        );
-    }
-    assert_eq!(restored["name"], original["name"]);
-    assert_eq!(restored["zoneId"], original["zoneId"]);
-}
-
-#[tokio::test]
-async fn combined_partial_owned_state_reconciles_but_foreign_wpad_edit_conflicts() {
-    let original = gateway_detail(GATEWAY, true);
-    let mock = MockController::spawn(vec![original.clone()], APP_VERSION).await;
-    let config = mock.config();
-    let transport = HttpTransport::new(&config).unwrap();
-    let plan = combined_plan(&mock);
-    let first = &plan.changes[0];
-    mock.edit(|state| {
-        set_field(
-            state.networks.get_mut(GATEWAY).unwrap(),
-            &first.field_path,
-            first.proposed.clone(),
-        )
-        .unwrap()
-    });
-    let mut executor = RemoteExecutor::new(&config, &transport);
-    assert_eq!(
-        timed(executor.apply(&plan, now())).await.unwrap().state,
-        RemoteState::AppliedAndVerified
-    );
-    // An independently restored owned field is an allowed partial recovery state.
-    mock.edit(|state| match &first.before {
-        BeforeValue::Absent => {
-            remove_field(state.networks.get_mut(GATEWAY).unwrap(), &first.field_path).unwrap()
-        }
-        BeforeValue::Present(value) => set_field(
-            state.networks.get_mut(GATEWAY).unwrap(),
-            &first.field_path,
-            value.clone(),
-        )
-        .unwrap(),
-    });
-    assert_eq!(
-        timed(executor.rollback(&plan, now())).await.unwrap().state,
-        RemoteState::RestoredAndVerified
-    );
-    let before = mock.put_count();
-    mock.edit(|state| {
-        set_field(
-            state.networks.get_mut(GATEWAY).unwrap(),
-            vantyr_network_unifi::proxy_discovery::WPAD_PATH,
-            json!("http://10.0.0.99/changed.dat"),
-        )
-        .unwrap()
-    });
-    assert!(matches!(
-        timed(executor.apply(&plan, now())).await,
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(
-        mock.put_count(),
-        before,
-        "foreign edit must not be overwritten"
-    );
-}
-
 #[tokio::test]
 async fn current_site_scope_revocation_denies_expired_verification_without_io() {
     let mock = MockController::spawn(vec![gateway_detail(GATEWAY, true)], APP_VERSION).await;
-    let plan = combined_plan(&mock);
+    let plan = ready_plan(&mock, vec![obs(gateway_detail(GATEWAY, true))]);
     let config = ControllerConfig::for_discovery(&mock.base, ApiKey::new(KEY), true)
         .unwrap()
         .with_trusted_ca_pem(mock.ca_pem.clone());
@@ -1311,11 +1184,11 @@ async fn current_site_scope_revocation_denies_expired_verification_without_io() 
 }
 
 #[tokio::test]
-async fn combined_partial_write_is_uncertain_before_guarded_recovery() {
+async fn partial_write_is_uncertain_before_guarded_recovery() {
     let mock = MockController::spawn(vec![gateway_detail(GATEWAY, true)], APP_VERSION).await;
     let config = mock.config();
     let transport = HttpTransport::new(&config).unwrap();
-    let plan = combined_plan(&mock);
+    let plan = ready_plan(&mock, vec![obs(gateway_detail(GATEWAY, true))]);
     assert!(plan
         .changes
         .iter()

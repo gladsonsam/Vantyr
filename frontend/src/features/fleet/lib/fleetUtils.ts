@@ -71,37 +71,3 @@ export function isNewerVersion(
   }
   return false;
 }
-
-/** Visual state (label/color/soft bg) for an agent row — mirrors the reference `statusTone`. */
-export function fleetState(row: {
-  online: boolean;
-  status: string;
-  internetBlocked?: boolean | null;
-}): { label: string; color: string; soft: string } {
-  if (!row.online) {
-    return {
-      label: "Offline",
-      color: "var(--muted-foreground)",
-      soft: "color-mix(in srgb, var(--muted) 55%, transparent)",
-    };
-  }
-  if (row.status === "active") {
-    return {
-      label: "Active",
-      color: "var(--success)",
-      soft: "color-mix(in srgb, var(--success) 12%, transparent)",
-    };
-  }
-  if (row.status === "afk") {
-    return {
-      label: "AFK",
-      color: "var(--warning)",
-      soft: "color-mix(in srgb, var(--warning) 12%, transparent)",
-    };
-  }
-  return {
-    label: "Online",
-    color: "var(--success)",
-    soft: "color-mix(in srgb, var(--success) 8%, transparent)",
-  };
-}

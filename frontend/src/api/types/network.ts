@@ -181,8 +181,6 @@ const NETWORK_GATEWAY_COMMANDS = [
 export type NetworkGatewayCommand = (typeof NETWORK_GATEWAY_COMMANDS)[number];
 
 /** Capabilities a worker may report (server allowlist). */
-export type NetworkGatewayCapability = "dns" | "proxy" | "heartbeat" | "config-read";
-
 /** `capabilities` and `last_seen_at` are reported, unverified observations, not enforcement state. */
 export interface NetworkGateway {
   id: string;
@@ -563,10 +561,6 @@ export type NetworkSelfDeviceType = (typeof NETWORK_SELF_DEVICE_TYPES)[number];
 
 export const NETWORK_SETUP_PURPOSES = ["proxy_setup", "dns_setup"] as const;
 export type NetworkSetupPurpose = (typeof NETWORK_SETUP_PURPOSES)[number];
-
-/** Setup grant lifetime bounds in seconds (the server rejects, never clamps). */
-export const NETWORK_GRANT_MIN_SECS = 60;
-export const NETWORK_GRANT_MAX_SECS = 600;
 
 export interface NetworkOwnDevice {
   id: string;

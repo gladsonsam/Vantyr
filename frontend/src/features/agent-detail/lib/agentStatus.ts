@@ -5,16 +5,6 @@ export type AgentAction =
   "restart-host" | "shutdown-host" | "lock-host" | "request-info" | "wake-lan";
 export type AgentStatus = "connected" | "active" | "afk" | "offline";
 
-export function formatUptime(secs?: number | null) {
-  if (secs == null || secs < 0) return "-";
-  const days = Math.floor(secs / 86400);
-  const hours = Math.floor((secs % 86400) / 3600);
-  const mins = Math.floor((secs % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h ${mins}m`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
-}
-
 export function formatLastSeen(timestamp: string | null | undefined) {
   if (!timestamp) return "Never";
   const parsed = new Date(timestamp).getTime();

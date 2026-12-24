@@ -28,27 +28,8 @@ const PhoneSetupPage = lazy(() =>
   import("@/features/network/proxy/PhoneSetupPage").then((m) => ({ default: m.PhoneSetupPage })),
 );
 
-const FamilyPortalPage = lazy(() =>
-  import("@/features/network/family/FamilyPortalPage").then((m) => ({
-    default: m.FamilyPortalPage,
-  })),
-);
-
 export function App() {
   const location = useLocation();
-  if (/^\/family(?:\/[0-9a-f-]+)?\/?$/i.test(location.pathname)) {
-    return (
-      <ThemeProvider>
-        <ErrorBoundary resetKey={location.pathname} label="family sign-in">
-          <Suspense fallback={<LoadShell label="Opening family sign-in…" />}>
-            <QueryProvider key={location.pathname}>
-              <FamilyPortalPage />
-            </QueryProvider>
-          </Suspense>
-        </ErrorBoundary>
-      </ThemeProvider>
-    );
-  }
   if (location.pathname.replace(/\/$/, "") === "/network/device-setup") {
     return (
       <ThemeProvider>

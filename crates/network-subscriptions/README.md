@@ -65,7 +65,7 @@ let bytes = fetcher.last_good_bytes("public-blocklist")?;
   dependency-injection seam for embedding/tests; `with_timing` injects clock
   and RNG for deterministic scheduling tests. Neither relaxes TLS, SSRF or
   promotion rules.
-- `refresh(id, force)`, `refresh_all(force)`, `status(id)`, `status_all()`,
+- `refresh(id, force)`, `status(id)`, `status_all()`,
   `last_good_bytes(id)`, `set_enabled(id, bool)`.
 - `SubscriptionWorker::new(Arc::clone(&fetcher), limits)` +
   `WorkerHandle::{request_refresh, shutdown}` provide bounded periodic refresh

@@ -33,9 +33,6 @@ use vantyr_network_pki::metadata::sha256_hex;
 /// cookie, gateway-worker bearer, agent token or BYOD setup grant never carries
 /// it. Mirrors the server's explicit audience checks for worker credentials.
 pub const PROXY_CREDENTIAL_AUDIENCE: &str = "vantyr-proxy-client";
-/// Worker kind bound into a proxy credential. The server's gateway kind set is
-/// `dns`/`proxy`; only `proxy` is valid here.
-pub const PROXY_CREDENTIAL_KIND: &str = "proxy";
 /// A proxy credential may be scoped to either command. Both are opt-in.
 pub const COMMAND_PROXY_CONNECT: &str = "proxy_connect";
 pub const COMMAND_PROXY_HTTP: &str = "proxy_http";
@@ -266,10 +263,6 @@ pub struct CredentialScope<'a> {
 #[derive(Clone)]
 pub struct CredentialStore {
     records: Arc<Mutex<BTreeMap<Uuid, CredentialRecord>>>,
-    /// Optional fail-closed gate used by the server-backed authority. When the
-    /// authoritative cache is stale, every verification is denied. Local test
-    /// and bootstrap-only stores leave this unset and keep their behaviour.
-    freshness: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Default for CredentialStore {
@@ -295,15 +288,7 @@ impl CredentialStore {
     pub fn new() -> Self {
         Self {
             records: Arc::new(Mutex::new(BTreeMap::new())),
-            freshness: None,
         }
-    }
-
-    /// Attach a fail-closed freshness gate. A stale authoritative cache denies
-    /// every verification instead of falling back to an unauthenticated claim.
-    pub fn with_freshness_gate(mut self, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        self.freshness = Some(gate);
-        self
     }
 
     /// Issue a fresh centrally scoped credential. This is the local authority
@@ -367,9 +352,6 @@ impl CredentialStore {
         scope: &CredentialScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<VerifiedCredential, CredentialFailure> {
-        if self.freshness.as_ref().is_some_and(|gate| !gate()) {
-            return Err(CredentialFailure::Unknown);
-        }
         let computed = hash_secret(presented.secret().as_bytes());
         let records = self.records.lock().expect("credential store lock");
         // A dummy 64-hex digest keeps the comparison real for unknown ids.
@@ -431,9 +413,6 @@ impl CredentialStore {
         scope: &CredentialScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<VerifiedCredential, CredentialFailure> {
-        if self.freshness.as_ref().is_some_and(|gate| !gate()) {
-            return Err(CredentialFailure::Unknown);
-        }
         let records = self.records.lock().expect("credential store lock");
         let record = records.get(&prior.id).ok_or(CredentialFailure::Unknown)?;
         if record.revoked_at.is_some() {

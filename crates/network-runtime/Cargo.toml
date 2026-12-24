@@ -2,7 +2,7 @@
 name = "vantyr-network-runtime"
 version = "0.1.0"
 edition = "2021"
-description = "Worker-local last-known-good persistence and bounded event queue for the Vantyr Network layer"
+description = "Worker-local last-known-good persistence for the Vantyr Network layer"
 license = "MIT"
 publish = false
 

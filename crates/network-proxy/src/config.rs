@@ -1164,7 +1164,7 @@ fn validate_carried_policy(policy: &Policy, saved_home: bool) -> Result<()> {
     if policy.published_at > Utc::now() + chrono::Duration::seconds(60) {
         bail!("published_policy published_at exceeds the permitted 60-second skew");
     }
-    let max_retention = vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS;
+    let max_retention = vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS;
     if !(1..=max_retention).contains(&policy.event_retention_secs) {
         bail!("published_policy event_retention_secs is out of range");
     }

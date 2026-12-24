@@ -25,7 +25,6 @@ use crate::transport::{Endpoint, RawResponse, WriteTransport};
 use crate::update::NetworkUpdate;
 use crate::Error;
 
-use crate::proxy_discovery::{validate_pac_url, WPAD_PATH};
 const MAX_AUDIT_RECORDS: usize = 256;
 const MAX_CHANGES: usize = 3;
 
@@ -449,46 +448,11 @@ fn validate_field_value(path: &str, value: &Value) -> Result<(), Error> {
                 }
             }
         }
-        WPAD_PATH => {
-            let text = value
-                .as_str()
-                .filter(|v| !v.is_empty() && v.len() <= 2048)
-                .ok_or_else(|| {
-                    Error::InvalidPlan("proxy discovery URL has invalid bounds".into())
-                })?;
-            validate_pac_url(text)?;
-        }
         _ => {
             return Err(Error::InvalidPlan(
-                "field is not a supported DNS or discovery setting".into(),
+                "field is not a supported DNS setting".into(),
             ));
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod validation_tests {
-    use super::*;
-    #[test]
-    fn discovery_plan_validation_reuses_the_pac_contract() {
-        for bad in [
-            "http://wpad.test:0/wpad.dat",
-            "http://wpad.test/a\\b",
-            "http://wpad.test/a\"b",
-            "http://wpad.test/a\nb",
-            "http://user:secret@wpad.test/x",
-            "http://wpad.test/x?token=secret",
-        ] {
-            assert!(
-                validate_field_value(WPAD_PATH, &Value::String(bad.into())).is_err(),
-                "{bad:?}"
-            );
-        }
-        assert!(validate_field_value(
-            WPAD_PATH,
-            &Value::String("https://wpad.test/wpad.dat".into())
-        )
-        .is_ok());
-    }
 }

@@ -9,8 +9,6 @@ import { connectedCount, type DeviceRow } from "./deviceModel";
  */
 export type DeviceTier = "agent" | "personal" | "other";
 
-export const DEVICE_TIERS: readonly DeviceTier[] = ["agent", "personal", "other"];
-
 const PERSONAL_KINDS = new Set(["Phone", "Laptop", "Computer", "Tablet"]);
 
 /** The tier of a device that is listed without an agent card. */

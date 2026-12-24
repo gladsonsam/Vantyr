@@ -60,14 +60,6 @@ async fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    if std::env::args().nth(1).as_deref() == Some("--home-entry") {
-        anyhow::ensure!(
-            std::env::args().len() == 2,
-            "--home-entry accepts no other arguments"
-        );
-        return network::home_entry::run_from_env().await;
-    }
-
     let mut cfg = ServerConfig::from_env()?;
     error::set_expose_internal_errors(cfg.expose_internal_errors);
 
@@ -285,11 +277,13 @@ async fn main() -> anyhow::Result<()> {
     };
 
     #[cfg(target_os = "linux")]
-    let home_proxy = network::home_proxy_runtime::start_optional(
-        Arc::downgrade(&state),
-        state.home_web_protection.clone(),
-        cfg.home_proxy.clone(),
-    );
+    let home_proxy = cfg.home_proxy.clone().map(|options| {
+        network::home_proxy_runtime::start(
+            Arc::downgrade(&state),
+            state.home_web_protection.clone(),
+            options,
+        )
+    });
 
     let router_observations = if matches!(
         std::env::var("VANTYR_ROUTER_OBSERVATIONS_ENABLED").as_deref(),
@@ -328,7 +322,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     #[cfg(target_os = "linux")]
-    home_proxy.stop().await;
+    if let Some(home_proxy) = home_proxy {
+        home_proxy.stop().await;
+    }
     served?;
 
     Ok(())

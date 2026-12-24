@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::service_credential::ServiceCredential;
@@ -827,9 +826,6 @@ impl ManagementClient {
 pub fn now() -> DateTime<Utc> {
     Utc::now()
 }
-
-/// Arc alias used by the coordinator.
-pub type SharedClient = Arc<ManagementClient>;
 
 #[cfg(test)]
 mod tests {

@@ -27,7 +27,6 @@ futures-util = "0.3.34"
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
 tungstenite       = { version = "0.30.0", default-features = false }
-native-tls        = "0.2.18"
 
 # ── Screen capture ────────────────────────────────────────────────────────────
 # xcap is a cross-platform screenshot library: X11 capture, monitor lists, and
@@ -42,19 +41,11 @@ openh264 = "0.9.10"
 # ── JPEG encoding ─────────────────────────────────────────────────────────────
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "ico"] }
 
-# ── Browser URL scraping ──────────────────────────────────────────────────────
 # ── Input injection ───────────────────────────────────────────────────────────
 enigo = "0.6.1"
 
 # ── Clipboard ─────────────────────────────────────────────────────────────────
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
-
-## ── Tauri (webview settings window) ─────────────────────────────────────────
-## Keeping the settings UI under cfg(windows) prevents pulling Linux GTK/WebKit
-## dependency trees into Linux agent builds.
-
-# ── Windows API (keyboard capture, window tracker, toast notifications) ─────
-xml-rs = "1.0.0"
 
 # ── Wire protocol shared with the server (in-repo, no OS-specific deps) ───────
 vantyr-protocol = { path = "../protocol" }

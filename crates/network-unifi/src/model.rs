@@ -128,11 +128,7 @@ pub struct NetworkOverview {
     pub zone_id: Option<String>,
 }
 
-impl NetworkOverview {
-    pub fn management_kind(&self) -> Management {
-        Management::parse(&self.management)
-    }
-}
+impl NetworkOverview {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsView {

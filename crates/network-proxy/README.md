@@ -4,11 +4,6 @@ A bounded HTTP/1 forward proxy and CONNECT gateway. Rama 0.5 owns the HTTP
 parser, the eager CONNECT upgrade, the TCP connector and the relay; there is no
 custom HTTP/DNS parser and no new proxy engine.
 
-The backend requirement and evidence register is maintained in
-[`docs/proxy-backend-roadmap.md`](../../docs/proxy-backend-roadmap.md). It
-separates the accepted bounded worker from missing protocol, cache, traffic
-management and operational capabilities.
-
 ## Default behaviour
 
 - Authenticates a static scoped credential before any egress, evaluates device
@@ -119,9 +114,7 @@ wires a `CredentialStore` plus a typed `SessionEvidenceVerifier`:
   Bootstrap and central credentials share the bounded failure/cooldown tracker.
 - The foundation itself implements no server authority: `LocalEvidenceVerifier`
   is an in-memory authority for tests; `NoEvidenceVerifier` is the default-off
-  verifier. See [the proxy credential contract](../../../docs/proxy-session-credentials.md)
-  for the accepted wire contract and the live-CONNECT revocation limitation.
-  Zero new dependencies were introduced by the foundation.
+  verifier.
 
 ## Generation cleanup ownership
 
@@ -167,8 +160,7 @@ credentials when the authority is stale or unreachable.
 Revocation reaches new requests within one sync TTL (plus network latency).
 An established opaque CONNECT is a raw tunnel and is **not** retroactively
 closed; it ends on idle timeout, normal close, restart or an out-of-band
-termination. See [the integration design](../../../docs/proxy-management-integration.md)
-for exact routes, DTOs, grants and limits.
+termination.
 
 ## Out of scope / known limits
 

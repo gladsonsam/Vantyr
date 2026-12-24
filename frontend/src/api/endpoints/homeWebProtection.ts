@@ -20,7 +20,6 @@ export interface HomeWifiCandidate {
   ranges: string[];
   wifi_ssids: string[];
   fingerprint: string;
-  creation_plan_id?: string;
 }
 export interface HomeWifiScope {
   version: number;

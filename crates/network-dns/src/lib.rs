@@ -27,7 +27,6 @@
 
 mod admission;
 pub mod bundle;
-pub mod bundle_convert;
 pub mod compile;
 pub mod config;
 pub mod controller;
@@ -36,7 +35,6 @@ pub mod dot;
 pub mod endpoint;
 pub mod events;
 pub mod filter;
-pub mod filter_repair;
 mod h3_listener;
 pub mod handler;
 pub mod managed_access;
@@ -49,7 +47,6 @@ pub mod management_worker;
 pub mod observe;
 pub mod policy;
 pub(crate) mod private_reverse;
-pub mod private_reverse_recovery;
 pub(crate) mod private_reverse_runtime;
 mod renewal;
 pub mod runtime;

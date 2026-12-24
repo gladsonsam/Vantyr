@@ -64,10 +64,4 @@ impl Capabilities {
             .cloned()
             .unwrap_or(Support::Unknown)
     }
-
-    /// Read discovery alone never authorizes mutation. A caller must separately
-    /// authorize a scoped plan and invoke the guarded remote executor.
-    pub fn live_writes_permitted(&self) -> bool {
-        false
-    }
 }

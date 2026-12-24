@@ -18,7 +18,7 @@ services:
       retries: 10
 
   server:
-    image: ${VANTYR_IMAGE:-vantyr/home:local}
+    image: ${VANTYR_IMAGE:-ghcr.io/gladsonsam/vantyr/server:latest}
     build:
       context: ../..
       dockerfile: server/Dockerfile
@@ -65,35 +65,8 @@ services:
       driver: json-file
       options: {max-size: 5m, max-file: "3"}
 
-  # Only the Wi-Fi welcome redirect, with no database, key or state mounts.
-  # Existing-proxy deployments opt this service out in their overlay.
-  welcome:
-    image: ${VANTYR_IMAGE:-vantyr/home:local}
-    command: [--home-entry]
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 128m
-    cpus: 1.0
-    pids_limit: 128
-    environment:
-      VANTYR_HOME_ENTRY_LISTEN: 0.0.0.0:15355
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
-      LOG_JSON: "true"
-      NO_COLOR: "1"
-    ports:
-      - target: 15355
-        published: "80"
-        host_ip: ${DNS_LISTEN_ADDRESS:?Set this server's concrete LAN address}
-        protocol: tcp
-    networks: [welcome]
-    healthcheck:
-      disable: true
-    logging: *logs
-
   dns:
-    image: ${VANTYR_IMAGE:-vantyr/home:local}
+    image: ${VANTYR_IMAGE:-ghcr.io/gladsonsam/vantyr/server:latest}
     entrypoint: [/app/vantyr-dns]
     command: [--appliance, /var/lib/vantyr-dns]
     restart: unless-stopped
@@ -129,5 +102,3 @@ volumes:
   screen-history:
   router-keys:
   web-keys:
-networks:
-  welcome:

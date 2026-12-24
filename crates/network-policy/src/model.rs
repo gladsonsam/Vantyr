@@ -68,19 +68,6 @@ pub type SessionId = Uuid;
 pub type ConnectionId = Uuid;
 pub type PolicyRevision = u64;
 
-/// The existing dashboard uses the strings `admin`/`operator`/`viewer`.
-/// `NetworkAdmin` and `NetworkEvents` are *future, explicitly granted*
-/// privileges: they are declared here so the policy layer has a boundary, but
-/// this step does not change the server's role strings or UI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Viewer,
-    Operator,
-    NetworkAdmin,
-    NetworkEvents,
-}
-
 /// What a connection can actually enforce. Capabilities are advertised by the
 /// connection itself; they are never inferred from an IP or MAC association.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -569,32 +556,6 @@ impl Policy {
     }
 }
 
-/// A separate credential family for DNS/proxy gateways. This is deliberately
-/// NOT `agents.api_token_hash`, an enrollment claim/invite, or a module grant,
-/// and network enrollment must never call the existing agent `policy_push`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct GatewayCredential {
-    pub id: Uuid,
-    pub household_id: HouseholdId,
-    /// The worker this credential is scoped to, e.g. `dns-worker-1`.
-    pub gateway_id: String,
-    /// Argon2/PHC hash of a worker secret; never an agent token hash.
-    pub secret_hash: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub allowed_commands: BTreeSet<GatewayCommand>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GatewayCommand {
-    FetchPolicy,
-    ReportDecision,
-    AckPolicy,
-    ReportHealth,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionSource {
@@ -627,41 +588,6 @@ pub struct Decision {
     /// as a verified attribution of who performed the action.
     pub enforcement: std::collections::BTreeMap<Capability, EnforcementStatus>,
     pub evaluated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventSource {
-    Agent,
-    Dns,
-    Proxy,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EvidenceQuality {
-    VerifiedSession,
-    NetworkOnly,
-    Asserted,
-    Correlated,
-}
-
-/// One decision/event record. Join on `correlation_id` instead of counting
-/// three sources as three visits.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Event {
-    pub id: Uuid,
-    pub occurred_at: DateTime<Utc>,
-    pub household_id: HouseholdId,
-    pub device_id: DeviceId,
-    /// `None` for a TV or unknown viewer — never fill in the registered owner.
-    pub person_id: Option<PersonId>,
-    pub source: EventSource,
-    pub action: Action,
-    pub decision: Decision,
-    pub evidence: EvidenceQuality,
-    pub correlation_id: Option<String>,
-    pub enforcing_component: String,
 }
 
 #[cfg(test)]

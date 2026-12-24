@@ -81,7 +81,7 @@ fn inputs(networks: Vec<NetworkObservation>) -> SetupInputs {
 }
 
 #[test]
-fn gateway_home_vlan_ready_apply_verify_idempotent_rollback() {
+fn gateway_home_vlan_changes_only_its_two_dns_fields() {
     let observation = gateway("n1", true, None);
     let plan = plan(&inputs(vec![observation.clone()])).unwrap();
     assert_eq!(plan.disposition, PlanDisposition::Ready);
@@ -93,98 +93,6 @@ fn gateway_home_vlan_ready_apply_verify_idempotent_rollback() {
         .dependencies
         .iter()
         .any(|dep| dep.name.contains("15353") && dep.satisfied));
-
-    let mut controller = SimulatedController::new(identity(), vec![observation.raw.clone()]);
-    assert_eq!(
-        preview(&plan, &controller, now()).status,
-        PreviewStatus::Applicable
-    );
-    assert_eq!(
-        apply(&plan, &mut controller, now()).unwrap(),
-        ApplyOutcome::Applied(plan.fingerprint.clone())
-    );
-    assert!(verify(&plan, &controller).verified);
-    assert_eq!(
-        apply(&plan, &mut controller, now()).unwrap(),
-        ApplyOutcome::AlreadyApplied(plan.fingerprint.clone())
-    );
-    // The audit log records the idempotent no-op only once.
-    assert_eq!(controller.audit.len(), 1);
-    assert_eq!(plan.fingerprint, controller.audit[0].fingerprint);
-
-    let rolled_back = rollback(&plan, &mut controller).unwrap();
-    assert_eq!(rolled_back.restored, 2);
-    assert!(!verify(&plan, &controller).verified);
-    assert_eq!(
-        controller.value("n1").unwrap()["unrelatedFutureField"]["keep"],
-        7
-    );
-    assert_eq!(
-        rollback(&plan, &mut controller).unwrap().already_at_before,
-        2
-    );
-}
-
-#[test]
-fn expired_and_stale_plans_are_rejected_before_any_write() {
-    let observation = gateway("n1", false, None);
-    let plan = plan(&inputs(vec![observation.clone()])).unwrap();
-    let mut controller = SimulatedController::new(identity(), vec![observation.raw.clone()]);
-
-    let expired_now = plan.expires_at;
-    assert_eq!(
-        apply(&plan, &mut controller, expired_now),
-        Err(Rejection::Expired)
-    );
-    assert!(controller.audit.is_empty());
-
-    controller
-        .simulate_later_change("n1", IPV4_DNS_PATH, json!(["10.9.9.9"]))
-        .unwrap();
-    assert_eq!(apply(&plan, &mut controller, now()), Err(Rejection::Stale));
-    assert_eq!(
-        preview(&plan, &controller, now()).status,
-        PreviewStatus::Rejected
-    );
-    assert!(controller.audit.is_empty());
-}
-
-#[test]
-fn rollback_never_overwrites_a_later_unrelated_change() {
-    let observation = gateway("n1", false, None);
-    let plan = plan(&inputs(vec![observation.clone()])).unwrap();
-    let mut controller = SimulatedController::new(identity(), vec![observation.raw.clone()]);
-    apply(&plan, &mut controller, now()).unwrap();
-
-    controller
-        .simulate_later_change(
-            "n1",
-            "ipv4Configuration.dhcpConfiguration.domainName",
-            json!("new.example"),
-        )
-        .unwrap();
-    let rolled_back = rollback(&plan, &mut controller).unwrap();
-    assert_eq!(rolled_back.restored, 1);
-    assert_eq!(
-        controller.value("n1").unwrap()["ipv4Configuration"]["dhcpConfiguration"]["domainName"],
-        json!("new.example")
-    );
-    assert!(get_field(controller.value("n1").unwrap(), IPV4_DNS_PATH).is_none());
-
-    // A conflicting later change to the planned field is never overwritten;
-    // the whole rollback is rejected atomically.
-    apply(&plan, &mut controller, now()).unwrap();
-    controller
-        .simulate_later_change("n1", IPV4_DNS_PATH, json!(["10.9.9.9"]))
-        .unwrap();
-    assert!(matches!(
-        rollback(&plan, &mut controller),
-        Err(Rejection::Conflict(_))
-    ));
-    assert_eq!(
-        get_field(controller.value("n1").unwrap(), IPV4_DNS_PATH),
-        Some(&json!(["10.9.9.9"]))
-    );
 }
 
 #[test]
@@ -207,16 +115,6 @@ fn switch_with_existing_dns_is_manual_unless_operator_approves() {
     assert_eq!(
         approved.changes[0].before,
         BeforeValue::Present(json!(["192.168.1.1"]))
-    );
-
-    let mut controller = SimulatedController::new(identity(), vec![observation.raw]);
-    apply(&approved, &mut controller, now()).unwrap();
-    assert!(verify(&approved, &controller).verified);
-    let rollback = rollback(&approved, &mut controller).unwrap();
-    assert_eq!(rollback.restored, 1);
-    assert_eq!(
-        get_field(controller.value("n2").unwrap(), IPV4_DNS_PATH),
-        Some(&json!(["192.168.1.1"]))
     );
 }
 
@@ -313,26 +211,4 @@ fn unsupported_installed_api_never_proposes_a_write() {
         .manual_steps
         .iter()
         .any(|step| step.contains("does not document network updates")));
-    let mut controller = SimulatedController::new(identity(), vec![]);
-    assert_eq!(
-        preview(&plan, &controller, now()).status,
-        PreviewStatus::Rejected
-    );
-    assert_eq!(
-        apply(&plan, &mut controller, now()),
-        Err(Rejection::UnsupportedPlan)
-    );
-}
-
-#[test]
-fn identity_mismatch_is_rejected() {
-    let observation = gateway("n1", false, None);
-    let plan = plan(&inputs(vec![observation.clone()])).unwrap();
-    let mut other_identity = identity();
-    other_identity.site_id = "site-b".to_owned();
-    let mut controller = SimulatedController::new(other_identity, vec![observation.raw]);
-    assert_eq!(
-        apply(&plan, &mut controller, now()),
-        Err(Rejection::IdentityMismatch)
-    );
 }

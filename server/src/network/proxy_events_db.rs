@@ -110,7 +110,7 @@ pub async fn person_in_household(
 pub fn push_retention(query: &mut QueryBuilder<Postgres>) {
     // Static SQL fragments only; values always use bind parameters. Reuse this
     // exact expression for foreground operations and the background sweep.
-    let max = vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS as i64;
+    let max = vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS as i64;
     query.push("LEAST(").push_bind(max).push(r"::bigint, GREATEST(1, CASE
       WHEN p.body IS NULL THEN 604800
       WHEN jsonb_typeof(convert_from(p.body,'UTF8')::jsonb->'event_retention_secs')='number'

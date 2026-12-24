@@ -17,7 +17,7 @@ Make home DNS blocking and UniFi network visibility usable from one Network
 area. Parents connect UniFi and choose networks; clients join normal Wi-Fi.
 Devices appear automatically, with categorized DNS activity and available
 router traffic/application observations in one device hub. Person assignment is
-optional. See ../docs/network-agentless-roadmap.md for the accepted scope.
+optional.
 
 ## Capabilities and Constraints
 
@@ -32,8 +32,7 @@ unrelated networks; show exact proposed router changes and verify their effect.
 Only expose DPI/application/traffic facts actually available from the connected
 controller. A hostname/address is not person proof; a DNS lookup is not proof of
 a page visit; traffic classification is not decrypted HTTPS content. Mark
-unsupported, ambiguous and stale observations honestly. Current capabilities and
-deployment evidence remain in ../docs/network-continuation.md.
+unsupported, ambiguous and stale observations honestly.
 
 ## Product Principles
 

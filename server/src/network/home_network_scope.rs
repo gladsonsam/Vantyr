@@ -27,8 +27,6 @@ pub(super) struct Candidate {
     pub ranges: Vec<String>,
     pub wifi_ssids: Vec<String>,
     pub fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub creation_plan_id: Option<Uuid>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,8 +65,7 @@ fn unavailable() -> ApiError {
 }
 fn validate(c: &Candidate) -> ApiResult<()> {
     vantyr_network_unifi::config::validate_resource_id(&c.network_id).map_err(|_| unavailable())?;
-    if c.creation_plan_id.is_some_and(|id| id.is_nil())
-        || c.label.is_empty()
+    if c.label.is_empty()
         || c.label.len() > 512
         || c.fingerprint.len() != 64
         || !c
@@ -82,7 +79,7 @@ fn validate(c: &Candidate) -> ApiResult<()> {
         .map_err(|_| unavailable())?;
     Ok(())
 }
-pub(super) fn candidate(
+fn candidate(
     cid: Uuid,
     revision: i64,
     site: &str,
@@ -105,26 +102,9 @@ pub(super) fn candidate(
         ranges,
         wifi_ssids: n.wifi_ssids,
         fingerprint: crate::auth::secrets::sha256_hex_bytes(&bytes),
-        creation_plan_id: None,
     }
 }
-/// Only callers holding SDK ownership evidence may select a prepared SSID.
-/// Legacy candidates retain their original hash and JSON shape.
-pub(super) fn prepared_candidate(
-    cid: Uuid,
-    revision: i64,
-    site: &str,
-    pid: Uuid,
-    network: vantyr_network_unifi::session::PhoneNetwork,
-) -> Candidate {
-    let mut result = candidate(cid, revision, site, network);
-    result.fingerprint = crate::auth::secrets::sha256_hex_bytes(
-        &serde_json::to_vec(&(&result.fingerprint, pid)).expect("fixed selection metadata"),
-    );
-    result.creation_plan_id = Some(pid);
-    result
-}
-pub(super) struct Selection {
+struct Selection {
     pub connection_id: Uuid,
     pub site_id: String,
     pub connection_revision: i64,
@@ -303,7 +283,7 @@ async fn choose(
         Json(json!({"scope":saved})),
     ))
 }
-pub(super) async fn save_selection(
+async fn save_selection(
     s: &AppState,
     p: &ParentSession,
     hid: Uuid,
@@ -319,16 +299,6 @@ pub(super) async fn save_selection(
         selection.connection_revision,
     )
     .await?;
-    if let Some(pid) = selected.creation_plan_id {
-        super::controller_creation::ensure_selected(
-            &mut tx,
-            hid,
-            selection.connection_id,
-            pid,
-            &selected.network_id,
-        )
-        .await?;
-    }
     let prior: Option<Value> =
         sqlx::query_scalar("SELECT phone_network_scope FROM network_households WHERE id=$1")
             .bind(hid)
@@ -351,17 +321,6 @@ pub(super) async fn save_selection(
     let old = previous.as_ref().map_or(0, |p| p.revision);
     if old != selection.expected_scope_revision {
         return Err(ApiError::conflict("Home Wi-Fi changed; refresh it"));
-    }
-    if let Some(prior) = previous.as_ref().filter(|prior| {
-        selected.creation_plan_id.is_some()
-            && prior.connection_id == selection.connection_id
-            && prior.connection_revision == selection.connection_revision
-            && prior.site_id == selection.site_id
-            && prior.network.fingerprint == selected.fingerprint
-    }) {
-        p.authorize(&mut tx, hid, false).await?;
-        tx.commit().await?;
-        return Ok(prior.clone());
     }
     let now = p.authorize(&mut tx, hid, false).await?;
     let saved = Saved {

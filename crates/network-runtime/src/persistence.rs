@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS;
+use vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS;
 use vantyr_network_policy::{HouseholdId, Policy, PolicyRevision};
 
 /// Bumped only with an explicit migration. A snapshot from another schema is

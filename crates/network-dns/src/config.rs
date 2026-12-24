@@ -2608,9 +2608,9 @@ impl Config {
         validate_rewrite_records(&self.rewrites)?;
 
         if let Some(retention) = self.event_retention_secs {
-            let max = vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS;
-            if !(1..=max).contains(&retention) {
-                bail!("event_retention_secs must be 1..={max}");
+            use vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS;
+            if !(1..=MAX_NETWORK_EVENT_RETENTION_SECS).contains(&retention) {
+                bail!("event_retention_secs must be 1..={MAX_NETWORK_EVENT_RETENTION_SECS}");
             }
         }
 
@@ -3803,11 +3803,6 @@ fn same_self_endpoint(candidate: &SocketAddr, self_endpoint: &SocketAddr) -> boo
         (IpAddr::V6(up), IpAddr::V6(local)) => up == local,
         _ => false,
     }
-}
-
-/// Self-loop guard against the configured or actual bind address.
-pub fn forwards_to_self(upstream: &SocketAddr, bound: &SocketAddr) -> bool {
-    same_self_endpoint(upstream, bound)
 }
 
 /// Shared guard used by every destination path at both validation and runtime:

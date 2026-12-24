@@ -36,13 +36,10 @@ use crate::state::AppState;
 mod agent_observations;
 mod api;
 mod authz;
-mod controller_access;
 mod controller_api;
-mod controller_creation;
 pub(crate) mod controller_custody;
 pub(crate) mod controller_db;
 mod controller_dto;
-mod controller_portal;
 mod controller_service;
 mod controller_setup;
 mod controller_setup_api;
@@ -85,11 +82,6 @@ mod enroll_db;
 mod enroll_dto;
 mod enroll_retention;
 mod enroll_service;
-mod family_device_setup;
-mod family_guest_entry;
-mod family_portal;
-mod family_wifi_access;
-mod family_wifi_access_db;
 mod gateway_api;
 mod gateway_auth;
 mod gateway_db;
@@ -97,7 +89,19 @@ mod gateway_dto;
 mod gateway_renewal;
 mod gateway_retention;
 mod gateway_service;
-pub(crate) mod home_entry;
+mod home_categories;
+mod home_network_scope;
+mod home_proxy;
+#[cfg(target_os = "linux")]
+mod home_proxy_activity;
+mod home_proxy_api;
+#[cfg(target_os = "linux")]
+mod home_proxy_pki;
+#[cfg(target_os = "linux")]
+pub(crate) mod home_proxy_runtime;
+#[cfg(target_os = "linux")]
+pub(crate) mod home_proxy_setup;
+mod home_proxy_state;
 pub(crate) mod local_appliance;
 mod mutation_api;
 mod mutation_db;
@@ -141,22 +145,6 @@ mod policy_dto;
 mod policy_http_input;
 mod policy_service;
 mod policy_stored;
-pub(crate) mod router_observations;
-pub use family_guest_entry::is_bootstrap_path as is_guest_bootstrap_path;
-pub use family_portal::public_routes as family_routes;
-mod home_categories;
-mod home_network_scope;
-mod home_proxy;
-#[cfg(target_os = "linux")]
-mod home_proxy_activity;
-mod home_proxy_api;
-#[cfg(target_os = "linux")]
-mod home_proxy_pki;
-#[cfg(target_os = "linux")]
-pub(crate) mod home_proxy_runtime;
-#[cfg(target_os = "linux")]
-pub(crate) mod home_proxy_setup;
-mod home_proxy_state;
 mod proxy_api;
 mod proxy_auth;
 mod proxy_db;
@@ -169,6 +157,7 @@ mod proxy_service;
 mod read_api;
 mod read_db;
 mod read_dto;
+pub(crate) mod router_observations;
 mod service;
 
 #[cfg(test)]
@@ -231,8 +220,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(device_people::routes())
         .merge(people_directory::routes())
         .merge(controller_setup_api::routes())
-        .merge(controller_access::routes())
-        .merge(family_wifi_access::parent_routes())
         // One-time, admin-only bootstrap and household provisioning.
         .route("/network/bootstrap", post(api::bootstrap))
         .route(
@@ -328,7 +315,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(policy_routes())
         .merge(proxy_api::routes())
         .merge(home_proxy_api::routes())
-        .merge(family_portal::parent_routes())
         .merge(home_network_scope::routes())
         .merge(home_categories::routes())
         .merge(dns_management_routes())

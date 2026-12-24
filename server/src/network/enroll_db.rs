@@ -1053,7 +1053,6 @@ pub async fn prune_sessions_for_household_on_conn(
 }
 
 /// Periodic sweep across every household, with the same hard bounds.
-#[allow(dead_code)]
 pub async fn prune_all_records(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
@@ -1207,7 +1206,6 @@ pub async fn record_attempt_on_conn(
 
 /// Periodic sweep companion to `prune_gateway_reports`, bounded by the same
 /// config shape. Prunes by age and by per-household count.
-#[allow(dead_code)] // Companion sweep for the periodic retention task.
 pub async fn prune_all_attempts(
     pool: &PgPool,
     cutoff: DateTime<Utc>,

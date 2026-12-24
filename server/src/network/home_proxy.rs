@@ -48,7 +48,6 @@ struct Current {
     issued_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
     revoked_at: Option<DateTime<Utc>>,
-    family_member_id: Option<Uuid>,
 }
 pub struct Issued {
     pub protection: DeviceProtection,
@@ -62,8 +61,6 @@ pub struct Renewed {
     pub device_id: Uuid,
     pub expires_at: DateTime<Utc>,
     pub renewed: bool,
-    #[serde(skip)]
-    pub(super) family_setup: bool,
 }
 async fn clock(conn: &mut PgConnection) -> ApiResult<DateTime<Utc>> {
     Ok(sqlx::query_scalar("SELECT clock_timestamp()")
@@ -127,24 +124,9 @@ pub(super) async fn issue_parent(
 ) -> ApiResult<Issued> {
     issue_inner(pool, hid, did, Issuer::Parent(parent)).await
 }
-pub(super) async fn issue_family(
-    pool: &PgPool,
-    did: Uuid,
-    session: &super::family_device_setup::FamilySession,
-    replace_existing: bool,
-) -> ApiResult<Issued> {
-    issue_inner(
-        pool,
-        session.home(),
-        did,
-        Issuer::Family(session, replace_existing),
-    )
-    .await
-}
 enum Issuer<'a> {
     Legacy(Uuid),
     Parent(&'a super::parent_session::ParentSession),
-    Family(&'a super::family_device_setup::FamilySession, bool),
 }
 async fn issue_inner(pool: &PgPool, hid: Uuid, did: Uuid, issuer: Issuer<'_>) -> ApiResult<Issued> {
     if did.is_nil() {
@@ -152,16 +134,15 @@ async fn issue_inner(pool: &PgPool, hid: Uuid, did: Uuid, issuer: Issuer<'_>) ->
     }
     let mut tx = pool.begin().await?;
     db::lock_household(&mut tx, hid).await?;
-    let (actor, family) = match &issuer {
+    let actor = match &issuer {
         Issuer::Legacy(actor) => {
             admin(&mut tx, hid, *actor).await?;
-            (Some(*actor), None)
+            *actor
         }
         Issuer::Parent(parent) => {
             parent.lock_user(&mut tx, hid).await?;
-            (Some(parent.user()), None)
+            parent.user()
         }
-        Issuer::Family(session, _) => (None, Some(session.authorize(&mut tx, hid, did).await?)),
     };
     let kind: Option<String> = sqlx::query_scalar(
         "SELECT device_type FROM network_devices WHERE household_id=$1 AND id=$2",
@@ -182,7 +163,7 @@ async fn issue_inner(pool: &PgPool, hid: Uuid, did: Uuid, issuer: Issuer<'_>) ->
     let prior: Option<Current> = sqlx::query_as(
         r#"
 SELECT household_id, device_id, credential_id, generation, secret_hash, issued_at,
-expires_at, revoked_at,family_member_id FROM network_home_proxy_devices WHERE household_id=$1 AND
+expires_at, revoked_at FROM network_home_proxy_devices WHERE household_id=$1 AND
 device_id=$2 FOR UPDATE
 "#,
     )
@@ -190,11 +171,6 @@ device_id=$2 FOR UPDATE
     .bind(did)
     .fetch_optional(&mut *tx)
     .await?;
-    if prior.is_some() && matches!(&issuer, Issuer::Family(_, false)) {
-        return Err(ApiError::conflict(
-            "This device already has a setup. Choose replace to continue",
-        ));
-    }
     if prior.is_none() {
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM network_home_proxy_devices WHERE household_id=$1",
@@ -240,13 +216,13 @@ device_id=$2 FOR UPDATE
     sqlx::query(
         r#"
 INSERT INTO network_home_proxy_devices(household_id, device_id, credential_id,
-generation, secret_hash, issued_at, expires_at, authorized_by,family_member_id,family_member_revision,family_assignment_id) VALUES($1, $2, $3, $4,
-$5, $6, $7, $8,$9,$10,$11) ON CONFLICT(household_id, device_id) DO UPDATE SET
+generation, secret_hash, issued_at, expires_at, authorized_by) VALUES($1, $2, $3, $4,
+$5, $6, $7, $8) ON CONFLICT(household_id, device_id) DO UPDATE SET
 credential_id=EXCLUDED.credential_id, generation=EXCLUDED.generation,
 secret_hash=EXCLUDED.secret_hash, issued_at=EXCLUDED.issued_at,
 expires_at=EXCLUDED.expires_at, revoked_at=NULL, last_renewed_at=NULL,
-authorized_by=EXCLUDED.authorized_by, family_member_id=EXCLUDED.family_member_id,
-family_member_revision=EXCLUDED.family_member_revision,family_assignment_id=EXCLUDED.family_assignment_id
+authorized_by=EXCLUDED.authorized_by, family_member_id=NULL,
+family_member_revision=NULL, family_assignment_id=NULL
 "#,
     )
     .bind(hid)
@@ -257,20 +233,12 @@ family_member_revision=EXCLUDED.family_member_revision,family_assignment_id=EXCL
     .bind(now)
     .bind(expiry)
     .bind(actor)
-    .bind(family.map(|f|f.member))
-    .bind(family.map(|f|f.revision))
-    .bind(family.map(|f|f.assignment))
     .execute(&mut *tx)
     .await?;
     let protection = metadata(&mut tx, hid, did).await?;
     match &issuer {
         Issuer::Parent(parent) => {
             parent.authorize(&mut tx, hid, false).await?;
-        }
-        Issuer::Family(session, _) => {
-            if Some(session.authorize(&mut tx, hid, did).await?) != family {
-                return Err(ApiError::forbidden());
-            }
         }
         Issuer::Legacy(actor) => {
             admin(&mut tx, hid, *actor).await?;
@@ -345,7 +313,7 @@ pub async fn renew(pool: &PgPool, bearer: Option<&str>) -> ApiResult<Renewed> {
     let row: Current = sqlx::query_as(
         r#"
 SELECT household_id, device_id, credential_id, generation, secret_hash, issued_at,
-expires_at, revoked_at,family_member_id FROM network_home_proxy_authorized WHERE household_id=$1 AND
+expires_at, revoked_at FROM network_home_proxy_authorized WHERE household_id=$1 AND
 credential_id=$2 FOR UPDATE
 "#,
     )
@@ -389,7 +357,6 @@ household_id=$1 AND credential_id=$2
         device_id: row.device_id,
         expires_at: expiry,
         renewed,
-        family_setup: row.family_member_id.is_some(),
     })
 }
 

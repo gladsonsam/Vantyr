@@ -3,10 +3,7 @@
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Weak,
-    },
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -119,7 +116,6 @@ pub(crate) struct Status {
 
 struct Current {
     home: Option<Uuid>,
-    configured_endpoint: Option<SocketAddr>,
     status: Status,
     public_certificate: Option<vantyr_network_pki::CaMetadata>,
     public_certificate_der: Option<Vec<u8>>,
@@ -128,7 +124,6 @@ struct Current {
 }
 
 pub(crate) struct Shared {
-    wifi_owners: AtomicUsize,
     current: Mutex<Current>,
     authority: RwLock<Option<AuthoritySnapshot>>,
 }
@@ -138,7 +133,6 @@ impl Default for Shared {
         Self {
             current: Mutex::new(Current {
                 home: None,
-                configured_endpoint: None,
                 public_certificate: None,
                 public_certificate_der: None,
                 dns_server: None,
@@ -152,20 +146,11 @@ impl Default for Shared {
                 },
             }),
             authority: RwLock::new(None),
-            wifi_owners: AtomicUsize::new(0),
         }
     }
 }
 
 impl Shared {
-    // Configuration for a parent-owned network review; not listener/traffic proof.
-    pub(super) fn planning_endpoint(&self) -> Option<SocketAddr> {
-        self.current.lock().configured_endpoint
-    }
-    pub(super) fn wifi_cleanup_running(&self) -> bool {
-        self.wifi_owners.load(Ordering::Acquire) > 0
-    }
-
     pub(super) fn can_setup(&self, home: Uuid) -> bool {
         let current = self.current.lock();
         current.home == Some(home)
@@ -481,38 +466,11 @@ impl Owner {
     }
 }
 
-// Retain the public wrapper for installations/tests with web protection.
-#[cfg(test)]
+/// Own the optional web-protection listener until stopped.
 pub fn start(state: Weak<AppState>, shared: Arc<Shared>, options: Options) -> Handle {
-    start_optional(state, shared, Some(options))
-}
-struct WifiOwner(Arc<Shared>);
-impl Drop for WifiOwner {
-    fn drop(&mut self) {
-        self.0.wifi_owners.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-struct Sweep(Option<JoinHandle<crate::error::ApiResult<Option<Uuid>>>>);
-impl Drop for Sweep {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
-        }
-    }
-}
-/// One existing lifecycle owns both optional proxy refresh and family Wi-Fi
-/// removal. Slow controller I/O runs in one bounded, cancellable sweep.
-pub fn start_optional(
-    state: Weak<AppState>,
-    shared: Arc<Shared>,
-    options: Option<Options>,
-) -> Handle {
-    shared.current.lock().configured_endpoint = options.as_ref().map(|o| o.endpoint);
     let (stop, mut stopping) = oneshot::channel();
     let task = tokio::spawn(async move {
-        shared.wifi_owners.fetch_add(1, Ordering::AcqRel);
-        let _live = WifiOwner(shared.clone());
-        let mut owner = options.map(|options| Owner {
+        let mut owner = Owner {
             shared,
             options,
             certificates: None,
@@ -520,9 +478,7 @@ pub fn start_optional(
             fingerprint: None,
             renew_leaf_at: None,
             activity: None,
-        });
-        let mut sweep = Sweep(None);
-        let mut cursor = None;
+        };
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut reported_failure = false;
@@ -531,56 +487,33 @@ pub fn start_optional(
             let Some(app) = state.upgrade() else {
                 break;
             };
-            if sweep.0.as_ref().is_some_and(|job| job.is_finished()) {
-                match sweep.0.take().expect("finished sweep").await {
-                    Ok(Ok(next)) => cursor = next,
-                    _ => {
-                        cursor = None;
-                        tracing::warn!("Family Wi-Fi removal needs attention");
-                    }
+            if owner.refresh(&app).await.is_err() {
+                let _ = owner.stop_generation().await;
+                let home = owner.shared.current.lock().home;
+                owner.shared.phase(home, "needs_attention", None);
+                if !reported_failure {
+                    tracing::warn!("Home web-protection setup needs attention");
                 }
+                reported_failure = true;
+            } else {
+                reported_failure = false;
             }
-            if sweep.0.is_none() {
-                let app = app.clone();
-                sweep.0 = Some(tokio::spawn(async move {
-                    super::family_wifi_access::cleanup_batch(&app, cursor).await
-                }));
-            }
-            if let Some(owner) = owner.as_mut() {
-                if owner.refresh(&app).await.is_err() {
-                    let _ = owner.stop_generation().await;
-                    let home = owner.shared.current.lock().home;
-                    owner.shared.phase(home, "needs_attention", None);
-                    if !reported_failure {
-                        tracing::warn!("Home web-protection setup needs attention");
-                    }
-                    reported_failure = true;
-                } else {
-                    reported_failure = false;
-                }
-                owner.flush_activity(&app).await;
-            }
+            owner.flush_activity(&app).await;
         }
-        if let Some(job) = sweep.0.take() {
-            job.abort();
-            let _ = job.await;
+        let confirmed = owner.stop_generation().await;
+        if let Some(app) = state.upgrade() {
+            owner.flush_activity(&app).await;
         }
-        if let Some(owner) = owner.as_mut() {
-            let confirmed = owner.stop_generation().await;
-            if let Some(app) = state.upgrade() {
-                owner.flush_activity(&app).await;
-            }
-            let home = owner.shared.current.lock().home;
-            owner.shared.phase(
-                home,
-                if confirmed {
-                    "stopped"
-                } else {
-                    "needs_attention"
-                },
-                None,
-            );
-        }
+        let home = owner.shared.current.lock().home;
+        owner.shared.phase(
+            home,
+            if confirmed {
+                "stopped"
+            } else {
+                "needs_attention"
+            },
+            None,
+        );
     });
     Handle {
         stop: Some(stop),

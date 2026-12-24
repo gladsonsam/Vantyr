@@ -440,7 +440,7 @@ fn build_policy_inner(
     if draft.stale_after_secs == 0 || draft.stale_after_secs > MAX_STALE_SECS {
         return Err(reject("stale_after_secs is outside its bound"));
     }
-    let event_max = vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS;
+    let event_max = vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS;
     if draft.event_retention_secs == 0 || draft.event_retention_secs > event_max {
         return Err(reject("event_retention_secs is outside its bound"));
     }

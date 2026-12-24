@@ -2,11 +2,7 @@ import { useCallback, useRef } from "react";
 import { notifyMjpegViewerLeft } from "@/api";
 import { useMjpegFrames } from "@/features/remote/hooks/useMjpegFrames";
 import { controlGeometryAvailable } from "@/features/remote/lib/remoteFrame";
-import type {
-  FrameSource,
-  FrameSourceOptions,
-  ScreenStreamSource,
-} from "@/features/remote/lib/screenStreamSource";
+import type { FrameSource, FrameSourceOptions } from "@/features/remote/lib/screenStreamSource";
 
 /**
  * The agent's live desktop: a multipart MJPEG stream decoded onto a canvas. Every frame
@@ -96,8 +92,3 @@ export function useMjpegFrameSource({
       ),
   };
 }
-
-export const mjpegScreenStreamSource: ScreenStreamSource = {
-  useFrames: useMjpegFrameSource,
-  audio: true,
-};

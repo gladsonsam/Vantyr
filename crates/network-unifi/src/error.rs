@@ -18,13 +18,6 @@ pub enum Error {
     #[error("operation {0} is unavailable on the controller")]
     Unavailable(&'static str),
 
-    #[error("controller rejected resource creation (HTTP {status}, {reason})")]
-    CreationRejected {
-        status: u16,
-        reason: &'static str,
-        diagnostic_code: Option<String>,
-    },
-
     #[error("controller authentication or authorization was denied")]
     AuthDenied,
 

@@ -174,21 +174,15 @@ def make_dialog() -> Image.Image:
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # BMPs go into wix/assets/ (where the WiX template references them); the
-    # previews sit beside them in wix/.
+    # BMPs go into wix/assets/, where the WiX template references them.
     agent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    wix_dir = os.path.join(agent_dir, "wix")
-    assets_dir = os.path.join(wix_dir, "assets")
+    assets_dir = os.path.join(agent_dir, "wix", "assets")
     os.makedirs(assets_dir, exist_ok=True)
 
     banner = make_banner()
     banner.save(os.path.join(assets_dir, "wix-banner.bmp"), "BMP")
-    banner.save(os.path.join(wix_dir, "wix-banner-preview.png"))
     print(f"OK wix-banner.bmp  ({banner.size[0]}x{banner.size[1]})")
 
     dialog = make_dialog()
     dialog.save(os.path.join(assets_dir, "wix-dialog.bmp"), "BMP")
-    dialog.save(os.path.join(wix_dir, "wix-dialog-preview.png"))
     print(f"OK wix-dialog.bmp  ({dialog.size[0]}x{dialog.size[1]})")
-
-    print("OK PNG previews written to wix/ for quick inspection")

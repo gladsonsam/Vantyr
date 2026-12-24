@@ -70,7 +70,7 @@ async fn clock(conn: &mut PgConnection) -> ApiResult<DateTime<Utc>> {
 /// Only the bundled endpoint selected by the operator can be probed. A
 /// browser cannot turn this check into a network scanner or select another
 /// home's resolver.
-pub(super) async fn dns_address(state: &AppState, hid: Uuid) -> ApiResult<SocketAddr> {
+async fn dns_address(state: &AppState, hid: Uuid) -> ApiResult<SocketAddr> {
     let target = state
         .local_appliance
         .as_ref()
@@ -122,12 +122,12 @@ async fn dns_reply(address: SocketAddr, tcp: bool) -> bool {
     )
 }
 
-pub(super) async fn dns_check(address: SocketAddr) -> Value {
+async fn dns_check(address: SocketAddr) -> Value {
     let (udp, tcp) = tokio::join!(dns_reply(address, false), dns_reply(address, true));
     json!({"address":address.ip(),"port":address.port(),"udp":udp,"tcp":tcp,"checked_at":Utc::now(),"vantage":"server"})
 }
 
-pub(super) fn answered(check: &Value) -> bool {
+fn answered(check: &Value) -> bool {
     check["udp"] == true && check["tcp"] == true
 }
 
@@ -304,7 +304,7 @@ fn operation(row: &storage::OperationRow) -> Value {
         "reason_code":row.reason_code,"started_at":row.started_at,"finished_at":row.finished_at})
 }
 
-pub(super) async fn expire_owned(
+async fn expire_owned(
     conn: &mut PgConnection,
     hid: Uuid,
     cid: Uuid,
@@ -318,22 +318,8 @@ pub(super) async fn expire_owned(
 /// Read-only status also exposes process-loss recovery, without retrying a
 /// controller write. A later explicit Verify can reconcile uncertain state.
 pub async fn history(state: &AppState, hid: Uuid, uid: Uuid, cid: Uuid) -> ApiResult<Value> {
-    history_for(state, hid, uid, cid, None, None).await
-}
-
-async fn history_for(
-    state: &AppState,
-    hid: Uuid,
-    uid: Uuid,
-    cid: Uuid,
-    contract: Option<&str>,
-    proof: Option<&super::parent_session::ParentSession>,
-) -> ApiResult<Value> {
     let mut tx = state.db.begin().await?;
     service::require_admin(&mut tx, hid, uid).await?;
-    if let Some(proof) = proof {
-        proof.authorize(&mut tx, hid, false).await?;
-    }
     storage::lock_connection(&mut tx, hid, cid)
         .await?
         .ok_or_else(|| ApiError::not_found("Router connection not found"))?;
@@ -341,11 +327,8 @@ async fn history_for(
     expire_owned(&mut tx, hid, cid, now).await?;
     // At most100 bounded plans per connection. Metadata plus the latest
     // operation only, never full controller documents or credentials.
-    let plans:Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',p.id,'created_at',p.created_at,'expires_at',p.expires_at,'disposition',p.body->>'disposition','network_ids',p.body->'selected_network_ids','operation',(SELECT jsonb_build_object('id',o.id,'state',o.state,'kind',o.kind,'reason_code',o.reason_code,'finished_at',o.finished_at) FROM network_controller_operations o WHERE o.household_id=p.household_id AND o.connection_id=p.connection_id AND o.plan_id=p.id ORDER BY o.started_at DESC,o.id DESC LIMIT 1)) FROM network_controller_plans p WHERE p.household_id=$1 AND p.connection_id=$2 AND (($3::text IS NOT NULL AND p.body#>>'{identity,api_doc_version}' IN ($3,CASE WHEN $3=$5 THEN $7 ELSE $3 END)) OR ($3::text IS NULL AND COALESCE(p.body#>>'{identity,api_doc_version}','') NOT IN ($4,$5,$6,$7,$8,$9))) ORDER BY p.created_at DESC,p.id DESC LIMIT 100")
-        .bind(hid).bind(cid).bind(contract).bind(vantyr_network_unifi::session_guest_access::CONTRACT).bind(vantyr_network_unifi::session_portal::CONTRACT).bind(vantyr_network_unifi::session_provision_execute::CONTRACT).bind(vantyr_network_unifi::session_portal::CREATED_CONTRACT).bind(vantyr_network_unifi::session_firewall_execute::CONTRACT).bind("session-personal-wifi-v1").fetch_all(&mut *tx).await?;
-    if let Some(proof) = proof {
-        proof.authorize(&mut tx, hid, false).await?;
-    }
+    let plans:Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',p.id,'created_at',p.created_at,'expires_at',p.expires_at,'disposition',p.body->>'disposition','network_ids',p.body->'selected_network_ids','operation',(SELECT jsonb_build_object('id',o.id,'state',o.state,'kind',o.kind,'reason_code',o.reason_code,'finished_at',o.finished_at) FROM network_controller_operations o WHERE o.household_id=p.household_id AND o.connection_id=p.connection_id AND o.plan_id=p.id ORDER BY o.started_at DESC,o.id DESC LIMIT 1)) FROM network_controller_plans p WHERE p.household_id=$1 AND p.connection_id=$2 ORDER BY p.created_at DESC,p.id DESC LIMIT 100")
+        .bind(hid).bind(cid).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(json!({"plans":plans,"server_as_of":now}))
 }
@@ -438,54 +421,9 @@ async fn execute_inner(
         .ok_or_else(|| ApiError::not_found("Router preview not found"))?;
     let plan: SetupPlan = serde_json::from_value(saved.body)
         .map_err(|_| ApiError::conflict("Saved router preview is invalid"))?;
-    if plan.identity.api_doc_version == vantyr_network_unifi::session_guest_access::CONTRACT {
-        return Err(ApiError::bad_request(
-            "Use Wi-Fi access recovery for this change",
-        ));
-    }
-    if vantyr_network_unifi::session_portal::is_portal_contract(&plan.identity.api_doc_version)
-        && !matches!(action, Action::Verify)
-    {
-        service::require_wifi_recovered(&mut tx, hid, cid).await?;
-    }
     if !vantyr_network_unifi::plan_integrity_holds(&plan) || plan.fingerprint != saved.fingerprint {
         return Err(ApiError::conflict("Saved router preview is invalid"));
     }
-    let portal =
-        vantyr_network_unifi::session_portal::is_portal_contract(&plan.identity.api_doc_version);
-    let portal_scope = if portal {
-        let proof = parent.ok_or_else(ApiError::forbidden)?;
-        proof.authorize(&mut tx, hid, false).await?;
-        if row.auth_kind != "session" {
-            return Err(ApiError::conflict(
-                "Portal setup needs the saved router login",
-            ));
-        }
-        let sites: Vec<String> = serde_json::from_value(row.site_allowlist.clone())
-            .map_err(|_| ApiError::forbidden())?;
-        if !sites.contains(&plan.identity.site_id) {
-            return Err(ApiError::forbidden());
-        }
-        if matches!(action, Action::Apply) {
-            let scope = super::controller_portal::scope(&mut tx, hid, cid).await?;
-            if !vantyr_network_unifi::session_portal::scope_matches(&plan, scope.revision)
-                || scope.connection_revision != row.revision
-                || scope.site_id != plan.identity.site_id
-                || plan.selected_network_ids != vec![scope.network.network_id.clone()]
-            {
-                return Err(ApiError::conflict(
-                    "Home Wi-Fi changed; review the portal again",
-                ));
-            }
-            Some(scope)
-        } else {
-            // Current parent/site authority can inspect or restore the original
-            // owned fields even after a different Home Wi-Fi is selected.
-            None
-        }
-    } else {
-        None
-    };
     if matches!(action, Action::Apply)
         && (row.revision != saved.connection_revision
             || plan.expires_at <= now
@@ -505,11 +443,6 @@ async fn execute_inner(
                 SELECT 1 FROM network_controller_operations u
                 JOIN network_controller_plans old ON old.id=u.plan_id
                 WHERE u.household_id=$1 AND u.connection_id=$2 AND u.state='uncertain'
-                  AND NOT (COALESCE(old.body#>>'{identity,api_doc_version}','')=$7 AND EXISTS (
-                    SELECT 1 FROM network_controller_creations c
-                    WHERE c.household_id=u.household_id AND c.connection_id=u.connection_id
-                      AND c.plan_id=u.plan_id AND c.stage IN ('prepared','recovered')
-                  ))
                   AND NOT EXISTS (
                     SELECT 1 FROM network_controller_operations v
                     JOIN network_controller_plans checked ON checked.id=v.plan_id
@@ -532,7 +465,6 @@ async fn execute_inner(
             )"#)
             .bind(hid).bind(cid).bind(plan.created_at)
             .bind(json!(plan.selected_network_ids)).bind(&plan.identity.site_id).bind(&plan.identity.api_doc_version)
-            .bind(vantyr_network_unifi::session_provision_execute::CONTRACT)
             .fetch_one(&mut *tx).await?;
         if unresolved {
             return Err(ApiError::conflict(
@@ -560,13 +492,6 @@ async fn execute_inner(
         let transport = HttpTransport::new(&config).map_err(service::controller_error)?;
         Backend::Integration(config, transport)
     };
-    if portal {
-        if let Backend::Session(client) = &backend {
-            vantyr_network_unifi::session_portal::PortalExecutor::new(client)
-                .validate_plan(&plan, now, !matches!(action, Action::Apply))
-                .map_err(service::controller_error)?;
-        }
-    }
     let id = Uuid::new_v4();
     let reserved = storage::reserve_operation(
         &mut tx,
@@ -588,26 +513,7 @@ async fn execute_inner(
     tx.commit().await?;
     // No database locks across controller I/O. Cancellation leaves a durable
     // lease that becomes uncertain, never an automatically repeated write.
-    let ready = if matches!(action, Action::Apply) && portal {
-        match (&backend, portal_scope.as_ref()) {
-            (Backend::Session(client), Some(scope)) => {
-                let readiness = super::controller_portal::reviewed_readiness(
-                    state,
-                    hid,
-                    scope,
-                    &plan.changes[1].network_id,
-                    client,
-                    &plan,
-                )
-                .await;
-                let target = super::controller_portal::target(state, hid).await;
-                matches!((readiness,target),(Ok(r),Ok((_,_,target)))
-                    if r.local_bootstrap_reachable && r.family_signin_ready && r.provider_preauthorization_ready && r.authority_closure_ready
-                        && vantyr_network_unifi::session_portal::target_matches(&plan,&target))
-            }
-            _ => false,
-        }
-    } else if matches!(action, Action::Apply) {
+    let ready = if matches!(action, Action::Apply) {
         match dns_address(state, hid).await {
             Ok(address)
                 if match &backend {
@@ -627,48 +533,12 @@ async fn execute_inner(
     } else {
         true
     };
-    // Recheck exact parent/session/selection after dependency I/O and lock waits.
-    // Record a rejected operation rather than writing under superseded authority.
-    let ready = if ready && portal {
-        let checked = async {
-            let proof = parent.ok_or_else(ApiError::forbidden)?;
-            let mut tx = proof.begin(&state.db, hid).await?;
-            let current = storage::lock_connection(&mut tx, hid, cid)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Router connection not found"))?;
-            if current.revision != row.revision {
-                return Err(ApiError::conflict("Router connection changed"));
-            }
-            if matches!(action, Action::Apply) {
-                let scope = super::controller_portal::scope(&mut tx, hid, cid).await?;
-                if !vantyr_network_unifi::session_portal::scope_matches(&plan, scope.revision) {
-                    return Err(ApiError::conflict("Home Wi-Fi changed"));
-                }
-            }
-            proof.authorize(&mut tx, hid, false).await?;
-            tx.commit().await?;
-            Ok::<_, ApiError>(())
-        }
-        .await;
-        checked.is_ok()
-    } else {
-        ready
-    };
     let result = if ready {
         Some(
             tokio::time::timeout(Duration::from_secs(60), async {
                 match &backend {
                     Backend::Integration(config, transport) => {
                         let mut remote = RemoteExecutor::new(config, transport);
-                        match action {
-                            Action::Apply => remote.apply(&plan, Utc::now()).await,
-                            Action::Verify => remote.verify(&plan, Utc::now()).await,
-                            Action::Rollback => remote.rollback(&plan, Utc::now()).await,
-                        }
-                    }
-                    Backend::Session(client) if portal => {
-                        let remote =
-                            vantyr_network_unifi::session_portal::PortalExecutor::new(client);
                         match action {
                             Action::Apply => remote.apply(&plan, Utc::now()).await,
                             Action::Verify => remote.verify(&plan, Utc::now()).await,
@@ -705,7 +575,6 @@ async fn execute_inner(
             },
             result.reason,
         ),
-        None if portal => ("rejected", "portal_dependencies_changed"),
         None => ("rejected", "dns_check_failed"),
         _ => ("uncertain", "controller_result_unknown"),
     };

@@ -165,10 +165,9 @@ impl ProxyObservations {
     pub(crate) fn new(retention_secs: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::default())),
-            retention_secs: retention_secs.clamp(
-                1,
-                vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS,
-            ) as i64,
+            retention_secs: retention_secs
+                .clamp(1, vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS)
+                as i64,
         }
     }
 
@@ -294,7 +293,7 @@ mod tests {
             .is_empty());
         assert_eq!(
             ProxyObservations::new(u64::MAX).retention_secs,
-            vantyr_network_policy::store::MAX_NETWORK_EVENT_RETENTION_SECS as i64
+            vantyr_network_policy::MAX_NETWORK_EVENT_RETENTION_SECS as i64
         );
     }
     #[test]

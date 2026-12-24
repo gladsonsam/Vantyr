@@ -83,15 +83,6 @@ export async function subscribeToPush(vapidPublicKey: string): Promise<PushSubsc
   });
 }
 
-/** Unsubscribe this browser locally. Returns the endpoint that was removed (if any). */
-export async function unsubscribeFromPush(): Promise<string | null> {
-  const sub = await getExistingSubscription();
-  if (!sub) return null;
-  const endpoint = sub.endpoint;
-  await sub.unsubscribe().catch(() => undefined);
-  return endpoint;
-}
-
 /**
  * Convert a base64url VAPID public key into the `Uint8Array` the Push API expects
  * for `applicationServerKey`.

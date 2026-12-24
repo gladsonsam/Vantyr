@@ -279,7 +279,7 @@ impl Fixture {
             .settings;
         settings.cookie_secure = false;
         settings.allow_insecure_dashboard_open = false;
-        settings.public_base_url = Some("https://family.example.test".into());
+        settings.public_base_url = Some("https://home.example.test".into());
         settings.trusted_proxies =
             Arc::new(crate::http::trusted_proxy::TrustedProxies::parse_list("127.0.0.1/32").0);
         settings.oidc = Some(OidcConfig {
@@ -330,7 +330,6 @@ impl Fixture {
         let app = serve(
             app_listener,
             crate::auth::public_routes()
-                .merge(crate::network::family_routes())
                 .merge(crate::network::device_routes())
                 .merge(probe)
                 .with_state(state.clone()),
@@ -608,16 +607,8 @@ async fn send(request: RequestBuilder) -> Response {
         .unwrap_or_default();
     let label = if path.starts_with("/device/network/web-protection/") {
         "private phone"
-    } else if path.starts_with("/api/family/") {
-        "family portal"
-    } else if path.contains("/assignments") {
-        "parent assignments"
-    } else if path.contains("/persons") {
-        "parent people"
     } else if path.contains("/devices") {
         "parent devices"
-    } else if path.contains("/family") {
-        "parent family access"
     } else if path.ends_with("/bootstrap") {
         "parent home bootstrap"
     } else {
@@ -977,96 +968,13 @@ async fn wrong_or_oversized_provider_groups_do_not_create_an_account_or_session(
     fixture.shutdown().await;
 }
 
-const FAMILY_CALLBACK: &str = "https://family.example.test/api/family/callback";
-const FAMILY_SESSION: &str = "__Host-vantyr-family";
-struct FamilyLogin {
-    state: String,
-    code: String,
-    browser: String,
-}
-impl Fixture {
-    async fn family_start(&self, hid: Uuid) -> FamilyLogin {
-        // The public route governor allows a burst of 8 and refills one a second: a
-        // second per sign-in covers every start and callback of this flow.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let response = send(
-            self.client
-                .get(format!("{}/api/family/{hid}/login", self.base))
-                .header("x-forwarded-proto", "https"),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "no-store"
-        );
-        let redirect = Url::parse(
-            response
-                .headers()
-                .get(header::LOCATION)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
-        let q: BTreeMap<String, String> = redirect.query_pairs().into_owned().collect();
-        assert_eq!(q["redirect_uri"], FAMILY_CALLBACK);
-        assert_eq!(q["code_challenge_method"], "S256");
-        let browser = cookies(response.headers())["__Host-vantyr-family-login"].clone();
-        let code = Uuid::new_v4().to_string();
-        self.idp.tokens_by_code.lock().unwrap().insert(
-            code.clone(),
-            CodeRecord {
-                signed: signed_identity(
-                    &self.idp,
-                    &q["nonce"],
-                    TokenCase::AllowedGroups,
-                    "owned-child-subject",
-                ),
-                redirect: FAMILY_CALLBACK.into(),
-                challenge: Some(q["code_challenge"].clone()),
-            },
-        );
-        FamilyLogin {
-            state: q["state"].clone(),
-            code,
-            browser,
-        }
-    }
-    async fn family_callback(&self, login: &FamilyLogin, browser: &str) -> Response {
-        let mut url = Url::parse(&format!("{}/api/family/callback", self.base)).unwrap();
-        url.query_pairs_mut()
-            .append_pair("code", &login.code)
-            .append_pair("state", &login.state);
-        send(
-            self.client
-                .get(url)
-                .header("x-forwarded-proto", "https")
-                .header(
-                    header::COOKIE,
-                    format!("__Host-vantyr-family-login={browser}"),
-                ),
-        )
-        .await
-    }
-    async fn family_me(&self, token: &str) -> Response {
-        send(
-            self.client
-                .get(format!("{}/api/family/me", self.base))
-                .header("x-forwarded-proto", "https")
-                .header(header::COOKIE, format!("{FAMILY_SESSION}={token}")),
-        )
-        .await
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[sqlx::test]
-async fn family_oidc_stays_isolated_and_parent_approval_and_revocation_are_current(pool: PgPool) {
-    crate::network::run_owned_proxy_case(pool, |pool| Box::pin(case_family_phone(pool))).await;
+async fn parent_sets_up_a_phone_and_removal_closes_it(pool: PgPool) {
+    crate::network::run_owned_proxy_case(pool, |pool| Box::pin(case_phone_setup(pool))).await;
 }
 #[cfg(target_os = "linux")]
-async fn case_family_phone(pool: PgPool) {
+async fn case_phone_setup(pool: PgPool) {
     // Match the existing Home/proxy harness's cumulative budget; the OIDC,
     // handoff, revocation and per-request deadlines remain independently bounded.
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -1096,7 +1004,7 @@ async fn case_family_phone(pool: PgPool) {
                 // Durable first-run setup uses the maintained Home HTTP
                 // harness's 20s bound, rather than the OIDC-only client's 8s.
                 .timeout(Duration::from_secs(20))
-                .json(&json!({"name":"Owned family"})),
+                .json(&json!({"name":"Owned home"})),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1105,244 +1013,50 @@ async fn case_family_phone(pool: PgPool) {
             .unwrap()
             .parse()
             .unwrap();
-        let family_path = format!("/api/network/households/{hid}/family");
-        let response = send(
-            parent_request(reqwest::Method::PUT, family_path.clone())
-                .json(&json!({"enabled":true,"expected_revision":0})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let settings: Value = response.json().await.unwrap();
-        assert_eq!(settings["callback_url"], FAMILY_CALLBACK);
         let response = send(
             parent_request(
                 reqwest::Method::POST,
-                format!("/api/network/households/{hid}/persons"),
+                format!("/api/network/households/{hid}/devices"),
             )
-            .json(&json!({"display_name":"Child"})),
+            .json(
+                &json!({"canonical_key":"aabbcc001122","label":"Child phone","device_type":"phone"}),
+            ),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let person: Value = response.json().await.unwrap();
-        let pid: Uuid = person["id"].as_str().unwrap().parse().unwrap();
-
-        let login = fixture.family_start(hid).await;
-        // A different browser cannot consume the server-held continuation.
-        let wrong = "a".repeat(43);
-        assert_eq!(
-            fixture.family_callback(&login, &wrong).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let response = fixture.family_callback(&login, &login.browser).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/family");
-        let session_header = response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .find(|h| h.to_str().unwrap().starts_with(FAMILY_SESSION))
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(
-            session_header.contains("HttpOnly")
-                && session_header.contains("Secure")
-                && session_header.contains("SameSite=Lax")
-        );
-        let family_cookie = cookies(response.headers())[FAMILY_SESSION].clone();
-        assert!(!cookies(response.headers()).contains_key("session"));
-        assert_eq!(
-            fixture
-                .family_callback(&login, &login.browser)
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED,
-            "one-use continuation"
-        );
-        let me = fixture.family_me(&family_cookie).await;
-        assert_eq!(me.status(), StatusCode::OK);
-        let me: Value = me.json().await.unwrap();
-        assert_eq!(me["home_id"], json!(hid));
-        assert_eq!(me["member"]["state"], "pending");
-        assert!(me["member"]["person_id"].is_null());
-        let mid: Uuid = me["member"]["id"].as_str().unwrap().parse().unwrap();
-        let response = send(
-            fixture
-                .client
-                .get(format!("{}/__test/session-origin", fixture.base))
-                .header(header::COOKIE, format!("{FAMILY_SESSION}={family_cookie}")),
-        )
-        .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "family cookie grants no dashboard access"
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM dashboard_users")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            1,
-            "family login creates no dashboard user"
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM network_grants")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            1,
-            "family login creates no network grant"
-        );
-
-        // First parent approval resumes this exact verified pending identity;
-        // a later person reassignment or revocation closes the old authority.
-        let member_path = format!("{family_path}/members/{mid}");
-        let response = send(
-            parent_request(reqwest::Method::PATCH, member_path.clone())
-                .json(&json!({"enabled":true,"person_id":pid,"expected_revision":0})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            fixture.family_me(&family_cookie).await.status(),
-            StatusCode::OK,
-            "initial approval resumes the same verified pending sign-in"
-        );
-        let login = fixture.family_start(hid).await;
-        let response = fixture.family_callback(&login, &login.browser).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let family_cookie = cookies(response.headers())[FAMILY_SESSION].clone();
-        let response = fixture.family_me(&family_cookie).await;
-        let me: Value = response.json().await.unwrap();
-        assert_eq!(me["member"]["state"], "approved");
-        assert_eq!(me["member"]["person_id"], json!(pid));
-        // Family writes require the exact independent CSRF and trusted origin.
-        let logout_url = format!("{}/api/family/logout", fixture.base);
-        let response = send(
-            fixture
-                .client
-                .post(&logout_url)
-                .header("x-forwarded-proto", "https")
-                .header(header::COOKIE, format!("{FAMILY_SESSION}={family_cookie}"))
-                .header("x-csrf-token", me["csrf_token"].as_str().unwrap()),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let response = send(
-            fixture
-                .client
-                .post(&logout_url)
-                .header("x-forwarded-proto", "https")
-                .header(header::ORIGIN, "https://family.example.test")
-                .header(header::COOKIE, format!("{FAMILY_SESSION}={family_cookie}"))
-                .header("x-csrf-token", me["csrf_token"].as_str().unwrap()),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            fixture.family_me(&family_cookie).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let login = fixture.family_start(hid).await;
-        let response = fixture.family_callback(&login, &login.browser).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let family_cookie = cookies(response.headers())[FAMILY_SESSION].clone();
-        // Real family sign-in joins the existing private phone handoff and TLS
-        // runtime, with only a parent's exact personal-device assignment.
-        let child_me: Value = fixture
-            .family_me(&family_cookie)
-            .await
-            .json()
-            .await
-            .unwrap();
-        let family_csrf = child_me["csrf_token"].as_str().unwrap();
-        let mut device_ids = Vec::new();
-        for (key, label) in [
-            ("aabbcc001122", "Child phone"),
-            ("aabbcc001133", "Other phone"),
-        ] {
-            let response = send(
-                parent_request(
-                    reqwest::Method::POST,
-                    format!("/api/network/households/{hid}/devices"),
-                )
-                .json(&json!({"canonical_key":key,"label":label,"device_type":"phone"})),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK);
-            device_ids.push(
-                response.json::<Value>().await.unwrap()["id"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<Uuid>()
-                    .unwrap(),
-            );
-        }
-        let phone = device_ids[0];
-        let response = send(
-            parent_request(
-                reqwest::Method::POST,
-                format!("/api/network/households/{hid}/assignments"),
-            )
-            .json(&json!({"person_id":pid,"device_id":phone,"role":"member"})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let assignment: Uuid = response.json::<Value>().await.unwrap()["id"]
+        let phone: Uuid = response.json::<Value>().await.unwrap()["id"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
-        let (web, endpoint) = fixture.family_web_runtime(hid).await;
-        // No silent manual fallback on the family path. This owned saved
-        // scope fixture is separate from the actual UniFi discovery/CAS test.
-        let response=fixture.family_devices(&family_cookie).await;
-        let missing_scope:Value=response.json().await.unwrap();
-        assert_eq!(missing_scope["setup_available"],false);
-        assert_eq!(fixture.family_setup(&family_cookie,family_csrf,phone,false).await.status(),StatusCode::CONFLICT);
+        let protection =
+            format!("/api/network/households/{hid}/devices/{phone}/web-protection");
+        let (web, endpoint) = fixture.web_runtime(hid).await;
+        // This saved Wi-Fi is separate from the UniFi discovery test.
         sqlx::query("UPDATE network_households SET phone_network_scope=$2 WHERE id=$1").bind(hid)
             .bind(json!({"version":1,"revision":1,"connection_id":Uuid::new_v4(),"site_id":"home","connection_revision":1,"selected_at":Utc::now(),
-                "network":{"network_id":"wifi","label":"Owned family Wi-Fi","ranges":["192.168.40.0/24"],"wifi_ssids":["Owned family Wi-Fi"],"fingerprint":"a".repeat(64)}}))
+                "network":{"network_id":"wifi","label":"Owned Wi-Fi","ranges":["192.168.40.0/24"],"wifi_ssids":["Owned Wi-Fi"],"fingerprint":"a".repeat(64)}}))
             .execute(&pool).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        let created: Value = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let response = fixture.family_devices(&family_cookie).await;
-                assert_eq!(response.status(), StatusCode::OK);
-                let devices: Value = response.json().await.unwrap();
-                assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
-                assert_eq!(devices["devices"][0]["device_id"], json!(phone));
-                if devices["setup_available"] == true {
-                    break;
+                let response = send(
+                    parent_request(reqwest::Method::POST, format!("{protection}/setup"))
+                        .header("x-forwarded-proto", "https")
+                        .json(&json!({})),
+                )
+                .await;
+                if response.status() == StatusCode::OK {
+                    break response.json().await.unwrap();
                 }
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         })
         .await
-        .expect("family setup becomes available from actual owned Home runtime");
-        assert_eq!(
-            fixture
-                .family_setup(&family_cookie, family_csrf, device_ids[1], false)
-                .await
-                .status(),
-            StatusCode::FORBIDDEN,
-            "unassigned device cannot be enrolled"
-        );
-        let response = fixture
-            .family_setup(&family_cookie, family_csrf, phone, false)
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let created: Value = response.json().await.unwrap();
+        .expect("setup becomes available from the actual owned Home runtime");
         let first = fixture.consume_phone_setup(hid, &created).await;
         assert_eq!(first["mode"],"home_wifi");
-        assert_eq!(first["home_wifi"]["wifi_ssids"][0],"Owned family Wi-Fi");
-        assert_eq!(
-            fixture
-                .family_setup(&family_cookie, family_csrf, phone, false)
-                .await
-                .status(),
-            StatusCode::CONFLICT,
-            "replacement must be explicit"
-        );
+        assert_eq!(first["home_wifi"]["wifi_ssids"][0],"Owned Wi-Fi");
         vantyr_network_proxy_denies_saved_domain(endpoint, &first).await;
         let renew = |handoff: &Value| {
             fixture
@@ -1360,52 +1074,12 @@ async fn case_family_phone(pool: PgPool) {
                 .json(&json!({}))
         };
         assert_eq!(send(renew(&first)).await.status(), StatusCode::OK);
-        // Removing the exact assignment immediately closes renewal/profile
-        // authority; no old session or secret can revive that view row.
-        let response = send(parent_request(
-            reqwest::Method::DELETE,
-            format!("/api/network/households/{hid}/assignments/{assignment}"),
-        ))
-        .await;
-        assert!(response.status().is_success());
-        assert_eq!(send(renew(&first)).await.status(), StatusCode::UNAUTHORIZED);
-        let response = send(
-            parent_request(
-                reqwest::Method::POST,
-                format!("/api/network/households/{hid}/assignments"),
-            )
-            .json(&json!({"person_id":pid,"device_id":phone,"role":"member"})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = fixture
-            .family_setup(&family_cookie, family_csrf, phone, false)
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "deleted assignment cascaded only its family-issued setup"
-        );
-        let handoff = fixture
-            .consume_phone_setup(hid, &response.json::<Value>().await.unwrap())
-            .await;
-        // A stale parent revision cannot revoke/replace a newer person link.
-        let response = send(
-            parent_request(reqwest::Method::PATCH, member_path.clone())
-                .json(&json!({"enabled":false,"expected_revision":0})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response = send(
-            parent_request(reqwest::Method::PATCH, member_path)
-                .json(&json!({"enabled":false,"expected_revision":1})),
-        )
-        .await;
+        let response = send(parent_request(reqwest::Method::DELETE, protection)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            send(renew(&handoff)).await.status(),
+            send(renew(&first)).await.status(),
             StatusCode::UNAUTHORIZED,
-            "member revocation closes phone renewal"
+            "removal closes phone renewal"
         );
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -1422,55 +1096,21 @@ async fn case_family_phone(pool: PgPool) {
             }
         })
         .await
-        .expect("real proxy closes its revoked family credential cohort");
+        .expect("real proxy closes its removed credential");
         assert!(
             tokio::net::TcpStream::connect(endpoint).await.is_err(),
             "revoked-only listener actually stops"
         );
         web.stop().await;
-        assert_eq!(
-            fixture.family_me(&family_cookie).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let login = fixture.family_start(hid).await;
-        assert_eq!(
-            fixture
-                .family_callback(&login, &login.browser)
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED,
-            "revocation survives a new IdP login"
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM network_family_sessions")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            0
-        );
-        let response = send(
-            fixture
-                .client
-                .get(format!("{}/api/family/callback", fixture.base))
-                .header("x-forwarded-proto", "https")
-                .header(header::ACCEPT, "text/html"),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            response.headers().get(header::LOCATION).unwrap(),
-            "/family?signin=failed"
-        );
-        assert!(!cookies(response.headers()).contains_key(FAMILY_SESSION));
         fixture.shutdown().await;
     })
     .await
-    .expect("bounded real family callback/approval flow");
+    .expect("bounded real phone setup flow");
 }
 
 #[cfg(target_os = "linux")]
 impl Fixture {
-    async fn family_web_runtime(
+    async fn web_runtime(
         &self,
         home: Uuid,
     ) -> (crate::network::home_proxy_runtime::Handle, SocketAddr) {
@@ -1488,7 +1128,7 @@ impl Fixture {
         let config=vantyr_network_dns::Config::parse(&serde_json::to_vec(&json!({
             "household_id":home,"policy_revision":1,"timezone":"UTC","stale_after_secs":0,
             "bind":{"address":"127.0.0.1","port":0},"upstreams":["127.0.0.1:9"],
-            "profiles":{"home":[{"effect":"deny","match":{"type":"suffix","value":"blocked.family.test"},"reason":"Family block"},
+            "profiles":{"home":[{"effect":"deny","match":{"type":"suffix","value":"blocked.home.test"},"reason":"Home block"},
                 {"effect":"allow","match":{"type":"any"},"reason":"Home"}]},"default_device_profile":"home"
         })).unwrap()).unwrap();
         let store = vantyr_network_dns::bundle::BundleStore::open_with_limit(
@@ -1527,34 +1167,11 @@ impl Fixture {
         );
         (service, endpoint)
     }
-    async fn family_devices(&self, token: &str) -> Response {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        send(
-            self.client
-                .get(format!("{}/api/family/devices", self.base))
-                .header("x-forwarded-proto", "https")
-                .header(header::COOKIE, format!("{FAMILY_SESSION}={token}")),
-        )
-        .await
-    }
-    async fn family_setup(&self, token: &str, csrf: &str, device: Uuid, replace: bool) -> Response {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        send(
-            self.client
-                .post(format!("{}/api/family/devices/{device}/setup", self.base))
-                .header("x-forwarded-proto", "https")
-                .header(header::ORIGIN, "https://family.example.test")
-                .header(header::COOKIE, format!("{FAMILY_SESSION}={token}"))
-                .header("x-csrf-token", csrf)
-                .json(&json!({"replace_existing":replace})),
-        )
-        .await
-    }
     async fn consume_phone_setup(&self, home: Uuid, created: &Value) -> Value {
         let url = Url::parse(created["setup_url"].as_str().unwrap()).unwrap();
         assert_eq!(
             url.origin().ascii_serialization(),
-            "https://family.example.test"
+            "https://home.example.test"
         );
         assert_eq!(url.path(), "/network/device-setup");
         let token = url.fragment().unwrap();
@@ -1579,7 +1196,7 @@ impl Fixture {
         .await
         .unwrap_or_else(|error| {
             panic!(
-                "family phone runtime preparation: {error}; phase={}",
+                "phone runtime preparation: {error}; phase={}",
                 self.state.home_web_protection.status_for(home).phase
             )
         });
@@ -1630,7 +1247,7 @@ async fn vantyr_network_proxy_denies_saved_domain(endpoint: SocketAddr, handoff:
         handoff["credential_id"].as_str().unwrap(),
         handoff["secret"].as_str().unwrap()
     ));
-    tls.write_all(format!("GET http://blocked.family.test/ HTTP/1.1\r\nHost: blocked.family.test\r\nProxy-Authorization: Basic {basic}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    tls.write_all(format!("GET http://blocked.home.test/ HTTP/1.1\r\nHost: blocked.home.test\r\nProxy-Authorization: Basic {basic}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1643,9 +1260,9 @@ async fn vantyr_network_proxy_denies_saved_domain(endpoint: SocketAddr, handoff:
         bytes
     })
     .await
-    .expect("real family TLS proxy response");
+    .expect("real TLS proxy response");
     assert!(
         response.starts_with(b"HTTP/1.1 403 "),
-        "saved family block must be enforced over verified TLS"
+        "saved block must be enforced over verified TLS"
     );
 }

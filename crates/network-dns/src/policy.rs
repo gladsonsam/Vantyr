@@ -85,19 +85,6 @@ impl PolicyEvaluator {
         self.decide(source, qname, qtype, None, filter)
     }
 
-    /// Evaluate an alias target found in an answer. The observation records
-    /// the target so a CNAME-chain denial is distinguishable from a direct
-    /// denial of the queried name.
-    pub fn evaluate_alias(&self, source: IpAddr, target: &Name, qtype: RecordType) -> DecisionView {
-        self.decide(
-            source,
-            target,
-            qtype,
-            Some(target.to_string().to_ascii_lowercase()),
-            None,
-        )
-    }
-
     /// Alias evaluation with the same filter snapshot as the original answer.
     pub fn evaluate_alias_with_filter(
         &self,

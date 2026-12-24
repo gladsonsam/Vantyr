@@ -685,30 +685,6 @@ export function validateDnsRuntime(runtime: DnsRuntimeSettings, path = "runtime"
   return errors;
 }
 
-/** Whole-config validation (the server's `validate_config`), including selected ids against the catalog. */
-export function validateDnsConfig(config: DnsManagementConfig, path = "config"): DnsFieldError[] {
-  const errors: DnsFieldError[] = validateDnsRuntime(config.runtime, `${path}.runtime`);
-  const push = collector(errors);
-  if (config.sources.length > DNS_LIMITS.maxSources) {
-    push(`${path}.sources`, `At most ${DNS_LIMITS.maxSources} lists are allowed`);
-  }
-  const ids = new Set<string>();
-  config.sources.forEach((s, i) => {
-    errors.push(...validateDnsSource(s, `${path}.sources[${i}]`));
-    if (ids.has(s.id)) push(`${path}.sources[${i}].id`, "Duplicate list id");
-    ids.add(s.id);
-  });
-  errors.push(
-    ...validateDnsSelectedServices(
-      config.selected_services,
-      config.catalog,
-      `${path}.selected_services`,
-    ),
-  );
-  if (config.catalog) errors.push(...validateDnsCatalog(config.catalog, `${path}.catalog`));
-  return errors;
-}
-
 /** Selected service ids must be unique, well formed and exist in the catalog (no catalog = none allowed). */
 function validateDnsSelectedServices(
   ids: string[],

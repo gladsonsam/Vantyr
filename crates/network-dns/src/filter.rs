@@ -460,18 +460,6 @@ fn checked_recompile(
     Ok((snapshot, rederived))
 }
 
-/// Narrow, crate-private seam for the explicit stopped-writer repair tool.
-/// Recompiles the exact persisted bytes and reports the derivation the current
-/// compiler produces, without deciding whether to repair. No runtime caller
-/// uses this: startup keeps its strict equality check in `compile_from_material`.
-pub(crate) fn rederive_material(
-    material: &FilterMaterial,
-    config: &FilterConfig,
-) -> Result<FilterDerivation, FilterError> {
-    let (_snapshot, rederived) = checked_recompile(material, config)?;
-    Ok(rederived)
-}
-
 /// Shape, bounds and content-integrity checks that need no file IO. Called by
 /// the bundle validator on both disk loads and new candidates so corrupt or
 /// forged material never becomes last-known-good.
