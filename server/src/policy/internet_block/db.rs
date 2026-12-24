@@ -302,31 +302,6 @@ pub async fn internet_block_rule_delete(pool: &PgPool, rule_id: i64) -> Result<b
     Ok(r.rows_affected() > 0)
 }
 
-/// Direct agent-scoped rule IDs for push-after-delete targeting.
-pub async fn internet_block_rule_direct_agent_ids(
-    pool: &PgPool,
-    rule_id: i64,
-) -> Result<Vec<Uuid>> {
-    let rows = sqlx::query_scalar!(
-        "SELECT agent_id FROM internet_block_rule_scopes WHERE rule_id=$1 AND scope_kind='agent' AND agent_id IS NOT NULL",
-        rule_id
-    )
-    .fetch_all(pool)
-    .await?;
-    // `agent_id IS NOT NULL` is filtered in SQL; the column itself is nullable.
-    Ok(rows.into_iter().flatten().collect())
-}
-
-pub async fn internet_block_rule_has_all_scope(pool: &PgPool, rule_id: i64) -> Result<bool> {
-    let c: i64 = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "count!" FROM internet_block_rule_scopes WHERE rule_id=$1 AND scope_kind='all'"#,
-        rule_id
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(c > 0)
-}
-
 /// Create or update the single agent-scoped rule for quick per-agent toggle.
 /// Returns the new blocked state.
 pub async fn internet_block_set_for_agent(

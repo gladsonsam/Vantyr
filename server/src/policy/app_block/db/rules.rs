@@ -397,27 +397,3 @@ pub async fn app_block_rule_delete(pool: &PgPool, rule_id: i64) -> Result<bool> 
         .await?;
     Ok(r.rows_affected() > 0)
 }
-
-/// Agent UUIDs that have a direct-scope rule for this `rule_id` (for targeted push).
-pub async fn app_block_rule_direct_agent_ids(pool: &PgPool, rule_id: i64) -> Result<Vec<Uuid>> {
-    let rows = sqlx::query_scalar!(
-        "SELECT agent_id FROM app_block_rule_scopes WHERE rule_id = $1 AND scope_kind = 'agent' AND agent_id IS NOT NULL",
-        rule_id
-    )
-    .fetch_all(pool)
-    .await?;
-
-    // `agent_id IS NOT NULL` is filtered in SQL; the column itself is nullable.
-    Ok(rows.into_iter().flatten().collect())
-}
-
-/// Whether a rule has any all-scope entry.
-pub async fn app_block_rule_has_all_scope(pool: &PgPool, rule_id: i64) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "count!" FROM app_block_rule_scopes WHERE rule_id = $1 AND scope_kind = 'all'"#,
-        rule_id
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
-}

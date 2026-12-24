@@ -58,9 +58,11 @@ const PROTECTED_EXES: &[&str] = &[
 /// Returns `Some(name)` if the pattern would match a protected exe, else `None`.
 fn check_protected(exe_pattern: &str, match_mode: &str) -> Option<String> {
     let pat = exe_pattern.trim().to_lowercase();
+    // An exact rule also matches by file name, so a full path to a protected exe counts.
+    let file_name = pat.rsplit(['\\', '/']).next().unwrap_or(&pat);
     for &protected in PROTECTED_EXES {
         let hit = if match_mode == "exact" {
-            pat == protected
+            pat == protected || file_name == protected
         } else {
             // "contains" — reject if the pattern is a substring of a protected name
             protected.contains(pat.as_str())
@@ -267,14 +269,6 @@ pub async fn app_block_rules_delete(
 ) -> ApiResult<Json<Value>> {
     let ip = audit_ip(&headers, addr);
 
-    // Capture scope info before deleting so we know who to notify.
-    let has_all = db::rules::app_block_rule_has_all_scope(&s.db, rule_id)
-        .await
-        .unwrap_or(false);
-    let direct_agents = db::rules::app_block_rule_direct_agent_ids(&s.db, rule_id)
-        .await
-        .unwrap_or_default();
-
     if !db::rules::app_block_rule_delete(&s.db, rule_id).await? {
         return Err(ApiError::not_found("Not found"));
     }
@@ -288,13 +282,8 @@ pub async fn app_block_rules_delete(
         ip.as_deref(),
     )
     .await;
-    if has_all {
-        crate::agent_ws::policy_push::push_app_block_rules_to_all_connected(&s).await;
-    } else {
-        for agent_id in direct_agents {
-            crate::agent_ws::policy_push::push_app_block_rules_to_agent(&s, agent_id).await;
-        }
-    }
+    // The scopes are gone with the rule, so push to everyone rather than look them up first.
+    crate::agent_ws::policy_push::push_app_block_rules_to_all_connected(&s).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -417,5 +406,25 @@ async fn push_to_affected(
             crate::agent_ws::policy_push::push_app_block_rules_to_all_connected(s).await;
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_protected;
+
+    #[test]
+    fn exact_refuses_a_protected_name_or_any_path_to_it() {
+        assert!(check_protected("explorer.exe", "exact").is_some());
+        assert!(check_protected("C:\\Windows\\Explorer.EXE", "exact").is_some());
+        assert!(check_protected("/opt/vantyr/vantyr-agent", "exact").is_some());
+        assert!(check_protected("C:\\Vantyr\\vantyr-agent.exe", "exact").is_some());
+    }
+
+    #[test]
+    fn exact_allows_other_programs() {
+        assert!(check_protected("C:\\Apps\\tiktok.exe", "exact").is_none());
+        assert!(check_protected("notexplorer.exe", "exact").is_none());
+        assert!(check_protected("C:\\explorer.exe\\x.exe", "exact").is_none());
     }
 }

@@ -45,26 +45,8 @@ pub(super) async fn push_initial_policies(name: &str, agent_id: Uuid, state: &Ar
         return;
     }
 
-    // Push network policy so internet block is re-applied after a reboot.
-    if let Ok(blocked) = inet_db::get_agent_internet_blocked(&state.db, agent_id).await {
-        if let Err(e) = state.agents.send_command(
-            agent_id,
-            &ServerCommand::SetNetworkPolicy(SetNetworkPolicy::new(blocked)),
-        ) {
-            warn!("Failed to push network policy to {name}: {e}");
-        }
-    }
-
-    // Push scheduled internet-block rules so curfews apply offline.
-    if let Ok(rules) = inet_db::internet_block_rules_effective_for_agent(&state.db, agent_id).await
-    {
-        if let Err(e) = state.agents.send_command(
-            agent_id,
-            &ServerCommand::SetInternetBlockRules(BlockRules::new(&rules)),
-        ) {
-            warn!("Failed to push internet block rules to {name}: {e}");
-        }
-    }
+    // Internet block state and curfews, so they apply again after a reboot.
+    push_internet_policy_to_agent(state, agent_id).await;
 
     // Push app block rules so enforcement resumes after a reboot.
     if let Ok(rules) =
@@ -99,7 +81,12 @@ pub async fn push_auto_update_policy_to_all_connected(state: &Arc<AppState>) {
     }
 }
 
-pub async fn push_network_policy_to_agent(state: &Arc<AppState>, agent_id: uuid::Uuid) {
+/// Send one device its complete internet policy: the always-on flag, then the rules.
+///
+/// The agent ignores the flag once it holds any rule and follows the rules' schedules, but
+/// with no rules it keeps the flag. So both are sent every time: an empty list clears
+/// curfews, and `blocked = false` lifts a deleted always-on rule.
+pub async fn push_internet_policy_to_agent(state: &Arc<AppState>, agent_id: uuid::Uuid) {
     if !crate::agents::capabilities::capability_attemptable(&state.db, agent_id, "network_blocking")
         .await
         .unwrap_or(true)
@@ -109,27 +96,22 @@ pub async fn push_network_policy_to_agent(state: &Arc<AppState>, agent_id: uuid:
     let Ok(blocked) = inet_db::get_agent_internet_blocked(&state.db, agent_id).await else {
         return;
     };
-    let _ = state.agents.send_command(
-        agent_id,
-        &ServerCommand::SetNetworkPolicy(SetNetworkPolicy::new(blocked)),
-    );
-}
-
-pub async fn push_internet_block_rules_to_agent(state: &Arc<AppState>, agent_id: uuid::Uuid) {
-    if !crate::agents::capabilities::capability_attemptable(&state.db, agent_id, "network_blocking")
-        .await
-        .unwrap_or(true)
-    {
-        return;
-    }
     let Ok(rules) = inet_db::internet_block_rules_effective_for_agent(&state.db, agent_id).await
     else {
         return;
     };
-    let _ = state.agents.send_command(
+    if let Err(e) = state.agents.send_command(
+        agent_id,
+        &ServerCommand::SetNetworkPolicy(SetNetworkPolicy::new(blocked)),
+    ) {
+        warn!("Failed to push network policy to {agent_id}: {e}");
+    }
+    if let Err(e) = state.agents.send_command(
         agent_id,
         &ServerCommand::SetInternetBlockRules(BlockRules::new(&rules)),
-    );
+    ) {
+        warn!("Failed to push internet block rules to {agent_id}: {e}");
+    }
 }
 
 pub async fn push_app_block_rules_to_agent(state: &Arc<AppState>, agent_id: uuid::Uuid) {
@@ -185,7 +167,6 @@ pub async fn push_app_block_rules_to_all_connected(state: &Arc<AppState>) {
 pub async fn push_internet_block_to_all_connected(state: &Arc<AppState>) {
     let ids: Vec<uuid::Uuid> = state.agents.connections.lock().keys().copied().collect();
     for id in ids {
-        push_network_policy_to_agent(state, id).await;
-        push_internet_block_rules_to_agent(state, id).await;
+        push_internet_policy_to_agent(state, id).await;
     }
 }

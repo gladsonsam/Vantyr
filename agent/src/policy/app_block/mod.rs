@@ -79,10 +79,18 @@ impl BlockRule {
         let exe_lower = exe.to_lowercase();
         let pat = self.exe_pattern.to_lowercase();
         match self.match_mode {
-            MatchMode::Exact => exe_lower == pat,
+            // The list gives a full path, so a plain file name has to match too.
+            MatchMode::Exact => {
+                !pat.is_empty() && (exe_lower == pat || file_name(&exe_lower) == pat)
+            }
             MatchMode::Contains => exe_lower.contains(pat.as_str()),
         }
     }
+}
+
+/// The last part of a path, whether it uses `\` or `/`.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
 // ── Kill event reported back to server ───────────────────────────────────────
@@ -151,5 +159,51 @@ pub async fn run_enforcer(rules: SharedRules, kill_tx: KillReportTx) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(pattern: &str, mode: MatchMode) -> BlockRule {
+        BlockRule {
+            id: 1,
+            exe_pattern: pattern.into(),
+            match_mode: mode,
+            schedules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn exact_matches_the_file_name_or_the_full_path_ignoring_case() {
+        let r = rule("tiktok.exe", MatchMode::Exact);
+        assert!(r.matches("C:\\Program Files\\TikTok\\TikTok.exe"));
+        assert!(r.matches("TikTok.exe"));
+        let r = rule("C:\\Program Files\\TikTok\\tiktok.exe", MatchMode::Exact);
+        assert!(r.matches("c:\\program files\\tiktok\\TikTok.exe"));
+    }
+
+    #[test]
+    fn exact_does_not_match_a_similar_program() {
+        let r = rule("tiktok.exe", MatchMode::Exact);
+        assert!(!r.matches("C:\\Apps\\nottiktok.exe"));
+        assert!(!r.matches("C:\\Apps\\tiktok.exe.bak"));
+        assert!(!r.matches("C:\\tiktok.exe\\other.exe"));
+        assert!(!rule("", MatchMode::Exact).matches("C:\\Apps\\"));
+    }
+
+    #[test]
+    fn exact_handles_unix_paths_with_spaces() {
+        let r = rule("my app", MatchMode::Exact);
+        assert!(r.matches("/opt/some dir/My App"));
+        assert!(!r.matches("/opt/my app/other"));
+    }
+
+    #[test]
+    fn contains_still_matches_anywhere() {
+        let r = rule("tiktok", MatchMode::Contains);
+        assert!(r.matches("C:\\Program Files\\TikTok\\TikTok.exe"));
+        assert!(r.matches("/usr/bin/nottiktok --flag"));
     }
 }

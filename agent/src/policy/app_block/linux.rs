@@ -2,7 +2,7 @@
 
 use tracing::info;
 
-use super::{BlockRule, KillEvent};
+use super::{BlockRule, KillEvent, MatchMode};
 
 /// Keeps nothing between scans: here a process can become another program without
 /// changing its id.
@@ -58,23 +58,18 @@ fn scan_and_kill_matching_processes(
             })
             .unwrap_or_default();
 
-        let basename = exe_path
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(comm.as_str());
-        let candidates = [exe_path.as_str(), basename, comm.as_str(), cmdline.as_str()];
-        let Some(rule) = rules
-            .iter()
-            .find(|r| candidates.iter().any(|candidate| r.matches(candidate)))
-        else {
+        // The command line also holds arguments, so an exact rule looks only at the program.
+        let Some(rule) = rules.iter().find(|r| {
+            r.matches(&exe_path)
+                || r.matches(&comm)
+                || (r.match_mode == MatchMode::Contains && r.matches(&cmdline))
+        }) else {
             continue;
         };
-        let candidate = candidates
-            .iter()
+        let candidate = [&exe_path, &comm, &cmdline]
+            .into_iter()
             .find(|s| !s.trim().is_empty())
-            .copied()
-            .unwrap_or("unknown");
+            .map_or("unknown", String::as_str);
         if let Some(ev) = kill_pid(pid, rule, candidate, generation) {
             killed.push(ev);
         }

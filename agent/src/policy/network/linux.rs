@@ -6,7 +6,7 @@
 //! `network_blocking: "needs_privilege"`.
 
 use anyhow::Result;
-use tracing::info;
+use tracing::{debug, info};
 
 /// Block all outbound internet traffic while keeping the Vantyr server reachable.
 ///
@@ -14,16 +14,18 @@ use tracing::info;
 /// if it cannot, since the nftables allow rule needs an address.
 pub fn apply_block(server_hostname: &str, server_port: u16) -> Result<()> {
     let server_ip = resolve_server_ip(server_hostname, server_port)?;
-    apply_nft_block(server_ip, server_port)?;
+    load_nft(&block_ruleset(server_ip, server_port))?;
     info!("Network block applied with nftables (server={server_ip}:{server_port}).");
     Ok(())
 }
 
 /// Restore outbound internet access by reversing `apply_block`.
 pub fn remove_block() -> Result<()> {
-    let _ = run_nft(&["delete", "table", "inet", "vantyr_next"]);
-    let _ = run_nft(&["delete", "table", "inet", "vantyr"]);
-    info!("Network block removed with nftables.");
+    match load_nft(CLEAR) {
+        Ok(()) => info!("Network block removed with nftables."),
+        // Without nft or the rights to use it, no block can have been applied either.
+        Err(e) => debug!("No network block to remove: {e}"),
+    }
     Ok(())
 }
 
@@ -41,19 +43,26 @@ pub(super) async fn apply_policy(
     }
 }
 
-fn run_nft(args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("nft").args(args).output()?;
+/// Load a ruleset. nft applies the whole script or none of it.
+fn load_nft(ruleset: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // A write error means nft stopped early; its own message says why.
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(ruleset.as_bytes()));
+    let output = child.wait_with_output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else if !stdout.trim().is_empty() {
-            stdout.trim().to_string()
-        } else {
-            format!("exit code {}", output.status)
-        };
-        anyhow::bail!("nft: {detail}");
+        anyhow::bail!("nft ({}): {}", output.status, stderr.trim());
     }
     Ok(())
 }
@@ -77,61 +86,43 @@ fn resolve_server_ip(server_hostname: &str, server_port: u16) -> Result<std::net
         .ok_or_else(|| anyhow::anyhow!("no addresses resolved for {server_hostname}"))
 }
 
-fn add_nft_rule(args: &[&str]) -> Result<()> {
-    run_nft(args).map_err(|e| anyhow::anyhow!("add nftables rule: {}: {e}", args.join(" ")))
+/// Removes our tables whether or not they exist: deleting a missing table is an error, so each is
+/// added first. `vantyr_next` was left behind by agents up to 0.3.2.
+const CLEAR: &str = "\
+add table inet vantyr
+delete table inet vantyr
+add table inet vantyr_next
+delete table inet vantyr_next
+";
+
+fn block_ruleset(server_ip: std::net::IpAddr, server_port: u16) -> String {
+    let family = if server_ip.is_ipv4() { "ip" } else { "ip6" };
+    format!(
+        "{CLEAR}\
+table inet vantyr {{
+  chain output {{
+    type filter hook output priority 0; policy drop;
+    ct state established,related accept
+    oif lo accept
+    {family} daddr {server_ip} tcp dport {server_port} accept
+    udp dport {{ 53, 67 }} accept
+    tcp dport 53 accept
+  }}
+}}
+"
+    )
 }
 
-fn apply_nft_block(server_ip: std::net::IpAddr, server_port: u16) -> Result<()> {
-    let table = "vantyr_next";
-    let _ = run_nft(&["delete", "table", "inet", table]);
-    run_nft(&["add", "table", "inet", table])?;
-    run_nft(&[
-        "add", "chain", "inet", table, "output", "{", "type", "filter", "hook", "output",
-        "priority", "0", ";", "policy", "drop", ";", "}",
-    ])?;
-    add_nft_rule(&[
-        "add",
-        "rule",
-        "inet",
-        table,
-        "output",
-        "ct",
-        "state",
-        "established,related",
-        "accept",
-    ])?;
-    add_nft_rule(&[
-        "add", "rule", "inet", table, "output", "oif", "lo", "accept",
-    ])?;
-    let family = if server_ip.is_ipv4() { "ip" } else { "ip6" };
-    let server_ip = server_ip.to_string();
-    let server_port = server_port.to_string();
-    add_nft_rule(&[
-        "add",
-        "rule",
-        "inet",
-        table,
-        "output",
-        family,
-        "daddr",
-        &server_ip,
-        "tcp",
-        "dport",
-        &server_port,
-        "accept",
-    ])?;
-    add_nft_rule(&[
-        "add", "rule", "inet", table, "output", "udp", "dport", "53", "accept",
-    ])?;
-    add_nft_rule(&[
-        "add", "rule", "inet", table, "output", "tcp", "dport", "53", "accept",
-    ])?;
-    add_nft_rule(&[
-        "add", "rule", "inet", table, "output", "udp", "dport", "67", "accept",
-    ])?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let _ = run_nft(&["delete", "table", "inet", "vantyr"]);
-    run_nft(&["rename", "table", "inet", table, "vantyr"])
-        .map_err(|e| anyhow::anyhow!("activate staged nftables policy: {e}"))?;
-    Ok(())
+    #[test]
+    fn block_replaces_our_tables_and_keeps_the_server_reachable() {
+        let v4 = block_ruleset("192.0.2.1".parse().unwrap(), 443);
+        assert!(v4.starts_with(CLEAR));
+        assert!(v4.contains("ip daddr 192.0.2.1 tcp dport 443 accept"));
+        let v6 = block_ruleset("2001:db8::1".parse().unwrap(), 9000);
+        assert!(v6.contains("ip6 daddr 2001:db8::1 tcp dport 9000 accept"));
+    }
 }
