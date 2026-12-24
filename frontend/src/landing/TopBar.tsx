@@ -20,7 +20,7 @@ const NAV: NavEntry[] = [
       },
       {
         label: "Recall",
-        description: "Search what was on screen, encrypted at rest",
+        description: "Search what was on screen",
         href: "#features",
       },
       {

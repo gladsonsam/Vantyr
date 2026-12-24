@@ -1,12 +1,13 @@
 import { useId, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SectionCard } from "@/components/common/SectionCard";
-import { SegmentToggle } from "@/components/common/SegmentToggle";
 import { Checkbox } from "@vantyr/ui/components/checkbox";
 import { Input } from "@vantyr/ui/components/input";
 import { Label } from "@vantyr/ui/components/label";
 import type { RouterCertificateReview } from "@/api/endpoints/routers";
 import { ConsoleCertificate } from "./ConsoleCertificate";
+import { RouterLoginFields } from "./RouterLoginFields";
+import { loginReady, type RouterLoginMode } from "./routerLogin";
 import { api, errorText } from "@/api";
 import { Button } from "@vantyr/ui/components/button";
 import { Spinner } from "@vantyr/ui/components/spinner";
@@ -17,7 +18,7 @@ export function ConnectRouter({ home, connected }: { home: string; connected: ()
   const certificateKey = ["network", home, "router-certificate", id];
   const [address, setAddress] = useState("");
   const [key, setKey] = useState("");
-  const [mode, setMode] = useState<"session" | "api_key">("session");
+  const [mode, setMode] = useState<RouterLoginMode>("session");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [connectIp, setConnectIp] = useState("");
@@ -104,7 +105,7 @@ export function ConnectRouter({ home, connected }: { home: string; connected: ()
     if (review.usable && !review.requires_approval) connect.mutate(review);
   }
   const busy = connect.isPending || inspect.isFetching;
-  const chooseMode = (next: "session" | "api_key") => {
+  const chooseMode = (next: RouterLoginMode) => {
     setInspection(undefined);
     setMode(next);
     if (next === "session") setKey("");
@@ -136,56 +137,17 @@ export function ConnectRouter({ home, connected }: { home: string; connected: ()
             required
           />
         </div>
-        <SegmentToggle
-          label="Sign-in method"
-          className="w-fit"
-          value={mode}
-          onChange={chooseMode}
-          options={[
-            { value: "session", label: "UniFi login", disabled: busy },
-            { value: "api_key", label: "API key", disabled: busy },
-          ]}
+        <RouterLoginFields
+          id={id}
+          login={{ mode, username, password, key }}
+          onChange={(next) => {
+            setUsername(next.username);
+            setPassword(next.password);
+            setKey(next.key);
+          }}
+          onModeChange={chooseMode}
+          disabled={busy}
         />
-        {mode === "session" ? (
-          <>
-            <div className="space-y-2">
-              <Label htmlFor={`${id}-username`}>Username</Label>
-              <Input
-                id={`${id}-username`}
-                disabled={busy}
-                value={username}
-                onChange={(event) => setUsername(event.target.value)}
-                autoComplete="username"
-                required
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor={`${id}-password`}>Password</Label>
-              <Input
-                id={`${id}-password`}
-                disabled={busy}
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                type="password"
-                autoComplete="current-password"
-                required
-              />
-            </div>
-          </>
-        ) : (
-          <div className="space-y-2">
-            <Label htmlFor={`${id}-key`}>API key</Label>
-            <Input
-              id={`${id}-key`}
-              disabled={busy}
-              value={key}
-              onChange={(event) => setKey(event.target.value)}
-              type="password"
-              autoComplete="off"
-              required
-            />
-          </div>
-        )}
         <RouterConnectionOptions
           busy={busy}
           allowHostname={allowHostname}
@@ -297,10 +259,10 @@ function RouterConnectionOptions({
 
 function routerSigninReady(
   address: string,
-  mode: "session" | "api_key",
+  mode: RouterLoginMode,
   username: string,
   password: string,
   key: string,
 ) {
-  return !!address.trim() && (mode === "session" ? !!username.trim() && !!password : !!key.trim());
+  return !!address.trim() && loginReady({ mode, username, password, key });
 }

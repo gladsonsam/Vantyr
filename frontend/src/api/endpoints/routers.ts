@@ -87,6 +87,12 @@ export const routerEndpoints = {
     router: string,
     body: { expected_revision: number; site_ids: string[] },
   ): Promise<{ connection: RouterConnection }> => patchJson(`${base(home, router)}/sites`, body),
+  networkRouterReplaceCredential: (
+    home: string,
+    router: string,
+    body: { expected_revision: number; api_key?: string; username?: string; password?: string },
+  ): Promise<{ connection: RouterConnection; credential_verified: boolean }> =>
+    postJsonRes(`${base(home, router)}/credential`, body),
   networkRouterNetworks: (
     home: string,
     router: string,

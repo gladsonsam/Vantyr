@@ -29,6 +29,8 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { ConfirmActionDialog } from "@/features/rules/components/ConfirmActionDialog";
 import { SettingsRow } from "@/features/settings/components/SettingsLayout";
 import { cn } from "@/lib/utils";
+import { ChangeRouterLogin } from "./ChangeRouterLogin";
+import { loginRefused } from "./routerLogin";
 import { TimeAgo } from "../components/TimeAgo";
 import { useNow } from "../lib/useNow";
 import { api, errorText } from "@/api";
@@ -89,6 +91,7 @@ export function RouterSettings({
   }
   const [approved, setApproved] = useState(false);
   const [restore, setRestore] = useState(false);
+  const [loginOpen, setLoginOpen] = useState(false);
   const requestIds = useRef(new Map<string, string>());
   const discovery = useQuery({
     queryKey: [...key, "discovery"],
@@ -205,6 +208,8 @@ export function RouterSettings({
     void history.refetch();
   };
   const id = useId();
+  // The notice offers the change itself when the console refused the login.
+  const refused = discovery.isError && loginRefused(discovery.error);
   return (
     <div
       id={`router-dns-${router.id}`}
@@ -213,7 +218,14 @@ export function RouterSettings({
       aria-label="DNS setup"
       className="space-y-6"
     >
-      {discovery.isError ? (
+      {refused ? (
+        <ActionNotice
+          title="Vantyr can’t sign in to the router"
+          action={<Button onClick={() => setLoginOpen(true)}>Change login</Button>}
+        >
+          The saved login was refused.
+        </ActionNotice>
+      ) : discovery.isError ? (
         <ActionNotice
           title="Couldn’t reach the router"
           action={<RetryButton pending={discovery.isFetching} onClick={() => void refresh()} />}
@@ -226,15 +238,22 @@ export function RouterSettings({
         rows
         title={router.label}
         action={
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            disabled={discovery.isFetching}
-            onClick={() => void refresh()}
-            aria-label="Refresh router"
-          >
-            <RefreshCw className={cn(discovery.isFetching && "animate-spin")} />
-          </Button>
+          <div className="flex items-center gap-1">
+            {refused ? null : (
+              <Button variant="ghost" size="sm" onClick={() => setLoginOpen(true)}>
+                Change login
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              disabled={discovery.isFetching}
+              onClick={() => void refresh()}
+              aria-label="Refresh router"
+            >
+              <RefreshCw className={cn(discovery.isFetching && "animate-spin")} />
+            </Button>
+          </div>
         }
       >
         <RouterNetworkSelector
@@ -265,6 +284,7 @@ export function RouterSettings({
         restore={restore}
       />
       <RouterChangeHistory history={history} selectPlan={selectPlan} />
+      <ChangeRouterLogin home={home} router={router} open={loginOpen} onOpenChange={setLoginOpen} />
     </div>
   );
 }

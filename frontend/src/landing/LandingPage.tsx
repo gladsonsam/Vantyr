@@ -54,7 +54,7 @@ const faqs = [
   },
   {
     q: "Where does the data go?",
-    a: "To your own Postgres database and disk. Recall screenshots and thumbnails are encrypted at rest, and encrypted backups are supported.",
+    a: "To your own Postgres database and disk. You can also encrypt Recall screenshots and backups.",
   },
   {
     q: "Which devices can I monitor?",
@@ -198,7 +198,7 @@ export function LandingPage() {
             <Tile className="lg:col-span-2" color="#2bb6c9">
               <div className="flex h-full flex-col">
                 <TileText title="Recall">
-                  Replay screen history and search the text that was on screen. Stored encrypted.
+                  Replay screen history and search the text that was on screen.
                 </TileText>
                 <div className="mt-auto rounded-xl border border-border bg-background/60 p-4 text-sm leading-relaxed">
                   <DecryptedText
