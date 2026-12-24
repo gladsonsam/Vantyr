@@ -44,10 +44,8 @@ pub async fn notifications_test(
 
     let now = chrono::Utc::now();
     let (dashboard_url, dashboard_activity_url) = match s.settings.public_base_url.as_deref() {
-        Some(base) => (
-            Some(format!("{base}/agents")),
-            Some(format!("{base}/alerts")),
-        ),
+        // The test alert has no device, so both links open the dashboard home.
+        Some(base) => (Some(base.to_string()), Some(base.to_string())),
         None => (None, None),
     };
 

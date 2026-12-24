@@ -173,10 +173,8 @@ async fn fire_alert(
     let (dashboard_url, dashboard_activity_url) = match state.settings.public_base_url.as_deref() {
         None => (None, None),
         Some(base) => {
-            let agent_url = format!("{base}/agents/{agent_id}");
-            let at_iso = now.to_rfc3339();
-            let at = urlencoding::encode(at_iso.as_str());
-            let activity_url = format!("{agent_url}?tab=activity&at={at}");
+            let (agent_url, activity_url) =
+                crate::notify::links::agent_links(base, agent_id, &now.to_rfc3339());
             (Some(agent_url), Some(activity_url))
         }
     };

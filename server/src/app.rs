@@ -147,7 +147,7 @@ pub fn router(state: Arc<AppState>, cfg: &ServerConfig) -> anyhow::Result<Router
         .merge(crate::network::device_routes())
         .merge(protected)
         // SPA fallback: any path that isn't an API/WS route or a real file under `static_dir`
-        // serves `index.html`, so client-side routes (`/agents/:id`, `/logs`, `/rules`,
+        // serves `index.html`, so client-side routes (`/devices/:key`, `/logs`, `/rules`,
         // `/groups`, `/users`, …) deep-link with HTTP200. API misses retain
         // their separate JSON404 handler above.
         .fallback_service(

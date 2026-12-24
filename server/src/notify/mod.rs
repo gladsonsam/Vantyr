@@ -17,6 +17,7 @@ mod discord;
 mod email;
 mod home_assistant;
 pub(crate) mod keys;
+pub(crate) mod links;
 mod message;
 pub(crate) mod network_push;
 mod ntfy;

@@ -281,6 +281,8 @@ export function AppRoutes() {
           </Route>
           <Route path="*" element={<Navigate to="/network" replace />} />
         </Route>
+        {/* Alert links sent before devices had their own pages. */}
+        <Route path="/agents/:agentId" element={<LegacyAgentRoute />} />
         <Route path="/dns/*" element={<LegacyNetworkRoute kind="dns" />} />
         <Route path="/proxy/*" element={<LegacyNetworkRoute kind="proxy" />} />
         <Route path="*" element={<Navigate to="/" replace />} />
@@ -297,4 +299,10 @@ function LegacyNetworkRoute({ kind }: { kind: "dns" | "proxy" }) {
       ? "/network/dns/blocking"
       : `/network/${kind}${tail ? `/${tail}` : ""}`;
   return <Navigate replace to={path + location.search + location.hash} />;
+}
+
+function LegacyAgentRoute() {
+  const { agentId = "" } = useParams();
+  const { search, hash } = useLocation();
+  return <Navigate replace to={`/devices/agent:${agentId}/agent${search}${hash}`} />;
 }
