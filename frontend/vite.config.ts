@@ -26,6 +26,8 @@ export default defineConfig(({ mode }) => {
         target: apiTarget.replace(/^http/, "ws"),
         ws: true,
         changeOrigin: true,
+        // The server only accepts sockets opened from its own address.
+        rewriteWsOrigin: true,
         headers: { "x-forwarded-proto": "https" },
       },
     },

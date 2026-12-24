@@ -21,20 +21,21 @@ pub async fn dashboard_user_totp_get(
     })
 }
 
-/// Store a pending (not-yet-verified) TOTP secret; clears the enabled flag.
+/// Store a pending (not-yet-verified) TOTP secret. Returns `false`, changing nothing, when 2FA is
+/// already on: replacing the secret then would switch it off without a code.
 pub async fn dashboard_user_totp_set_pending(
     pool: &PgPool,
     user_id: Uuid,
     secret_b32: &str,
-) -> Result<()> {
-    sqlx::query!(
-        "UPDATE dashboard_users SET totp_secret = $2, totp_enabled = FALSE WHERE id = $1",
+) -> Result<bool> {
+    let result = sqlx::query!(
+        "UPDATE dashboard_users SET totp_secret = $2 WHERE id = $1 AND NOT totp_enabled",
         user_id,
         secret_b32
     )
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 pub async fn dashboard_user_totp_enable(pool: &PgPool, user_id: Uuid) -> Result<()> {

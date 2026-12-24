@@ -1,5 +1,5 @@
 //! Cross-cutting HTTP middleware: HTTPS enforcement, static-asset cache headers,
-//! request metrics, and CORS.
+//! request metrics, CORS and the WebSocket origin check.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -122,6 +122,70 @@ pub async fn require_https(State(enforce): State<bool>, req: Request, next: Next
     }
 }
 
+/// Origins that may open the cookie-authenticated WebSockets besides the dashboard's own address.
+pub fn websocket_origins(
+    cors: &[HeaderValue],
+    public_base_url: Option<&str>,
+) -> Arc<[url::Origin]> {
+    cors.iter()
+        .filter_map(|v| v.to_str().ok())
+        .chain(public_base_url)
+        .filter_map(web_origin)
+        .collect()
+}
+
+fn web_origin(raw: &str) -> Option<url::Origin> {
+    let url = url::Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin())
+}
+
+/// Refuse a WebSocket opened by another website. CORS and the CSRF token do not cover upgrades,
+/// and the browser attaches the session cookie to them. Browsers always send `Origin`; a request
+/// without one is not a browser and carries no ambient cookie.
+pub async fn require_known_origin(
+    State(allowed): State<Arc<[url::Origin]>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if origin_is_known(req.headers(), &allowed) {
+        return next.run(req).await;
+    }
+    tracing::warn!(
+        origin = ?req.headers().get(header::ORIGIN),
+        host = ?req.headers().get(header::HOST),
+        "refused a WebSocket from another website; set PUBLIC_BASE_URL if this is the dashboard"
+    );
+    (
+        StatusCode::FORBIDDEN,
+        "This website may not connect. Set PUBLIC_BASE_URL to the dashboard's address.",
+    )
+        .into_response()
+}
+
+fn origin_is_known(headers: &HeaderMap, allowed: &[url::Origin]) -> bool {
+    let mut sent = headers.get_all(header::ORIGIN).iter();
+    let Some(raw) = sent.next() else {
+        return true;
+    };
+    if sent.next().is_some() {
+        return false;
+    }
+    let Some(url) = raw.to_str().ok().and_then(|v| url::Url::parse(v).ok()) else {
+        return false;
+    };
+    let origin = url.origin();
+    if !origin.is_tuple() {
+        return false;
+    }
+    // Same address as the page: compared with the page's scheme, since TLS may end at a proxy.
+    let same_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|host| web_origin(&format!("{}://{host}", url.scheme())))
+        .is_some_and(|own| own == origin);
+    same_host || allowed.contains(&origin)
+}
+
 /// Credentialed CORS for the configured origins; no CORS headers when there are none.
 pub fn cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
     if origins.is_empty() {
@@ -151,6 +215,40 @@ mod tests {
     use axum::routing::get;
     use axum::Router;
     use tower::ServiceExt;
+
+    #[test]
+    fn websockets_open_only_from_the_dashboard_and_configured_origins() {
+        let allowed = websocket_origins(
+            &[HeaderValue::from_static("https://other.example")],
+            Some("https://vantyr.example/"),
+        );
+        let known = |origin: Option<&str>, host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            origin_is_known(&headers, &allowed)
+        };
+        assert!(known(None, "192.168.1.10:9000"));
+        assert!(known(Some("http://192.168.1.10:9000"), "192.168.1.10:9000"));
+        assert!(known(Some("https://home.example"), "HOME.example:443"));
+        // A proxy that rewrites Host still works through PUBLIC_BASE_URL and CORS_ORIGINS.
+        assert!(known(Some("https://vantyr.example"), "127.0.0.1:9000"));
+        assert!(known(Some("https://other.example"), "127.0.0.1:9000"));
+
+        for hostile in [
+            "https://evil.example",
+            "https://vantyr.example.evil.example",
+            "http://vantyr.example",
+            "https://vantyr.example:8443",
+            "http://192.168.1.10:9001",
+            "null",
+            "file://",
+        ] {
+            assert!(!known(Some(hostile), "192.168.1.10:9000"), "{hostile}");
+        }
+    }
 
     async fn encoding_of(content_type: &'static str, bytes: usize) -> Option<String> {
         let app =

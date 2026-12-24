@@ -122,7 +122,10 @@ pub fn router(state: Arc<AppState>, cfg: &ServerConfig) -> anyhow::Result<Router
     )?;
 
     let protected = Router::new()
-        .merge(crate::viewer::routes())
+        .merge(crate::viewer::routes().route_layer(from_fn_with_state(
+            middleware::websocket_origins(&cfg.cors_origins, cfg.public_base_url.as_deref()),
+            middleware::require_known_origin,
+        )))
         .nest("/api", api_inner)
         .route_layer(from_fn_with_state(state.clone(), auth::require_auth));
 

@@ -67,7 +67,7 @@ fn lockout_record(map: &mut FailureMap, key: &str, now: Instant) -> Result<u64, 
     }
 }
 
-fn login_rate_retry_after(state: &AppState, key: &str) -> Option<u64> {
+pub(super) fn retry_after(state: &AppState, key: &str) -> Option<u64> {
     lockout_retry_after(
         &mut state.throttles.login_failures.lock(),
         key,
@@ -77,7 +77,7 @@ fn login_rate_retry_after(state: &AppState, key: &str) -> Option<u64> {
 
 /// Records a failed login. Returns `Ok(attempts_remaining)` (wrong tries left before lockout), or
 /// `Err(retry_secs)` when this attempt triggered the limit.
-fn record_login_failure(state: &AppState, key: &str) -> Result<u64, u64> {
+pub(super) fn record_failure(state: &AppState, key: &str) -> Result<u64, u64> {
     lockout_record(
         &mut state.throttles.login_failures.lock(),
         key,
@@ -85,7 +85,7 @@ fn record_login_failure(state: &AppState, key: &str) -> Result<u64, u64> {
     )
 }
 
-fn clear_login_failures(state: &AppState, key: &str) {
+pub(super) fn clear_failures(state: &AppState, key: &str) {
     state.throttles.login_failures.lock().remove(key);
 }
 
@@ -102,8 +102,8 @@ pub(super) fn login_locked_retry_after(
     ip_key: &str,
     user_key: &str,
 ) -> Option<u64> {
-    let ip = login_rate_retry_after(state, ip_key);
-    let user = login_rate_retry_after(state, user_key);
+    let ip = retry_after(state, ip_key);
+    let user = retry_after(state, user_key);
     ip.into_iter().chain(user).max()
 }
 
@@ -115,8 +115,8 @@ pub(super) fn record_login_failure_both(
     user_key: &str,
 ) -> Result<u64, u64> {
     // Evaluate both so each bucket is incremented regardless of the other's outcome.
-    let ip = record_login_failure(state, ip_key);
-    let user = record_login_failure(state, user_key);
+    let ip = record_failure(state, ip_key);
+    let user = record_failure(state, user_key);
     match (ip, user) {
         (Err(a), Err(b)) => Err(a.max(b)),
         (Err(a), _) => Err(a),
@@ -126,8 +126,8 @@ pub(super) fn record_login_failure_both(
 }
 
 pub(super) fn clear_login_failures_both(state: &AppState, ip_key: &str, user_key: &str) {
-    clear_login_failures(state, ip_key);
-    clear_login_failures(state, user_key);
+    clear_failures(state, ip_key);
+    clear_failures(state, user_key);
 }
 
 #[cfg(test)]
