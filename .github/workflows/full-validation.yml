@@ -1,8 +1,10 @@
 name: Full validation
 
-# Expensive platform, database, and build checks are opt-in.
+# Expensive platform, database, and build checks are opt-in. release.yml runs this same
+# file for every version tag, so a release never needs a separate run first.
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -13,17 +15,19 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
+  # Panics still name their file and line; only backtraces lose them. Much less to compile,
+  # link and cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  server:
-    name: server (rust)
+  server-lint:
+    name: server (lint)
     runs-on: ubuntu-latest
     env:
       # Expand the `sqlx::query!` macros from the committed `server/.sqlx` cache; the
       # "sqlx query cache" step below fails if that cache is stale.
       SQLX_OFFLINE: "true"
     services:
-      # `#[sqlx::test]` creates and drops a migrated database per test on this server.
       postgres:
         image: postgres:16-alpine
         env:
@@ -33,6 +37,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data
           --health-cmd "pg_isready -U vantyr -d vantyr"
           --health-interval 5s
           --health-timeout 5s
@@ -47,6 +52,9 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: server-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install sqlx-cli
         uses: taiki-e/install-action@v2.91.7
@@ -71,15 +79,63 @@ jobs:
           sqlx migrate run --source migrations
           cargo sqlx prepare --check -- --all-targets
 
+  server-test:
+    name: server (tests)
+    runs-on: ubuntu-latest
+    env:
+      SQLX_OFFLINE: "true"
+    services:
+      # `#[sqlx::test]` creates and drops a migrated database per test on this server.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vantyr
+          POSTGRES_PASSWORD: vantyr
+          POSTGRES_DB: vantyr
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -U vantyr -d vantyr"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: server-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install sqlx-cli
+        uses: taiki-e/install-action@v2.91.7
+        with:
+          tool: sqlx-cli@0.9.1
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.91.7
+        with:
+          tool: cargo-nextest@0.9.154
+
+      - name: Migrate the template database
+        # New databases are copies of template1, so each test starts migrated instead of
+        # replaying every migration. See server/docs/testing.md.
+        run: sqlx migrate run --source server/migrations --database-url postgres://vantyr:vantyr@localhost:5432/template1
+
       - name: test
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked --no-fail-fast
         env:
           DATABASE_URL: postgres://vantyr:vantyr@localhost:5432/vantyr
 
       - name: generated types are current
         # Re-export the dashboard types, then fail on any drift (changed or new files).
         run: |
-          SQLX_OFFLINE=true cargo test --workspace --locked export_bindings
+          cargo test --workspace --locked export_bindings
           git add -N frontend/src/api/types/generated
           git diff --exit-code frontend/src/api/types/generated
 
@@ -146,7 +202,7 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Build agent settings UI
-        # tauri-build expects the frontend dist to exist for `cargo check`.
+        # tauri-build expects the frontend dist to exist.
         run: |
           npm ci --no-audit --no-fund
           npm run build -w agent/ui-src
@@ -160,6 +216,8 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: agent
+          shared-key: agent-test-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: rustfmt (agent)
         run: cargo fmt --manifest-path agent/Cargo.toml --all --check
@@ -167,9 +225,10 @@ jobs:
       - name: Agent UI lint
         run: npm run lint -w agent/ui-src
 
-      - name: check (agent)
-        # The agent crate is excluded from the root workspace; check the Windows build here.
-        run: cargo check --manifest-path agent/Cargo.toml --locked
+      - name: build (agent)
+        # The agent crate is excluded from the root workspace; build it for Windows here. A
+        # build, not a check: the tests reuse its dependencies instead of compiling them twice.
+        run: cargo build --manifest-path agent/Cargo.toml --locked
 
       - name: test (agent)
         run: cargo test --manifest-path agent/Cargo.toml --locked
@@ -199,12 +258,14 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: agent
+          shared-key: agent-test-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: rustfmt (agent linux)
         run: cargo fmt --manifest-path agent/Cargo.toml --all --check
 
-      - name: check (agent linux)
-        run: cargo check --manifest-path agent/Cargo.toml --locked
+      - name: build (agent linux)
+        run: cargo build --manifest-path agent/Cargo.toml --locked
 
       - name: test (agent)
         run: cargo test --manifest-path agent/Cargo.toml --locked

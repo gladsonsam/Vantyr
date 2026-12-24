@@ -53,6 +53,9 @@ jobs:
         with:
           workspaces: |
             agent -> target
+          # release.yml builds the installer from this cache.
+          shared-key: agent-release-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install UI dependencies
         shell: pwsh

@@ -61,7 +61,11 @@ jobs:
                   or run['status'] != 'completed'
                   or run['head_repository']['full_name'] != os.environ['GITHUB_REPOSITORY']):
               raise SystemExit('Expected a completed tag release run from this repository')
-          required = {'checks-agent', 'checks-server', 'checks-linux', 'windows-agent', 'linux-agent'}
+          # full-validation.yml jobs appear as "checks / <name>" in the release run.
+          checks = {job['name'] for job in jobs if job['name'].startswith('checks / ')}
+          if not checks:
+              raise SystemExit('The source run has no quality checks')
+          required = checks | {'windows-agent', 'linux-agent'}
           passed = {job['name'] for job in jobs if job['conclusion'] == 'success'}
           if not required <= passed:
               raise SystemExit(f'Missing successful source jobs: {required - passed}')

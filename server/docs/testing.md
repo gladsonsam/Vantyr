@@ -1,14 +1,16 @@
 # Server tests
 
-`cargo test --workspace` runs every test (the server and the shared `protocol/` crate), including the database-backed ones, so it needs a
+`cargo nextest run --workspace` ([cargo-nextest](https://nexte.st)) runs every test (the server and the shared `protocol/` crate), including the database-backed ones, so it needs a
 PostgreSQL server. Point `DATABASE_URL` at a throwaway one:
 
 ```sh
-docker run -d --name vantyr-test-pg -p 55432:5432 \
+docker run -d --name vantyr-test-pg -p 55432:5432 --tmpfs /var/lib/postgresql/data \
   -e POSTGRES_USER=vantyr -e POSTGRES_PASSWORD=vantyr -e POSTGRES_DB=vantyr \
   postgres:16-alpine
+sqlx migrate run --source server/migrations \
+  --database-url postgres://vantyr:vantyr@127.0.0.1:55432/template1   # optional, much faster
 SQLX_OFFLINE=true DATABASE_URL=postgres://vantyr:vantyr@127.0.0.1:55432/vantyr \
-  cargo test --workspace --locked
+  cargo nextest run --workspace --locked
 ```
 
 The root `justfile` wraps this: `just db-up` starts the container above (printing the
@@ -20,7 +22,28 @@ Changing a query means regenerating that cache; see [database.md](database.md).
 
 Without `DATABASE_URL` the in-memory tests still pass, and each database test fails with
 `DATABASE_URL must be set`. CI runs the same command against a `postgres:16-alpine` service
-(`.github/workflows/ci.yml`).
+(`.github/workflows/full-validation.yml`, which every release also runs).
+
+PostgreSQL makes each new database by copying `template1`. Migrating `template1` once means every
+test starts with the finished schema instead of replaying over a hundred migrations. Migrations
+added later are applied on top; after editing an existing one, start a new container.
+
+Plain `cargo test` works too, but now and then a database test times out: sqlx gives all tests of
+one process 20 connections together, and a test that opens many at once can starve the others.
+nextest gives every test its own process. A "one connection too many" failure on a development
+machine can also be a tool that probes every open local port.
+
+## What to test
+
+A test should fail when a user would notice the bug, and keep passing through a refactor. Test one
+behaviour in depth at the level that owns it, plus one check that the route is wired to it, rather
+than the same rule again for the DTO, the service, the storage and the HTTP route. Put near-identical
+cases in one table; each `#[sqlx::test]` costs a database. Don't test constants, derives, exact
+wording or a library. Every distinct refusal in sign-in, permissions, household separation, keys and
+retention does need its own case.
+
+Integration tests of a crate live in one binary (`tests/it/main.rs`), because every file directly in
+`tests/` is linked separately. They run in parallel, so no fixed ports or shared paths.
 
 ## How database tests work
 
@@ -33,9 +56,10 @@ database you care about. sqlx also reads it from a `.env` file.
 
 - Use the real schema. Insert the rows a test needs, including `agents` rows for any device ids
   it stores data for (`test_support::insert_agent`).
-- `#[sqlx::test(migrations = false)]` gives an empty database. Use it for tests that build their
-  own relations: storage accounting, cross-session retention locking, and the Recall fixture,
-  which applies the migrations itself.
+- Tests that build their own relations or upgrade from an older schema (storage accounting,
+  cross-session retention locking, the Recall fixture, migration tests) use
+  `#[sqlx::test(migrations = false)]` and start with `test_support::empty_database(&pool)` or
+  `test_support::migrate_before(&pool, version)`, because `template1` may already be migrated.
 - To control the pool (one connection, session settings), take `PgPoolOptions` and
   `PgConnectOptions` instead of `PgPool` and close the pool before returning.
 - Cross-session tests open separate single-connection pools on the same test database.

@@ -1,0 +1,5 @@
+# `cargo nextest run` gives every test its own process. sqlx shares 20 connections between all the
+# database tests of one process, and a test that opens many at once can starve the others.
+[profile.default]
+# ts-rs merges several types into one file, which only works within one process: `just types`.
+default-filter = "not test(/export_bindings/)"

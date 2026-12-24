@@ -28,11 +28,11 @@ quick:
 
 # ---- Server (Rust: server/ + protocol/) ------------------------------------
 
-# Server and protocol crate: rustfmt, clippy, tests. Needs DATABASE_URL (see db-up).
+# Server and protocol crate: rustfmt, clippy, tests. Needs DATABASE_URL (see db-up) and cargo-nextest.
 server: _require-db
     cargo fmt --all --check
     SQLX_OFFLINE=true cargo clippy --workspace --all-targets --locked -- -D warnings
-    SQLX_OFFLINE=true cargo test --workspace --locked
+    SQLX_OFFLINE=true cargo nextest run --workspace --locked
 
 # Verify server/.sqlx matches the queries in the code (CI "sqlx query cache" step). Needs sqlx-cli.
 sqlx-check: _require-db _require-sqlx
@@ -56,11 +56,17 @@ db-up:
         docker start {{ db_name }} >/dev/null
     else
         docker run -d --name {{ db_name }} -p 127.0.0.1:{{ db_port }}:5432 \
+            --tmpfs /var/lib/postgresql/data \
             -e POSTGRES_USER=vantyr -e POSTGRES_PASSWORD=vantyr -e POSTGRES_DB=vantyr \
             postgres:16-alpine >/dev/null
     fi
     for _ in $(seq 1 30); do
-        if docker exec {{ db_name }} pg_isready -U vantyr -d vantyr >/dev/null 2>&1; then
+        # Over TCP: the image's first-run setup server only listens on its socket.
+        if docker exec {{ db_name }} pg_isready -h 127.0.0.1 -U vantyr -d vantyr >/dev/null 2>&1; then
+            # Test databases are copies of template1; see server/docs/testing.md.
+            if command -v sqlx >/dev/null; then
+                sqlx migrate run --source server/migrations --database-url "{{ replace(db_url, "/vantyr", "/template1") }}" >/dev/null
+            fi
             echo "Postgres is ready. Use it with:"
             echo "  export DATABASE_URL={{ db_url }}"
             exit 0
