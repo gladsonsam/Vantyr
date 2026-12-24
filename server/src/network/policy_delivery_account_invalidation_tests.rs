@@ -1,35 +1,9 @@
-//! Source-only, cross-consumer regressions for account lifecycle invalidation
-//! of an already-delivered protected policy.
+//! Deleting or demoting the account behind an approval stops delivery of the
+//! policy that carries it, keeps history readable for the remaining admin, and
+//! a new account with the same single sign-on identity cannot revive it.
 //!
-//! This file is authored against the parent's validated V8 sources. It makes NO
-//! production change, mounts NO route or public guard, adds NO dependency and
-//! writes NO fixture authority by hand. The integrating parent wires
-//! `#[cfg(test)] mod policy_delivery_account_invalidation_tests;` in
-//! `network/mod.rs`.
-//!
-//! This composes account lifecycle operations with the existing protected
-//! delivery HTTP boundary, beyond the direct service regressions:
-//!   * the REAL account lifecycle services `create_user_as_admin`, `delete_user`
-//!     and `set_role` (they revoke approvals, proxy credentials, evidence,
-//!     verified sessions and dashboard sessions), followed by
-//!   * the REAL bearer worker HTTP read of the still-pinned protected revision,
-//!     and the REAL admin HTTP history/diff/desired reads through a separately
-//!     issued surviving admin session.
-//!
-//! Authority setup stays on maintained entry points: a second platform admin is
-//! created by the maintained admin service, its household `network_admin` grant
-//! is set over the mounted admin HTTP route, and its cookie is issued by the
-//! trusted session constructor (test-only, NOT a password/OIDC crypto proof).
-//! The initial revision-1 fixture remains an INTERNAL structural SOURCE FIXTURE,
-//! explicitly NOT a public publication. Real OIDC provisioning/session helpers
-//! used in the final regression are trusted lifecycle constructors, explicitly
-//! NOT callback token/nonce crypto proof.
-//!
-//! Honest scope: a scoped gateway worker credential is NOT a dashboard session
-//! and this account lifecycle does not revoke `network_gateway_credentials`.
-//! The refused read is therefore an invalid-approval (409) denial, and the
-//! tests assert that concrete source category rather than claiming a 401.
-//! Every SQL statement below is a static literal.
+//! A gateway worker credential is not a dashboard session, so the refusal is a
+//! 409 for the approval, never a 401 for the worker.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
@@ -247,10 +221,7 @@ fn assert_invalid_approval(status: u16, body: &Value) {
     );
 }
 
-/// Positive composition shared by all regressions: protected source revision
-/// 1 (INTERNAL source fixture, NOT a public publication) -> real approval
-/// service revision 2 -> explicit admin pin -> real bearer read of the whole
-/// typed policy. No positive origin row is seeded by hand.
+/// Approve (revision 2), pin it and prove the worker can read it.
 async fn positive_delivery(f: &Fixture) -> super::policy_approvals_dto::ApprovalChangeResponse {
     let change = approve(f, 3600, 1).await;
     assert_eq!(change.status, "saved");
@@ -263,93 +234,6 @@ async fn positive_delivery(f: &Fixture) -> super::policy_approvals_dto::Approval
 }
 
 // ─── Regressions ──────────────────────────────────────────────────────────────
-
-#[sqlx::test]
-async fn account_delete_service_leaves_old_protected_pin_refused_and_history_intact(pool: PgPool) {
-    let f = fixture(&pool, "invalidate-delete").await;
-    let change = positive_delivery(&f).await;
-
-    // The fixture actor owns the approval, the OIDC origin and the publish
-    // attribution. Revision 1 is the INTERNAL source fixture, NOT a public
-    // publication; the public guard is asserted closed inside `fixture`.
-    let approval_id = change.approval_id;
-    let saved = stored(&f, 2).await;
-    let core_before = approval_core(&f.pool, f.hid, approval_id).await;
-    let used_before = used_at(&f).await;
-
-    let survivor = surviving_admin(&f, "delete").await;
-    let summary = users_service::delete_user(&f.pool, survivor.id, f.actor)
-        .await
-        .unwrap();
-    assert!(
-        summary.approvals_revoked >= 1,
-        "account lifecycle must revoke the approval"
-    );
-    assert!(
-        summary.sessions_revoked >= 1,
-        "account lifecycle must revoke dashboard sessions"
-    );
-
-    // Real service effects, inspected with static SQL.
-    assert!(!dashboard_user_exists(&f.pool, f.actor).await);
-    assert!(!dashboard_session_exists(&f.pool, f.dashboard_session_id).await);
-    let tombstone = approval_tombstone(&f.pool, f.hid, approval_id).await;
-    assert!(tombstone.0.is_some());
-    assert_eq!(tombstone.1, Some(survivor.id));
-    assert_eq!(
-        approval_core(&f.pool, f.hid, approval_id).await,
-        core_before,
-        "delete writes only the tombstone; old approval metadata is not rewritten"
-    );
-    assert_eq!(ledger_count(&f.pool, f.hid).await, 1);
-
-    // Honest credential claim: a scoped gateway worker bearer is not a
-    // dashboard origin. This lifecycle does not revoke it; the denial below is
-    // an invalid approval, never a revoked bearer (401).
-    assert!(
-        !gateway_credential_revoked(&f.pool, f.credential_id).await,
-        "assert the real 409 category, not a false 401 claim"
-    );
-
-    // No manual pin replacement: the old desired revision survives untouched.
-    assert_eq!(desired_revision(&f).await, 2);
-    let (status, body) = survivor.http.get(&desired_path(f.hid, f.gid)).await;
-    assert_eq!(status, 200, "surviving admin must read the pin: {body}");
-    assert_eq!(body["desired"]["revision"], json!(2));
-
-    let (status, body) = read(&f).await;
-    assert_invalid_approval(status, &body);
-    assert_eq!(
-        used_at(&f).await,
-        used_before,
-        "failed delivery must not touch last_used_at"
-    );
-    assert_eq!(desired_revision(&f).await, 2, "pins never auto-apply");
-
-    // History, body and digest stay inspectable through the surviving session.
-    let (status, body) = survivor.http.get(&history_path(f.hid, 2)).await;
-    assert_eq!(status, 200, "history must survive account deletion: {body}");
-    assert_eq!(body["policy"]["revision"], json!(2));
-    assert_eq!(
-        body["policy"]["body_sha256"].as_str().unwrap(),
-        change.body_sha256.as_str()
-    );
-    let exceptions = body["policy"]["policy"]["exceptions"].as_array().unwrap();
-    assert_eq!(exceptions.len(), 1);
-    assert_eq!(exceptions[0]["id"], approval_id.to_string());
-    assert_eq!(exceptions[0]["approver"], f.person_id.to_string());
-    assert_eq!(
-        sha(&policy_body_bytes(&f.pool, f.hid, 2).await),
-        change.body_sha256,
-        "historical body bytes and digest survive unchanged"
-    );
-    assert_eq!(stored(&f, 2).await, saved);
-
-    let (status, body) = survivor.http.get(&diff_path(f.hid, 1, 2)).await;
-    assert_eq!(status, 200, "diff must survive account deletion: {body}");
-    assert_eq!(body["diff"]["from"]["revision"], json!(1));
-    assert_eq!(body["diff"]["to"]["revision"], json!(2));
-}
 
 #[sqlx::test]
 async fn role_invalidation_service_leaves_old_protected_pin_refused_and_history_intact(
@@ -426,7 +310,7 @@ async fn role_invalidation_service_leaves_old_protected_pin_refused_and_history_
 }
 
 #[sqlx::test]
-async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old_pin(pool: PgPool) {
+async fn deleted_account_stops_delivery_and_a_new_account_cannot_revive_it(pool: PgPool) {
     let label = "invalidate-oidc";
     let f = fixture(&pool, label).await;
     let change = positive_delivery(&f).await;
@@ -434,6 +318,7 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
 
     let issuer = "https://oidc.fixture.invalid/";
     let subject = format!("delivery-subject-{label}-{}", f.actor);
+    let saved = stored(&f, 2).await;
     let core_before = approval_core(&f.pool, f.hid, approval_id).await;
     let used_before = used_at(&f).await;
 
@@ -462,9 +347,11 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
     );
 
     let survivor = surviving_admin(&f, "oidc").await;
-    users_service::delete_user(&f.pool, survivor.id, f.actor)
+    let summary = users_service::delete_user(&f.pool, survivor.id, f.actor)
         .await
         .unwrap();
+    assert!(summary.approvals_revoked >= 1);
+    assert!(summary.sessions_revoked >= 1);
 
     // Maintained auth lifecycle provisioning, explicitly NOT a verified
     // callback. The old identity row was cascade-removed, so the same issuer +
@@ -576,6 +463,9 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
     );
     let tombstone = approval_tombstone(&f.pool, f.hid, approval_id).await;
     assert!(tombstone.0.is_some());
+    assert_eq!(tombstone.1, Some(survivor.id));
+    assert_eq!(ledger_count(&f.pool, f.hid).await, 1);
+    assert!(!gateway_credential_revoked(&f.pool, f.credential_id).await);
     let approvals_for_new: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM network_policy_approvals \
          WHERE household_id = $1 AND actor_dashboard_user_id = $2",
@@ -610,8 +500,18 @@ async fn new_oidc_account_gets_new_uuid_and_real_issue_consume_cannot_revive_old
         status, 200,
         "history stays readable after OIDC re-provision: {body}"
     );
+    assert_eq!(body["policy"]["body_sha256"], change.body_sha256.as_str());
+    let exceptions = body["policy"]["policy"]["exceptions"].as_array().unwrap();
+    assert_eq!(exceptions.len(), 1);
+    assert_eq!(exceptions[0]["id"], approval_id.to_string());
+    assert_eq!(exceptions[0]["approver"], f.person_id.to_string());
     assert_eq!(
-        body["policy"]["policy"]["exceptions"][0]["id"],
-        approval_id.to_string()
+        sha(&policy_body_bytes(&f.pool, f.hid, 2).await),
+        change.body_sha256,
+        "historical body bytes and digest survive unchanged"
     );
+    assert_eq!(stored(&f, 2).await, saved);
+
+    let (status, body) = survivor.http.get(&diff_path(f.hid, 1, 2)).await;
+    assert_eq!(status, 200, "diff must survive account deletion: {body}");
 }

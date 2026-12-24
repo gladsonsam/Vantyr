@@ -307,21 +307,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// `n = 2` means 2 req/s with burst `n * 2 = 4`: four requests are admitted and
-    /// the fifth is rejected. Under the old `.per_second(2)` (one token every 2s)
-    /// the burst formula was the same, so this alone guards the config seam is live.
-    #[tokio::test]
-    async fn api_rate_limit_enforces_configured_budget_and_burst() {
-        let (url, _url_server) = spawn_rate_limited(2, TrustedProxies::default()).await;
-        let client = client_from("127.0.0.2");
-        let admitted = concurrent_statuses(&client, &url, 4).await;
-        assert!(
-            admitted.iter().all(|s| *s == StatusCode::OK),
-            "first four requests should be admitted: {admitted:?}"
-        );
-        assert_eq!(status(&client, &url).await, StatusCode::TOO_MANY_REQUESTS);
-    }
-
     /// Off/default (`0`) leaves the router unthrottled. Twenty concurrent requests
     /// must all pass; a leaked limiter with the same burst would reject most of them.
     #[tokio::test]

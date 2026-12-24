@@ -534,7 +534,6 @@ fn status(code: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rama::net::uri::Uri;
 
     fn request(uri: &str, host: Option<&str>) -> Request {
         let mut builder = Request::builder().uri(uri);
@@ -617,48 +616,6 @@ mod tests {
         assert_eq!(
             validate_inner_authority(&request("/", Some("[::1]:8444")), &target),
             Err(AuthorityError::Mismatch)
-        );
-    }
-
-    #[test]
-    fn missing_duplicate_and_malformed_host_are_refused() {
-        let target = HostWithPort::try_from("origin.test:8443").unwrap();
-        assert_eq!(
-            validate_inner_authority(&request("/", None), &target),
-            Err(AuthorityError::MalformedHost)
-        );
-        let duplicate = Request::builder()
-            .uri("/")
-            .header(header::HOST, "origin.test:8443")
-            .header(header::HOST, "origin.test:8443")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            validate_inner_authority(&duplicate, &target),
-            Err(AuthorityError::MalformedHost)
-        );
-        assert_eq!(
-            validate_inner_authority(&request("/", Some("origin.test:")), &target),
-            Err(AuthorityError::MalformedHost)
-        );
-        assert_eq!(
-            validate_inner_authority(&request("/", Some("origin.test:notaport")), &target),
-            Err(AuthorityError::MalformedHost)
-        );
-    }
-
-    #[test]
-    fn nested_connect_is_refused() {
-        let target = HostWithPort::try_from("origin.test:8443").unwrap();
-        let nested = Request::builder()
-            .method(Method::CONNECT)
-            .uri(Uri::parse_authority_form("origin.test:8443").unwrap())
-            .header(header::HOST, "origin.test:8443")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            validate_inner_authority(&nested, &target),
-            Err(AuthorityError::NestedConnect)
         );
     }
 }

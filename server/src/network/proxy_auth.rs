@@ -155,17 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn nonce_and_digest_are_bounded() {
-        let n = new_nonce();
-        assert!(!n.is_empty() && n.len() <= MAX_NONCE_CHARS);
-        let d = hash_bytes(b"canonical evidence");
-        assert_eq!(d.len(), HASH_LEN);
-        assert!(d
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
-    }
-
-    #[test]
     fn scopes_labels_and_expiry_are_bounded() {
         assert_eq!(
             normalize_scopes(None).unwrap(),

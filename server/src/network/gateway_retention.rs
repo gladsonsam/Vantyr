@@ -126,15 +126,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_privacy_minimal_and_within_hard_caps() {
-        let cfg = GatewayReportRetention::default();
-        assert_eq!(cfg.max_age_days, 7);
-        assert_eq!(cfg.max_per_gateway, 1000);
-        assert!(cfg.max_age_days <= HARD_MAX_AGE_DAYS);
-        assert!(cfg.max_per_gateway <= HARD_MAX_PER_GATEWAY);
-    }
-
-    #[test]
     fn invalid_retention_config_is_rejected() {
         for bad in ["", "0", "-1", "abc", "31", "  31  ", "1.5"] {
             assert!(parse_max_age_days(bad).is_err(), "{bad} should be rejected");

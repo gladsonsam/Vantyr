@@ -1,10 +1,8 @@
 //! Recall (screen history) fixtures: a connected device with context grants and frame headers.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sqlx::migrate::Migrator;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -22,20 +20,7 @@ const RECALL_CONTEXT_MIGRATION: i64 = 71;
 /// between: that retained pre-migration row proves the migration backfills no context. Tests
 /// using this fixture therefore need `#[sqlx::test(migrations = false)]`.
 pub async fn fixture(db: PgPool) -> (Arc<AppState>, Uuid, Uuid, mpsc::Receiver<AgentControl>) {
-    let all = sqlx::migrate!("./migrations");
-    let before_context = Migrator {
-        migrations: Cow::Owned(
-            all.iter()
-                .filter(|m| m.version < RECALL_CONTEXT_MIGRATION)
-                .cloned()
-                .collect(),
-        ),
-        ..Migrator::DEFAULT
-    };
-    before_context
-        .run(&db)
-        .await
-        .expect("the recall fixture needs #[sqlx::test(migrations = false)]");
+    let all = super::migrate_only(&db, |version| version < RECALL_CONTEXT_MIGRATION).await;
     let (s, agent, _) = super::state(db).await.unwrap();
     sqlx::query("INSERT INTO screen_frames(agent_id,captured_at,monitor,w,h,phash,blob_ref) VALUES ($1,'2025-01-01',0,10,10,0,'legacy.jpg')")
         .bind(agent).execute(&s.db).await.unwrap();

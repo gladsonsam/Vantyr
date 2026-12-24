@@ -375,44 +375,6 @@ fn recovery_recreates_identical_public_bundle_and_check_detects_tampering() {
 }
 
 #[test]
-fn issued_leaf_verifies_through_the_normal_rustls_webpki_validator() {
-    let dir = tempdir().unwrap();
-    let secret_path = write_secret_file(dir.path(), "secret.txt", SECRET_A);
-    let operator_secret = read_secret_file(&secret_path).unwrap();
-    init_ca(
-        dir.path(),
-        DEFAULT_CA_NAME,
-        &operator_secret,
-        &options(),
-        now(),
-    )
-    .unwrap();
-    let paths = paths_for(dir.path(), DEFAULT_CA_NAME).unwrap();
-    let signer = unlock(&paths.vault, &operator_secret).unwrap();
-
-    let leaf = signer
-        .issue_server_leaf(LeafRequest {
-            dns_names: vec!["proxy.example.test".into()],
-            ip_addresses: vec!["10.0.0.1".parse().unwrap()],
-            validity_secs: 3600,
-            now: now(),
-        })
-        .unwrap();
-    assert_eq!(leaf.chain_der.len(), 2);
-    assert!(!format!("{:?}", leaf)
-        .to_ascii_lowercase()
-        .contains("private key"));
-
-    verify_at(
-        signer.public_cert_der(),
-        &leaf.cert_der,
-        "proxy.example.test",
-        FIXED_NOW as u64,
-    )
-    .expect("valid leaf should verify under its CA");
-}
-
-#[test]
 fn real_tls_loopback_accepts_the_issued_leaf_and_hostname() {
     let dir = tempdir().unwrap();
     let secret_path = write_secret_file(dir.path(), "secret.txt", SECRET_A);
@@ -499,7 +461,7 @@ fn real_tls_loopback_accepts_the_issued_leaf_and_hostname() {
 }
 
 #[test]
-fn wrong_host_untrusted_ca_and_expired_leaf_are_rejected() {
+fn issued_leaf_verifies_only_for_its_host_ca_and_lifetime() {
     let dir = tempdir().unwrap();
     let secret_path = write_secret_file(dir.path(), "secret.txt", SECRET_A);
     let operator_secret = read_secret_file(&secret_path).unwrap();
@@ -516,12 +478,23 @@ fn wrong_host_untrusted_ca_and_expired_leaf_are_rejected() {
     let leaf = signer
         .issue_server_leaf(LeafRequest {
             dns_names: vec!["proxy.example.test".into()],
-            ip_addresses: vec![],
+            ip_addresses: vec!["10.0.0.1".parse().unwrap()],
             validity_secs: 3600,
             now: now(),
         })
         .unwrap();
+    assert_eq!(leaf.chain_der.len(), 2);
+    assert!(!format!("{leaf:?}")
+        .to_ascii_lowercase()
+        .contains("private key"));
 
+    verify_at(
+        signer.public_cert_der(),
+        &leaf.cert_der,
+        "proxy.example.test",
+        FIXED_NOW as u64,
+    )
+    .expect("valid leaf should verify under its CA");
     assert!(verify_at(
         signer.public_cert_der(),
         &leaf.cert_der,

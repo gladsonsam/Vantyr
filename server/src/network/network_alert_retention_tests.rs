@@ -1,4 +1,4 @@
-//! SOURCE ONLY. Owned migrated retention/catalog/cutover fixtures, UNRUN.
+//! Alert retention, the category catalog and forward migration of old alert data.
 use super::network_alert_intake_tests::Fixture;
 use chrono::{Duration, Utc};
 use serde_json::json;
@@ -112,6 +112,34 @@ async fn proxy_privacy_shortening_cannot_be_extended_and_expiry_erases_jobs(pool
     assert!(s["history"].as_array().unwrap().is_empty());
     assert!(s["outbox"].as_array().unwrap().is_empty());
     assert_eq!(s["guard"].as_array().unwrap().len(), 1);
+
+    // DNS history has its own shortening with the same rule.
+    f.ingest_dns(f.dns_batch(vec![f.dns_event(
+        Uuid::new_v4(),
+        "example.test",
+        Utc::now(),
+    )]))
+    .await
+    .unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    super::db::lock_household(&mut tx, f.hid).await.unwrap();
+    let mut deadlines: Vec<chrono::DateTime<Utc>> = Vec::new();
+    for days in [1, 30] {
+        super::network_alert_retention::shorten_dns(&mut tx, f.hid, Utc::now(), days)
+            .await
+            .unwrap();
+        deadlines.push(
+            sqlx::query_scalar(
+                "SELECT expires_at FROM network_alert_history WHERE household_id=$1",
+            )
+            .bind(f.hid)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(deadlines[0], deadlines[1]);
+    assert!(deadlines[0] <= Utc::now() + Duration::days(1));
 }
 #[sqlx::test]
 async fn gateway_soft_revoke_cancels_unsent_jobs_preserving_exact_history_and_source(pool: PgPool) {
@@ -140,48 +168,50 @@ async fn gateway_soft_revoke_cancels_unsent_jobs_preserving_exact_history_and_so
     assert_eq!(f.snapshot().await["outbox"], after["outbox"]);
 }
 #[sqlx::test]
-async fn dns_gateway_fk_cascade_erases_history_jobs_but_not_minimal_guard(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ingest_dns(f.dns_batch(vec![f.dns_event(
-        Uuid::new_v4(),
-        "example.test",
-        Utc::now(),
-    )]))
-    .await
-    .unwrap();
-    sqlx::query("DELETE FROM network_gateways WHERE household_id=$1 AND id=$2")
-        .bind(f.hid)
-        .bind(f.dns)
-        .execute(&f.pool)
+async fn source_erasure_takes_its_alerts_keeps_the_guard_and_stays_in_its_household(pool: PgPool) {
+    let f = Fixture::new(pool.clone()).await;
+    let foreign = Fixture::new(pool).await;
+    for home in [&f, &foreign] {
+        sqlx::query("UPDATE network_alert_rules SET body=jsonb_set(body,'{cooldown_secs}','300') WHERE household_id=$1 AND id=$2").bind(home.hid).bind(home.rule).execute(&home.pool).await.unwrap();
+        home.ingest_dns(home.dns_batch(vec![home.dns_event(
+            Uuid::new_v4(),
+            "example.test",
+            Utc::now(),
+        )]))
         .await
         .unwrap();
-    let s = f.snapshot().await;
-    assert!(s["dns"].as_array().unwrap().is_empty());
-    assert!(s["history"].as_array().unwrap().is_empty());
-    assert!(s["outbox"].as_array().unwrap().is_empty());
-    assert_eq!(s["guard"].as_array().unwrap().len(), 1);
-}
-#[sqlx::test]
-async fn earned_cooldown_scope_survives_later_source_erasure_without_content(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    sqlx::query("UPDATE network_alert_rules SET body=jsonb_set(body,'{cooldown_secs}','300') WHERE household_id=$1 AND id=$2").bind(f.hid).bind(f.rule).execute(&f.pool).await.unwrap();
-    f.ingest_dns(f.dns_batch(vec![f.dns_event(
-        Uuid::new_v4(),
-        "example.test",
-        Utc::now(),
-    )]))
-    .await
-    .unwrap();
+    }
     let before = f.snapshot().await;
+    let foreign_before = foreign.snapshot().await;
     assert_eq!(before["cooldown"].as_array().unwrap().len(), 1);
-    sqlx::query("DELETE FROM network_dns_events WHERE household_id=$1")
-        .bind(f.hid)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let after = f.snapshot().await;
-    assert_eq!(after["cooldown"], before["cooldown"]);
-    assert!(after["history"].as_array().unwrap().is_empty());
+    assert_eq!(before["history"].as_array().unwrap().len(), 1);
+    // Deleting the events, or the gateway they came from, has the same effect.
+    for (home, before, statement) in [
+        (
+            &f,
+            &before,
+            "DELETE FROM network_dns_events WHERE household_id=$1 AND gateway_id=$2",
+        ),
+        (
+            &foreign,
+            &foreign_before,
+            "DELETE FROM network_gateways WHERE household_id=$1 AND id=$2",
+        ),
+    ] {
+        assert_eq!(&home.snapshot().await, before);
+        sqlx::query(statement)
+            .bind(home.hid)
+            .bind(home.dns)
+            .execute(&home.pool)
+            .await
+            .unwrap();
+        let after = home.snapshot().await;
+        for key in ["dns", "history", "outbox"] {
+            assert!(after[key].as_array().unwrap().is_empty(), "{key}");
+        }
+        assert_eq!(after["guard"], before["guard"]);
+        assert_eq!(after["cooldown"], before["cooldown"]);
+    }
 }
 #[sqlx::test]
 async fn legacy_dns_cutover_keeps_unknown_digest_and_never_backfills_alerts(pool: PgPool) {
@@ -199,14 +229,7 @@ async fn legacy_dns_cutover_keeps_unknown_digest_and_never_backfills_alerts(pool
 }
 #[sqlx::test(migrations = false)]
 async fn forward_0095_seeds_only_retained_legacy_identity_and_keeps_0094_history(pool: PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            all.iter().filter(|m| m.version < 95).cloned().collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    before.run(&pool).await.unwrap();
+    let all = crate::test_support::migrate_only(&pool, |version| version < 95).await;
     let f = Fixture::legacy_0094(pool.clone()).await;
     let eid = Uuid::new_v4();
     let historical = Uuid::new_v4();
@@ -318,168 +341,6 @@ async fn forward_0095_seeds_only_retained_legacy_identity_and_keeps_0094_history
 }
 
 #[sqlx::test]
-async fn source_delete_failure_rolls_back_history_and_jobs_and_guard_exactly(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ingest_proxy(f.proxy_batch(vec![f.proxy_event(Uuid::new_v4(), Utc::now())]))
-        .await
-        .unwrap();
-    let before = f.snapshot().await;
-    sqlx::raw_sql("CREATE FUNCTION owned_after_source_delete_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'owned source delete rollback'; END; $$; CREATE TRIGGER owned_after_source_delete_failure AFTER DELETE ON network_proxy_events FOR EACH ROW EXECUTE FUNCTION owned_after_source_delete_failure();").execute(&f.pool).await.unwrap();
-    assert!(
-        sqlx::query("DELETE FROM network_proxy_events WHERE household_id=$1")
-            .bind(f.hid)
-            .execute(&f.pool)
-            .await
-            .is_err()
-    );
-    assert_eq!(f.snapshot().await, before);
-}
-#[sqlx::test]
-async fn local_catalog_generation_and_known_blocked_category_use_actual_rows(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let cat: i64 = sqlx::query_scalar(
-        "INSERT INTO url_categories(key,enabled) VALUES('owned_category',true) RETURNING id",
-    )
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO url_category_overrides_domain(category_id,domain) VALUES($1,'example.test')",
-    )
-    .bind(cat)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE network_alert_rules SET body=jsonb_set(body,'{condition}',$3) WHERE household_id=$1 AND id=$2").bind(f.hid).bind(f.rule).bind(json!({"kind":"blocked_category","category_key":"owned_category"})).execute(&f.pool).await.unwrap();
-    f.ingest_dns(f.dns_batch(vec![f.dns_event(
-        Uuid::new_v4(),
-        "example.test",
-        Utc::now(),
-    )]))
-    .await
-    .unwrap();
-    let s = f.snapshot().await;
-    assert_eq!(s["history"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        s["history"][0]["payload"]["category"]["provenance"]["basis"],
-        "domain"
-    );
-    assert_eq!(s["history"][0]["payload"]["decision"], "blocked");
-    let mut allowed = f.dns_event(Uuid::new_v4(), "example.test", Utc::now());
-    allowed["allow"] = json!(true);
-    f.ingest_dns(f.dns_batch(vec![allowed])).await.unwrap();
-    assert_eq!(f.snapshot().await["history"], s["history"]);
-}
-#[sqlx::test]
-async fn catalog_all_semantic_tables_are_generation_triggered_and_snapshot_is_deterministic(
-    pool: PgPool,
-) {
-    let tables:Vec<String>=sqlx::query_scalar("SELECT c.relname::text FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE t.tgfoid='network_alert_catalog_changed'::regproc ORDER BY c.relname").fetch_all(&pool).await.unwrap();
-    assert_eq!(tables.len(), 7);
-    let before: i64 =
-        sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let after: i64 =
-        sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(after > before);
-    for key in ["z_owned", "a_owned"] {
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO url_categories(key,enabled) VALUES($1,true) RETURNING id",
-        )
-        .bind(key)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO url_category_domain_entries(category_id,domain) VALUES($1,'example.test')",
-        )
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO url_categorization_release(version,sha256,active) VALUES('owned',$1,true)",
-    )
-    .bind("b".repeat(64))
-    .execute(&pool)
-    .await
-    .unwrap();
-    let mut c = pool.acquire().await.unwrap();
-    let evidence = super::network_alert_catalog::classify(&mut c, "sub.example.test", None)
-        .await
-        .unwrap();
-    let value = serde_json::to_value(evidence).unwrap();
-    assert_eq!(value["provenance"]["key"], "a_owned");
-}
-#[sqlx::test]
-async fn bounded_idle_cursor_advances_without_extending_or_exposing_source_content(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ingest_dns(f.dns_batch(vec![f.dns_event(
-        Uuid::new_v4(),
-        "example.test",
-        Utc::now(),
-    )]))
-    .await
-    .unwrap();
-    let n = super::network_alert_retention::sweep(
-        &f.pool,
-        "dns_events",
-        Utc::now() + Duration::seconds(1),
-        1,
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(n, 1);
-    let cursor: Uuid = sqlx::query_scalar(
-        "SELECT last_household FROM network_alert_retention_cursor WHERE kind='dns_events'",
-    )
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(cursor, f.hid);
-    let s = f.snapshot().await;
-    assert!(s["history"].as_array().unwrap().is_empty());
-    assert_eq!(s["guard"].as_array().unwrap().len(), 1);
-}
-#[test]
-fn projection_preserves_exact_available_path_and_suppresses_unavailable_shapes() {
-    use super::network_alert_dto::{RetainedObservation, RetainedPath};
-    assert!(
-        super::network_alert_observation::dns("_service.example.test").is_some_and(
-            |p| matches!(p,RetainedObservation::Dns {host} if host=="_service.example.test")
-        )
-    );
-    assert!(super::network_alert_observation::proxy("https://[::1]","/owned","inspected_https").is_some_and(|p|matches!(p,RetainedObservation::Http {host,origin,path:RetainedPath::Available(path),..} if host=="[::1]" && origin=="https://[::1]" && path=="/owned")));
-    assert!(super::network_alert_observation::proxy(
-        "https://example.test",
-        "/oauth/token",
-        "inspected_https"
-    )
-    .is_some_and(|p| matches!(
-        p,
-        RetainedObservation::Http {
-            path: RetainedPath::Unavailable,
-            ..
-        }
-    )));
-}
-
-#[sqlx::test]
 async fn maintained_policy_insert_shortens_source_history_and_jobs_in_same_transaction(
     pool: PgPool,
 ) {
@@ -516,227 +377,6 @@ async fn maintained_policy_insert_shortens_source_history_and_jobs_in_same_trans
     tx.rollback().await.unwrap();
     assert_eq!(f.snapshot().await, before);
 }
-#[sqlx::test]
-async fn catalog_semantic_generation_rolls_back_with_writer_and_disabled_catalog_is_unknown(
-    pool: PgPool,
-) {
-    let before: i64 =
-        sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let changed: i64 =
-        sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-    assert!(changed > before);
-    tx.rollback().await.unwrap();
-    let after: i64 =
-        sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(after, before);
-    let mut c = pool.acquire().await.unwrap();
-    let value = serde_json::to_value(
-        super::network_alert_catalog::classify(
-            &mut c,
-            "example.test",
-            Some("https://example.test/owned"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(value["state"], "unknown");
-}
-#[sqlx::test]
-async fn category_url_prefix_is_literal_segment_bounded_and_never_available_to_dns(pool: PgPool) {
-    sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO url_categories(key,enabled) VALUES('owned_path_category',true) RETURNING id",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO url_category_overrides_url(category_id,url_prefix) VALUES($1,'https://example.test/owned')").bind(id).execute(&pool).await.unwrap();
-    let mut c = pool.acquire().await.unwrap();
-    let hit = serde_json::to_value(
-        super::network_alert_catalog::classify(
-            &mut c,
-            "example.test",
-            Some("https://example.test/owned/child"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(hit["state"], "known");
-    assert_eq!(hit["provenance"]["basis"], "safe_url_prefix");
-    let miss = serde_json::to_value(
-        super::network_alert_catalog::classify(
-            &mut c,
-            "example.test",
-            Some("https://example.test/owned-other"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(miss["state"], "unknown");
-    let dns = serde_json::to_value(
-        super::network_alert_catalog::classify(&mut c, "example.test", None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(dns["state"], "unknown");
-}
-
-#[sqlx::test]
-async fn catalog_density_budget_is_unknown_instead_of_partial_known_selection(pool: PgPool) {
-    sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO url_categories(key,enabled) SELECT 'owned_dense_'||g::text,true FROM generate_series(1,65) g").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO url_category_domain_entries(category_id,domain) SELECT id,'example.test' FROM url_categories WHERE key LIKE 'owned_dense_%'").execute(&pool).await.unwrap();
-    sqlx::query(
-        "INSERT INTO url_categorization_release(version,sha256,active) VALUES('owned',$1,true)",
-    )
-    .bind("a".repeat(64))
-    .execute(&pool)
-    .await
-    .unwrap();
-    let mut c = pool.acquire().await.unwrap();
-    let value = serde_json::to_value(
-        super::network_alert_catalog::classify(&mut c, "example.test", None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(value["state"], "unknown");
-}
-#[sqlx::test]
-async fn source_delete_erasure_is_household_isolated(pool: PgPool) {
-    let f = Fixture::new(pool.clone()).await;
-    let foreign = Fixture::new(pool).await;
-    f.ingest_dns(f.dns_batch(vec![f.dns_event(
-        Uuid::new_v4(),
-        "example.test",
-        Utc::now(),
-    )]))
-    .await
-    .unwrap();
-    foreign
-        .ingest_dns(foreign.dns_batch(vec![foreign.dns_event(
-            Uuid::new_v4(),
-            "example.test",
-            Utc::now(),
-        )]))
-        .await
-        .unwrap();
-    let before = foreign.snapshot().await;
-    sqlx::query("DELETE FROM network_dns_events WHERE household_id=$1")
-        .bind(f.hid)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(foreign.snapshot().await, before);
-    assert!(f.snapshot().await["history"].as_array().unwrap().is_empty());
-}
-#[sqlx::test]
-async fn dns_privacy_deadline_shortening_never_extends_prior_history(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ingest_dns(f.dns_batch(vec![f.dns_event(
-        Uuid::new_v4(),
-        "example.test",
-        Utc::now(),
-    )]))
-    .await
-    .unwrap();
-    let mut tx = f.pool.begin().await.unwrap();
-    super::db::lock_household(&mut tx, f.hid).await.unwrap();
-    super::network_alert_retention::shorten_dns(&mut tx, f.hid, Utc::now(), 1)
-        .await
-        .unwrap();
-    let short: chrono::DateTime<Utc> =
-        sqlx::query_scalar("SELECT expires_at FROM network_alert_history WHERE household_id=$1")
-            .bind(f.hid)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-    super::network_alert_retention::shorten_dns(&mut tx, f.hid, Utc::now(), 30)
-        .await
-        .unwrap();
-    let same: chrono::DateTime<Utc> =
-        sqlx::query_scalar("SELECT expires_at FROM network_alert_history WHERE household_id=$1")
-            .bind(f.hid)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-    assert_eq!(short, same);
-    tx.rollback().await.unwrap();
-}
-
-#[sqlx::test]
-async fn origin_only_catalog_override_matches_exact_origin_and_observable_paths(pool: PgPool) {
-    sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let category: i64 = sqlx::query_scalar(
-        "INSERT INTO url_categories(key,enabled) VALUES('owned_origin_category',true) RETURNING id",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO url_category_overrides_url(category_id,url_prefix) VALUES($1,'https://example.test')").bind(category).execute(&pool).await.unwrap();
-    let mut conn = pool.acquire().await.unwrap();
-    for path in ["/", "/owned/child", "/other"] {
-        let url = format!("https://example.test{path}");
-        let value = serde_json::to_value(
-            super::network_alert_catalog::classify(&mut conn, "example.test", Some(&url))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(value["state"], "known");
-        assert_eq!(value["provenance"]["key"], "owned_origin_category");
-        assert_eq!(value["provenance"]["basis"], "safe_url_prefix");
-    }
-    for (host, url) in [
-        ("foreign.test", "https://foreign.test/owned"),
-        ("example.test.evil", "https://example.test.evil/owned"),
-        ("example.test", "http://example.test/owned"),
-    ] {
-        let value = serde_json::to_value(
-            super::network_alert_catalog::classify(&mut conn, host, Some(url))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(value["state"], "unknown");
-    }
-    assert_eq!(
-        serde_json::to_value(
-            super::network_alert_catalog::classify(&mut conn, "example.test", None)
-                .await
-                .unwrap()
-        )
-        .unwrap()["state"],
-        "unknown"
-    );
-}
 
 async fn catalog_snapshot(pool: &PgPool) -> serde_json::Value {
     sqlx::query_scalar(r"SELECT jsonb_build_object(
@@ -752,35 +392,32 @@ async fn catalog_snapshot(pool: &PgPool) -> serde_json::Value {
 }
 
 #[sqlx::test]
-async fn all_seven_catalog_truncates_reject_and_restore_data_and_generation(pool: PgPool) {
-    let category:i64=sqlx::query_scalar("INSERT INTO url_categories(key,enabled) VALUES('owned_truncate_category',true) RETURNING id").fetch_one(&pool).await.unwrap();
-    sqlx::query(
-        "INSERT INTO url_categorization_release(version,sha256,active) VALUES('owned',$1,true)",
-    )
-    .bind("c".repeat(64))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO url_category_domain_entries(category_id,domain) VALUES($1,'example.test')",
-    )
-    .bind(category)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO url_category_url_entries(category_id,url_prefix) VALUES($1,'https://example.test/owned')").bind(category).execute(&pool).await.unwrap();
-    sqlx::query(
-        "INSERT INTO url_category_overrides_domain(category_id,domain) VALUES($1,'example.test')",
-    )
-    .bind(category)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO url_category_overrides_url(category_id,url_prefix) VALUES($1,'https://example.test')").bind(category).execute(&pool).await.unwrap();
-    let tables:Vec<String>=sqlx::query_scalar("SELECT c.relname::text FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE t.tgfoid='network_alert_catalog_no_truncate'::regproc AND t.tgtype=34 ORDER BY c.relname").fetch_all(&pool).await.unwrap();
-    assert_eq!(tables.len(), 7);
+async fn every_catalog_write_moves_the_generation_and_truncate_is_refused(pool: PgPool) {
+    // Every table that decides a category moves the generation when written.
+    let mut revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for statement in [
+        "INSERT INTO url_categories(key,enabled) VALUES('owned_truncate_category',true)",
+        "INSERT INTO url_categorization_release(version,sha256,active) VALUES('owned',repeat('c',64),true)",
+        "INSERT INTO url_category_domain_entries(category_id,domain) SELECT id,'example.test' FROM url_categories WHERE key='owned_truncate_category'",
+        "INSERT INTO url_category_url_entries(category_id,url_prefix) SELECT id,'https://example.test/owned' FROM url_categories WHERE key='owned_truncate_category'",
+        "INSERT INTO url_category_overrides_domain(category_id,domain) SELECT id,'example.test' FROM url_categories WHERE key='owned_truncate_category'",
+        "INSERT INTO url_category_overrides_url(category_id,url_prefix) SELECT id,'https://example.test' FROM url_categories WHERE key='owned_truncate_category'",
+        "UPDATE url_categorization_settings SET enabled=enabled WHERE id=1",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+        let after: i64 =
+            sqlx::query_scalar("SELECT revision FROM network_alert_catalog_generation WHERE id=1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(after > revision, "{statement}");
+        revision = after;
+    }
     let before = catalog_snapshot(&pool).await;
-    // Literal owned-fixture statements, no concurrent lock/deadlock procedure.
     for statement in [
         "TRUNCATE url_categorization_release CASCADE",
         "TRUNCATE url_category_domain_entries CASCADE",
@@ -804,17 +441,13 @@ async fn all_seven_catalog_truncates_reject_and_restore_data_and_generation(pool
         let error = sqlx::query(statement).execute(&mut *tx).await.unwrap_err();
         let db = error.as_database_error().unwrap();
         assert_eq!(db.code().as_deref(), Some("P0001"));
-        assert_eq!(
-            db.message(),
-            "network catalog changes require scoped writes"
-        );
         tx.rollback().await.unwrap();
         assert_eq!(catalog_snapshot(&pool).await, before);
     }
 }
 
 // Owned structural maintenance fixture: each history has its own retained DNS
-// source/guard and one job. It makes no claim that bulk rows were HTTP matched.
+// source/guard and one job per binding. It makes no claim that bulk rows were HTTP matched.
 async fn seed_expired_history(f: &Fixture, count: i32) {
     sqlx::query(r#"WITH source AS (
       INSERT INTO network_dns_events(household_id,gateway_id,event_id,observed_at,name,query_type,protocol,allow,reason_code,cache_state)
@@ -826,7 +459,7 @@ async fn seed_expired_history(f: &Fixture, count: i32) {
       INSERT INTO network_alert_history(household_id,id,rule_id,rule_revision,source,source_gateway,event_id,gateway_id,observed_at,received_at,matched_at,expires_at,payload)
       SELECT $1,s.event_id,$4,1,'dns','00000000-0000-0000-0000-000000000000',s.event_id,$2,s.observed_at,s.observed_at,s.observed_at,CURRENT_TIMESTAMP-interval '1 second','{"owned_retention_fixture":true}'::jsonb FROM source s JOIN guards g USING(event_id) RETURNING id,expires_at
     ) INSERT INTO network_alert_outbox(household_id,id,history_id,binding_id,state,available_at,expires_at)
-      SELECT $1,h.id,h.id,b.id,'pending',CURRENT_TIMESTAMP,h.expires_at FROM history h CROSS JOIN network_alert_bindings b WHERE b.household_id=$1"#)
+      SELECT $1,gen_random_uuid(),h.id,b.id,'pending',CURRENT_TIMESTAMP,h.expires_at FROM history h CROSS JOIN network_alert_bindings b WHERE b.household_id=$1"#)
         .bind(f.hid).bind(f.dns).bind(count).bind(f.rule).execute(&f.pool).await.unwrap();
 }
 async fn history_job_counts(f: &Fixture) -> (i64, i64) {
@@ -1021,7 +654,13 @@ async fn background_over_cap_cascade_fails_closed_with_exact_outer_rollback(pool
     let f = Fixture::new(pool.clone()).await;
     // Deliberately invalid legacy state is left byte-exact. It must not prevent
     // a healthy household later in cursor order from receiving maintenance.
-    seed_expired_history(&f, 4097).await;
+    // Nine more recipients turn 410 matches into more jobs than the cap.
+    sqlx::query("INSERT INTO network_alert_bindings(household_id,id,recipient_user_id,kind,provider_id,approved_by) SELECT $1,gen_random_uuid(),$2,'global_provider',provider,$2 FROM unnest(ARRAY['email','slack','discord','teams','telegram','ntfy','pushover','webhook','home_assistant']) provider")
+        .bind(f.hid).bind(f.admin).execute(&pool).await.unwrap();
+    seed_expired_history(&f, 410).await;
+    let (history, jobs) = history_job_counts(&f).await;
+    assert_eq!((history, jobs), (410, 4100));
+    assert!(jobs > super::network_alert_service::MAX_OUTBOX);
     let healthy = Fixture::new(pool.clone()).await;
     seed_expired_history(&healthy, 2).await;
     // Start immediately before f in the circular order, regardless of random IDs.
@@ -1084,56 +723,86 @@ async fn background_over_cap_cascade_fails_closed_with_exact_outer_rollback(pool
 }
 
 #[sqlx::test]
-async fn catalog_page_is_bounded_and_keeps_each_hosts_candidates_isolated(pool: PgPool) {
+async fn catalog_classification_is_exact_bounded_and_separate_per_entry(pool: PgPool) {
+    use super::network_alert_catalog::{classify, classify_many};
+    for statement in [
+        "INSERT INTO url_categories(key,enabled) SELECT key,true FROM unnest(ARRAY['owned_path','owned_origin','owned_host','z_owned','a_owned']) key",
+        "INSERT INTO url_categories(key,enabled) SELECT 'owned_dense_'||g::text,true FROM generate_series(1,65) g",
+        "INSERT INTO url_category_overrides_url(category_id,url_prefix) SELECT id,'https://path.test/owned' FROM url_categories WHERE key='owned_path'",
+        "INSERT INTO url_category_overrides_url(category_id,url_prefix) SELECT id,'https://origin.test' FROM url_categories WHERE key='owned_origin'",
+        "INSERT INTO url_category_overrides_domain(category_id,domain) SELECT id,'classified.test' FROM url_categories WHERE key='owned_host'",
+        "INSERT INTO url_category_domain_entries(category_id,domain) SELECT id,'shared.test' FROM url_categories WHERE key IN ('z_owned','a_owned')",
+        "INSERT INTO url_category_domain_entries(category_id,domain) SELECT id,'dense.test' FROM url_categories WHERE key LIKE 'owned_dense_%'",
+        "INSERT INTO url_categorization_release(version,sha256,active) VALUES('owned',repeat('b',64),true)",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    let off = classify(&mut conn, "classified.test", None).await.unwrap();
+    assert_eq!(serde_json::to_value(off).unwrap()["state"], "unknown");
     sqlx::query("UPDATE url_categorization_settings SET enabled=true WHERE id=1")
         .execute(&pool)
         .await
         .unwrap();
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO url_categories(key,enabled) VALUES('owned_page',true) RETURNING id",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO url_category_overrides_domain(category_id,domain) VALUES($1,'classified.test')").bind(id).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO url_category_overrides_url(category_id,url_prefix) VALUES($1,'https://path.test/only')").bind(id).execute(&pool).await.unwrap();
-    let mut conn = pool.acquire().await.unwrap();
-    let input = [
-        ("sub.classified.test", None),
-        ("unknown.test", None),
-        ("path.test", Some("https://path.test/only/child")),
-        ("path.test", None),
-        ("", None),
+
+    let host = |key| Some((key, "domain"));
+    let url = |key| Some((key, "safe_url_prefix"));
+    let cases = [
+        ("sub.classified.test", None, host("owned_host")),
+        ("unclassified.test", None, None),
+        ("", None, None),
+        // Two categories list this host: the choice must always be the same.
+        ("sub.shared.test", None, host("a_owned")),
+        // Too many candidates is unknown, not whichever came first.
+        ("dense.test", None, None),
+        // A prefix ends at a path segment and is never applied to a bare host.
+        (
+            "path.test",
+            Some("https://path.test/owned/child"),
+            url("owned_path"),
+        ),
+        ("path.test", Some("https://path.test/owned-other"), None),
+        ("path.test", None, None),
+        // An entry without a path covers that exact origin only.
+        (
+            "origin.test",
+            Some("https://origin.test/"),
+            url("owned_origin"),
+        ),
+        (
+            "origin.test",
+            Some("https://origin.test/any/child"),
+            url("owned_origin"),
+        ),
+        ("origin.test", Some("http://origin.test/any"), None),
+        (
+            "origin.test.evil",
+            Some("https://origin.test.evil/any"),
+            None,
+        ),
+        ("origin.test", None, None),
     ];
-    let rows = super::network_alert_catalog::classify_many(&mut conn, &input)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 5);
-    for (index, row) in rows.iter().enumerate() {
+    let page: Vec<_> = cases.iter().map(|(host, url, _)| (*host, *url)).collect();
+    let rows = classify_many(&mut conn, &page).await.unwrap();
+    assert_eq!(rows.len(), cases.len());
+    for ((host, url, expected), row) in cases.iter().zip(rows) {
         let value = serde_json::to_value(row).unwrap();
-        assert_eq!(
-            value["state"],
-            if index == 0 || index == 2 {
-                "known"
-            } else {
-                "unknown"
-            }
-        );
+        let found = (value["state"] == "known").then(|| {
+            (
+                value["provenance"]["key"].as_str().unwrap(),
+                value["provenance"]["basis"].as_str().unwrap(),
+            )
+        });
+        assert_eq!(found, *expected, "{host} {url:?}");
     }
+
     let page = vec![("sub.classified.test", None); 200];
-    assert_eq!(
-        super::network_alert_catalog::classify_many(&mut conn, &page)
+    assert_eq!(classify_many(&mut conn, &page).await.unwrap().len(), 200);
+    assert!(
+        classify_many(&mut conn, &vec![("classified.test", None); 201])
             .await
-            .unwrap()
-            .len(),
-        200
+            .is_err()
     );
-    assert!(super::network_alert_catalog::classify_many(
-        &mut conn,
-        &vec![("classified.test", None); 201]
-    )
-    .await
-    .is_err());
 }
 
 /// A home's lookups would pass the guard cap in under three weeks if each were

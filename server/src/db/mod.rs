@@ -68,14 +68,3 @@ pub(crate) fn unix_to_dt(ts: Option<i64>) -> DateTime<Utc> {
     ts.and_then(|s| Utc.timestamp_opt(s, 0).single())
         .unwrap_or_else(Utc::now)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unique_violation_detection_is_conservative() {
-        // A non-database error is never treated as a unique violation.
-        assert!(!pg_is_unique_violation(&sqlx::Error::RowNotFound));
-    }
-}

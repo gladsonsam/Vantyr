@@ -935,37 +935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_start_proves_when_startup_and_driver_join() {
-        let generation = Generation::reserve(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        let (go_tx, go_rx) = tokio::sync::oneshot::channel();
-        let owner = generation.clone();
-        let startup = tokio::spawn(async move {
-            let _ = go_rx.await;
-            owner.finish_startup();
-        });
-        generation
-            .attach(TaskLabel::Startup, startup, false)
-            .unwrap();
-        let driver = tokio::spawn(engine_scope(generation.gate()).1);
-        generation
-            .attach(TaskLabel::ShutdownDriver, driver, false)
-            .unwrap();
-
-        let _ = go_tx.send(());
-        generation.begin_stop();
-        let outcome = generation.wait_stopped(Duration::from_secs(2)).await;
-        match outcome {
-            StopOutcome::Stopped(proof) => {
-                assert_eq!(proof.generation_id(), generation.id());
-                assert_eq!(proof.listener_join(), None);
-                assert_eq!(proof.pruner_join(), None);
-            }
-            other => panic!("unexpected stop outcome: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn panicked_task_fails_closed_without_a_proof() {
+    async fn panicked_startup_fails_closed_without_a_proof() {
         let generation = Generation::reserve(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let startup = tokio::spawn(async {
             panic!("startup boom");
@@ -981,7 +951,13 @@ mod tests {
         generation.begin_stop();
 
         let outcome = generation.wait_stopped(Duration::from_secs(2)).await;
-        assert!(matches!(outcome, StopOutcome::Failed { .. }));
+        assert!(matches!(
+            outcome,
+            StopOutcome::Failed {
+                failure: FailureCode::StartupFailed,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

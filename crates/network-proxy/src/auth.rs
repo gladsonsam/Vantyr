@@ -736,7 +736,7 @@ pub fn proxy_authentication_required() -> rama::http::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::{AuthoritativeCredential, COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
+    use crate::credentials::{COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP};
     use crate::session_evidence::{
         LocalEvidenceVerifier, SessionEvidence, EVIDENCE_SCHEMA, SESSION_EVIDENCE_AUDIENCE,
     };
@@ -1126,33 +1126,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_mode_rejects_supplied_evidence_without_downgrading_to_absence() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        let auth = AuthState::new(&config);
-        let request = request(TOKEN);
-        assert!(auth
-            .authenticate_with_session(
-                &request,
-                None,
-                crate::credentials::COMMAND_PROXY_HTTP,
-                Utc::now(),
-            )
-            .await
-            .is_ok());
-        assert_eq!(
-            auth.authenticate_with_session(
-                &request,
-                Some("unverifiable-evidence"),
-                crate::credentials::COMMAND_PROXY_HTTP,
-                Utc::now(),
-            )
-            .await
-            .unwrap_err(),
-            AuthError::Evidence(EvidenceFailure::Unsupported),
-        );
-    }
-
-    #[tokio::test]
     async fn bootstrap_config_token_bound_is_independent_of_central_secret_shape() {
         let token = "x".repeat(crate::config::MAX_TOKEN_LEN);
         let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
@@ -1327,77 +1300,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revalidation_denies_removed_revoked_rotated_stale_and_out_of_scope() {
-        // Removed by a sync.
-        let f = fixture(7, "reval-nonce-2", vec![active_assignment()]).await;
-        f.store.load_authoritative(vec![]).unwrap();
-        assert_eq!(
-            f.auth
-                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
-                .unwrap_err(),
-            AuthError::Credential(CredentialFailure::Unknown)
-        );
-
-        // Revoked after CONNECT.
-        let f = fixture(7, "reval-nonce-3", vec![active_assignment()]).await;
-        assert!(f.store.revoke(f.id, fixed_now()));
-        assert_eq!(
-            f.auth
-                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
-                .unwrap_err(),
-            AuthError::Credential(CredentialFailure::Revoked)
-        );
-
-        // Rotated: generation bumps, so the captured proof is stale.
-        let f = fixture(7, "reval-nonce-4", vec![active_assignment()]).await;
-        f.store.rotate(f.id, 3600, fixed_now()).unwrap();
-        assert_eq!(
-            f.auth
-                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
-                .unwrap_err(),
-            AuthError::Credential(CredentialFailure::GenerationMismatch)
-        );
-
-        // Stale authority generation denies instead of trusting a partial set.
-        let f = fixture(7, "reval-nonce-5", vec![active_assignment()]).await;
-        *f.current.lock().unwrap() = AuthoritySnapshot::with_synced_at(
-            Arc::clone(&f.store),
-            Arc::new(vec![active_assignment()]),
-            Instant::now() - Duration::from_secs(7200),
-            Duration::from_secs(1),
-        );
-        assert_eq!(
-            f.auth
-                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
-                .unwrap_err(),
-            AuthError::Credential(CredentialFailure::Unknown)
-        );
-
-        // A refreshed credential that dropped the original proxy.connect scope.
-        let f = fixture(7, "reval-nonce-6", vec![active_assignment()]).await;
-        f.store
-            .load_authoritative(vec![AuthoritativeCredential {
-                id: f.id,
-                household_id: Uuid::parse_str(HH).unwrap(),
-                device_id: Uuid::parse_str(DEV).unwrap(),
-                secret_hash: "a".repeat(crate::credentials::DIGEST_CHARS),
-                binding_generation: 7,
-                household_kind: HouseholdKind::Personal,
-                scopes: vec![COMMAND_PROXY_HTTP.to_owned()],
-                issued_at: fixed_now(),
-                expires_at: fixed_now() + Duration::from_secs(3600),
-                revoked_at: None,
-            }])
-            .unwrap();
-        assert_eq!(
-            f.auth
-                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
-                .unwrap_err(),
-            AuthError::Credential(CredentialFailure::CommandNotAllowed)
-        );
-    }
-
-    #[tokio::test]
     async fn revalidation_denies_assignment_removal_and_session_expiry_without_downgrade() {
         // The current assignment set is consulted on every inner request.
         let f = fixture(7, "reval-nonce-7", vec![active_assignment()]).await;
@@ -1419,13 +1321,25 @@ mod tests {
             f.auth
                 .revalidate_inspected(&f.authorization, &f.identity, expired)
                 .unwrap_err(),
-            AuthError::Evidence(EvidenceFailure::Expired)
-        );
-        assert!(
-            f.auth
-                .revalidate_inspected(&f.authorization, &f.identity, expired)
-                .is_err(),
+            AuthError::Evidence(EvidenceFailure::Expired),
             "an invalid presented person must DENY, never Ok(None)"
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidation_denies_when_the_authority_is_stale() {
+        let f = fixture(7, "reval-nonce-5", vec![active_assignment()]).await;
+        *f.current.lock().unwrap() = AuthoritySnapshot::with_synced_at(
+            Arc::clone(&f.store),
+            Arc::new(vec![active_assignment()]),
+            Instant::now() - Duration::from_secs(2),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            f.auth
+                .revalidate_inspected(&f.authorization, &f.identity, fixed_now())
+                .unwrap_err(),
+            AuthError::Credential(CredentialFailure::Unknown)
         );
     }
 

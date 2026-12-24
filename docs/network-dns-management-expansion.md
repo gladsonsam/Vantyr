@@ -141,7 +141,7 @@ No browser automation or production traffic changes are included in this record.
   binaries and integration targets, and all targets in the shared settings
   crate. The broader all-targets Clippy invocation also encountered the
   pre-existing eight-argument `challenge` fixture in the untouched
-  `tests/endpoint_verification.rs`; that fixture was not rewritten.
+  `tests/it/endpoint_verification.rs`; that fixture was not rewritten.
 - A final server all-test-target type check completed after the read-consistency
   adjustment to the privacy API. Existing server dead-code/unused warnings
   remain outside this change.

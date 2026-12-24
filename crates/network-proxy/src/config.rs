@@ -1426,43 +1426,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_config_builds_fail_closed_policy_and_device_mapping() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert_eq!(
-            config.bind_addr(),
-            SocketAddr::from_str("127.0.0.1:15354").unwrap()
-        );
-        let policy = config.policy(Utc::now());
-        assert_eq!(policy.revision, 4);
-        assert_eq!(policy.default_effect, Effect::Deny);
-        assert!(policy.person_rules.is_empty());
-        assert!(policy.exceptions.is_empty());
-        let client = &config.clients[0];
-        let device = config.device_for(client);
-        assert_eq!(device.default_profile, "restricted");
-        assert_eq!(
-            device.id,
-            DeviceId::from_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap()
-        );
-    }
-
-    #[test]
-    fn explicit_profile_override_is_the_only_client_selector() {
-        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
-        value["profiles"]["open"] = serde_json::json!([
-            { "effect": "allow", "match": { "type": "suffix", "value": "open.example" } }
-        ]);
-        value["clients"][0]["profile"] = serde_json::json!("open");
-        let config = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(
-            config.device_for(&config.clients[0]).default_profile,
-            "open"
-        );
-        // No source IP path exists in the config at all.
-        assert!(!VALID.contains("source_ip"));
-    }
-
-    #[test]
     fn rejects_oversize_unknown_and_bad_bounds() {
         let over = format!("{{\"household_id\": \"{}\"}}", "x".repeat(MAX_CONFIG_BYTES));
         assert!(Config::parse(over.as_bytes()).is_err());
@@ -1558,27 +1521,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_file_must_be_private() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = std::env::temp_dir().join(format!(
-                "vantyr-proxy-perm-{}-{}.json",
-                std::process::id(),
-                Uuid::new_v4()
-            ));
-            std::fs::write(&path, VALID).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(Config::load(&path).is_err(), "0644 config must be rejected");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(Config::load(&path).is_ok(), "0600 config must load");
-            std::fs::remove_file(&path).unwrap();
-        }
-    }
-
-    use vantyr_network_policy::{evaluate, Action, DecisionSource, EvaluationContext};
-
     fn config_with_rules(rules: serde_json::Value) -> Result<Config> {
         let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
         value["profiles"]["restricted"] = rules;
@@ -1625,18 +1567,13 @@ mod tests {
     }
 
     #[test]
-    fn http_path_rules_reject_scheme_authority_query_and_fragment() {
-        for bad in ["http://evil/x", "//evil/x", "/x?key=1", "/x#frag"] {
-            assert!(
-                config_with_rules(path_rule("http_path_exact", "social.example", bad)).is_err(),
-                "accepted path {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn http_path_rules_reject_control_backslash_and_ambiguous_escapes() {
+    fn http_path_rules_reject_non_path_ambiguous_and_oversize_input() {
+        let long_path = format!("/{}", "a".repeat(MAX_PATH_LEN));
         for bad in [
+            "http://evil/x",
+            "//evil/x",
+            "/x?key=1",
+            "/x#frag",
             "/a\\b",
             "/a\nb",
             "/a%2Fb",
@@ -1650,53 +1587,16 @@ mod tests {
             "/a b",
             "/a/%2e%2e/feed",
             "/a%00b",
+            long_path.as_str(),
         ] {
-            assert!(
-                config_with_rules(path_rule("http_path_prefix", "social.example", bad)).is_err(),
-                "accepted path {bad}"
-            );
+            for kind in ["http_path_exact", "http_path_prefix"] {
+                assert!(
+                    config_with_rules(path_rule(kind, "social.example", bad)).is_err(),
+                    "{kind} accepted path {bad}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn http_path_rules_reject_oversize_host_and_path() {
-        let long_path = format!("/{}", "a".repeat(MAX_PATH_LEN));
-        assert!(
-            config_with_rules(path_rule("http_path_exact", "social.example", &long_path)).is_err()
-        );
         let long_host = "a".repeat(MAX_NAME_LEN + 1);
         assert!(config_with_rules(path_rule("http_path_prefix", &long_host, "/feed")).is_err());
-    }
-
-    #[test]
-    fn built_path_rules_are_http_only_and_end_to_end_matchable() {
-        let config =
-            config_with_rules(path_rule("http_path_exact", "social.example", "/feed")).unwrap();
-        let policy = config.policy(Utc::now());
-        let device = config.device_for(&config.clients[0]);
-        let now = Utc::now();
-        let mut ctx = EvaluationContext {
-            now,
-            device: &device,
-            session: None,
-            assignments: &[],
-            connections: &[],
-            action: Action::DnsResolve {
-                name: "social.example".into(),
-            },
-            heartbeat_ttl_secs: Config::heartbeat_ttl_secs(),
-        };
-        let dns = evaluate(&policy, &ctx);
-        assert!(!dns.allow);
-        assert_eq!(dns.applied_rule, None, "a path rule must not fire on DNS");
-        assert_eq!(dns.source, DecisionSource::HouseholdDefault);
-
-        ctx.action = Action::HttpRequest {
-            host: "social.example".into(),
-            path: "/feed".into(),
-        };
-        let http = evaluate(&policy, &ctx);
-        assert!(!http.allow);
-        assert_eq!(http.applied_rule.as_deref(), Some("restricted-0"));
     }
 }

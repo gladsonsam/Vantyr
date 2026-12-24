@@ -1,5 +1,4 @@
-//! Source-only unit inventory; register as a sibling test module when the lead
-//! wires network_alert_dto/network_alert_match into network/mod.rs.
+//! Alert rule validation, observation projection and matching, all in memory.
 
 use super::network_alert_dto::*;
 use super::network_alert_match::*;
@@ -446,6 +445,19 @@ fn retained_source_boundary_rejects_wrong_kind_host_visibility_and_category_basi
         known(CategoryBasis::SafeUrlPrefix)
     )
     .is_err());
+    assert!(MatchObservation::from_retained(
+        NetworkSourceKey::Dns {
+            household_id: Uuid::nil(),
+            event_id: id(2)
+        },
+        None,
+        RetainedObservation::Dns {
+            host: "news.example.test".into()
+        },
+        ObservedDecision::Unknown,
+        CategoryEvidence::Unknown
+    )
+    .is_err());
     let http_value = RetainedObservation::Http {
         visibility: HttpVisibility::InspectedHttps,
         host: "other.test".into(),
@@ -523,39 +535,6 @@ fn household_check_and_rule_budget_precede_matching() {
 }
 
 #[test]
-fn source_identity_is_dns_household_event_but_proxy_includes_gateway() {
-    let a = NetworkSourceKey::Dns {
-        household_id: id(1),
-        event_id: id(2),
-    };
-    let p = NetworkSourceKey::Proxy {
-        household_id: id(1),
-        gateway_id: id(3),
-        event_id: id(2),
-    };
-    let q = NetworkSourceKey::Proxy {
-        household_id: id(1),
-        gateway_id: id(4),
-        event_id: id(2),
-    };
-    assert_ne!(a, p);
-    assert_ne!(p, q);
-    assert!(MatchObservation::from_retained(
-        NetworkSourceKey::Dns {
-            household_id: Uuid::nil(),
-            event_id: id(2)
-        },
-        None,
-        RetainedObservation::Dns {
-            host: "example.test".into()
-        },
-        ObservedDecision::Unknown,
-        CategoryEvidence::Unknown
-    )
-    .is_err());
-}
-
-#[test]
 fn canonical_host_and_path_byte_boundaries_are_enforced() {
     let host = format!(
         "{}.{}.{}.{}",
@@ -571,10 +550,6 @@ fn canonical_host_and_path_byte_boundaries_are_enforced() {
     assert!(validate_path(&path).is_ok());
     assert!(validate_path(&format!("{path}a")).is_err());
     assert!(validate_origin(&format!("https://{}", "a".repeat(MAX_ORIGIN_BYTES))).is_err());
-    assert_eq!(
-        KeywordLimits::default().observable_path_bytes,
-        MAX_PATH_BYTES
-    );
     // No decoding or regex engine: punctuation is ordinary literal text.
     assert_eq!(
         outcome(
@@ -796,34 +771,6 @@ fn retained_proxy_aliases_and_mismatched_typed_hosts_reject_without_normalizing(
     }
 }
 #[test]
-fn source_proxy_origin_path_and_visibility_rejections_remain_closed() {
-    for origin in [
-        "https://user@example.test",
-        "https://user:pass@example.test",
-        "https://example.test?q=x",
-        "https://example.test#x",
-        "https://example.test/page",
-        "ftp://example.test",
-        "https://example.test:0",
-        "https://example.test.",
-        "https://::1",
-    ] {
-        assert!(
-            source_proxy(origin, "/feed", "inspected_https").is_err(),
-            "{origin}"
-        );
-    }
-    for path in ["/a?q=x", "/a#x", "/oauth/token", "/a/../b", "/a%2Fb"] {
-        assert!(
-            source_proxy("https://example.test", path, "inspected_https").is_err(),
-            "{path}"
-        );
-    }
-    assert!(source_proxy("http://example.test", "/feed", "inspected_https").is_err());
-    assert!(source_proxy("https://example.test", "/feed", "plain_http").is_err());
-    assert!(source_proxy("https://example.test", "/feed", "opaque_tunnel").is_err());
-}
-#[test]
 fn strict_rules_remain_distinct_from_observed_host_compatibility() {
     for host in [
         "_service.example.test",
@@ -869,159 +816,25 @@ fn strict_rules_remain_distinct_from_observed_host_compatibility() {
     );
 }
 #[test]
-fn source_host_matching_keeps_label_segment_scheme_and_port_boundaries() {
-    let event = retained_event(
-        source_dns("_service.example.test.").unwrap(),
-        ObservedDecision::Blocked,
-        CategoryEvidence::Unknown,
-    )
-    .unwrap();
-    assert!(matches!(
-        outcome(
-            rule(json!({"kind":"domain","host":"example.test","mode":"suffix"})),
-            &event
-        ),
-        MatchOutcome::Matched { .. }
-    ));
-    assert_eq!(
-        outcome(
-            rule(json!({"kind":"domain","host":"example.test","mode":"exact"})),
-            &event
-        ),
-        MatchOutcome::NotMatched
-    );
-    let partial = retained_event(
-        source_dns("partialexample.test").unwrap(),
-        ObservedDecision::Blocked,
-        CategoryEvidence::Unknown,
-    )
-    .unwrap();
-    assert_eq!(
-        outcome(
-            rule(json!({"kind":"domain","host":"example.test","mode":"suffix"})),
-            &partial
-        ),
-        MatchOutcome::NotMatched
-    );
-    for path in ["/feed", "/feed/child", "/feedback"] {
-        let event = retained_event(
-            source_proxy("https://example.test:8443", path, "inspected_https").unwrap(),
-            ObservedDecision::Blocked,
-            CategoryEvidence::Unknown,
-        )
-        .unwrap();
-        for origin in [
-            "https://example.test:8443",
-            "https://example.test",
-            "http://example.test:8443",
-            "https://foreign.test:8443",
-        ] {
-            let result = outcome(
-                rule(json!({"kind":"url","origin":origin,"path":"/feed","mode":"segment_prefix"})),
-                &event,
-            );
-            assert_eq!(
-                matches!(result, MatchOutcome::Matched { .. }),
-                origin == "https://example.test:8443" && path != "/feedback"
-            );
-        }
-        assert_eq!(
+fn encoded_and_sensitive_paths_are_kept_out_of_the_projection() {
+    // Event validation already refuses the second path. The projection must not
+    // let it through either.
+    for path in ["/%61", "/oauth/token"] {
+        assert!(
             matches!(
-                outcome(
-                    rule(
-                        json!({"kind":"path","host":"example.test","path":"/feed","mode":"segment_prefix"})
-                    ),
-                    &event
+                super::network_alert_observation::proxy(
+                    "https://cookie.example.test",
+                    path,
+                    "inspected_https"
                 ),
-                MatchOutcome::Matched { .. }
+                Some(RetainedObservation::Http {
+                    path: RetainedPath::Unavailable,
+                    ..
+                })
             ),
-            path != "/feedback"
-        );
-        assert_eq!(
-            outcome(
-                rule(
-                    json!({"kind":"path","host":"foreign.test","path":"/feed","mode":"segment_prefix"})
-                ),
-                &event
-            ),
-            MatchOutcome::NotMatched
+            "{path}"
         );
     }
-}
-#[test]
-fn source_path_unavailable_and_category_authority_survive_host_compatibility() {
-    let projection =
-        source_proxy("https://cookie.example.test", "/%61", "inspected_https").unwrap();
-    assert!(matches!(
-        &projection,
-        RetainedObservation::Http {
-            path: RetainedPath::Unavailable,
-            ..
-        }
-    ));
-    let event = retained_event(
-        projection.clone(),
-        ObservedDecision::Blocked,
-        CategoryEvidence::Unknown,
-    )
-    .unwrap();
-    assert!(matches!(
-        outcome(rule(keyword("host", "example", false)), &event),
-        MatchOutcome::Matched {
-            field: MatchedField::Host
-        }
-    ));
-    assert!(matches!(
-        outcome(rule(keyword("observable_path", "a", false)), &event),
-        MatchOutcome::NotEvaluable {
-            reason: UnevaluableReason::ObservablePathUnavailable
-        }
-    ));
-    assert!(retained_event(
-        projection,
-        ObservedDecision::Blocked,
-        known(CategoryBasis::SafeUrlPrefix)
-    )
-    .is_err());
-    assert!(retained_event(
-        source_dns("_service.example.test").unwrap(),
-        ObservedDecision::Blocked,
-        known(CategoryBasis::SafeUrlPrefix)
-    )
-    .is_err());
-    for decision in [ObservedDecision::Blocked, ObservedDecision::Allowed] {
-        let event = retained_event(
-            source_proxy("https://cookie.example.test", "/feed", "inspected_https").unwrap(),
-            decision,
-            known(CategoryBasis::SafeUrlPrefix),
-        )
-        .unwrap();
-        let result = outcome(
-            rule(json!({"kind":"blocked_category","category_key":"adult"})),
-            &event,
-        );
-        assert_eq!(
-            matches!(result, MatchOutcome::Matched { .. }),
-            decision == ObservedDecision::Blocked
-        );
-        if decision == ObservedDecision::Allowed {
-            assert_eq!(
-                result,
-                MatchOutcome::NotEvaluable {
-                    reason: UnevaluableReason::BlockedDecisionRequired
-                }
-            );
-        }
-    }
-    assert_eq!(
-        outcome(
-            rule(json!({"kind":"blocked_category","category_key":"adult"})),
-            &event
-        ),
-        MatchOutcome::NotEvaluable {
-            reason: UnevaluableReason::KnownCategoryRequired
-        }
-    );
 }
 
 #[test]

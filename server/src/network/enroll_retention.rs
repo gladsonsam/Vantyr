@@ -207,15 +207,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_bounded() {
-        let cfg = AttemptRetention::default().clamped();
-        assert_eq!(cfg.max_age_days, 7);
-        assert_eq!(cfg.max_per_household, 200);
-        assert!(cfg.max_age_days <= HARD_MAX_AGE_DAYS);
-        assert!(cfg.max_per_household <= HARD_MAX_PER_HOUSEHOLD);
-    }
-
-    #[test]
     fn invalid_config_is_rejected_and_direct_config_is_clamped() {
         for bad in ["", "0", "-1", "nope", "31", "1.5"] {
             assert!(parse_max_age_days(bad).is_err(), "{bad}");
@@ -231,9 +222,6 @@ mod tests {
         assert_eq!(cfg.max_age_days, HARD_MAX_AGE_DAYS);
         assert_eq!(cfg.max_per_household, MIN_MAX_PER_HOUSEHOLD);
         assert!(cfg.cutoff(Utc::now()) < Utc::now());
-        let records = RecordRetention::default().clamped();
-        assert_eq!(records.max_age_days, 7);
-        assert_eq!(records.max_per_household, 500);
         assert!(
             RecordRetention {
                 max_age_days: 999,

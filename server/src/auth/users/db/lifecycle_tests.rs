@@ -681,7 +681,7 @@ async fn captured_attribution_retarget_and_missing_row_fail_closed(pool: PgPool)
 }
 
 #[sqlx::test]
-async fn sql_session_bound_and_snapshot_expansion_refuse_before_mutation(pool: PgPool) {
+async fn sql_bounds_and_snapshot_expansion_refuse_before_mutation(pool: PgPool) {
     let f = fixture(&pool).await;
     let mut tx = pool.begin().await.unwrap();
     enter(&mut tx).await.unwrap();
@@ -720,11 +720,29 @@ async fn sql_session_bound_and_snapshot_expansion_refuse_before_mutation(pool: P
         count, 4099,
         "SQL bound refuses; it never deletes a truncated prefix"
     );
-}
+    sqlx::query("DELETE FROM dashboard_sessions WHERE token_sha256_hex LIKE 'session-bound-%'")
+        .execute(&pool)
+        .await
+        .unwrap();
 
-#[sqlx::test]
-async fn sql_total_coordinate_bound_refuses_large_ledger_without_truncation(pool: PgPool) {
-    let f = fixture(&pool).await;
+    sqlx::query("INSERT INTO network_households(name,created_by) SELECT 'household-bound-'||g::text,$1 FROM generate_series(1,129) g")
+        .bind(f.user).execute(&pool).await.unwrap();
+    assert!(matches!(
+        change(&pool, f.admin, f.user, None).await,
+        Err(ApiError::Conflict(_))
+    ));
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM network_households WHERE created_by=$1")
+            .bind(f.user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 130);
+    sqlx::query("DELETE FROM network_households WHERE name LIKE 'household-bound-%'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     sqlx::query("INSERT INTO network_policy_approvals SELECT household_id,gen_random_uuid(),payload,payload_sha256,approver_person_id,actor_dashboard_user_id,dashboard_session_id,origin_session_id,binding_id,binding_generation,device_enrollment_id,origin_device_id,approved_at,hard_expires_at,NULL,NULL FROM network_policy_approvals CROSS JOIN generate_series(1,16385) WHERE id=$1")
         .bind(f.approval).execute(&pool).await.unwrap();
     assert!(matches!(
@@ -774,24 +792,6 @@ async fn binding_enrollment_verified_only_edges_ignore_actor_and_dashboard_pin(p
             .await
             .unwrap();
     assert!(untouched);
-}
-
-#[sqlx::test]
-async fn sql_household_bound_refuses_attribution_scope_without_deleting_user(pool: PgPool) {
-    let f = fixture(&pool).await;
-    sqlx::query("INSERT INTO network_households(name,created_by) SELECT 'household-bound-'||g::text,$1 FROM generate_series(1,129) g")
-        .bind(f.user).execute(&pool).await.unwrap();
-    assert!(matches!(
-        change(&pool, f.admin, f.user, None).await,
-        Err(ApiError::Conflict(_))
-    ));
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM network_households WHERE created_by=$1")
-            .bind(f.user)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(count, 130);
 }
 
 // Slice1 additions below are SOURCE ONLY. Alert user edges are authority
@@ -850,8 +850,8 @@ async fn alert_coordinate_fixture(pool: &PgPool) -> (Uuid, Uuid, Uuid, Uuid, Uui
 }
 
 #[sqlx::test]
-async fn alert_disabled_both_edges_and_terminal_job_are_in_frozen_prelock_plan(pool: PgPool) {
-    let (_admin, user, hid, binding, job) = alert_coordinate_fixture(&pool).await;
+async fn alert_edges_and_terminal_job_are_locked_and_a_removed_edge_fails_closed(pool: PgPool) {
+    let (admin, user, hid, binding, job) = alert_coordinate_fixture(&pool).await;
     let mut tx = pool.begin().await.unwrap();
     enter(&mut tx).await.unwrap();
     let locked = locked_fixture(&mut tx, user).await;
@@ -892,11 +892,8 @@ async fn alert_disabled_both_edges_and_terminal_job_are_in_frozen_prelock_plan(p
     .await
     .unwrap();
     assert_eq!(state, "terminal");
-}
+    tx.rollback().await.unwrap();
 
-#[sqlx::test]
-async fn alert_captured_coordinate_removal_fails_closed_before_mutation(pool: PgPool) {
-    let (admin, user, hid, binding, job) = alert_coordinate_fixture(&pool).await;
     let mut tx = pool.begin().await.unwrap();
     enter(&mut tx).await.unwrap();
     let locked = locked_fixture(&mut tx, user).await;

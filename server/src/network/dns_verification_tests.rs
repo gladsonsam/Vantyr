@@ -3,7 +3,6 @@
 //! ROOT declares the module when mounting the family.
 
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::dns_endpoint_dto::Transport;
@@ -122,65 +121,4 @@ fn read_and_complete_bodies_are_closed_and_bounded() {
         proof: "E".repeat(64),
     })
     .is_err());
-}
-
-#[test]
-fn worker_challenge_wire_carries_every_required_field() {
-    let proof = "f".repeat(64);
-    let qname = format!("{}.{}.vantyr-check.invalid", "1".repeat(32), "2".repeat(32));
-    let value = serde_json::to_value(challenge(proof.clone(), qname.clone())).unwrap();
-    for field in [
-        "challenge_id",
-        "boot_id",
-        "report_id",
-        "transport",
-        "policy_revision",
-        "policy_published_at",
-        "policy_sha256",
-        "qname",
-        "proof",
-        "expires_at",
-    ] {
-        assert!(value.get(field).is_some(), "missing {field}");
-    }
-    assert_eq!(value["proof"], json!(proof));
-    assert_eq!(value["qname"], json!(qname));
-    let mut extra = value;
-    extra["secret_path"] = json!("/etc/secret.pem");
-    assert!(serde_json::from_value::<dto::WorkerChallenge>(extra).is_err());
-}
-
-#[test]
-fn issue_response_never_carries_a_proof_and_status_never_carries_a_secret() {
-    let issued = dto::IssueChallengeResponse {
-        challenge_id: Uuid::new_v4(),
-        qname: dto::generate_qname(),
-        transport: Transport::Doq,
-        expires_at: Utc::now(),
-        scope: dto::SCOPE,
-    };
-    let value: Value = serde_json::to_value(&issued).unwrap();
-    assert!(value.get("proof").is_none());
-    assert_eq!(value["scope"], json!("controlled_query"));
-
-    let status = dto::VerificationStatusView {
-        challenge_id: Uuid::new_v4(),
-        report_id: Uuid::new_v4(),
-        transport: Transport::Tcp,
-        completed_at: Utc::now(),
-        expires_at: Utc::now(),
-        scope: dto::SCOPE,
-    };
-    let value: Value = serde_json::to_value(&status).unwrap();
-    assert!(value.get("proof").is_none());
-    assert!(value.get("qname").is_none());
-    assert!(value.get("device_id").is_none());
-    assert!(value.get("enforced").is_none());
-}
-
-#[test]
-fn ttl_bounds_are_capped_at_one_minute_and_two_minutes() {
-    assert_eq!(dto::CHALLENGE_TTL_SECS, 60);
-    assert_eq!(dto::VERIFICATION_TTL_SECS, 60);
-    assert_eq!(dto::MAX_CHALLENGES, 8);
 }

@@ -1,22 +1,10 @@
 //! Actual-HTTP SQLx regressions for the authenticated policy approval surface.
 //!
-//! SOURCE ONLY. This file is authored against the integrating parent's wired
-//! tree: the lead mounts the candidate approval / managed-disable handlers and
-//! narrows authenticated publication to the transaction-bound path, while the
-//! pure `build_policy` structural guards stay closed. No production code, route,
-//! dependency or helper export is changed here. The parent wires
-//! `#[cfg(test)] mod policy_approval_http_tests;` in `network/mod.rs`.
-//!
 //! Every positive starts from `policy_delivery_tests::public_fixture`, whose
-//! ordinary revision 1 is saved by the real admin HTTP endpoint. The origin is
-//! still a real receipt minted by `issue_grant` + `consume_grant` under the
-//! trusted OIDC constructor; no positive origin pin is seeded by hand and the
-//! callback crypto boundary is not exercised here. All assertions go through
-//! the real router (cookie + CSRF + extractor + handler + locked service) and
-//! static, bounded SQL inspection (plus an explicit expiry-shortening negative
-//! fixture; no positive origin pin or expiry extension is written). This file deliberately does not repeat the
-//! service/storage/wire-contract coverage: it targets the public handler,
-//! authentication, body extraction and CAS boundary.
+//! ordinary revision 1 is saved by the real admin endpoint and whose origin is
+//! a receipt minted by `issue_grant` + `consume_grant`. Storage and service
+//! rules have their own tests; these cover the public handlers,
+//! authentication, body extraction and revision checks.
 
 use std::time::Duration as StdDuration;
 
@@ -61,13 +49,6 @@ fn rollback_path(f: &Fixture) -> String {
     format!("/api/network/households/{}/policies/rollback", f.hid)
 }
 
-fn disable_path(f: &Fixture) -> String {
-    format!(
-        "/api/network/households/{}/policies/disable-device-profiles",
-        f.hid
-    )
-}
-
 /// One bounded, well-typed allow rule. `HostExact` with a canonical domain is
 /// accepted by both the pure validator and the structural reconstruction.
 fn rule_value(id: &str) -> Value {
@@ -99,15 +80,9 @@ fn approve_body(
 }
 
 /// Exact `PolicyDraft` wire shape. `exceptions` is supplied by the caller so
-/// the mint/edit/drop/reorder boundary can be exercised; `managed` adds an
-/// explicit `DeviceProfileAssignments` over the real household device.
-fn publish_body(
-    f: &Fixture,
-    expected_revision: Option<u64>,
-    managed: bool,
-    exceptions: Value,
-) -> Value {
-    let mut body = json!({
+/// the mint/edit/drop/reorder boundary can be exercised.
+fn publish_body(expected_revision: u64, exceptions: Value) -> Value {
+    json!({
         "baseline": [],
         "device_profiles": {"restricted": []},
         "person_rules": {},
@@ -115,20 +90,9 @@ fn publish_body(
         "default_effect": "deny",
         "timezone": "Australia/Sydney",
         "stale_after_secs": 3600,
-        "event_retention_secs": 86400
-    });
-    if let Some(revision) = expected_revision {
-        body["expected_revision"] = json!(revision);
-    }
-    if managed {
-        let by_device =
-            std::collections::BTreeMap::from([(f.device_id.to_string(), "restricted".to_string())]);
-        body["device_profile_assignments"] = json!({
-            "by_device": by_device,
-            "fallback_profile": "restricted"
-        });
-    }
-    body
+        "event_retention_secs": 86400,
+        "expected_revision": expected_revision
+    })
 }
 
 // ─── Read-only state helpers (static SQL only) ───────────────────────────────
@@ -273,82 +237,12 @@ async fn http_approve_writes_server_owned_exception_then_explicit_pin_and_read(p
 // ─── Generic publication cannot touch the approval list ──────────────────────
 
 #[sqlx::test]
-async fn http_publish_cannot_mint_edit_or_drop_approvals_and_pure_builder_is_closed(pool: PgPool) {
+async fn http_publish_cannot_mint_edit_drop_or_reorder_approvals(pool: PgPool) {
     let f = public_fixture(&pool, "http-publish-mutations").await;
-    let (status, approved) = http_approve(&f, 1, "http-mutate-allow").await;
-    assert_eq!(status, 200, "{approved}");
+
+    // A fully typed, server-shaped exception is still not authority when no
+    // approval exists yet.
     let before = state(&f).await;
-    let exact = serde_json::to_value(&stored(&f, 2).await.exceptions[0]).unwrap();
-
-    // The pure structural guard stays closed even for an exactly typed payload.
-    let draft: policy_dto::PolicyDraft =
-        serde_json::from_value(publish_body(&f, None, false, json!([exact.clone()]))).unwrap();
-    assert!(policy_dto::build_policy(draft, f.hid, 1, Utc::now()).is_err());
-
-    let mut minted = exact.clone();
-    minted["id"] = json!(Uuid::new_v4().to_string());
-    let mut edited = exact.clone();
-    edited["rules"][0]["id"] = json!("http-mutate-edited-rule");
-
-    for (label, exceptions) in [
-        ("mint", json!([exact.clone(), minted])),
-        ("edit", json!([edited])),
-        ("drop", json!([])),
-    ] {
-        let (status, body) = f
-            .http
-            .post(
-                &publish_path(&f),
-                publish_body(&f, Some(2), false, exceptions),
-            )
-            .await;
-        assert_eq!(status, 409, "{label}: {body}");
-        assert_state_unchanged(&before, &state(&f).await, label);
-    }
-
-    // Control: carrying the exact current approval is allowed and changes no
-    // approval state; the boundary is exactness, not a blanket refusal.
-    let (status, body) = f
-        .http
-        .post(
-            &publish_path(&f),
-            publish_body(&f, Some(2), false, json!([exact])),
-        )
-        .await;
-    assert_eq!(status, 200, "exact carry failed: {body}");
-    assert_eq!(body["revision"], 3);
-    assert_eq!(stored(&f, 3).await.exceptions.len(), 1);
-}
-
-#[sqlx::test]
-async fn http_publish_cannot_reorder_two_approvals(pool: PgPool) {
-    let f = public_fixture(&pool, "http-publish-reorder").await;
-    assert_eq!(http_approve(&f, 1, "http-reorder-a").await.0, 200);
-    assert_eq!(http_approve(&f, 2, "http-reorder-b").await.0, 200);
-    let before = state(&f).await;
-    let current = stored(&f, 3).await;
-    let exceptions = &current.exceptions;
-    assert_eq!(exceptions.len(), 2);
-    let first = serde_json::to_value(&exceptions[0]).unwrap();
-    let second = serde_json::to_value(&exceptions[1]).unwrap();
-
-    let (status, body) = f
-        .http
-        .post(
-            &publish_path(&f),
-            publish_body(&f, Some(3), false, json!([second, first])),
-        )
-        .await;
-    assert_eq!(status, 409, "reorder must conflict: {body}");
-    assert_state_unchanged(&before, &state(&f).await, "reorder");
-}
-
-#[sqlx::test]
-async fn http_initial_publish_cannot_mint_an_exception(pool: PgPool) {
-    let f = public_fixture(&pool, "http-initial-mint").await;
-    let before = state(&f).await;
-    // A fully typed, server-shaped exception is still not authority on a
-    // generic publication that starts from an ordinary head.
     let forged = json!({
         "id": Uuid::new_v4().to_string(),
         "approver": f.person_id,
@@ -360,13 +254,46 @@ async fn http_initial_publish_cannot_mint_an_exception(pool: PgPool) {
     });
     let (status, body) = f
         .http
-        .post(
-            &publish_path(&f),
-            publish_body(&f, Some(1), false, json!([forged])),
-        )
+        .post(&publish_path(&f), publish_body(1, json!([forged])))
         .await;
     assert_eq!(status, 409, "initial mint must conflict: {body}");
     assert_state_unchanged(&before, &state(&f).await, "initial mint");
+
+    assert_eq!(http_approve(&f, 1, "http-mutate-a").await.0, 200);
+    assert_eq!(http_approve(&f, 2, "http-mutate-b").await.0, 200);
+    let before = state(&f).await;
+    let current = stored(&f, 3).await.exceptions;
+    assert_eq!(current.len(), 2);
+    let first = serde_json::to_value(&current[0]).unwrap();
+    let second = serde_json::to_value(&current[1]).unwrap();
+    let mut minted = first.clone();
+    minted["id"] = json!(Uuid::new_v4().to_string());
+    let mut edited = first.clone();
+    edited["rules"][0]["id"] = json!("http-mutate-edited-rule");
+
+    for (label, exceptions) in [
+        ("mint", json!([first, second, minted])),
+        ("edit", json!([edited, second])),
+        ("drop one", json!([first])),
+        ("drop all", json!([])),
+        ("reorder", json!([second, first])),
+    ] {
+        let (status, body) = f
+            .http
+            .post(&publish_path(&f), publish_body(3, exceptions))
+            .await;
+        assert_eq!(status, 409, "{label}: {body}");
+        assert_state_unchanged(&before, &state(&f).await, label);
+    }
+
+    // Control: carrying the exact current approvals is allowed.
+    let (status, body) = f
+        .http
+        .post(&publish_path(&f), publish_body(3, json!([first, second])))
+        .await;
+    assert_eq!(status, 200, "exact carry failed: {body}");
+    assert_eq!(body["revision"], 4);
+    assert_eq!(stored(&f, 4).await.exceptions, current);
 }
 
 // ─── Approve negatives leave every durable surface untouched ─────────────────
@@ -385,6 +312,23 @@ async fn http_approve_body_and_cas_negatives_preserve_all_state(pool: PgPool) {
     null_scope["scope"] = Value::Null;
     let mut null_cas = base.clone();
     null_cas["expected_revision"] = Value::Null;
+    let mut no_cas = base.clone();
+    no_cas.as_object_mut().unwrap().remove("expected_revision");
+    let mut unknown_rule_field = base.clone();
+    unknown_rule_field["rules"][0]["priority"] = json!(1);
+    let mut unknown_exact_field = base.clone();
+    unknown_exact_field["rules"][0]["matcher"] = json!({"http_path_exact": {
+        "host": "api.example.test", "path": "/a", "method": "GET"}});
+    let mut unknown_prefix_field = base.clone();
+    unknown_prefix_field["rules"][0]["matcher"] = json!({"http_path_prefix": {
+        "host": "api.example.test", "path": "/a", "methods": ["GET"]}});
+    let mut unknown_schedule_field = base.clone();
+    unknown_schedule_field["rules"][0]["schedule"] = json!({"weekdays": [0],
+        "start_minute": 0, "end_minute": 1440, "timezone": "Australia/Sydney",
+        "utc_offset": 600});
+    let mut unknown_scope_field = base.clone();
+    unknown_scope_field["scope"] = json!({"device_action": {
+        "device_id": f.device_id, "action": "http", "person_id": f.person_id}});
     let mut nil_scope = base.clone();
     nil_scope["scope"] = json!({"device": Uuid::nil()});
     let nil_origin = approve_body(&f, Uuid::nil(), 1, 3600, "http-neg-nil");
@@ -396,6 +340,12 @@ async fn http_approve_body_and_cas_negatives_preserve_all_state(pool: PgPool) {
         ("null origin", null_origin, 400),
         ("null scope", null_scope, 400),
         ("null CAS", null_cas, 400),
+        ("missing CAS", no_cas, 400),
+        ("unknown rule field", unknown_rule_field, 400),
+        ("unknown exact matcher field", unknown_exact_field, 400),
+        ("unknown prefix matcher field", unknown_prefix_field, 400),
+        ("unknown schedule field", unknown_schedule_field, 400),
+        ("unknown scope field", unknown_scope_field, 400),
         ("nil scope", nil_scope, 400),
         ("nil origin", nil_origin, 400),
         ("stale expected_revision", stale_cas, 409),
@@ -593,7 +543,7 @@ async fn http_approve_grant_and_admin_negatives_preserve_all_state(pool: PgPool)
 // ─── Revoke / detach / rollback boundaries ───────────────────────────────────
 
 #[sqlx::test]
-async fn http_revoke_is_idempotent_and_detach_requires_a_current_named_reference(pool: PgPool) {
+async fn http_revoke_is_idempotent_and_the_approval_cannot_come_back(pool: PgPool) {
     let f = public_fixture(&pool, "http-revoke-detach").await;
     let (status, approved) = http_approve(&f, 1, "http-revoke-allow").await;
     assert_eq!(status, 200, "{approved}");
@@ -639,6 +589,18 @@ async fn http_revoke_is_idempotent_and_detach_requires_a_current_named_reference
         .await;
     assert_eq!(status, 409, "detach after revoke: {body}");
     assert_state_unchanged(&before, &state(&f).await, "detach after revoke");
+
+    // Revision 2 still contains the approval, but a rollback must not bring
+    // the revoked approval back.
+    let (status, body) = f
+        .http
+        .post(
+            &rollback_path(&f),
+            json!({"source_revision": 2u64, "expected_revision": 3u64}),
+        )
+        .await;
+    assert_eq!(status, 409, "revoked ledger source must conflict: {body}");
+    assert_state_unchanged(&before, &state(&f).await, "rollback revoked source");
 }
 
 #[sqlx::test]
@@ -696,199 +658,4 @@ async fn http_expired_approval_is_detached_by_explicit_named_reference(pool: PgP
         .await;
     assert_eq!(status, 409);
     assert_state_unchanged(&before, &state(&f).await, "detach repeat");
-}
-
-#[sqlx::test]
-async fn http_rollback_to_a_revoked_approval_source_is_conflict(pool: PgPool) {
-    let f = public_fixture(&pool, "http-rollback-revoked").await;
-    let (status, approved) = http_approve(&f, 1, "http-rollback-allow").await;
-    assert_eq!(status, 200, "{approved}");
-    let id = Uuid::parse_str(approved["approval_id"].as_str().unwrap()).unwrap();
-    let (status, _) = f
-        .http
-        .post(&revoke_path(&f, id), json!({"expected_revision": 2u64}))
-        .await;
-    assert_eq!(status, 200);
-    {
-        let mut conn = f.pool.acquire().await.unwrap();
-        assert_eq!(
-            policy_db::current_revision_on_conn(&mut conn, f.hid)
-                .await
-                .unwrap(),
-            3
-        );
-    }
-    let before = state(&f).await;
-
-    // Revision 2 still physically contains the approval, but its ledger row is
-    // revoked: a historical rollback must refuse to resurrect it.
-    let (status, body) = f
-        .http
-        .post(
-            &rollback_path(&f),
-            json!({"source_revision": 2u64, "expected_revision": 3u64}),
-        )
-        .await;
-    assert_eq!(status, 409, "revoked ledger source must conflict: {body}");
-    assert_state_unchanged(&before, &state(&f).await, "rollback revoked source");
-}
-
-// ─── Managed device-profile disable ──────────────────────────────────────────
-
-/// Publish a managed revision 2 over the ordinary revision 1 with a distinguishing
-/// baseline marker, so a full-source choice can be told apart from a map-only edit.
-async fn publish_managed_revision_two(f: &Fixture) {
-    let mut body = publish_body(f, Some(1), true, json!([]));
-    body["baseline"] = json!([{
-        "id": "http-managed-marker",
-        "effect": "deny",
-        "matcher": {"domain_suffix": "managed.fixture.invalid"},
-        "schedule": null,
-        "reason": "managed marker"
-    }]);
-    let (status, response) = f.http.post(&publish_path(f), body).await;
-    assert_eq!(status, 200, "managed publish failed: {response}");
-    assert_eq!(response["revision"], 2);
-    assert!(stored(f, 2).await.device_profile_assignments.is_some());
-}
-
-#[sqlx::test]
-async fn http_disable_head_source_clears_only_assignment_map_and_keeps_pins(pool: PgPool) {
-    let f = public_fixture(&pool, "http-disable-head").await;
-    publish_managed_revision_two(&f).await;
-    assert_eq!(pin(&f, 2).await.0, 200);
-    assert_eq!(desired_revision(&f).await, 2);
-    let managed = stored(&f, 2).await;
-    let gid = f.gid.to_string();
-
-    let (status, body) = f
-        .http
-        .post(
-            &disable_path(&f),
-            json!({
-                "expected_revision": 2u64,
-                "source_revision": 2u64,
-                "intent": "disable_managed_device_profile_selection"
-            }),
-        )
-        .await;
-    assert_eq!(status, 200, "disable failed: {body}");
-    assert_eq!(body["revision"], 3);
-    assert_eq!(body["source_revision"], 2);
-    assert_eq!(body["operation"], "disable_current");
-    assert_eq!(body["status"], "saved");
-    assert_eq!(
-        body["changed_fields"],
-        json!(["device_profile_assignments"])
-    );
-    assert!(body["gateways_still_pinned_to_managed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|value| value.as_str() == Some(gid.as_str())));
-
-    let after = stored(&f, 3).await;
-    assert!(after.device_profile_assignments.is_none());
-    assert_eq!(after.baseline, managed.baseline);
-    assert_eq!(after.device_profiles, managed.device_profiles);
-    assert_eq!(after.person_rules, managed.person_rules);
-    assert_eq!(after.exceptions, managed.exceptions);
-    let mut expected = managed.clone();
-    expected.device_profile_assignments = None;
-    expected.revision = after.revision;
-    expected.published_at = after.published_at;
-    assert_eq!(after, expected, "head-source disable changes only the map");
-
-    // No automatic re-pin: the old managed revision is still selected.
-    assert_eq!(desired_revision(&f).await, 2);
-    let (status, read_body) = read(&f).await;
-    assert_eq!(status, 200);
-    assert_eq!(read_body["revision"], 2);
-}
-
-#[sqlx::test]
-async fn http_disable_historical_legacy_source_preserves_full_chosen_body(pool: PgPool) {
-    let f = public_fixture(&pool, "http-disable-history").await;
-    publish_managed_revision_two(&f).await;
-    let rev1 = stored(&f, 1).await;
-    assert!(rev1.device_profile_assignments.is_none());
-
-    let (status, body) = f
-        .http
-        .post(
-            &disable_path(&f),
-            json!({
-                "expected_revision": 2u64,
-                "source_revision": 1u64,
-                "intent": "disable_managed_device_profile_selection"
-            }),
-        )
-        .await;
-    assert_eq!(status, 200, "historical disable failed: {body}");
-    assert_eq!(body["revision"], 3);
-    assert_eq!(body["source_revision"], 1);
-    assert_eq!(body["operation"], "rollback_legacy");
-    assert_eq!(body["status"], "saved");
-
-    // The chosen legacy source is preserved whole, not the head with only its
-    // map cleared: the managed baseline marker must be absent.
-    let after = stored(&f, 3).await;
-    assert!(after.device_profile_assignments.is_none());
-    assert_eq!(after.baseline, rev1.baseline);
-    assert!(after.baseline.is_empty());
-    assert_eq!(after.device_profiles, rev1.device_profiles);
-    assert_eq!(after.person_rules, rev1.person_rules);
-    assert_eq!(after.exceptions, rev1.exceptions);
-    let mut expected = rev1.clone();
-    expected.revision = after.revision;
-    expected.published_at = after.published_at;
-    assert_eq!(
-        after, expected,
-        "historical disable preserves the whole source"
-    );
-
-    // Still no pin, so a worker read remains unavailable.
-    assert_eq!(desired_revision(&f).await, 0);
-    let (status, _) = read(&f).await;
-    assert_eq!(status, 404);
-}
-
-#[sqlx::test]
-async fn http_approve_rejects_unknown_nested_fields_without_changing_exact_state(pool: PgPool) {
-    let f = public_fixture(&pool, "approval-closed-nested").await;
-    assert_eq!(http_approve(&f, 1, "approval-nested-control").await.0, 200);
-    assert_eq!(pin(&f, 2).await.0, 200);
-    assert_eq!(read(&f).await.0, 200);
-    let before = super::policy_delivery_tests::protected_write_snapshot(&f).await;
-    let full = approve_body(&f, f.origin_session_id, 2, 3600, "approval-nested-new");
-    let mut cases = Vec::new();
-    let mut body = full.clone();
-    body["rules"][0]["priority"] = json!(1);
-    cases.push(("rule", body));
-    let mut body = full.clone();
-    body["rules"][0]["matcher"] = json!({"http_path_exact": {
-        "host": "api.example.test", "path": "/a", "method": "GET"}});
-    cases.push(("exact matcher", body));
-    let mut body = full.clone();
-    body["rules"][0]["matcher"] = json!({"http_path_prefix": {
-        "host": "api.example.test", "path": "/a", "methods": ["GET"]}});
-    cases.push(("prefix matcher", body));
-    let mut body = full.clone();
-    body["rules"][0]["schedule"] = json!({"weekdays": [0],
-        "start_minute": 0, "end_minute": 1440, "timezone": "Australia/Sydney",
-        "utc_offset": 600});
-    cases.push(("schedule", body));
-    let mut body = full.clone();
-    body["scope"] = json!({"device_action": {
-        "device_id": f.device_id, "action": "http", "person_id": f.person_id}});
-    cases.push(("scope", body));
-    for (label, body) in cases {
-        let (status, response) = f.http.post(&approve_path(&f), body).await;
-        assert_eq!(status, 400, "unknown nested approval {label}: {response}");
-        assert_eq!(
-            super::policy_delivery_tests::protected_write_snapshot(&f).await,
-            before,
-            "unknown nested approval {label} changed retained bytes/metadata"
-        );
-    }
 }

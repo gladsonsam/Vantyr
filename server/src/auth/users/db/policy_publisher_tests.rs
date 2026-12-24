@@ -39,29 +39,21 @@ async fn snapshot(pool: &PgPool, hid: Uuid) -> serde_json::Value {
     .unwrap()
 }
 
-async fn before_93(pool: &PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            all.iter()
-                .filter(|migration| migration.version < 93)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    before.run(pool).await.unwrap();
-}
-
 #[sqlx::test(migrations = false)]
 async fn forward_migration_and_account_delete_preserve_every_policy_field(pool: PgPool) {
-    before_93(&pool).await;
+    let all = crate::test_support::migrate_only(&pool, |version| version < 93).await;
     let actor = user(&pool).await;
     let hid = household(&pool).await;
     policy(&pool, hid, Some(actor)).await;
     let original = snapshot(&pool, hid).await;
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    // A missing publisher is not filled in from a live user either.
+    let unattributed = household(&pool).await;
+    policy(&pool, unattributed, None).await;
+    let legacy = snapshot(&pool, unattributed).await;
+    assert!(legacy["published_by"].is_null());
+    all.run(&pool).await.unwrap();
     assert_eq!(snapshot(&pool, hid).await, original);
+    assert_eq!(snapshot(&pool, unattributed).await, legacy);
     sqlx::query("DELETE FROM dashboard_users WHERE id = $1")
         .bind(actor)
         .execute(&pool)
@@ -81,22 +73,16 @@ async fn forward_migration_and_account_delete_preserve_every_policy_field(pool: 
     assert_eq!(snapshot(&pool, hid).await, original);
 }
 
-#[sqlx::test(migrations = false)]
-async fn forward_migration_never_backfills_legacy_null_attribution(pool: PgPool) {
-    before_93(&pool).await;
-    let _unrelated_live_user = user(&pool).await;
-    let hid = household(&pool).await;
-    policy(&pool, hid, None).await;
-    let original = snapshot(&pool, hid).await;
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    let recovered = snapshot(&pool, hid).await;
-    assert_eq!(recovered, original);
-    assert!(recovered["published_by"].is_null());
-}
-
 #[sqlx::test]
 async fn missing_and_deleted_actors_cannot_pass_future_write_gate(pool: PgPool) {
     let actor = user(&pool).await;
+    // Even a live actor is refused outside a transaction.
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(matches!(
+        live_policy_publisher_on_conn(&mut conn, actor).await,
+        Err(sqlx::Error::Protocol(_))
+    ));
+    drop(conn);
     let hid = household(&pool).await;
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT id FROM network_households WHERE id = $1 FOR UPDATE")
@@ -140,14 +126,4 @@ async fn missing_and_deleted_actors_cannot_pass_future_write_gate(pool: PgPool) 
             .await
             .unwrap();
     assert_eq!(count, 0);
-}
-
-#[sqlx::test]
-async fn live_publisher_requires_transaction_even_for_existing_actor(pool: PgPool) {
-    let actor = user(&pool).await;
-    let mut conn = pool.acquire().await.unwrap();
-    assert!(matches!(
-        live_policy_publisher_on_conn(&mut conn, actor).await,
-        Err(sqlx::Error::Protocol(_))
-    ));
 }

@@ -1,38 +1,5 @@
-//! Authenticated PUBLIC HTTP policy flow: source-only tests against the parent's
-//! candidate integration.
-//!
-//! SOURCE ONLY. This file mounts no route, changes no production code, adds no
-//! dependency and seeds no protected revision by hand. The integrating parent
-//! wires `#[cfg(test)] mod policy_public_http_tests;` in `network/mod.rs`,
-//! exports `policy_delivery_tests::public_fixture` and mounts the four approved
-//! admin routes (`POST /policies/approvals`,
-//! `POST /policies/approvals/{approval_id}/revoke`,
-//! `POST /policies/approvals/detach`,
-//! `POST /policies/disable-device-profiles`) under the household prefix.
-//!
-//! Assumptions about the lead-owned additions (documented, not verified by a
-//! build here): `public_fixture(&PgPool, &str) -> Fixture` publishes an ordinary
-//! unprotected REV1 through the real HTTP route with no internal protected
-//! seed; `Fixture` carries the same `pub(super)` fields and `Http` helpers as
-//! the existing delivery fixture, and its `pin`/`read`/`stored`/`used_at`/
-//! `desired_revision` helpers stay exported.
-//!
-//! What is proved:
-//!   * an ordinary unprotected HTTP publish (REV1) can be followed by an
-//!     authenticated person + canonical HTTP rule publish (REV2) with an
-//!     explicit CAS token, while the legacy pure `build_policy` still refuses
-//!     the same protected layers;
-//!   * an ACTUAL HTTP approval creates the immutable exception (REV3), an admin
-//!     pins it and a real bearer worker HTTP read returns the whole typed
-//!     Policy, which survives DNS and proxy Config parse/validate/`policy_at`
-//!     with exact equality, original publication time and immutable metadata;
-//!   * negative HTTP transitions (stale/missing CAS, presence and exact-exception
-//!     guards, null/empty field semantics, foreign/malformed typed maps,
-//!     noncanonical HTTP rules, missing grant) leave policy history, the desired
-//!     pin and the household audit untouched.
-//!
-//! Configuration carry is the only claim made about DNS/proxy workers: there
-//! is NO applied/enforced/acknowledged state and NO dynamic enforcement proof.
+//! Publishing person rules, web path rules and approvals through the public
+//! admin API, and the requests it must refuse without writing anything.
 
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Map, Value};
@@ -43,7 +10,7 @@ use vantyr_network_policy::{Policy, RuleMatcher};
 use super::policy_delivery_tests::{
     desired_revision, pin, public_fixture, read, stored, used_at, Fixture,
 };
-use super::{policy_approval_payload, policy_approvals_db as ledger, policy_dto};
+use super::{policy_approval_payload, policy_approvals_db as ledger};
 
 // ─── Own helpers (never shared, never written outside this file) ─────────────
 
@@ -183,7 +150,7 @@ async fn snapshot(f: &Fixture) -> Snapshot {
 // ─── Full positive ───────────────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(pool: PgPool) {
+async fn public_http_publish_approve_pin_and_read_carry_the_policy_exactly(pool: PgPool) {
     let f = public_fixture(&pool, "public-http-positive").await;
     let publish_path = format!("/api/network/households/{}/policies", f.hid);
 
@@ -203,45 +170,12 @@ async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(po
         )));
     assert_eq!(desired_revision(&f).await, 0);
 
-    // The canonical policy path validator accepts `/oauth/token` unchanged.
-    assert_eq!(
-        vantyr_network_policy::http_policy::validate_canonical_http_path("/oauth/token"),
-        Ok(())
-    );
-
-    // The legacy pure builder remains closed to BOTH protected layers, even
-    // while the authenticated HTTP path authorizes them.
-    let draft2 = protected_draft(f.person_id, 1);
-    let protected_typed =
-        serde_json::from_value::<policy_dto::PolicyDraft>(draft2.clone()).unwrap();
-    assert!(
-        policy_dto::build_policy(protected_typed, f.hid, 2, Utc::now()).is_err(),
-        "legacy build_policy must keep refusing person rules"
-    );
-    let mut path_only = ordinary_draft(Some(1));
-    let mut profiles = Map::new();
-    profiles.insert(
-        "restricted".into(),
-        json!([{
-            "id": "public-path-only",
-            "effect": "deny",
-            "matcher": {
-                "http_path_exact": { "host": "api.example.test", "path": "/oauth/token" }
-            },
-            "schedule": null,
-            "reason": "legacy path guard probe"
-        }]),
-    );
-    path_only["device_profiles"] = Value::Object(profiles);
-    let path_typed = serde_json::from_value::<policy_dto::PolicyDraft>(path_only).unwrap();
-    assert!(
-        policy_dto::build_policy(path_typed, f.hid, 2, Utc::now()).is_err(),
-        "legacy build_policy must keep refusing HTTP path matchers"
-    );
-
     // Authenticated public publish: explicit CAS=1, person rule and canonical
     // HTTP path accepted, no managed assignment map introduced.
-    let (status, body) = f.http.post(&publish_path, draft2).await;
+    let (status, body) = f
+        .http
+        .post(&publish_path, protected_draft(f.person_id, 1))
+        .await;
     assert_eq!(status, 200, "protected public publish failed: {body}");
     assert_eq!(body["revision"], json!(2));
     assert_eq!(body["status"], json!("saved"));
@@ -321,7 +255,7 @@ async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(po
         saved.published_at
     );
     assert_eq!(read_policy.published_at, saved.published_at);
-    assert_eq!(read_policy.exceptions, vec![approved.clone()]);
+    assert_eq!(read_policy.exceptions, vec![approved]);
     assert!(
         used_at(&f).await.is_some(),
         "real read marks credential usage"
@@ -330,74 +264,6 @@ async fn public_http_publish_approve_pin_read_and_worker_config_carry_exactly(po
         desired_revision(&f).await,
         3,
         "reading never rewrites the pin"
-    );
-
-    let original_time = saved.published_at;
-    let policy_value = serde_json::to_value(&saved).unwrap();
-
-    // DNS worker: compile the carried authority into a minimal config, parse it
-    // back and require exact policy_at equality and original publication time.
-    let dns_base = vantyr_network_dns::Config::parse(
-        &serde_json::to_vec(&json!({
-            "household_id": f.hid,
-            "policy_revision": 1,
-            "bind": { "address": "127.0.0.1", "port": 5353 }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let dns_compiled = vantyr_network_dns::compile(&dns_base, &read_policy).unwrap();
-    assert_eq!(dns_compiled.published_policy.as_ref(), Some(&read_policy));
-    let dns_restored =
-        vantyr_network_dns::Config::parse(&serde_json::to_vec(&dns_compiled).unwrap()).unwrap();
-    assert_eq!(
-        dns_restored.policy_at(Utc::now() + ChronoDuration::days(30)),
-        read_policy,
-        "DNS policy_at must return the whole carried policy"
-    );
-    assert_eq!(
-        dns_restored.policy_at(original_time).published_at,
-        original_time,
-        "original publication time is never freshened"
-    );
-    assert!(
-        dns_restored.devices.is_empty(),
-        "the global carried policy must not manufacture local devices"
-    );
-    assert_eq!(
-        dns_restored.published_policy.as_ref().unwrap().exceptions,
-        vec![approved.clone()]
-    );
-
-    // Proxy worker: conservative empty local projection, parse + validate +
-    // policy_at. This is CONFIG EQUALITY ONLY, not dynamic enforcement.
-    let mut proxy_wire = json!({
-        "household_id": f.hid,
-        "policy_revision": read_policy.revision,
-        "timezone": read_policy.timezone,
-        "stale_after_secs": read_policy.stale_after_secs,
-        "profiles": { "restricted": [] },
-        "default_device_profile": "restricted",
-        "devices": [{ "id": f.device_id, "default_profile": "restricted" }],
-        "clients": [{
-            "id": "22222222-3333-4444-5555-666666666666",
-            "token": "vantyr-proxy-bootstrap-token-0001",
-            "device_id": f.device_id
-        }]
-    });
-    proxy_wire["published_policy"] = policy_value.clone();
-    let proxy =
-        vantyr_network_proxy::Config::parse(&serde_json::to_vec(&proxy_wire).unwrap()).unwrap();
-    assert_eq!(proxy.published_policy.as_ref(), Some(&read_policy));
-    proxy.validate().unwrap();
-    let carried = proxy.policy_at(Utc::now() + ChronoDuration::days(30));
-    assert_eq!(carried, read_policy, "proxy policy_at must be exact");
-    assert_eq!(carried.published_at, original_time);
-    assert_eq!(carried.exceptions, vec![approved]);
-    assert_eq!(serde_json::to_value(&carried).unwrap(), policy_value);
-    assert_eq!(
-        serde_json::to_vec(&carried).unwrap(),
-        serde_json::to_vec(&read_policy).unwrap()
     );
 }
 

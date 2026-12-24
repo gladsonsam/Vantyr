@@ -349,163 +349,133 @@ mod tests {
         }
     }
 
+    /// Everything except the policy's own fields is an operator setting. The
+    /// whole serialized config is compared, so a field that `compile` forgets
+    /// to carry fails here as soon as the fixture below sets it.
     #[test]
-    fn compiled_config_reproduces_the_whole_core_policy_and_keeps_local_transport() {
-        let base = base();
-        let policy = sample_policy();
-        let compiled = compile(&base, &policy).unwrap();
-        assert_eq!(compiled.policy_at(policy.published_at), policy);
-        assert_eq!(compiled.bind.address, base.bind.address);
-        assert_eq!(compiled.deny, base.deny);
-        assert_eq!(compiled.upstreams, base.upstreams);
-        assert_eq!(compiled.upstream_routes, base.upstream_routes);
-        assert_eq!(compiled.local_zones, base.local_zones);
-        assert_eq!(compiled.rewrites, base.rewrites);
-        assert_eq!(compiled.devices, base.devices);
-        assert_eq!(compiled.event_retention_secs, Some(86_400));
-    }
-
-    #[test]
-    fn controller_pull_preserves_explicit_upstream_routes() {
-        let mut base = base();
-        base.upstream_routes = vec![crate::config::RouteSpec {
-            suffix: "priv.example.".into(),
-            target: crate::config::RouteTarget::Plain {
-                upstreams: vec!["127.0.0.1:5401".into()],
-            },
-            fallback: Some(crate::config::RouteTarget::Plain {
-                upstreams: vec!["127.0.0.1:5402".into()],
-            }),
-        }];
-        base.upstream_fallback = Some(crate::config::RouteTarget::Plain {
-            upstreams: vec!["127.0.0.1:5403".into()],
-        });
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.upstream_routes, base.upstream_routes);
-        assert_eq!(compiled.upstream_fallback, base.upstream_fallback);
-        assert!(!compiled.upstream_routes[0].target.is_default());
-    }
-
-    #[test]
-    fn controller_pull_preserves_the_global_safe_search_opt_in() {
-        let mut base = base();
-        base.safe_search = crate::config::SafeSearchConfig {
-            enabled: true,
-            google: true,
-            bing: false,
-            youtube: crate::config::YouTubeSafeSearch::Off,
+    fn compile_keeps_every_operator_setting_of_the_local_config() {
+        let bind = |port: u16| serde_json::json!({"address": "127.0.0.1", "port": port});
+        let https = |enabled: bool, port: u16| {
+            serde_json::json!({
+                "enabled": enabled,
+                "bind": bind(port),
+                "hostname": "dns.example.test",
+                "path": "/dns-query",
+                "cert_path": "/tmp/vantyr-doh-test.pem",
+                "key_path": "/tmp/vantyr-doh-test.key"
+            })
         };
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.safe_search, base.safe_search);
-    }
+        let tls = |port: u16| {
+            serde_json::json!({
+                "enabled": true,
+                "bind": bind(port),
+                "cert_path": "/tmp/vantyr-tls-test.pem",
+                "key_path": "/tmp/vantyr-tls-test.key"
+            })
+        };
+        let mut value = serde_json::to_value(base()).unwrap();
+        for (key, setting) in [
+            (
+                "additional_self_endpoints",
+                serde_json::json!(["10.77.0.53:53"]),
+            ),
+            (
+                "admission",
+                serde_json::json!({
+                    "enabled": true, "queries_per_second": 7, "burst": 9,
+                    "whitelist": ["127.0.0.9/32"], "any_guard": true
+                }),
+            ),
+            (
+                "cache",
+                serde_json::json!({"max_entries": 17, "bogus_nxdomain_ips": ["192.0.2.77/24"]}),
+            ),
+            (
+                "client_access",
+                serde_json::json!({"blocked_clients": ["192.0.2.9"]}),
+            ),
+            (
+                "device_dns",
+                serde_json::json!({DEVICE: {
+                    "client_addresses": ["127.0.0.2"], "upstream_settings": null,
+                    "filtering_enabled": false, "log_queries": false, "safe_search": null
+                }}),
+            ),
+            ("dot_listener", tls(15_354)),
+            ("doq_listener", tls(15_355)),
+            ("doh_listener", https(true, 15_356)),
+            ("h3_listener", https(false, 15_357)),
+            (
+                "sinkhole_page_listener",
+                serde_json::json!({"enabled": true, "bind": bind(15_358)}),
+            ),
+            (
+                "filter",
+                serde_json::json!({"inline_rules": {"custom": "||ads.example^"}}),
+            ),
+            (
+                "private_reverse",
+                serde_json::json!({
+                    "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                    "zones": {"10.in-addr.arpa.": {"mode": "empty"}}
+                }),
+            ),
+            (
+                "safe_search",
+                serde_json::json!({"enabled": true, "google": true}),
+            ),
+            (
+                "upstream_fallback",
+                serde_json::json!({"mode": "plain", "upstreams": ["127.0.0.1:5403"]}),
+            ),
+            (
+                "upstream_routes",
+                serde_json::json!([{
+                    "suffix": "priv.example.",
+                    "target": {"mode": "plain", "upstreams": ["127.0.0.1:5404"]},
+                    "fallback": {"mode": "plain", "upstreams": ["127.0.0.1:5405"]}
+                }]),
+            ),
+            (
+                "upstream_selection",
+                serde_json::json!({"strategy": "round_robin", "concurrency": 1}),
+            ),
+        ] {
+            value[key] = setting;
+        }
+        value["devices"][0]["source_ranges"] = serde_json::json!(["127.0.0.0/24"]);
+        value["devices"][0]["safe_search"] =
+            serde_json::json!({"enabled": true, "bing": true, "youtube": "strict"});
 
-    #[test]
-    fn controller_pull_preserves_operator_local_device_safe_search_overrides() {
-        let mut base = base();
-        base.devices[0].safe_search = Some(crate::config::SafeSearchConfig {
-            enabled: true,
-            google: false,
-            bing: true,
-            youtube: crate::config::YouTubeSafeSearch::Strict,
-        });
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.devices, base.devices);
-        assert_eq!(compiled.devices[0].safe_search, base.devices[0].safe_search);
-    }
+        let mut encrypted = value.clone();
+        encrypted["upstreams"] = serde_json::json!([]);
+        encrypted["upstream_fallback"] = serde_json::Value::Null;
+        encrypted["encrypted_upstreams"] = serde_json::json!([{
+            "scheme": "dot", "bootstrap": "127.0.0.1", "port": 853,
+            "server_name": "dns.example.test"
+        }]);
 
-    #[test]
-    fn compiled_config_preserves_operator_dot_listener_transport() {
-        let mut base = base();
-        base.dot_listener = Some(crate::config::DotListenerConfig {
-            enabled: true,
-            bind: crate::config::BindConfig {
-                address: "127.0.0.1".to_owned(),
-                port: 15_354,
-                allow_non_loopback: false,
-                allow_wildcard: false,
-            },
-            cert_path: "/tmp/vantyr-dot-test.pem".to_owned(),
-            key_path: "/tmp/vantyr-dot-test.key".to_owned(),
-        });
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.dot_listener, base.dot_listener);
-    }
-
-    #[test]
-    fn compiled_config_preserves_operator_block_page_listener() {
-        let mut base = base();
-        base.sinkhole_page_listener = Some(crate::config::SinkholePageListenerConfig {
-            enabled: true,
-            bind: crate::config::BindConfig {
-                address: "127.0.0.1".to_owned(),
-                port: 15_355,
-                allow_non_loopback: false,
-                allow_wildcard: false,
-            },
-            allow_privileged_port: false,
-        });
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.sinkhole_page_listener, base.sinkhole_page_listener);
-    }
-
-    #[test]
-    fn compiled_config_keeps_operator_source_ranges() {
-        let mut base = base();
-        base.devices[0].source_ranges = vec!["127.0.0.0/24".into()];
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.devices, base.devices);
-        let (id, _) = compiled.device_for("127.0.0.40".parse().unwrap());
-        assert_eq!(id.unwrap().to_string(), DEVICE);
-    }
-
-    #[test]
-    fn unverifiable_grants_are_carried_losslessly_not_dropped() {
-        let base = base();
-        let mut policy = sample_policy();
-        let person = Uuid::new_v4();
-        policy.person_rules.insert(
-            person,
-            vec![Rule {
-                id: "person-allow".into(),
-                effect: Effect::Allow,
-                matcher: RuleMatcher::HostExact("kid.example".into()),
-                schedule: None,
-                reason: "verified only".into(),
-            }],
-        );
-        let approver = Uuid::new_v4();
-        policy.exceptions.push(Exception {
-            id: "exception".into(),
-            approver,
-            approved_at: policy.published_at,
-            scope: vantyr_network_policy::ExceptionScope::DeviceAction {
-                device_id: Uuid::parse_str(DEVICE).unwrap(),
-                action: vantyr_network_policy::ActionKind::Dns,
-            },
-            rules: vec![Rule {
-                id: "exception-allow".into(),
-                effect: Effect::Allow,
-                matcher: RuleMatcher::DomainSuffix("example".into()),
-                schedule: None,
-                reason: "temporary".into(),
-            }],
-            expires_at: policy.published_at + chrono::Duration::hours(1),
-            revoked_at: None,
-        });
-        let compiled = compile(&base, &policy).unwrap();
-        assert_eq!(compiled.policy_at(policy.published_at), policy);
-        let carried = compiled.published_policy.as_ref().unwrap();
-        assert!(carried.person_rules.contains_key(&person));
-        assert_eq!(carried.exceptions.len(), 1);
-        assert_eq!(carried.exceptions[0].approver, approver);
-        // The legacy projections stay empty: the carried policy is the only
-        // source of unverifiable grants.
-        assert!(compiled.person_rules.is_empty());
-        assert!(compiled.exceptions.is_empty());
-        assert_eq!(
-            compiled.policy_at(policy.published_at + chrono::Duration::days(1)),
-            policy
-        );
+        for local in [value, encrypted] {
+            let base = Config::parse(&serde_json::to_vec(&local).unwrap()).unwrap();
+            let compiled = compile(&base, &sample_policy()).unwrap();
+            let operator_settings = |config: &Config| {
+                let mut value = serde_json::to_value(config).unwrap();
+                for policy_field in [
+                    "baseline",
+                    "event_retention_secs",
+                    "policy_published_at",
+                    "policy_revision",
+                    "profiles",
+                    "published_policy",
+                    "stale_after_secs",
+                    "timezone",
+                ] {
+                    value.as_object_mut().unwrap().remove(policy_field);
+                }
+                value
+            };
+            assert_eq!(operator_settings(&compiled), operator_settings(&base));
+        }
     }
 
     #[test]
@@ -519,36 +489,6 @@ mod tests {
             compile(&base, &policy),
             Err(CompileError::Unsupported(_))
         ));
-    }
-
-    #[test]
-    fn http_path_rules_are_carried_byte_for_byte() {
-        let base = base();
-        let mut policy = sample_policy();
-        if let Some(rules) = policy.device_profiles.get_mut("adult") {
-            rules.push(Rule {
-                id: "http-exact".into(),
-                effect: Effect::Deny,
-                matcher: RuleMatcher::HttpPathExact {
-                    host: "social.example".into(),
-                    path: "/feed/recent".into(),
-                },
-                schedule: None,
-                reason: "http only".into(),
-            });
-            rules.push(Rule {
-                id: "http-prefix".into(),
-                effect: Effect::Deny,
-                matcher: RuleMatcher::HttpPathPrefix {
-                    host: "social.example".into(),
-                    path: "/feed".into(),
-                },
-                schedule: None,
-                reason: "http only".into(),
-            });
-        }
-        let compiled = compile(&base, &policy).unwrap();
-        assert_eq!(compiled.policy_at(policy.published_at), policy);
     }
 
     #[test]
@@ -578,29 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_assignment_references_reject_the_whole_candidate() {
-        let base = base();
-        let mut policy = sample_policy();
-        policy
-            .device_profiles
-            .insert("restricted".to_owned(), Vec::new());
-        policy.device_profile_assignments = Some(vantyr_network_policy::DeviceProfileAssignments {
-            by_device: BTreeMap::from([(Uuid::new_v4(), "absent-profile".into())]),
-            fallback_profile: "restricted".into(),
-        });
-        assert!(compile(&base, &policy).is_err());
-
-        let mut policy = sample_policy();
-        // "adult" contains an allow rule, so it cannot be the restrictive
-        // fallback for an unmapped device.
-        policy.device_profile_assignments = Some(vantyr_network_policy::DeviceProfileAssignments {
-            by_device: BTreeMap::new(),
-            fallback_profile: "adult".into(),
-        });
-        assert!(compile(&base, &policy).is_err());
-    }
-
-    #[test]
     fn missing_local_profiles_are_unsupported_and_default_stays_deny() {
         let mut base = base();
         let mut policy = sample_policy();
@@ -619,45 +536,5 @@ mod tests {
 
         base.default_device_profile = "missing".into();
         assert!(base.validate().is_err());
-    }
-
-    #[test]
-    fn controller_pull_preserves_private_reverse_configuration() {
-        let mut value = serde_json::to_value(base()).unwrap();
-        value["private_reverse"] = serde_json::json!({
-            "target":{"mode":"plain","upstreams":["127.0.0.1:5401"]},
-            "zones":{"10.in-addr.arpa.":{"mode":"empty"}}
-        });
-        let base = Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.private_reverse, base.private_reverse);
-    }
-
-    #[test]
-    fn controller_pull_preserves_operator_upstream_selection() {
-        let mut base = base();
-        base.upstream_selection = crate::config::UpstreamSelectionConfig {
-            strategy: crate::config::UpstreamStrategy::RoundRobin,
-            concurrency: 1,
-        };
-        base.validate().unwrap();
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.upstream_selection, base.upstream_selection);
-    }
-
-    #[test]
-    fn controller_pull_preserves_operator_admission() {
-        let mut base = base();
-        base.admission = crate::config::AdmissionConfig {
-            enabled: true,
-            queries_per_second: 7,
-            burst: 9,
-            whitelist: vec!["127.0.0.9/32".into()],
-            any_guard: true,
-            ..crate::config::AdmissionConfig::default()
-        };
-        base.validate().unwrap();
-        let compiled = compile(&base, &sample_policy()).unwrap();
-        assert_eq!(compiled.admission, base.admission);
     }
 }

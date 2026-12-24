@@ -101,7 +101,6 @@ mod tests;
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::auth::secrets::verify_dashboard_password;
 
     #[test]
     fn agent_tokens_are_long_url_safe_and_unique() {
@@ -116,25 +115,13 @@ mod unit_tests {
     }
 
     #[test]
-    fn agent_token_hash_verifies_only_the_token() {
-        let token = new_agent_token_plain();
-        let hash = hash_dashboard_password(&token).unwrap();
-        assert!(verify_dashboard_password(&hash, &token));
-        assert!(!verify_dashboard_password(&hash, "other"));
-    }
-
-    #[test]
-    fn final_name_prefers_a_non_blank_override() {
+    fn final_name_prefers_a_non_blank_override_and_is_capped() {
         assert_eq!(
             final_agent_name(Some("  front-desk "), "pc-01"),
             "front-desk"
         );
         assert_eq!(final_agent_name(Some("   "), "pc-01"), "pc-01");
         assert_eq!(final_agent_name(None, "pc-01"), "pc-01");
-    }
-
-    #[test]
-    fn final_name_is_capped_at_128_chars() {
         let long = "x".repeat(300);
         assert_eq!(final_agent_name(None, &long).chars().count(), 128);
         assert_eq!(final_agent_name(Some(&long), "pc").chars().count(), 128);

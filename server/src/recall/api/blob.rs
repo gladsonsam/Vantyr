@@ -295,13 +295,9 @@ mod thumb_tests {
             std::path::Path::new("/blobs/agent-a/20260907/thumb-320/frame.jpg")
         );
         assert!(p.starts_with(root.join("agent-a").join("20260907")));
-    }
-
-    #[test]
-    fn a_blob_ref_without_a_directory_yields_no_thumb_path() {
-        // Nothing writes refs like this, but falling back to full-size beats
+        // Nothing writes refs without a directory, but falling back to full-size beats
         // writing a thumbnail somewhere retention will never look.
-        assert!(thumb_path(std::path::Path::new("/blobs"), "frame.jpg", 160).is_none());
+        assert!(thumb_path(root, "frame.jpg", 160).is_none());
     }
 }
 

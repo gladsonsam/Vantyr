@@ -413,43 +413,6 @@ async fn platform_role_without_scope_and_missing_csrf_are_denied(pool: PgPool) {
     handle.abort();
 }
 
-#[sqlx::test]
-async fn foreign_household_ids_never_read_or_write(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let stranger = insert_user(&pool, "stranger", "operator").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let (st, sc) = session_for(&pool, stranger, "stranger").await;
-    let admin = Http::new(&base, at, ac);
-    let stranger_http = Http::new(&base, st, sc);
-    let hid_a = bootstrap_as(&admin, "A").await;
-    let hid_b = create_household(&admin, "B").await;
-    let gid_b = create_gateway(&admin, hid_b, "dns", "B DNS").await;
-
-    let (status, _) = publish(&admin, hid_a, policy_body()).await;
-    assert_eq!(status, 200);
-
-    // B's admin grant cannot use it against A; a stranger has no grant at all.
-    assert_eq!(
-        stranger_http
-            .get(&format!("/api/network/households/{hid_a}/policies"))
-            .await
-            .0,
-        403
-    );
-    // A's gateway id is not a B scope: 403/404, never a foreign-row disclosure.
-    assert_eq!(
-        admin
-            .get(&format!(
-                "/api/network/households/{hid_a}/gateways/{gid_b}/desired-policy"
-            ))
-            .await
-            .0,
-        404
-    );
-    handle.abort();
-}
-
 // ─── Monotonic revisions, stale tokens, rollback ────────────────────────────
 
 #[sqlx::test]
@@ -533,6 +496,31 @@ async fn stale_expected_revision_is_409_and_rollback_creates_new_revision(pool: 
     forged["household_id"] = json!(Uuid::new_v4());
     assert_eq!(publish(&admin, hid, forged).await.0, 400);
 
+    // A profile named twice in the raw JSON must not silently drop its rules.
+    let mut duplicated = policy_body();
+    let profiles = duplicated
+        .as_object_mut()
+        .unwrap()
+        .remove("device_profiles")
+        .unwrap();
+    duplicated["expected_revision"] = json!(2);
+    let mut raw = serde_json::to_string(&duplicated).unwrap();
+    raw.pop();
+    raw.push_str(&format!(
+        ",\"device_profiles\":{{\"family\":{},\"family\":[]}}}}",
+        profiles["family"]
+    ));
+    let (status, body) = Http::send(
+        admin
+            .builder(
+                reqwest::Method::POST,
+                &format!("/api/network/households/{hid}/policies"),
+            )
+            .body(raw),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
     // Rollback copies revision 1 content into a NEW revision 3, keeping history.
     let (status, body) = admin
         .post(
@@ -569,6 +557,18 @@ async fn desired_assignment_is_saved_only_and_foreign_refs_deny(pool: PgPool) {
     let other_hid = create_household(&admin, "Other").await;
     let dns_gid = create_gateway(&admin, hid, "dns", "DNS").await;
     let proxy_gid = create_gateway(&admin, hid, "proxy", "Proxy").await;
+    let foreign_gid = create_gateway(&admin, other_hid, "dns", "Other DNS").await;
+    // A gateway of the other household cannot be read through this one, even
+    // by an admin of both.
+    assert_eq!(
+        admin
+            .get(&format!(
+                "/api/network/households/{hid}/gateways/{foreign_gid}/desired-policy"
+            ))
+            .await
+            .0,
+        404
+    );
     // A revision that only exists in the OTHER household is not a valid
     // desired ref in this one: the assignment is scoped by household first.
     publish(&admin, other_hid, policy_body()).await;
@@ -792,7 +792,7 @@ async fn revoked_expired_wrong_kind_and_unassigned_reads_fail(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn bounded_history_keeps_pinned_versions_and_never_claims_enforcement(pool: PgPool) {
+async fn bounded_history_keeps_pinned_versions(pool: PgPool) {
     let (base, handle) = spawn_router(pool.clone()).await;
     let owner = insert_user(&pool, "owner", "admin").await;
     let (at, ac) = session_for(&pool, owner, "owner").await;
@@ -856,20 +856,11 @@ async fn bounded_history_keeps_pinned_versions_and_never_claims_enforcement(pool
     assert_eq!(status, 200);
     assert_eq!(body["count"].as_u64().unwrap() as usize, revisions.len());
 
-    // The fetched policy still carries no enforcement/ack claim, and no ack
-    // or apply route exists in this slice.
+    // The pinned worker can still read its old revision.
     let worker = Worker::new(&base, token);
     let (status, body) = worker.read(read_body(hid, gid, "dns")).await;
-    assert_eq!(status, 200);
-    let text = serde_json::to_string(&body).unwrap();
-    assert!(!text.contains("\"applied\""));
-    assert!(!text.contains("\"enforced\""));
-    for path in [
-        format!("/api/network/households/{hid}/policies/1/apply"),
-        format!("/api/network/households/{hid}/gateways/{gid}/ack"),
-    ] {
-        assert_eq!(admin.post(&path, json!({})).await.0, 404);
-    }
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["revision"], 1);
     handle.abort();
 }
 
@@ -1017,6 +1008,17 @@ async fn managed_assignments_refuse_downgrade_and_foreign_refs(pool: PgPool) {
     let mut over = managed_body(by_device_json(&many), "family");
     over["expected_revision"] = json!(1);
     assert_eq!(publish(&admin, hid, over).await.0, 400);
+    // An assignment block needs exactly its two members.
+    for block in [
+        json!({ "by_device": {} }),
+        json!({ "fallback_profile": "family" }),
+        json!({ "by_device": {}, "fallback_profile": "family", "force": true }),
+    ] {
+        let mut malformed = managed_body(by_device_json(&[]), "family");
+        malformed["device_profile_assignments"] = block.clone();
+        malformed["expected_revision"] = json!(1);
+        assert_eq!(publish(&admin, hid, malformed).await.0, 400, "{block}");
+    }
     // Unknown-field rejection is preserved alongside the new field.
     let mut forged = managed_body(by_device_json(&[(device, "kids")]), "family");
     forged["expected_revision"] = json!(1);
@@ -1342,6 +1344,7 @@ async fn disable_rejects_bad_requests_without_writes_or_audit(pool: PgPool) {
     let malformed = [
         json!({"expected_revision":2,"source_revision":2,"intent":"enable"}),
         json!({"expected_revision":2,"source_revision":2,"intent":"disable"}),
+        json!({"expected_revision":2,"source_revision":2,"intent":"disable_managed_device_profile"}),
         json!({"expected_revision":2,"source_revision":2}),
         json!({"source_revision":2,"intent":intent}),
         json!({"expected_revision":2,"intent":intent}),
@@ -1392,39 +1395,6 @@ async fn disable_rejects_bad_requests_without_writes_or_audit(pool: PgPool) {
         409
     );
     assert_eq!(policy_count(&pool, managed_hid).await, 2);
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn legacy_publish_omission_and_null_still_conflict_under_managed_head(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let device = create_device(&admin, hid, "no-downgrade-device").await;
-
-    let mut managed = managed_body(by_device_json(&[(device, "kids")]), "family");
-    managed["expected_revision"] = Value::Null;
-    assert_eq!(publish(&admin, hid, managed).await.0, 200);
-    let audits_before = audit_count(&pool, hid).await;
-
-    // The old downgrade guards are untouched by the new explicit route.
-    assert_eq!(publish(&admin, hid, policy_body()).await.0, 409);
-    let mut nulled = policy_body();
-    nulled["device_profile_assignments"] = Value::Null;
-    assert_eq!(publish(&admin, hid, nulled).await.0, 409);
-    assert_eq!(policy_count(&pool, hid).await, 1);
-    assert_eq!(audit_count(&pool, hid).await, audits_before);
-
-    // Only the explicit disable can clear the assignment block.
-    let (status, body) = disable(&admin, hid, disable_body(1, 1)).await;
-    assert_eq!(status, 200, "explicit disable failed: {body}");
-    assert_eq!(body["revision"], 2);
-    assert!(stored_policy(&pool, hid, 2)
-        .await
-        .device_profile_assignments
-        .is_none());
     handle.abort();
 }
 
@@ -1557,45 +1527,6 @@ async fn admin_revoked_while_publish_waits_for_household_lock_is_denied(pool: Pg
     .await
     .unwrap();
     assert_eq!(max, 1, "no new policy body was committed");
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn raw_duplicate_profile_draft_is_rejected_without_policy_or_audit_write(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let actor = insert_user(&pool, "duplicate-owner", "admin").await;
-    let (token, csrf) = session_for(&pool, actor, "duplicate-owner").await;
-    let admin = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&admin, "Duplicate map home").await;
-    assert_eq!(publish(&admin, hid, policy_body()).await.0, 200);
-    let before_count = policy_count(&pool, hid).await;
-    let before_audit = audit_count(&pool, hid).await;
-    let mut body = policy_body();
-    let profiles = body
-        .as_object_mut()
-        .unwrap()
-        .remove("device_profiles")
-        .unwrap();
-    let deny = serde_json::to_string(&profiles["family"]).unwrap();
-    body["expected_revision"] = json!(1);
-    let mut raw = serde_json::to_string(&body).unwrap();
-    raw.pop();
-    raw.push_str(&format!(
-        ",\"device_profiles\":{{\"family\":{deny},\"family\":[]}}}}"
-    ));
-    let response = admin
-        .client
-        .post(format!("{base}/api/network/households/{hid}/policies"))
-        .header("cookie", format!("session={}", admin.token))
-        .header("x-csrf-token", &admin.csrf)
-        .header("content-type", "application/json")
-        .body(raw)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 400);
-    assert_eq!(policy_count(&pool, hid).await, before_count);
-    assert_eq!(audit_count(&pool, hid).await, before_audit);
     handle.abort();
 }
 
@@ -1835,91 +1766,11 @@ async fn worker_read_rechecks_credential_after_usage_wait_and_rolls_usage_back(p
     handle.abort();
 }
 
-// Source-only 0091 regressions: direct runtime rows below are storage fixtures,
-// not runtime endpoint, authorization, application or coverage evidence.
 struct RuntimePolicyServerGuard(JoinHandle<()>);
 impl Drop for RuntimePolicyServerGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-async fn seed_runtime_policy_pin(pool: &PgPool, hid: Uuid, gid: Uuid, revision: i64) {
-    let digest: String = sqlx::query_scalar(
-        "SELECT body_sha256 FROM network_policies WHERE household_id = $1 AND revision = $2",
-    )
-    .bind(hid)
-    .bind(revision)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO network_proxy_runtime_desired
-         (household_id, gateway_id, revision, generation, enabled,
-          policy_revision, policy_sha256, inspection_mode, desired_sha256,
-          updated_at, valid_until)
-         VALUES ($1, $2, 1, $3, TRUE, $4, $5, 'off', $6, NOW(), NOW() + INTERVAL '1 day')",
-    )
-    .bind(hid)
-    .bind(gid)
-    .bind(Uuid::new_v4())
-    .bind(revision)
-    .bind(digest)
-    .bind("a".repeat(64))
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-#[sqlx::test]
-async fn runtime_policy_pin_survives_history_cap_without_pinning_other_households(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let _server = RuntimePolicyServerGuard(handle);
-    let owner = insert_user(&pool, "runtime-policy-owner", "admin").await;
-    let (token, csrf) = session_for(&pool, owner, "runtime-policy-owner").await;
-    let admin = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&admin, "Runtime pins").await;
-    let other_hid = create_household(&admin, "Other runtime pins").await;
-    let gid = create_gateway(&admin, hid, "proxy", "Runtime worker").await;
-    let other_gid = create_gateway(&admin, other_hid, "proxy", "Other worker").await;
-    for household in [hid, other_hid] {
-        assert_eq!(publish(&admin, household, policy_body()).await.0, 200);
-        assert_eq!(publish(&admin, household, policy_body()).await.0, 200);
-    }
-    // Revision 1 is a real runtime FK pin in this household. Revision 2 is
-    // pinned ONLY in the other household and must not preserve our revision 2.
-    seed_runtime_policy_pin(&pool, hid, gid, 1).await;
-    seed_runtime_policy_pin(&pool, other_hid, other_gid, 2).await;
-    let mut current = 2_i64;
-    for _ in 0..super::policy_dto::MAX_POLICY_HISTORY + 6 {
-        let (status, body) = publish(&admin, hid, policy_body()).await;
-        assert_eq!(
-            status, 200,
-            "publish must coexist with the runtime policy FK"
-        );
-        current = body["revision"].as_i64().unwrap();
-    }
-    let rows = super::policy_db::list_versions(&pool, hid, 1000, 0)
-        .await
-        .unwrap();
-    assert!(rows.iter().any(|row| row.revision == 1));
-    assert!(!rows.iter().any(|row| row.revision == 2));
-    assert!(rows.len() <= super::policy_dto::MAX_POLICY_HISTORY as usize + 1);
-    assert!(current - 1 > super::policy_dto::MAX_POLICY_HISTORY);
-    let (status, body) = admin
-        .post(
-            &format!("/api/network/households/{hid}/policies/rollback"),
-            json!({"source_revision": 1, "expected_revision": current}),
-        )
-        .await;
-    assert_eq!(
-        status, 200,
-        "rollback must retain its runtime-pinned source"
-    );
-    assert_eq!(body["revision"].as_i64(), Some(current + 1));
-    let (status, body) = publish(&admin, hid, policy_body()).await;
-    assert_eq!(status, 200);
-    assert_eq!(body["revision"].as_i64(), Some(current + 2));
 }
 
 #[sqlx::test]

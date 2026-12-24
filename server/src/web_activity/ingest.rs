@@ -112,30 +112,24 @@ mod tests {
     }
 
     #[test]
-    fn url_visit_missing_fields_yield_old_defaults() {
-        let ev = UrlVisit::parse(&json!({ "type": "url" }));
-        assert_eq!(ev.url, "");
-        assert_eq!(ev.title, None);
-        assert_eq!(ev.browser, None);
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn url_visit_wrong_types_yield_old_defaults() {
-        let ev = UrlVisit::parse(&json!({
-            "url": 42,
-            "title": ["Example"],
-            "browser": 1,
-            "ts": "now",
-            "user": "   ",
-        }));
-        assert_eq!(ev.url, "");
-        assert_eq!(ev.title, None);
-        assert_eq!(ev.browser, None);
-        assert_eq!(ev.ts, None);
-        // A whitespace-only user trims to nothing, like the old filter.
-        assert_eq!(ev.user, None);
+    fn url_visit_missing_or_wrong_typed_fields_yield_defaults() {
+        for val in [
+            json!({ "type": "url" }),
+            json!({
+                "url": 42,
+                "title": ["Example"],
+                "browser": 1,
+                "ts": "now",
+                "user": "   ",
+            }),
+        ] {
+            let ev = UrlVisit::parse(&val);
+            assert_eq!(ev.url, "");
+            assert_eq!(ev.title, None);
+            assert_eq!(ev.browser, None);
+            assert_eq!(ev.ts, None);
+            assert_eq!(ev.user, None);
+        }
     }
 
     #[test]
@@ -160,40 +154,28 @@ mod tests {
     }
 
     #[test]
-    fn url_session_missing_fields_yield_old_defaults() {
-        let ev = UrlSessionEvent::parse(&json!({ "type": "url_session" }));
-        assert_eq!(ev.url, "");
-        assert_eq!(ev.title, None);
-        assert_eq!(ev.browser, None);
-        assert_eq!(ev.started_at_ts, None);
-        assert_eq!(ev.ended_at_ts, None);
-        assert_eq!(ev.duration_ms, 0);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn url_session_wrong_types_yield_old_defaults() {
-        let ev = UrlSessionEvent::parse(&json!({
-            "url": ["https://example.com"],
-            "title": 7,
-            "browser": false,
-            "started_at_ts": "then",
-            "ended_at_ts": {},
-            "duration_ms": "a minute",
-            "user": 0,
-        }));
-        assert_eq!(ev.url, "");
-        assert_eq!(ev.title, None);
-        assert_eq!(ev.browser, None);
-        assert_eq!(ev.started_at_ts, None);
-        assert_eq!(ev.ended_at_ts, None);
-        assert_eq!(ev.duration_ms, 0);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn url_session_negative_duration_is_clamped() {
-        let ev = UrlSessionEvent::parse(&json!({ "duration_ms": -500 }));
-        assert_eq!(ev.duration_ms, 0);
+    fn url_session_missing_wrong_typed_or_negative_fields_yield_defaults() {
+        for val in [
+            json!({ "type": "url_session" }),
+            json!({
+                "url": ["https://example.com"],
+                "title": 7,
+                "browser": false,
+                "started_at_ts": "then",
+                "ended_at_ts": {},
+                "duration_ms": "a minute",
+                "user": 0,
+            }),
+            json!({ "duration_ms": -500 }),
+        ] {
+            let ev = UrlSessionEvent::parse(&val);
+            assert_eq!(ev.url, "");
+            assert_eq!(ev.title, None);
+            assert_eq!(ev.browser, None);
+            assert_eq!(ev.started_at_ts, None);
+            assert_eq!(ev.ended_at_ts, None);
+            assert_eq!(ev.duration_ms, 0);
+            assert_eq!(ev.user, None);
+        }
     }
 }

@@ -3968,35 +3968,102 @@ mod tests {
         }]
     }"#;
 
+    /// Durable bundle digests cover these bytes, so an optional block that was
+    /// never configured must stay absent when an old bundle is written again.
     #[test]
-    fn omitted_block_page_keeps_the_existing_serialized_bundle_shape() {
+    fn omitted_optional_blocks_keep_old_bundle_bytes_exact() {
         let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(config.sinkhole_page_listener.is_none());
-        let encoded = serde_json::to_vec(&config).unwrap();
+        let bytes = serde_json::to_vec(&config).unwrap();
+        let encoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for key in [
+            "additional_self_endpoints",
+            "admission",
+            "device_profile_assignments",
+            "doh_listener",
+            "doq_listener",
+            "dot_listener",
+            "exceptions",
+            "h3_listener",
+            "person_rules",
+            "private_reverse",
+            "published_policy",
+            "sinkhole_page_listener",
+            "upstream_fallback",
+            "upstream_routes",
+            "upstream_selection",
+        ] {
+            assert!(encoded.get(key).is_none(), "{key} was added to old bytes");
+        }
+        assert_eq!(
+            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+
+        let routes = serde_json::json!([{
+            "suffix": "priv.example.",
+            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
+        }]);
+        let with_route = Config::parse(with_routes(None, routes).as_bytes()).unwrap();
+        let encoded = serde_json::to_value(&with_route).unwrap();
         assert!(
-            !String::from_utf8_lossy(&encoded).contains("sinkhole_page_listener"),
-            "an omitted optional listener must not change old bundle bytes"
+            encoded["upstream_routes"][0].get("fallback").is_none(),
+            "old route bytes changed"
         );
     }
 
     #[test]
-    fn omitted_admission_keeps_old_bundle_bytes_exact() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert_eq!(config.admission, AdmissionConfig::default());
-        let encoded = serde_json::to_vec(&config).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&encoded).contains("admission"),
-            "a fully default admission block must not change old bundle bytes"
-        );
-        // A fresh parse of the old JSON produces the same bytes again.
-        let reparsed = Config::parse(VALID.as_bytes()).unwrap();
-        assert_eq!(serde_json::to_vec(&reparsed).unwrap(), encoded);
-
-        let mut enabled = config.clone();
-        enabled.admission.enabled = true;
-        assert!(
-            String::from_utf8_lossy(&serde_json::to_vec(&enabled).unwrap()).contains("admission")
-        );
+    fn configured_settings_survive_a_config_round_trip() {
+        let mut with_admission: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        with_admission["admission"] = serde_json::json!({"enabled": true});
+        let safe_search_device = r#"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{"enabled":true,"google":true,"youtube":"strict"}}]"#;
+        for (json, pointer) in [
+            (with_admission.to_string(), "/admission/enabled"),
+            (range_config(RANGE_DEVICES), "/devices/1/source_ranges"),
+            (
+                with_rewrites(
+                    r#"[
+            {"type":"a","name":"one.example.","ttl":45,"addr":"192.0.2.40"},
+            {"type":"a","name":"one.example.","ttl":45,"addr":"192.0.2.41"},
+            {"type":"aaaa","name":"one.example.","ttl":45,"addr":"2001:db8::40"},
+            {"type":"cname","name":"alias.example.","ttl":30,"target":"one.example."}
+        ]"#,
+                ),
+                "/rewrites",
+            ),
+            (
+                with_safe_search(
+                    r#"{"enabled":true,"google":true,"bing":false,"youtube":"strict"}"#,
+                ),
+                "/safe_search",
+            ),
+            (
+                safe_search_devices_config(r#"{"enabled":false}"#, safe_search_device),
+                "/devices/0/safe_search/youtube",
+            ),
+            (
+                with_private_reverse(serde_json::json!({
+                    "enabled": true,
+                    "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
+                    "zones": {"10.in-addr.arpa.": {"mode": "empty"}}
+                })),
+                "/private_reverse",
+            ),
+        ] {
+            let written: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let config = Config::parse(json.as_bytes()).unwrap();
+            let bytes = serde_json::to_vec(&config).unwrap();
+            let encoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                encoded.pointer(pointer),
+                written.pointer(pointer),
+                "{pointer}"
+            );
+            assert_eq!(
+                serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
+                bytes,
+                "{pointer}"
+            );
+        }
     }
 
     #[test]
@@ -4187,7 +4254,7 @@ mod tests {
     }
 
     #[test]
-    fn additional_self_endpoints_are_validated_and_default_to_empty() {
+    fn additional_self_endpoints_are_validated() {
         let base: serde_json::Value = serde_json::from_str(VALID).unwrap();
         for (entry, marker) in [
             (serde_json::json!(["not-an-ip:53"]), "IP:port literal"),
@@ -4204,13 +4271,6 @@ mod tests {
                 .to_string();
             assert!(error.contains(marker), "{error}");
         }
-
-        // Older configs omit the field and omit it again on serialisation.
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(config.additional_self_endpoints.is_empty());
-        let value: serde_json::Value =
-            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
-        assert!(value.get("additional_self_endpoints").is_none());
     }
 
     #[test]
@@ -4418,17 +4478,6 @@ mod tests {
     }
 
     #[test]
-    fn mapped_range_is_the_same_range_as_its_ipv4_form() {
-        let devices = RANGE_DEVICES.replace("\"127.0.0.0/24\"", "\"::ffff:127.0.0.0/120\"");
-        let config = Config::parse(range_config(&devices).as_bytes()).unwrap();
-        let (id, _) = config.device_for("127.0.0.40".parse().unwrap());
-        assert_eq!(
-            id.unwrap().to_string(),
-            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        );
-    }
-
-    #[test]
     fn native_ipv6_ranges_are_not_folded_to_ipv4() {
         let devices = r#"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"adult","source_ranges":["2001:db8::/32"]}]"#;
         let config = Config::parse(range_config(devices).as_bytes()).unwrap();
@@ -4508,20 +4557,6 @@ mod tests {
     }
 
     #[test]
-    fn source_ranges_survive_a_config_round_trip_and_revalidation() {
-        let config = Config::parse(range_config(RANGE_DEVICES).as_bytes()).unwrap();
-        let bytes = serde_json::to_vec(&config).unwrap();
-        let reloaded = Config::parse(&bytes).unwrap();
-        assert_eq!(reloaded.devices, config.devices);
-        let (id, device) = reloaded.device_for("::ffff:127.0.0.21".parse().unwrap());
-        assert_eq!(
-            id.unwrap().to_string(),
-            "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
-        );
-        assert_eq!(device.default_profile, "restricted");
-    }
-
-    #[test]
     fn native_ipv6_loopback_is_not_conflated_with_ipv4() {
         let v6_bind = VALID
             .replace("\"address\": \"127.0.0.1\"", "\"address\": \"::1\"")
@@ -4532,15 +4567,6 @@ mod tests {
         );
         let v6_self_loop = v6_bind.replace("127.0.0.1:15353", "[::1]:15353");
         assert!(Config::parse(v6_self_loop.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn oversized_file_is_rejected_before_parsing_or_binding() {
-        let path =
-            std::env::temp_dir().join(format!("vantyr-dns-oversize-{}.json", std::process::id()));
-        std::fs::write(&path, vec![b'x'; MAX_CONFIG_BYTES + 1]).unwrap();
-        assert!(Config::load(&path).is_err());
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -4598,27 +4624,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_rewrites_default_empty_and_survive_a_config_round_trip() {
-        let plain = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(plain.rewrites.is_empty());
-
-        let json = with_rewrites(
-            r#"[
-            {"type":"a","name":"one.example.","ttl":45,"addr":"192.0.2.40"},
-            {"type":"a","name":"one.example.","ttl":45,"addr":"192.0.2.41"},
-            {"type":"aaaa","name":"one.example.","ttl":45,"addr":"2001:db8::40"},
-            {"type":"cname","name":"alias.example.","ttl":30,"target":"one.example."}
-        ]"#,
-        );
-        let config = Config::parse(json.as_bytes()).unwrap();
-        assert_eq!(config.rewrites.len(), 4);
-        let bytes = serde_json::to_vec(&config).unwrap();
-        let again = Config::parse(&bytes).unwrap();
-        assert_eq!(again.rewrites, config.rewrites);
-        assert_eq!(serde_json::to_vec(&again).unwrap(), bytes);
-    }
-
-    #[test]
     fn exact_rewrites_validate_ttl_names_values_and_canonical_shape() {
         let good = r#"[{"type":"a","name":"one.example.","ttl":1,"addr":"192.0.2.40"}]"#;
         assert!(Config::parse(with_rewrites(good).as_bytes()).is_ok());
@@ -4666,33 +4671,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_search_defaults_off_and_survives_a_config_round_trip() {
-        let plain = Config::parse(VALID.as_bytes()).unwrap();
-        assert_eq!(
-            plain.safe_search,
-            SafeSearchConfig {
-                enabled: false,
-                google: false,
-                bing: false,
-                youtube: YouTubeSafeSearch::Off,
-            }
-        );
-
-        let json =
-            with_safe_search(r#"{"enabled":true,"google":true,"bing":false,"youtube":"strict"}"#);
-        let config = Config::parse(json.as_bytes()).unwrap();
-        assert!(config.safe_search.enabled);
-        assert!(config.safe_search.google);
-        assert!(!config.safe_search.bing);
-        assert_eq!(config.safe_search.youtube, YouTubeSafeSearch::Strict);
-        let bytes = serde_json::to_vec(&config).unwrap();
-        let again = Config::parse(&bytes).unwrap();
-        assert_eq!(again.safe_search, config.safe_search);
-        assert_eq!(serde_json::to_vec(&again).unwrap(), bytes);
-    }
-
-    #[test]
-    fn safe_search_rejects_unknown_fields_and_non_boolean_switches() {
+    fn malformed_safe_search_is_rejected_globally_and_per_device() {
         for bad in [
             r#"{"enabled":true,"nope":true}"#,
             r#"{"enabled":"yes"}"#,
@@ -4704,6 +4683,16 @@ mod tests {
             assert!(
                 Config::parse(with_safe_search(bad).as_bytes()).is_err(),
                 "invalid safe_search accepted: {bad}"
+            );
+            let device = format!(
+                r#"[{{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{bad}}}]"#
+            );
+            assert!(
+                Config::parse(
+                    safe_search_devices_config(r#"{"enabled":false}"#, &device).as_bytes()
+                )
+                .is_err(),
+                "invalid device safe_search accepted: {bad}"
             );
         }
     }
@@ -4768,73 +4757,6 @@ mod tests {
         assert!(!device.shared);
     }
 
-    #[test]
-    fn safe_search_override_uses_the_shared_exact_then_longest_cidr_selection() {
-        let devices = r#"[
-            {"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{"enabled":true,"google":true}},
-            {"id":"bbbbbbbb-cccc-dddd-eeee-ffffffffffff","default_profile":"restricted","source_ranges":["127.0.0.0/24"],"safe_search":{"enabled":true,"bing":true}},
-            {"id":"cccccccc-dddd-eeee-ffff-000000000000","default_profile":"restricted","source_ranges":["127.0.0.16/28"],"safe_search":{"enabled":true,"youtube":"strict"}}
-        ]"#;
-        let config =
-            Config::parse(safe_search_devices_config(r#"{"enabled":false}"#, devices).as_bytes())
-                .unwrap();
-
-        // The exact IP wins over every CIDR, including the /28.
-        let exact = config.effective_safe_search("127.0.0.2".parse().unwrap());
-        assert!(exact.enabled && exact.google);
-        let (exact_id, _) = config.device_for("127.0.0.2".parse().unwrap());
-        assert_eq!(
-            exact_id.unwrap().to_string(),
-            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        );
-
-        // Longest prefix wins among ranges; the same device is selected for the
-        // policy value and the device value.
-        let specific = config.effective_safe_search("127.0.0.17".parse().unwrap());
-        assert_eq!(specific.youtube, YouTubeSafeSearch::Strict);
-        let (specific_id, _) = config.device_for("127.0.0.17".parse().unwrap());
-        assert_eq!(
-            specific_id.unwrap().to_string(),
-            "cccccccc-dddd-eeee-ffff-000000000000"
-        );
-
-        let broad = config.effective_safe_search("127.0.0.40".parse().unwrap());
-        assert!(broad.enabled && broad.bing && !broad.google);
-        assert!(
-            !config
-                .effective_safe_search("127.0.1.2".parse().unwrap())
-                .enabled
-        );
-    }
-
-    #[test]
-    fn safe_search_override_round_trips_and_rejects_malformed_values() {
-        let devices = r#"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{"enabled":true,"google":true,"youtube":"strict"}}]"#;
-        let config =
-            Config::parse(safe_search_devices_config(r#"{"enabled":false}"#, devices).as_bytes())
-                .unwrap();
-        let bytes = serde_json::to_vec(&config).unwrap();
-        let again = Config::parse(&bytes).unwrap();
-        assert_eq!(again.devices, config.devices);
-        assert_eq!(
-            again.effective_safe_search("127.0.0.2".parse().unwrap()),
-            config.effective_safe_search("127.0.0.2".parse().unwrap())
-        );
-        assert_eq!(serde_json::to_vec(&again).unwrap(), bytes);
-
-        for bad in [
-            r#"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{"enabled":true,"nope":1}}]"#,
-            r#"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{"google":"yes"}}]"#,
-            r#"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","default_profile":"restricted","source_ips":["127.0.0.2"],"safe_search":{"youtube":"bogus"}}]"#,
-        ] {
-            assert!(
-                Config::parse(safe_search_devices_config(r#"{"enabled":false}"#, bad).as_bytes())
-                    .is_err(),
-                "malformed device safe_search accepted: {bad}"
-            );
-        }
-    }
-
     fn with_routes(zones: Option<serde_json::Value>, routes: serde_json::Value) -> String {
         let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
         value["upstream_routes"] = routes;
@@ -4883,23 +4805,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn omitted_upstream_routes_keep_old_bundle_bytes_stable() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(config.upstream_routes.is_empty());
-        let bytes = serde_json::to_vec(&config).unwrap();
-        assert!(
-            !String::from_utf8(bytes.clone())
-                .unwrap()
-                .contains("upstream_routes"),
-            "an omitted route set must not appear in re-serialised bytes"
-        );
-        assert_eq!(
-            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
-            bytes
-        );
     }
 
     #[test]
@@ -5085,60 +4990,6 @@ mod tests {
     }
 
     #[test]
-    fn omitted_fallback_keys_keep_old_bundle_bytes_stable() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(config.upstream_fallback.is_none());
-        let bytes = serde_json::to_vec(&config).unwrap();
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(!text.contains("upstream_fallback"));
-        assert_eq!(
-            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
-            bytes
-        );
-
-        let routes = serde_json::json!([{
-            "suffix": "priv.example.",
-            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
-        }]);
-        let with_route = Config::parse(with_routes(None, routes).as_bytes()).unwrap();
-        assert!(with_route.upstream_routes[0].fallback.is_none());
-        let route_bytes = String::from_utf8(serde_json::to_vec(&with_route).unwrap()).unwrap();
-        assert!(
-            !route_bytes.contains("\"fallback\""),
-            "old route bytes changed: {route_bytes}"
-        );
-    }
-
-    #[test]
-    fn omitted_upstream_selection_keeps_old_bundle_bytes_and_defaults() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert_eq!(
-            config.upstream_selection,
-            UpstreamSelectionConfig::default()
-        );
-        assert_eq!(
-            config.upstream_selection.strategy,
-            UpstreamStrategy::QueryStatistics
-        );
-        assert_eq!(
-            config.upstream_selection.concurrency,
-            DEFAULT_UPSTREAM_CONCURRENCY
-        );
-        let bytes = serde_json::to_vec(&config).unwrap();
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(
-            !text.contains("upstream_selection"),
-            "an omitted default block changed old bundle bytes: {text}"
-        );
-        // A fresh parse of the same old JSON reproduces the same bytes, so a
-        // durable bundle digest over an unchanged config stays stable.
-        assert_eq!(
-            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
-            bytes
-        );
-    }
-
-    #[test]
     fn upstream_selection_accepts_only_narrow_strategies_and_bounded_concurrency() {
         for strategy in ["query_statistics", "user_provided_order", "round_robin"] {
             for concurrency in [1, DEFAULT_UPSTREAM_CONCURRENCY, MAX_UPSTREAMS] {
@@ -5198,62 +5049,10 @@ mod tests {
         assert!(!String::from_utf8_lossy(&bytes).contains("upstream_selection"));
     }
 
-    #[test]
-    fn programmatic_out_of_range_concurrency_is_rejected_before_publication() {
-        let mut config = Config::parse(VALID.as_bytes()).unwrap();
-        for bad in [0usize, MAX_UPSTREAMS + 1] {
-            config.upstream_selection.concurrency = bad;
-            let error = config.validate().unwrap_err().to_string();
-            assert!(error.contains("upstream_selection.concurrency"), "{error}");
-        }
-    }
-
     fn with_private_reverse(value: serde_json::Value) -> String {
         let mut config: serde_json::Value = serde_json::from_str(VALID).unwrap();
         config["private_reverse"] = value;
         serde_json::to_string(&config).unwrap()
-    }
-
-    #[test]
-    fn omitted_private_reverse_preserves_old_bundle_bytes_and_defaults() {
-        let config = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(config.private_reverse.is_none());
-        // The runtime default is the privacy guard, not "no block, no plan".
-        assert!(PrivateReverseConfig::default().enabled);
-        assert_eq!(
-            PrivateReverseConfig::default().target,
-            PrivateReverseTarget::Empty {}
-        );
-        assert!(PrivateReverseConfig::default().zones.is_empty());
-        let bytes = serde_json::to_vec(&config).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&bytes).contains("private_reverse"),
-            "an omitted block must not change old bundle bytes"
-        );
-        assert_eq!(
-            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
-            bytes
-        );
-    }
-
-    #[test]
-    fn explicit_private_reverse_block_round_trips_exactly() {
-        let json = with_private_reverse(serde_json::json!({
-            "enabled": true,
-            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]},
-            "zones": {"10.in-addr.arpa.": {"mode": "empty"}}
-        }));
-        let config = Config::parse(json.as_bytes()).unwrap();
-        let block = config.private_reverse.as_ref().unwrap();
-        assert!(block.enabled);
-        assert!(block.target.is_forwarder());
-        assert_eq!(block.target.upstream_count(), 1);
-        assert_eq!(block.zones.len(), 1);
-        let bytes = serde_json::to_vec(&config).unwrap();
-        assert_eq!(
-            serde_json::to_vec(&Config::parse(&bytes).unwrap()).unwrap(),
-            bytes
-        );
     }
 
     #[test]
@@ -5477,21 +5276,6 @@ mod tests {
     }
 
     #[test]
-    fn route_conflict_error_is_fixed_and_actionable() {
-        let routes = serde_json::json!([{
-            "suffix": "10.in-addr.arpa.",
-            "target": {"mode": "plain", "upstreams": ["127.0.0.1:5401"]}
-        }]);
-        let error = Config::parse(with_routes(None, routes).as_bytes())
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            "upstream route conflicts with locally served reverse zones; use private_reverse targets or explicitly disable the guard; persisted bundles require stopped-writer recovery"
-        );
-    }
-
-    #[test]
     fn bogus_ranges_cover_exact_legacy_cidr_boundaries_and_truncation() {
         let cache = CacheConfig {
             bogus_nxdomain_ips: vec![
@@ -5620,16 +5404,6 @@ mod tests {
         too_many.cache.bogus_nxdomain_ips =
             vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS + 1];
         assert!(too_many.validate().is_err());
-
-        // Defaults keep the old serialized shape and round-trip byte for byte.
-        let default_config = Config::parse(VALID.as_bytes()).unwrap();
-        assert!(default_config.cache.bogus_ips().is_empty());
-        let default_bytes = serde_json::to_vec(&default_config).unwrap();
-        assert!(String::from_utf8_lossy(&default_bytes).contains("\"bogus_nxdomain_ips\":[]"));
-        assert_eq!(
-            serde_json::to_vec(&Config::parse(&default_bytes).unwrap()).unwrap(),
-            default_bytes
-        );
 
         let at_limit = CacheConfig {
             bogus_nxdomain_ips: vec!["192.0.2.1".to_owned(); MAX_BOGUS_NXDOMAIN_IPS],

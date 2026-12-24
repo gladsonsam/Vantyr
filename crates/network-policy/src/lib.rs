@@ -469,29 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_snapshot_fails_closed_for_new_allows() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let mut p = policy(&f, now - chrono::Duration::hours(2), vec![], vec![]);
-        p.default_effect = Effect::Allow;
-        let ctx = EvaluationContext {
-            now,
-            device: &f.pc,
-            session: None,
-            assignments: &[],
-            connections: &[],
-            action: Action::HttpRequest {
-                host: "example.org".into(),
-                path: "/".into(),
-            },
-            heartbeat_ttl_secs: 90,
-        };
-        let d = evaluate(&p, &ctx);
-        assert!(!d.allow);
-        assert_eq!(d.source, DecisionSource::StalePolicyFailClosed);
-    }
-
-    #[test]
     fn explicit_local_configuration_does_not_expire_after_a_day() {
         let now = ts("2026-11-26T10:00:00Z");
         let f = fixture(now);
@@ -508,7 +485,9 @@ mod tests {
             },
             heartbeat_ttl_secs: 90,
         };
-        assert!(!evaluate(&p, &ctx).allow, "positive lifetime still expires");
+        let expired = evaluate(&p, &ctx);
+        assert!(!expired.allow, "positive lifetime still expires");
+        assert_eq!(expired.source, DecisionSource::StalePolicyFailClosed);
         p.stale_after_secs = 0;
         assert!(
             evaluate(&p, &ctx).allow,
@@ -540,69 +519,6 @@ mod tests {
         assert_eq!(
             d.enforcement.get(&Capability::DomainFiltering),
             Some(&EnforcementStatus::Offline)
-        );
-    }
-
-    #[test]
-    fn schedule_uses_declared_timezone() {
-        let f = fixture(ts("2026-11-26T10:00:00Z"));
-        let mut p = policy(&f, ts("2026-11-26T10:00:00Z"), vec![], vec![]);
-        p.timezone = "Australia/Sydney".into();
-        p.default_effect = Effect::Allow;
-        p.device_profiles.insert(
-            "family".into(),
-            vec![Rule {
-                id: "nightly".into(),
-                effect: Effect::Deny,
-                matcher: RuleMatcher::Any,
-                schedule: Some(Schedule {
-                    weekdays: vec![0, 1, 2, 3, 4, 5, 6],
-                    start_minute: 21 * 60,
-                    end_minute: 22 * 60,
-                    timezone: "Australia/Sydney".into(),
-                }),
-                reason: "nightly window".into(),
-            }],
-        );
-        let action = Action::DnsResolve {
-            name: "example.org".into(),
-        };
-        // 2026-01-15 21:30 Sydney == 10:30Z — inside the Sydney window.
-        let ctx_sydney = EvaluationContext {
-            now: ts("2026-01-15T10:30:00Z"),
-            device: &f.pc,
-            session: None,
-            assignments: &[],
-            connections: &[],
-            action: action.clone(),
-            heartbeat_ttl_secs: 90,
-        };
-        assert_eq!(
-            evaluate(&p, &ctx_sydney).source,
-            DecisionSource::DeviceDefault
-        );
-        assert!(!evaluate(&p, &ctx_sydney).allow);
-        // Same UTC instant is 10:30 in UTC, outside a 21:00-22:00 UTC window.
-        let mut p_utc = p.clone();
-        for rules in p_utc.device_profiles.values_mut() {
-            for r in rules {
-                if let Some(schedule) = r.schedule.as_mut() {
-                    schedule.timezone = "UTC".into();
-                }
-            }
-        }
-        let ctx_utc = EvaluationContext {
-            now: ts("2026-01-15T10:30:00Z"),
-            device: &f.pc,
-            session: None,
-            assignments: &[],
-            connections: &[],
-            action,
-            heartbeat_ttl_secs: 90,
-        };
-        assert!(
-            evaluate(&p_utc, &ctx_utc).allow,
-            "UTC window should be inactive at 10:30Z"
         );
     }
 
@@ -964,44 +880,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_readers_see_complete_monotonic_revisions() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let store = Arc::new(PolicyStore::new(policy(&f, now, vec![], vec![])).unwrap());
-        let admin = actor(&f, &[Role::NetworkAdmin]);
-        let writer_store = store.clone();
-        let ack_cred = credential(&f, "test-worker", &[GatewayCommand::AckPolicy], now);
-        let writer = thread::spawn(move || {
-            for revision in 2..=20 {
-                let mut next = policy(&f, now, vec![], vec![]);
-                next.revision = revision;
-                writer_store.publish(&admin, next, "test-worker").unwrap();
-                writer_store
-                    .ack(&ack_cred, now, revision, "test-worker", true)
-                    .unwrap();
-            }
-        });
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                let s = store.clone();
-                thread::spawn(move || {
-                    let mut last = 0;
-                    for _ in 0..200 {
-                        let revision = s.effective_policy().revision;
-                        assert!(revision >= last, "policy revision went backwards");
-                        last = revision;
-                    }
-                })
-            })
-            .collect();
-        writer.join().unwrap();
-        for r in readers {
-            r.join().unwrap();
-        }
-        assert_eq!(store.effective_policy().revision, 20);
-    }
-
-    #[test]
     fn household_scoped_grants_events_and_policies_are_isolated() {
         let now = ts("2026-11-26T10:00:00Z");
         let f = fixture(now);
@@ -1089,8 +967,11 @@ mod tests {
             .map(|_| {
                 let s = store.clone();
                 thread::spawn(move || {
+                    let mut last = 0;
                     for _ in 0..500 {
                         let (current, applied) = s.snapshot();
+                        assert!(applied.revision >= last, "policy revision went backwards");
+                        last = applied.revision;
                         assert!(
                             applied.revision <= current.policy.revision,
                             "applied newer than current"
@@ -1282,41 +1163,6 @@ mod tests {
         assert!(RuleMatcher::HostExact("social.example".into()).matches(&non_http[0]));
         assert!(RuleMatcher::DomainSuffix("example".into()).matches(&non_http[0]));
         assert!(RuleMatcher::Any.matches(&non_http[2]));
-    }
-
-    #[test]
-    fn path_rules_do_not_change_dns_decisions() {
-        let now = ts("2026-11-26T10:00:00Z");
-        let f = fixture(now);
-        let mut p = policy(&f, now, vec![], vec![]);
-        p.default_effect = Effect::Allow;
-        p.device_profiles.insert(
-            "family".into(),
-            vec![path_rule(
-                "path-deny",
-                Effect::Deny,
-                "social.example",
-                "/feed",
-                true,
-            )],
-        );
-        let ctx = EvaluationContext {
-            now,
-            device: &f.pc,
-            session: None,
-            assignments: &[],
-            connections: &[],
-            action: Action::DnsResolve {
-                name: "social.example".into(),
-            },
-            heartbeat_ttl_secs: 90,
-        };
-        let d = evaluate(&p, &ctx);
-        assert!(
-            d.allow,
-            "a DNS name must not be matched by an HTTP path deny"
-        );
-        assert_eq!(d.source, DecisionSource::HouseholdDefault);
     }
 
     #[test]

@@ -185,27 +185,3 @@ pub fn app_icon_png_for_path(path: &str, size: u32) -> anyhow::Result<Vec<u8>> {
         Err(e) => Err(e),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires a locally authorized interactive Windows session"]
-    fn first_poll_returns_event() {
-        let mut tracker = WindowTracker::new();
-        assert!(tracker.poll().is_some());
-    }
-
-    #[test]
-    #[ignore = "requires a locally authorized interactive Windows session"]
-    fn second_consecutive_poll_returns_none() {
-        let mut tracker = WindowTracker::new();
-        let _ = tracker.poll();
-        assert!(tracker.poll().is_none());
-    }
-}

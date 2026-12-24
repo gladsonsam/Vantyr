@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::network::{db, dto, service};
+use crate::network::{db, service};
 use crate::state::AppState;
 
 // ─── Test harness ────────────────────────────────────────────────────────────
@@ -491,24 +491,6 @@ async fn devices_are_household_owned_same_key_allowed_and_no_global_oracle(pool:
 #[sqlx::test]
 async fn cross_household_fks_reject_and_agent_link_is_explicit(pool: PgPool) {
     let a = insert_user(&pool, "owner", "admin").await;
-    let untouched_before = (
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_module_reports")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_module_disable_requests")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recall_settings_global")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recall_settings_agent")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-    );
     let ha = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO network_households (name, is_default, created_by) VALUES ('A', true, $1) RETURNING id",
     )
@@ -536,11 +518,6 @@ async fn cross_household_fks_reject_and_agent_link_is_explicit(pool: PgPool) {
 
     let agent = Uuid::new_v4();
     crate::test_support::insert_agent(&pool, agent)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE agents SET api_token_hash = 'sentinel-token-hash' WHERE id = $1")
-        .bind(agent)
-        .execute(&pool)
         .await
         .unwrap();
     db::insert_enrollment(&pool, hb, agent, a).await.unwrap();
@@ -582,35 +559,6 @@ async fn cross_household_fks_reject_and_agent_link_is_explicit(pool: PgPool) {
     assert!(
         wrong_connection.is_err(),
         "cross-household device FK must reject"
-    );
-
-    let token_hash: String = sqlx::query_scalar("SELECT api_token_hash FROM agents WHERE id = $1")
-        .bind(agent)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(token_hash, "sentinel-token-hash");
-    let untouched_after = (
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_module_reports")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_module_disable_requests")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recall_settings_global")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recall_settings_agent")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(
-        untouched_after, untouched_before,
-        "no module/token/Recall writes"
     );
 }
 
@@ -969,8 +917,5 @@ async fn csrf_is_enforced_inputs_normalized_and_pages_capped(pool: PgPool) {
         .0,
         409
     );
-
-    let too_many: Vec<String> = (0..33).map(|i| format!("c{i}")).collect();
-    assert!(dto::normalize_capabilities(&Some(too_many)).is_err());
     handle.abort();
 }

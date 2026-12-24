@@ -367,7 +367,7 @@ mod tests {
             query.cursor = Some(cursor.into());
             assert!(filter(Uuid::new_v4(), &query, now, 604800).is_err());
         }
-        for limit in ["0", "201", "10000000", "-1"] {
+        for limit in ["0", "201", "10000000", "-1", "abcd"] {
             let mut query = params();
             query.limit = Some(limit.into());
             assert!(filter(Uuid::new_v4(), &query, now, 604800).is_err());
@@ -378,21 +378,6 @@ mod tests {
         let mut query = params();
         query.to = Some((now + chrono::Duration::days(1)).to_rfc3339());
         assert!(filter(Uuid::new_v4(), &query, now, 604800).is_err());
-    }
-    #[test]
-    fn filters_always_retain_requested_household_scope() {
-        let hid = Uuid::new_v4();
-        let did = Uuid::new_v4();
-        let pid = Uuid::new_v4();
-        let mut query = params();
-        query.device_id = Some(did.to_string());
-        query.person_id = Some(pid.to_string());
-        query.cursor = Some("99".into());
-        let f = filter(hid, &query, Utc::now(), 604800).unwrap();
-        assert_eq!(f.household_id, hid);
-        assert_eq!(f.device_id, Some(did));
-        assert_eq!(f.person_id, Some(pid));
-        assert_eq!(f.before_id, 99);
         assert!(parse_id(Some(&"a".repeat(1000))).is_err());
     }
 }

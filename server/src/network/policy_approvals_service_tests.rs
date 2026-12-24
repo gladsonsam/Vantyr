@@ -10,15 +10,6 @@
 //! dedicated constructor used by the callback. That is a *trusted fixture*
 //! origin for consumer tests, NOT a signed-provider/callback proof. The
 //! protocol boundary has its own root-owned acceptance gate.
-//!
-//! Static assumptions the parent wires outside this file (it is source only):
-//!   * `network/mod.rs` declares `policy_approval_authority`,
-//!     `policy_approval_payload`, `policy_approvals_dto`,
-//!     `policy_approvals_service` and this test module.
-//!   * migration 0090 (`network_policy_approvals`) is in the migrated set;
-//!     migration 0092 (dashboard authentication origin) is already committed.
-//!   * the staged service/authority modules are declared and their source-level
-//!     call sites are reconciled by the parent before these tests are wired.
 
 use std::collections::BTreeMap;
 
@@ -439,70 +430,6 @@ async fn approve_denies_local_unknown_and_mismatched_cookie_origins_without_writ
 }
 
 #[sqlx::test]
-async fn revoke_tombstones_and_detaches_atomically_then_repeats_as_noop(pool: PgPool) {
-    let f = setup(&pool, "revoke").await;
-    let first = approve(&pool, &f, &f.origin, 1, "revoke-host").await;
-    let id = first.approval_id;
-
-    let revoked = approvals::revoke(
-        &pool,
-        f.actor,
-        f.hid,
-        id,
-        dto::RevokeApprovalBody {
-            expected_revision: first.revision,
-        },
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    assert!(revoked.policy_changed && revoked.ledger_changed);
-    assert_eq!(revoked.revision, first.revision + 1);
-
-    let row = ledger_row(&pool, f.hid, id).await.unwrap();
-    let tombstone_at = row.revoked_at.expect("ledger row must be tombstoned");
-    assert_eq!(row.revoked_by, Some(f.actor));
-    assert!(tombstone_at >= row.approved_at);
-    // Revocation never rewrites the approved payload.
-    assert_eq!(
-        policy_approval_payload::decode(&row).unwrap().revoked_at,
-        None
-    );
-    assert_eq!(
-        ledger_row(&pool, f.hid, id).await.unwrap().payload,
-        row.payload
-    );
-
-    let policy = current_policy(&pool, f.hid).await;
-    assert_eq!(policy.revision, revoked.revision);
-    assert!(
-        policy.exceptions.is_empty(),
-        "revoke detaches the named exception"
-    );
-
-    let repeat = approvals::revoke(
-        &pool,
-        f.actor,
-        f.hid,
-        id,
-        dto::RevokeApprovalBody {
-            expected_revision: revoked.revision,
-        },
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    assert!(!repeat.policy_changed && !repeat.ledger_changed);
-    assert_eq!(repeat.revision, revoked.revision);
-    assert_eq!(policy_revision(&pool, f.hid).await, revoked.revision as i64);
-
-    let again = ledger_row(&pool, f.hid, id).await.unwrap();
-    assert_eq!(again.revoked_at, Some(tombstone_at));
-    assert_eq!(again.revoked_by, Some(f.actor));
-    assert_eq!(again.payload, row.payload);
-}
-
-#[sqlx::test]
 async fn binding_revocation_invalidates_ledger_and_regrant_cannot_revive_old_id(pool: PgPool) {
     let f = setup(&pool, "binding-revoke").await;
     let first = approve(&pool, &f, &f.origin, 1, "binding-host").await;
@@ -874,17 +801,17 @@ async fn reverse_order_origin_plan_locks_lower_cookie_before_higher(pool: PgPool
 }
 
 #[sqlx::test]
-async fn approval_origin_plan_rejects_autocommit_even_with_no_exception_refs(pool: PgPool) {
-    let f = setup(&pool, "autocommit-plan").await;
-    let mut conn = pool.acquire().await.unwrap();
-    let result = approvals::TransactionOriginPlan::new(&mut conn, f.hid, None).await;
-    assert!(matches!(result, Err(ApiError::Conflict(_))));
-}
-
-#[sqlx::test]
-async fn approval_origin_token_cannot_authorize_a_different_transaction(pool: PgPool) {
+async fn origin_locks_are_only_valid_in_their_own_transaction(pool: PgPool) {
     let f = setup(&pool, "transaction-token").await;
     let policy = current_policy(&pool, f.hid).await;
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        let plan = approvals::TransactionOriginPlan::new(&mut conn, f.hid, None).await;
+        assert!(
+            matches!(plan, Err(ApiError::Conflict(_))),
+            "a plan needs a transaction"
+        );
+    }
     let mut first = pool.begin().await.unwrap();
     db::lock_household(&mut first, f.hid).await.unwrap();
     let locks = approvals::lock_transaction_origins_on_conn(

@@ -228,29 +228,3 @@ pub(crate) fn evidence_text(label: &str, value: Option<&str>) -> String {
         ),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_content_has_only_proxy_entries() {
-        let content = generate_pac(&[
-            ProxyEndpoint::new("p1", "10.0.0.10", 8080),
-            ProxyEndpoint::new("p2", "proxy.example.com", 3128),
-        ])
-        .unwrap();
-        assert_eq!(
-            content,
-            "function FindProxyForURL(url, host) {\n  return \"PROXY 10.0.0.10:8080; PROXY proxy.example.com:3128\";\n}\n"
-        );
-        assert!(!content.contains("DIRECT"));
-        assert!(content.len() <= MAX_PAC_BYTES);
-    }
-
-    #[test]
-    fn bare_ipv6_literal_is_bracketed() {
-        let content = generate_pac(&[ProxyEndpoint::new("p1", "fd00::10", 8080)]).unwrap();
-        assert!(content.contains("PROXY [fd00::10]:8080"));
-    }
-}

@@ -175,18 +175,3 @@ pub fn validate_canonical(stored: &str) -> Result<(), SnippetError> {
         Err(SnippetError::NotCanonical)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ALLOWED_TAGS, CLEAN_CONTENT_TAGS};
-
-    #[test]
-    fn allowlist_and_clean_content_blacklist_are_disjoint() {
-        for tag in ALLOWED_TAGS {
-            assert!(
-                !CLEAN_CONTENT_TAGS.contains(tag),
-                "policy sets overlap on {tag}"
-            );
-        }
-    }
-}

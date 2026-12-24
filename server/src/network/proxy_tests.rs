@@ -26,17 +26,8 @@ use super::proxy_auth;
 /// Applying the missing lower version must preserve those rows and scopes.
 #[sqlx::test(migrations = false)]
 async fn proxy_upgrade_preserves_existing_dns_event_credentials(pool: PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            all.iter()
-                .filter(|migration| migration.version <= 86 && migration.version != 83)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    before.run(&pool).await.unwrap();
+    let all =
+        crate::test_support::migrate_only(&pool, |version| version <= 86 && version != 83).await;
     let household: Uuid = sqlx::query_scalar(
         "INSERT INTO network_households (name) VALUES ('proxy upgrade') RETURNING id",
     )
@@ -516,6 +507,22 @@ async fn introspect(f: &Fixture, evidence: &str) -> (u16, Value) {
         .await
 }
 
+async fn sync(f: &Fixture, bearer: Option<&str>, body: Value) -> (u16, Value) {
+    f.admin
+        .worker("/worker/network/proxy/credentials/sync", bearer, body)
+        .await
+}
+
+async fn evidence_status(f: &Fixture, credential_id: Uuid) -> u16 {
+    f.user
+        .post(
+            &format!("/api/network/households/{}/proxy/evidence", f.hid),
+            json!({ "credential_id": credential_id, "command": "proxy_connect" }),
+        )
+        .await
+        .0
+}
+
 /// A denied receipt must stay unconsumed but permanently invalid: the pinned
 /// origin can never be substituted by a later login.
 async fn assert_denied_unconsumed(f: &Fixture, evidence: &str) {
@@ -561,7 +568,7 @@ async fn insert_history_credentials(f: &Fixture, count: usize, live: bool) {
         proxy_auth::COMMAND_PROXY_CONNECT.to_string(),
         proxy_auth::COMMAND_PROXY_HTTP.to_string(),
     ];
-    for i in 0..count {
+    for _ in 0..count {
         let (created_at, expires_at) = if live {
             (
                 now - ChronoDuration::hours(1),
@@ -587,7 +594,7 @@ async fn insert_history_credentials(f: &Fixture, count: usize, live: bool) {
         .bind(f.person_id)
         .bind(f.device_id)
         .bind(&scopes)
-        .bind(format!("{:064x}", i + 10_000))
+        .bind(proxy_auth::hash_secret(&proxy_auth::new_secret()))
         .bind(f.user_id)
         .bind(created_at)
         .bind(expires_at)
@@ -694,6 +701,11 @@ async fn issue_list_revoke_need_admin_csrf_and_household_scope(pool: PgPool) {
         403
     );
 
+    let mut unbounded = issue_body(&f, None);
+    unbounded["expires_in_hours"] = json!(0);
+    let (status, _) = f.admin.post(&path, unbounded).await;
+    assert_eq!(status, 400, "a credential without a lifetime is refused");
+
     let (id, _secret) = issue_credential(&f, None).await;
     let (status, body) = f.admin.get(&path).await;
     assert_eq!(status, 200, "list failed: {body}");
@@ -720,9 +732,8 @@ async fn issue_list_revoke_need_admin_csrf_and_household_scope(pool: PgPool) {
 #[sqlx::test]
 async fn secret_is_shown_once_and_never_listed_or_audited(pool: PgPool) {
     let f = setup(&pool).await;
-    let (id, secret) = issue_credential(&f, Some(f.device_id)).await;
+    let (_, secret) = issue_credential(&f, Some(f.device_id)).await;
     assert!(secret.len() >= 32 && secret.len() <= 128);
-    assert_ne!(secret, "secret");
 
     let (_, listed) = f
         .admin
@@ -752,96 +763,6 @@ async fn secret_is_shown_once_and_never_listed_or_audited(pool: PgPool) {
         !audits.to_string().contains(&secret),
         "secret leaked in audit"
     );
-    let _ = id;
-}
-
-#[sqlx::test]
-async fn device_is_derived_from_oidc_session_when_omitted(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-    let (_, body) = f
-        .admin
-        .get(&format!(
-            "/api/network/households/{}/proxy/credentials",
-            f.hid
-        ))
-        .await;
-    assert_eq!(
-        body["credentials"][0]["deviceId"],
-        json!(f.device_id.to_string())
-    );
-    assert_eq!(body["credentials"][0]["id"], json!(id.to_string()));
-}
-
-#[sqlx::test]
-async fn unknown_person_cross_household_device_and_shared_device_are_rejected(pool: PgPool) {
-    let f = setup(&pool).await;
-    let path = format!("/api/network/households/{}/proxy/credentials", f.hid);
-    let (status, _) = f
-        .admin
-        .post(
-            &path,
-            json!({
-                "person_id": Uuid::new_v4(),
-                "device_id": null,
-                "label": "x",
-                "expires_in_hours": 8,
-            }),
-        )
-        .await;
-    assert_eq!(status, 404, "unknown person must not be issued");
-    let (status, _) = f
-        .admin
-        .post(
-            &path,
-            json!({
-                "person_id": f.person_id,
-                "device_id": Uuid::new_v4(),
-                "label": "x",
-                "expires_in_hours": 8,
-            }),
-        )
-        .await;
-    assert_eq!(status, 404, "unknown device must not be issued");
-    let (status, _) = f
-        .admin
-        .post(
-            &path,
-            json!({
-                "person_id": f.person_id,
-                "device_id": null,
-                "label": "x",
-                "expires_in_hours": 0,
-            }),
-        )
-        .await;
-    assert_eq!(status, 400, "unbounded expiry must be rejected");
-}
-
-#[sqlx::test]
-async fn evidence_needs_enroll_grant_matching_person_and_active_session(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-
-    // The admin has network_admin but not network_enroll, so cannot mint
-    // person-bearing evidence for a session they did not authenticate.
-    let (status, _) = f
-        .admin
-        .post(
-            &format!("/api/network/households/{}/proxy/evidence", f.hid),
-            json!({ "credential_id": id, "command": "proxy_connect" }),
-        )
-        .await;
-    assert_eq!(status, 403);
-
-    let evidence = issue_evidence(&f, id, "proxy_connect").await;
-    let parsed: Value = serde_json::from_str(&evidence).unwrap();
-    assert_eq!(parsed["schema"], json!(1));
-    assert_eq!(parsed["verified_person"], json!(f.person_id.to_string()));
-    assert_eq!(parsed["household_kind"], json!("personal"));
-    assert_eq!(parsed["audience"], json!("vantyr-proxy-session"));
-    assert_eq!(parsed["command"], json!("proxy_connect"));
-    assert!(parsed["nonce"].as_str().unwrap().len() <= 64);
 }
 
 #[sqlx::test]
@@ -850,197 +771,7 @@ async fn worker_introspection_is_scoped_and_evidence_is_single_use(pool: PgPool)
     let (id, _) = issue_credential(&f, None).await;
     let evidence = issue_evidence(&f, id, "proxy_connect").await;
 
-    // Sync requires the scoped bearer.
-    assert_eq!(
-        f.admin
-            .worker(
-                "/worker/network/proxy/credentials/sync",
-                None,
-                sync_body(&f)
-            )
-            .await
-            .0,
-        401
-    );
-    let (status, body) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/credentials/sync",
-            Some(&f.worker_bearer),
-            sync_body(&f),
-        )
-        .await;
-    assert_eq!(status, 200, "sync failed: {body}");
-    let creds = body["credentials"].as_array().unwrap();
-    assert_eq!(creds.len(), 1);
-    assert_eq!(creds[0]["secret_hash"].as_str().unwrap().len(), 64);
-    assert!(
-        !body.to_string().contains(&evidence),
-        "raw evidence must not be listed"
-    );
-
-    // Introspection with the same scoped bearer consumes the receipt once.
-    let (status, body) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/evidence/introspect",
-            Some(&f.worker_bearer),
-            introspect_body(&f, &evidence),
-        )
-        .await;
-    assert_eq!(status, 200, "introspect failed: {body}");
-    assert_eq!(body["valid"], json!(true));
-    assert_eq!(body["person_id"], json!(f.person_id.to_string()));
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/evidence/introspect",
-            Some(&f.worker_bearer),
-            introspect_body(&f, &evidence),
-        )
-        .await;
-    assert_eq!(status, 403, "a replayed receipt must be denied");
-
-    // Wrong household and wrong kind cannot introspect.
-    let mut wrong = sync_body(&f);
-    wrong["household_id"] = json!(f.other_hid);
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/credentials/sync",
-            Some(&f.worker_bearer),
-            wrong,
-        )
-        .await;
-    assert_eq!(status, 401);
-    let mut wrong_kind = sync_body(&f);
-    wrong_kind["kind"] = json!("dns");
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/credentials/sync",
-            Some(&f.worker_bearer),
-            wrong_kind,
-        )
-        .await;
-    assert_eq!(status, 401);
-
-    // Tampered evidence is denied without consuming the original.
-    let mut tampered = evidence.clone();
-    tampered.push(' ');
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/evidence/introspect",
-            Some(&f.worker_bearer),
-            introspect_body(&f, &tampered),
-        )
-        .await;
-    assert_eq!(status, 403);
-}
-
-#[sqlx::test]
-async fn revoke_ends_sessions_and_invalidates_evidence_atomically(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-    let evidence = issue_evidence(&f, id, "proxy_http").await;
-
-    let (_, sessions) = f
-        .admin
-        .get(&format!("/api/network/households/{}/proxy/sessions", f.hid))
-        .await;
-    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(sessions["sessions"][0]["revoked"], json!(false));
-
-    let (status, _) = f
-        .admin
-        .delete(&format!(
-            "/api/network/households/{}/proxy/credentials/{id}",
-            f.hid
-        ))
-        .await;
-    assert_eq!(status, 200);
-
-    let (_, sessions) = f
-        .admin
-        .get(&format!("/api/network/households/{}/proxy/sessions", f.hid))
-        .await;
-    assert_eq!(sessions["sessions"][0]["revoked"], json!(true));
-
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/evidence/introspect",
-            Some(&f.worker_bearer),
-            introspect_body(&f, &evidence),
-        )
-        .await;
-    assert_eq!(status, 403, "revocation invalidates unexpired evidence");
-}
-
-#[sqlx::test]
-async fn revoke_all_by_person_id_uses_the_id_not_the_label(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (a, _) = issue_credential(&f, None).await;
-    let (b, _) = issue_credential(&f, Some(f.device_id)).await;
-    let (status, body) = f
-        .admin
-        .post(
-            &format!(
-                "/api/network/households/{}/proxy/credentials/revoke-all",
-                f.hid
-            ),
-            json!({ "person_id": f.person_id }),
-        )
-        .await;
-    assert_eq!(status, 200, "revoke-all failed: {body}");
-    assert_eq!(body["revoked"], json!(2));
-    let (_, listed) = f
-        .admin
-        .get(&format!(
-            "/api/network/households/{}/proxy/credentials",
-            f.hid
-        ))
-        .await;
-    for row in listed["credentials"].as_array().unwrap() {
-        assert_eq!(row["revoked"], json!(true));
-    }
-    let _ = (a, b);
-}
-
-#[sqlx::test]
-async fn session_end_invalidates_its_evidence(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-    let evidence = issue_evidence(&f, id, "proxy_connect").await;
-    let (_, sessions) = f
-        .admin
-        .get(&format!("/api/network/households/{}/proxy/sessions", f.hid))
-        .await;
-    let sid = sessions["sessions"][0]["id"].as_str().unwrap();
-    let (status, _) = f
-        .admin
-        .delete(&format!(
-            "/api/network/households/{}/proxy/sessions/{sid}",
-            f.hid
-        ))
-        .await;
-    assert_eq!(status, 200);
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/evidence/introspect",
-            Some(&f.worker_bearer),
-            introspect_body(&f, &evidence),
-        )
-        .await;
-    assert_eq!(status, 403);
-}
-
-#[sqlx::test]
-async fn default_heartbeat_worker_cannot_use_proxy_introspection(pool: PgPool) {
-    let f = setup(&pool).await;
-    // A second gateway credential with the historical heartbeat-only default.
+    // A second worker credential with the historical heartbeat-only default.
     let (status, body) = f
         .admin
         .post(
@@ -1052,23 +783,102 @@ async fn default_heartbeat_worker_cannot_use_proxy_introspection(pool: PgPool) {
         )
         .await;
     assert_eq!(status, 200, "credential failed: {body}");
-    let heartbeat = body["token"].as_str().unwrap();
+    let heartbeat_only = body["token"].as_str().unwrap();
+
+    let scoped = Some(f.worker_bearer.as_str());
+    let mut wrong_household = sync_body(&f);
+    wrong_household["household_id"] = json!(f.other_hid);
+    let mut wrong_kind = sync_body(&f);
+    wrong_kind["kind"] = json!("dns");
+    for (case, bearer, body) in [
+        ("no bearer", None, sync_body(&f)),
+        ("heartbeat only", Some(heartbeat_only), sync_body(&f)),
+        ("wrong household", scoped, wrong_household),
+        ("wrong kind", scoped, wrong_kind),
+    ] {
+        assert_eq!(sync(&f, bearer, body).await.0, 401, "{case}");
+    }
+    let (status, body) = sync(&f, scoped, sync_body(&f)).await;
+    assert_eq!(status, 200, "sync failed: {body}");
+    let creds = body["credentials"].as_array().unwrap();
+    assert_eq!(creds.len(), 1);
+    assert_eq!(creds[0]["secret_hash"].as_str().unwrap().len(), 64);
+    assert!(
+        !body.to_string().contains(&evidence),
+        "raw evidence must not be listed"
+    );
+
+    // Another household and altered evidence are denied without using up the
+    // original receipt.
+    let mut wrong_household = introspect_body(&f, &evidence);
+    wrong_household["household_id"] = json!(f.other_hid);
     let (status, _) = f
         .admin
         .worker(
-            "/worker/network/proxy/credentials/sync",
-            Some(heartbeat),
-            sync_body(&f),
+            "/worker/network/proxy/evidence/introspect",
+            scoped,
+            wrong_household,
         )
         .await;
-    assert_eq!(
-        status, 401,
-        "bootstrap default must not gain the new command"
-    );
+    assert_eq!(status, 401);
+    assert_eq!(introspect(&f, &format!("{evidence} ")).await.0, 403);
 
-    // The pure mechanics still pin the secret shape and digest width.
-    let secret = proxy_auth::new_secret();
-    assert_eq!(proxy_auth::hash_secret(&secret).len(), 64);
+    let (status, body) = introspect(&f, &evidence).await;
+    assert_eq!(status, 200, "introspect failed: {body}");
+    assert_eq!(body["valid"], json!(true));
+    assert_eq!(body["credential_id"], json!(id.to_string()));
+    assert_eq!(body["person_id"], json!(f.person_id.to_string()));
+    assert_eq!(
+        introspect(&f, &evidence).await.0,
+        403,
+        "a replayed receipt must be denied"
+    );
+}
+
+#[sqlx::test]
+async fn ending_a_session_or_revoking_credentials_invalidates_evidence(pool: PgPool) {
+    let f = setup(&pool).await;
+    let base = format!("/api/network/households/{}/proxy", f.hid);
+    let (id, _) = issue_credential(&f, None).await;
+
+    // End one session.
+    let evidence = issue_evidence(&f, id, "proxy_connect").await;
+    let (_, sessions) = f.admin.get(&format!("{base}/sessions")).await;
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["revoked"], json!(false));
+    let sid = sessions["sessions"][0]["id"].as_str().unwrap();
+    let (status, _) = f.admin.delete(&format!("{base}/sessions/{sid}")).await;
+    assert_eq!(status, 200);
+    assert_denied_unconsumed(&f, &evidence).await;
+
+    // Revoke the credential: its live session ends with it.
+    let evidence = issue_evidence(&f, id, "proxy_http").await;
+    let (status, _) = f.admin.delete(&format!("{base}/credentials/{id}")).await;
+    assert_eq!(status, 200);
+    let (_, sessions) = f.admin.get(&format!("{base}/sessions")).await;
+    let rows = sessions["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["revoked"] == json!(true)));
+    assert_denied_unconsumed(&f, &evidence).await;
+
+    // Revoke everything a person holds.
+    let (a, _) = issue_credential(&f, None).await;
+    issue_credential(&f, Some(f.device_id)).await;
+    let evidence = issue_evidence(&f, a, "proxy_connect").await;
+    let (status, body) = f
+        .admin
+        .post(
+            &format!("{base}/credentials/revoke-all"),
+            json!({ "person_id": f.person_id }),
+        )
+        .await;
+    assert_eq!(status, 200, "revoke-all failed: {body}");
+    assert_eq!(body["revoked"], json!(2));
+    let (_, listed) = f.admin.get(&format!("{base}/credentials")).await;
+    let rows = listed["credentials"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["revoked"] == json!(true)));
+    assert_denied_unconsumed(&f, &evidence).await;
 }
 
 // ─── Current-scope authority ─────────────────────────────────────────────────
@@ -1196,95 +1006,61 @@ async fn binding_revoke_and_remap_preserve_audit_but_deny_old_receipt(pool: PgPo
     assert_denied_unconsumed(&f, &evidence).await;
 }
 
+/// Each lost authority on its own denies the live receipt, new evidence and the
+/// worker's credential list; restoring it makes the same receipt usable again.
 #[sqlx::test]
-async fn expired_or_revoked_credential_denies_unconsumed_receipt(pool: PgPool) {
+async fn every_lost_authority_denies_receipt_evidence_and_sync(pool: PgPool) {
     let f = setup(&pool).await;
     let (id, _) = issue_credential(&f, None).await;
     let evidence = issue_evidence(&f, id, "proxy_connect").await;
 
-    // Natural expiry with no revocation flag must deny on its own.
-    sqlx::query(
-        "UPDATE network_proxy_credentials SET created_at = $3 - interval '2 hours', expires_at = $3 WHERE household_id = $1 AND id = $2",
-    )
-    .bind(f.hid)
-    .bind(id)
-    .bind(Utc::now() - ChronoDuration::seconds(1))
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    assert_denied_unconsumed(&f, &evidence).await;
+    let lost = [
+        (
+            "assignment removed",
+            "UPDATE network_assignments SET active = false WHERE household_id = $1",
+            "UPDATE network_assignments SET active = true WHERE household_id = $1",
+        ),
+        (
+            "device shared",
+            "UPDATE network_devices SET shared = true WHERE household_id = $1",
+            "UPDATE network_devices SET shared = false WHERE household_id = $1",
+        ),
+        (
+            "enrollment generation moved",
+            "UPDATE network_device_enrollments SET generation = generation + 1 WHERE household_id = $1",
+            "UPDATE network_device_enrollments SET generation = generation - 1 WHERE household_id = $1",
+        ),
+        (
+            "credential expired",
+            "UPDATE network_proxy_credentials SET created_at = NOW() - INTERVAL '2 hours', \
+             expires_at = NOW() - INTERVAL '1 second' WHERE household_id = $1",
+            "UPDATE network_proxy_credentials SET expires_at = NOW() + INTERVAL '1 hour' \
+             WHERE household_id = $1",
+        ),
+    ];
+    for (case, lose, restore) in lost {
+        let changed = sqlx::query(lose)
+            .bind(f.hid)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1, "{case}");
+        assert_denied_unconsumed(&f, &evidence).await;
+        assert_eq!(evidence_status(&f, id).await, 409, "{case}");
+        let (status, body) = sync(&f, Some(&f.worker_bearer), sync_body(&f)).await;
+        assert_eq!(status, 200, "{case}: {body}");
+        assert_eq!(body["credentials"], json!([]), "{case}");
+        sqlx::query(restore)
+            .bind(f.hid)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let (status, body) = introspect(&f, &evidence).await;
+    assert_eq!(status, 200, "restored authority failed: {body}");
 
-    let (status, _) = f
-        .admin
-        .delete(&format!(
-            "/api/network/households/{}/proxy/credentials/{id}",
-            f.hid
-        ))
-        .await;
-    assert_eq!(status, 200);
-    assert_denied_unconsumed(&f, &evidence).await;
-}
-
-#[sqlx::test]
-async fn assignment_removal_and_shared_device_flip_deny(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
+    // The real route that ends a device enrollment.
     let evidence = issue_evidence(&f, id, "proxy_connect").await;
-
-    sqlx::query(
-        "UPDATE network_assignments SET active = false WHERE household_id = $1 AND person_id = $2 AND device_id = $3",
-    )
-    .bind(f.hid)
-    .bind(f.person_id)
-    .bind(f.device_id)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    assert_denied_unconsumed(&f, &evidence).await;
-    let (status, _) = f
-        .user
-        .post(
-            &format!("/api/network/households/{}/proxy/evidence", f.hid),
-            json!({ "credential_id": id, "command": "proxy_connect" }),
-        )
-        .await;
-    assert_eq!(status, 409, "issuance must also require a live assignment");
-
-    sqlx::query(
-        "UPDATE network_assignments SET active = true WHERE household_id = $1 AND person_id = $2 AND device_id = $3",
-    )
-    .bind(f.hid)
-    .bind(f.person_id)
-    .bind(f.device_id)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE network_devices SET shared = true WHERE household_id = $1 AND id = $2")
-        .bind(f.hid)
-        .bind(f.device_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_denied_unconsumed(&f, &evidence).await;
-    let (status, _) = f
-        .user
-        .post(
-            &format!("/api/network/households/{}/proxy/evidence", f.hid),
-            json!({ "credential_id": id, "command": "proxy_connect" }),
-        )
-        .await;
-    assert_eq!(
-        status, 409,
-        "shared-device flip must also block new evidence"
-    );
-}
-
-#[sqlx::test]
-async fn device_enrollment_end_denies_existing_and_new_evidence(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-    let evidence = issue_evidence(&f, id, "proxy_connect").await;
-
     let (status, _) = f
         .user
         .delete(&format!(
@@ -1294,33 +1070,14 @@ async fn device_enrollment_end_denies_existing_and_new_evidence(pool: PgPool) {
         .await;
     assert_eq!(status, 200, "device end failed");
     assert_denied_unconsumed(&f, &evidence).await;
-    let (status, _) = f
-        .user
-        .post(
-            &format!("/api/network/households/{}/proxy/evidence", f.hid),
-            json!({ "credential_id": id, "command": "proxy_connect" }),
-        )
-        .await;
-    assert_eq!(status, 409, "an ended enrollment must not mint evidence");
+    assert_eq!(evidence_status(&f, id).await, 409);
 }
 
 #[sqlx::test]
-async fn expired_credential_history_does_not_brick_current_sync(pool: PgPool) {
+async fn sync_ignores_expired_history_and_refuses_an_oversized_live_cohort(pool: PgPool) {
     let f = setup(&pool).await;
     let (id, _) = issue_credential(&f, None).await;
     insert_history_credentials(&f, 300, false).await;
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM network_proxy_credentials WHERE household_id = $1",
-    )
-    .bind(f.hid)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert!(
-        total > 256,
-        "historical cohort must exceed the worker import cap"
-    );
-
     let (status, body) = f
         .admin
         .worker(
@@ -1337,22 +1094,10 @@ async fn expired_credential_history_does_not_brick_current_sync(pool: PgPool) {
     let evidence = issue_evidence(&f, id, "proxy_connect").await;
     let (status, body) = introspect(&f, &evidence).await;
     assert_eq!(status, 200, "introspection failed: {body}");
-}
 
-#[sqlx::test]
-async fn oversized_live_cohort_fails_whole_sync(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (_id, _) = issue_credential(&f, None).await;
-    // 256 history rows plus the fixture's live credential = 257 live rows.
+    // 256 more live rows plus the first one is one over the worker import cap.
     insert_history_credentials(&f, 256, true).await;
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/credentials/sync",
-            Some(&f.worker_bearer),
-            sync_body(&f),
-        )
-        .await;
+    let (status, _) = sync(&f, Some(&f.worker_bearer), sync_body(&f)).await;
     assert_eq!(
         status, 503,
         "an oversized live cohort must fail the whole sync, not truncate authority"
@@ -1510,66 +1255,6 @@ async fn unlinked_legacy_credential_and_receipt_deny_closed(pool: PgPool) {
         )
         .await;
     assert_eq!(status, 409, "no identity may be reconstructed for old rows");
-}
-
-#[sqlx::test]
-async fn proof_reports_owning_credential_and_stays_household_scoped(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-    let evidence = issue_evidence(&f, id, "proxy_connect").await;
-    let (status, body) = introspect(&f, &evidence).await;
-    assert_eq!(status, 200, "introspect failed: {body}");
-    assert_eq!(body["credential_id"], json!(id.to_string()));
-    assert_eq!(body["person_id"], json!(f.person_id.to_string()));
-
-    let mut wrong_household = introspect_body(&f, &evidence);
-    wrong_household["household_id"] = json!(f.other_hid);
-    let (status, _) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/evidence/introspect",
-            Some(&f.worker_bearer),
-            wrong_household,
-        )
-        .await;
-    assert_eq!(status, 401);
-}
-
-#[sqlx::test]
-async fn enrollment_generation_drift_denies_issue_consume_and_sync(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (id, _) = issue_credential(&f, None).await;
-    let evidence = issue_evidence(&f, id, "proxy_connect").await;
-    let (_, _, enrollment_id) = origin_refs(&f).await;
-    sqlx::query(
-        "UPDATE network_device_enrollments SET generation = generation + 1 \
-         WHERE household_id = $1 AND id = $2",
-    )
-    .bind(f.hid)
-    .bind(enrollment_id)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-
-    assert_denied_unconsumed(&f, &evidence).await;
-    let (status, _) = f
-        .user
-        .post(
-            &format!("/api/network/households/{}/proxy/evidence", f.hid),
-            json!({ "credential_id": id, "command": "proxy_connect" }),
-        )
-        .await;
-    assert_eq!(status, 409, "a stale enrollment must not mint evidence");
-    let (status, body) = f
-        .admin
-        .worker(
-            "/worker/network/proxy/credentials/sync",
-            Some(&f.worker_bearer),
-            sync_body(&f),
-        )
-        .await;
-    assert_eq!(status, 200, "sync failed: {body}");
-    assert!(body["credentials"].as_array().unwrap().is_empty());
 }
 
 /// Real HTTP/PG authority with a simulated trusted TLS terminator. Parent

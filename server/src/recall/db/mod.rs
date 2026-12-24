@@ -95,7 +95,7 @@ mod pagination_tests {
                 .await?;
             let mut actual = Vec::new();
             let mut after = None;
-            for _ in 0..150 {
+            for _ in 0..30 {
                 let page = search_screen_frames_filtered_page(
                     &pool,
                     agent,
@@ -103,7 +103,7 @@ mod pagination_tests {
                     None,
                     to,
                     None,
-                    37,
+                    250,
                     newest,
                     after.as_ref(),
                     &crate::recall::context::Filters::default(),

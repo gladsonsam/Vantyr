@@ -87,7 +87,7 @@ async fn local_and_unknown_sessions_never_gain_oidc_from_account_links(pool: PgP
 }
 
 #[sqlx::test]
-async fn exact_oidc_origin_rejects_wrong_user_and_expiry(pool: PgPool) {
+async fn exact_oidc_origin_rejects_wrong_user_expiry_and_autocommit(pool: PgPool) {
     let owner = user(&pool).await;
     let other = user(&pool).await;
     let id = oidc(&pool, owner, "oidc").await;
@@ -109,13 +109,46 @@ async fn exact_oidc_origin_rejects_wrong_user_and_expiry(pool: PgPool) {
         .await
         .unwrap()
         .is_none());
+    // Outside a transaction the row lock would not outlive the lookup.
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(matches!(
+        live_oidc_origin_on_conn(&mut conn, id, owner, Utc::now()).await,
+        Err(sqlx::Error::Protocol(_))
+    ));
 }
 
 #[sqlx::test]
-async fn origin_is_immutable_and_cannot_extend_expiry(pool: PgPool) {
+async fn origin_cannot_be_malformed_promoted_changed_or_extended(pool: PgPool) {
     let owner = user(&pool).await;
+    assert!(dashboard_oidc_session_create(
+        &pool,
+        "bad",
+        owner,
+        Utc::now() + Duration::hours(1),
+        None,
+        "csrf",
+        "",
+        "subject"
+    )
+    .await
+    .is_err());
+    let invalid = sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token,authentication_method,authenticated_at) VALUES ('missing-origin',$1,NOW()+INTERVAL '1 hour','csrf','oidc',NOW())")
+        .bind(owner).execute(&pool).await.unwrap_err();
+    assert_eq!(
+        invalid.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token) VALUES ('historical',$1,NOW()+INTERVAL '1 hour','csrf')")
+        .bind(owner).execute(&pool).await.unwrap();
+    let promoted=sqlx::query("UPDATE dashboard_sessions SET authentication_method='oidc',oidc_issuer='https://idp.example/',oidc_subject='subject',authenticated_at=NOW() WHERE token_sha256_hex='historical'")
+        .execute(&pool).await.unwrap_err();
+    assert_eq!(
+        promoted.as_database_error().unwrap().code().as_deref(),
+        Some("P0001")
+    );
     let id = oidc(&pool, owner, "immutable").await;
-    for change in 0..4 {
+    let other = user(&pool).await;
+    for change in 0..5 {
         // Each error has its own implicit transaction, so later checks still run.
         let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE dashboard_sessions SET ");
         match change {
@@ -128,8 +161,11 @@ async fn origin_is_immutable_and_cannot_extend_expiry(pool: PgPool) {
             2 => {
                 query.push("expires_at=expires_at+INTERVAL '1 second'");
             }
-            _ => {
+            3 => {
                 query.push("token_sha256_hex='replacement'");
+            }
+            _ => {
+                query.push("user_id=").push_bind(other);
             }
         }
         query.push(" WHERE id=").push_bind(id);
@@ -176,37 +212,6 @@ async fn logout_and_user_revocation_do_not_revive_after_new_login(pool: PgPool) 
         .await
         .unwrap()
         .is_none());
-}
-
-#[sqlx::test]
-async fn malformed_oidc_origin_cannot_be_inserted_or_promoted(pool: PgPool) {
-    let owner = user(&pool).await;
-    assert!(dashboard_oidc_session_create(
-        &pool,
-        "bad",
-        owner,
-        Utc::now() + Duration::hours(1),
-        None,
-        "csrf",
-        "",
-        "subject"
-    )
-    .await
-    .is_err());
-    let invalid = sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token,authentication_method,authenticated_at) VALUES ('missing-origin',$1,NOW()+INTERVAL '1 hour','csrf','oidc',NOW())")
-        .bind(owner).execute(&pool).await.unwrap_err();
-    assert_eq!(
-        invalid.as_database_error().unwrap().code().as_deref(),
-        Some("23514")
-    );
-    sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token) VALUES ('historical',$1,NOW()+INTERVAL '1 hour','csrf')")
-        .bind(owner).execute(&pool).await.unwrap();
-    let promoted=sqlx::query("UPDATE dashboard_sessions SET authentication_method='oidc',oidc_issuer='https://idp.example/',oidc_subject='subject',authenticated_at=NOW() WHERE token_sha256_hex='historical'")
-        .execute(&pool).await.unwrap_err();
-    assert_eq!(
-        promoted.as_database_error().unwrap().code().as_deref(),
-        Some("P0001")
-    );
 }
 
 struct AbortTask(tokio::task::AbortHandle);
@@ -335,30 +340,9 @@ async fn origin_share_lock_serializes_logout_until_decision_commits(pool: PgPool
         .is_none());
 }
 
-#[sqlx::test]
-async fn origin_lookup_refuses_autocommit_without_retained_lock(pool: PgPool) {
-    let owner = user(&pool).await;
-    let id = oidc(&pool, owner, "autocommit").await;
-    let mut conn = pool.acquire().await.unwrap();
-    assert!(matches!(
-        live_oidc_origin_on_conn(&mut conn, id, owner, Utc::now()).await,
-        Err(sqlx::Error::Protocol(_))
-    ));
-}
-
 #[sqlx::test(migrations = false)]
 async fn upgrade_preserves_legacy_dashboard_access_without_oidc_promotion(pool: PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            all.iter()
-                .filter(|migration| migration.version <= 88)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    before.run(&pool).await.unwrap();
+    let all = crate::test_support::migrate_only(&pool, |version| version <= 88).await;
     let owner = user(&pool).await;
     sqlx::query("INSERT INTO dashboard_sessions (token_sha256_hex,user_id,expires_at,csrf_token) VALUES ('pre-origin',$1,NOW()+INTERVAL '1 hour','csrf')")
         .bind(owner).execute(&pool).await.unwrap();

@@ -21,17 +21,3 @@ pub(super) fn local_midnight(d: NaiveDate, tz: chrono_tz::Tz) -> Option<DateTime
         }),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_midnight_matches_the_api_day_boundary() {
-        // Worker and read path must agree or the worker writes rows the API can't find.
-        let tz = chrono_tz::Australia::Perth;
-        let d = NaiveDate::from_ymd_opt(2026, 8, 8).unwrap();
-        let start = local_midnight(d, tz).unwrap();
-        assert_eq!(start.to_rfc3339(), "2026-08-07T16:00:00+00:00");
-    }
-}

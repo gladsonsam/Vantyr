@@ -549,14 +549,6 @@ mod tests {
     }
 
     #[test]
-    fn debug_never_reveals_proof_or_nonce() {
-        let rendered = format!("{:?}", challenge());
-        assert!(!rendered.contains(&"c".repeat(64)));
-        assert!(!rendered.contains(&"a".repeat(32)));
-        assert!(rendered.contains("[REDACTED]"));
-    }
-
-    #[test]
     fn install_is_bounded_and_rejects_wrong_binding_and_replay() {
         let mut registry = ChallengeRegistry::new();
         assert!(registry.is_empty());

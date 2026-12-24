@@ -120,41 +120,21 @@ mod day_tests {
     }
 
     #[test]
-    fn utc_day_is_midnight_to_midnight() {
-        let (start, end) = day("2026-08-08", chrono_tz::UTC);
-        assert_eq!(start.to_rfc3339(), "2026-08-08T00:00:00+00:00");
-        assert_eq!(end.to_rfc3339(), "2026-08-09T00:00:00+00:00");
-    }
-
-    #[test]
-    fn perth_day_starts_eight_hours_before_utc_midnight() {
-        // The bug this fixes: a UTC+8 user's day used to run 08:00–08:00 UTC-shifted.
-        let (start, end) = day("2026-08-08", chrono_tz::Australia::Perth);
-        assert_eq!(start.to_rfc3339(), "2026-08-07T16:00:00+00:00");
-        assert_eq!(end.to_rfc3339(), "2026-08-08T16:00:00+00:00");
-        assert_eq!((end - start).num_hours(), 24);
-    }
-
-    #[test]
-    fn western_zone_day_starts_after_utc_midnight() {
-        let (start, end) = day("2026-08-08", chrono_tz::America::New_York);
-        assert_eq!(start.to_rfc3339(), "2026-08-08T04:00:00+00:00");
-        assert_eq!(end.to_rfc3339(), "2026-08-09T04:00:00+00:00");
-    }
-
-    #[test]
-    fn spring_forward_day_is_23_hours_and_never_empty() {
-        // US DST starts 2026-03-08; the local day is 23h long.
-        let (start, end) = day("2026-03-08", chrono_tz::America::New_York);
-        assert!(start < end, "range must be non-empty across a DST gap");
-        assert_eq!((end - start).num_hours(), 23);
-    }
-
-    #[test]
-    fn fall_back_day_is_25_hours() {
-        // US DST ends 2026-11-01; the local day is 25h long.
-        let (start, end) = day("2026-11-01", chrono_tz::America::New_York);
-        assert_eq!((end - start).num_hours(), 25);
+    fn a_day_runs_from_local_midnight_to_local_midnight() {
+        use chrono_tz::{America::New_York, Australia::Perth, UTC};
+        for (date, tz, from, to) in [
+            ("2026-08-08", UTC, "2026-08-08T00", "2026-08-09T00"),
+            // The bug this fixes: a UTC+8 user's day used to run 08:00–08:00 UTC-shifted.
+            ("2026-08-08", Perth, "2026-08-07T16", "2026-08-08T16"),
+            ("2026-08-08", New_York, "2026-08-08T04", "2026-08-09T04"),
+            // US DST starts on 8 March (23 hours) and ends on 1 November (25 hours).
+            ("2026-03-08", New_York, "2026-03-08T05", "2026-03-09T04"),
+            ("2026-11-01", New_York, "2026-11-01T04", "2026-11-02T05"),
+        ] {
+            let (start, end) = day(date, tz);
+            assert_eq!(start.to_rfc3339(), format!("{from}:00:00+00:00"));
+            assert_eq!(end.to_rfc3339(), format!("{to}:00:00+00:00"));
+        }
     }
 
     #[test]

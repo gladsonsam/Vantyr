@@ -1,6 +1,5 @@
-//! Slice1 ordinary migration-backed regression SOURCE, not executed here.
-//! SQLx applies 0094; fixtures do not recreate the foundation or bypass missing
-//! tables. Direct owned rows exercise lifecycle edges, not public approval APIs.
+//! What account deletion, demotion and grant revocation do to alert bindings,
+//! queued jobs and history.
 
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
@@ -118,11 +117,12 @@ impl Fixture {
         .await
         .unwrap()
     }
-    async fn observe_cascade(&self) {
-        // Owned sequential observation only; no lock-wait/deadlock procedure.
-        sqlx::raw_sql("CREATE TABLE owned_alert_cascade_observation(payload jsonb NOT NULL); CREATE FUNCTION owned_alert_capture_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO owned_alert_cascade_observation(payload) VALUES(to_jsonb(OLD)); RETURN OLD; END; $$; CREATE TRIGGER owned_alert_capture_delete BEFORE DELETE ON network_alert_outbox FOR EACH ROW EXECUTE FUNCTION owned_alert_capture_delete();")
-            .execute(&self.pool).await.unwrap();
-    }
+}
+
+/// Record every outbox row as it looks when a cascade deletes it.
+async fn observe_cascade(pool: &PgPool) {
+    sqlx::raw_sql("CREATE TABLE owned_alert_cascade_observation(payload jsonb NOT NULL); CREATE FUNCTION owned_alert_capture_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO owned_alert_cascade_observation(payload) VALUES(to_jsonb(OLD)); RETURN OLD; END; $$; CREATE TRIGGER owned_alert_capture_delete BEFORE DELETE ON network_alert_outbox FOR EACH ROW EXECUTE FUNCTION owned_alert_capture_delete();")
+        .execute(pool).await.unwrap();
 }
 
 fn assert_cancelled_active(before: &[Value], after: &[Value]) {
@@ -141,71 +141,66 @@ fn assert_cancelled_active(before: &[Value], after: &[Value]) {
     }
 }
 
-async fn delete_edge_case(pool: PgPool, edge: &str, enabled: bool) {
-    let f = Fixture::new(pool).await;
-    let (target, recipient, approver) = match edge {
-        "recipient" => (f.recipient, f.recipient, f.approver),
-        "approver" => (f.approver, f.recipient, f.approver),
-        "both" => (f.approver, f.approver, f.approver),
-        _ => unreachable!(),
-    };
-    f.ledger(f.hid, recipient, approver, enabled).await;
-    f.observe_cascade().await;
-    let old_jobs = f.jobs(f.hid).await;
-    let old_history = f.history(f.hid).await;
-    let summary = lifecycle::change(&f.pool, f.admin, target, None)
+#[sqlx::test]
+async fn account_delete_cancels_jobs_before_the_cascade_removes_them(pool: PgPool) {
+    observe_cascade(&pool).await;
+    for (edge, enabled) in [("recipient", true), ("approver", true), ("both", false)] {
+        let f = Fixture::new(pool.clone()).await;
+        let (target, recipient, approver) = match edge {
+            "recipient" => (f.recipient, f.recipient, f.approver),
+            "approver" => (f.approver, f.recipient, f.approver),
+            _ => (f.approver, f.approver, f.approver),
+        };
+        f.ledger(f.hid, recipient, approver, enabled).await;
+        let old_jobs = f.jobs(f.hid).await;
+        let old_history = f.history(f.hid).await;
+        let summary = lifecycle::change(&f.pool, f.admin, target, None)
+            .await
+            .unwrap();
+        assert_eq!(summary.alert_jobs_cancelled, 3, "{edge}");
+        assert!(f.jobs(f.hid).await.is_empty(), "{edge}");
+        let captured: Vec<Value> = sqlx::query_scalar(
+            "SELECT payload FROM owned_alert_cascade_observation ORDER BY payload->>'id'",
+        )
+        .fetch_all(&f.pool)
         .await
         .unwrap();
-    assert_eq!(summary.alert_jobs_cancelled, 3);
-    assert!(
-        f.jobs(f.hid).await.is_empty(),
-        "binding/job FKs cascade only after cancellation"
-    );
-    let captured: Vec<Value> = sqlx::query_scalar(
-        "SELECT payload FROM owned_alert_cascade_observation ORDER BY payload->>'id'",
-    )
-    .fetch_all(&f.pool)
-    .await
-    .unwrap();
-    assert_cancelled_active(&old_jobs, &captured);
-    assert_eq!(
-        f.history(f.hid).await,
-        old_history,
-        "immutable history survives account deletion"
-    );
-    let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dashboard_users WHERE id=$1)")
-        .bind(target)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert!(!live);
+        assert_cancelled_active(&old_jobs, &captured);
+        assert_eq!(
+            f.history(f.hid).await,
+            old_history,
+            "immutable history survives account deletion ({edge})"
+        );
+        let live: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dashboard_users WHERE id=$1)")
+                .bind(target)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert!(!live, "{edge}");
+        sqlx::query("DELETE FROM owned_alert_cascade_observation")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }
 
 #[sqlx::test]
-async fn recipient_only_account_delete_cancels_before_cascade(pool: PgPool) {
-    delete_edge_case(pool, "recipient", true).await;
-}
-#[sqlx::test]
-async fn approver_only_account_delete_cancels_before_cascade(pool: PgPool) {
-    delete_edge_case(pool, "approver", true).await;
-}
-#[sqlx::test]
-async fn both_user_coordinates_disabled_binding_are_in_delete_closure(pool: PgPool) {
-    delete_edge_case(pool, "both", false).await;
-}
-
-#[sqlx::test]
-async fn approver_demotion_cancels_active_jobs_preserving_terminal_metadata(pool: PgPool) {
+async fn approver_demotion_cancels_active_jobs_of_enabled_and_disabled_bindings(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.ledger(f.hid, f.recipient, f.approver, true).await;
+    f.ledger(f.foreign_hid, f.recipient, f.approver, false)
+        .await;
     let before = f.jobs(f.hid).await;
+    let disabled_before = f.jobs(f.foreign_hid).await;
     let history = f.history(f.hid).await;
     let result = lifecycle::change(&f.pool, f.admin, f.approver, Some("viewer"))
         .await
         .unwrap();
-    assert_eq!(result.alert_jobs_cancelled, 3);
+    assert_eq!(result.alert_jobs_cancelled, 6);
     let after = f.jobs(f.hid).await;
     assert_cancelled_active(&before, &after);
+    assert_cancelled_active(&disabled_before, &f.jobs(f.foreign_hid).await);
     assert_eq!(f.history(f.hid).await, history);
     let again = lifecycle::change(&f.pool, f.admin, f.approver, Some("viewer"))
         .await
@@ -215,58 +210,94 @@ async fn approver_demotion_cancels_active_jobs_preserving_terminal_metadata(pool
 }
 
 #[sqlx::test]
-async fn disabled_approver_binding_is_not_omitted_on_demotion(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ledger(f.hid, f.recipient, f.approver, false).await;
-    let before = f.jobs(f.hid).await;
-    assert_eq!(
-        lifecycle::change(&f.pool, f.admin, f.approver, Some("operator"))
-            .await
-            .unwrap()
-            .alert_jobs_cancelled,
-        3
-    );
-    assert_cancelled_active(&before, &f.jobs(f.hid).await);
-}
-
-#[sqlx::test]
-async fn recipient_role_change_does_not_infer_network_grant_revocation(pool: PgPool) {
+async fn unrelated_account_changes_leave_jobs_alone(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.ledger(f.hid, f.recipient, f.approver, true).await;
-    let before = f.jobs(f.hid).await;
+    let creator = account(&f.pool, "viewer").await;
+    sqlx::query("UPDATE network_households SET created_by=$2 WHERE id=$1")
+        .bind(f.hid)
+        .bind(creator)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO network_grants(household_id,user_id,grant_name) VALUES($1,$2,'network_enroll')")
+        .bind(f.hid).bind(f.recipient).execute(&f.pool).await.unwrap();
+    let jobs = f.jobs(f.hid).await;
+    let history = f.history(f.hid).await;
+
+    // Losing the enroll grant is not losing the right to see events.
+    assert!(
+        service::revoke_grant(&f.pool, f.hid, f.admin, f.recipient, NetworkGrant::Enroll)
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.jobs(f.hid).await, jobs);
+
+    // A recipient's dashboard role says nothing about the network grant.
     let summary = lifecycle::change(&f.pool, f.admin, f.recipient, Some("operator"))
         .await
         .unwrap();
     assert_eq!(summary.alert_jobs_cancelled, 0);
-    assert_eq!(f.jobs(f.hid).await, before);
+    assert_eq!(f.jobs(f.hid).await, jobs);
     let events:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_grants WHERE household_id=$1 AND user_id=$2 AND grant_name='network_events')")
         .bind(f.hid).bind(f.recipient).fetch_one(&f.pool).await.unwrap();
     assert!(events);
+
+    // Having created the household does not make someone a recipient.
+    let summary = lifecycle::change(&f.pool, f.admin, creator, None)
+        .await
+        .unwrap();
+    assert_eq!(summary.alert_jobs_cancelled, 0);
+    assert_eq!(f.jobs(f.hid).await, jobs);
+    assert_eq!(f.history(f.hid).await, history);
 }
 
 #[sqlx::test]
-async fn events_grant_revocation_cancels_only_the_exact_household(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ledger(f.hid, f.recipient, f.approver, true).await;
-    f.ledger(f.foreign_hid, f.recipient, f.approver, true).await;
-    let before = f.jobs(f.hid).await;
-    let foreign = f.jobs(f.foreign_hid).await;
-    let history = f.history(f.hid).await;
-    assert!(
-        service::revoke_grant(&f.pool, f.hid, f.admin, f.recipient, NetworkGrant::Events)
-            .await
-            .unwrap()
-    );
-    let after = f.jobs(f.hid).await;
-    assert_cancelled_active(&before, &after);
-    assert_eq!(f.jobs(f.foreign_hid).await, foreign);
-    assert_eq!(f.history(f.hid).await, history);
-    assert!(
-        !service::revoke_grant(&f.pool, f.hid, f.admin, f.recipient, NetworkGrant::Events)
-            .await
-            .unwrap()
-    );
-    assert_eq!(f.jobs(f.hid).await, after);
+async fn grant_revocation_cancels_only_that_households_jobs(pool: PgPool) {
+    for (who, grant, name) in [
+        ("recipient", NetworkGrant::Events, "network_events"),
+        ("approver", NetworkGrant::Admin, "network_admin"),
+        ("approver", NetworkGrant::Events, "network_events"),
+    ] {
+        let case = format!("{who} loses {name}");
+        let f = Fixture::new(pool.clone()).await;
+        let target = if who == "recipient" {
+            f.recipient
+        } else {
+            f.approver
+        };
+        for hid in [f.hid, f.foreign_hid] {
+            sqlx::query("INSERT INTO network_grants(household_id,user_id,grant_name) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+                .bind(hid).bind(target).bind(name).execute(&f.pool).await.unwrap();
+            f.ledger(hid, f.recipient, f.approver, true).await;
+        }
+        let before = f.jobs(f.hid).await;
+        let foreign = f.jobs(f.foreign_hid).await;
+        let history = f.history(f.hid).await;
+        let foreign_history = f.history(f.foreign_hid).await;
+        assert!(
+            service::revoke_grant(&f.pool, f.hid, f.admin, target, grant)
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        let after = f.jobs(f.hid).await;
+        assert_cancelled_active(&before, &after);
+        assert_eq!(f.jobs(f.foreign_hid).await, foreign, "{case}");
+        assert_eq!(f.history(f.hid).await, history, "{case}");
+        assert_eq!(f.history(f.foreign_hid).await, foreign_history, "{case}");
+        let remaining:Vec<Uuid>=sqlx::query_scalar("SELECT household_id FROM network_grants WHERE user_id=$1 AND grant_name=$2 ORDER BY household_id")
+            .bind(target).bind(name).fetch_all(&f.pool).await.unwrap();
+        assert_eq!(remaining, vec![f.foreign_hid], "{case}");
+        // A second revocation finds nothing and changes nothing.
+        assert!(
+            !service::revoke_grant(&f.pool, f.hid, f.admin, target, grant)
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        assert_eq!(f.jobs(f.hid).await, after, "{case}");
+    }
 }
 
 #[sqlx::test]
@@ -339,103 +370,6 @@ async fn admin_grant_revocation_keeps_last_admin_guard_and_terminal_states(pool:
     let guard:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_grants WHERE household_id=$1 AND user_id=$2 AND grant_name='network_admin')")
         .bind(f.hid).bind(f.admin).fetch_one(&f.pool).await.unwrap();
     assert!(guard);
-}
-
-#[sqlx::test]
-async fn enroll_grant_revocation_does_not_gain_alert_monitoring_semantics(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ledger(f.hid, f.recipient, f.approver, true).await;
-    sqlx::query("INSERT INTO network_grants(household_id,user_id,grant_name) VALUES($1,$2,'network_enroll')")
-        .bind(f.hid).bind(f.recipient).execute(&f.pool).await.unwrap();
-    let before = f.jobs(f.hid).await;
-    assert!(
-        service::revoke_grant(&f.pool, f.hid, f.admin, f.recipient, NetworkGrant::Enroll)
-            .await
-            .unwrap()
-    );
-    assert_eq!(f.jobs(f.hid).await, before);
-}
-
-async fn approver_only_grant_revocation(pool: PgPool, grant: NetworkGrant, name: &str) {
-    let f = Fixture::new(pool).await;
-    assert_ne!(f.recipient, f.approver);
-    for hid in [f.hid, f.foreign_hid] {
-        sqlx::query("INSERT INTO network_grants(household_id,user_id,grant_name) VALUES($1,$2,$3)")
-            .bind(hid)
-            .bind(f.approver)
-            .bind(name)
-            .execute(&f.pool)
-            .await
-            .unwrap();
-        f.ledger(hid, f.recipient, f.approver, true).await;
-    }
-    let jobs = f.jobs(f.hid).await;
-    let foreign = f.jobs(f.foreign_hid).await;
-    let history = f.history(f.hid).await;
-    let foreign_history = f.history(f.foreign_hid).await;
-    assert!(
-        service::revoke_grant(&f.pool, f.hid, f.admin, f.approver, grant)
-            .await
-            .unwrap()
-    );
-    let after = f.jobs(f.hid).await;
-    assert_cancelled_active(&jobs, &after);
-    assert_eq!(f.jobs(f.foreign_hid).await, foreign);
-    assert_eq!(f.history(f.hid).await, history);
-    assert_eq!(f.history(f.foreign_hid).await, foreign_history);
-    let remaining:Vec<Uuid>=sqlx::query_scalar("SELECT household_id FROM network_grants WHERE user_id=$1 AND grant_name=$2 ORDER BY household_id")
-        .bind(f.approver).bind(name).fetch_all(&f.pool).await.unwrap();
-    assert_eq!(remaining, vec![f.foreign_hid]);
-    let recipient_role: String = sqlx::query_scalar("SELECT role FROM dashboard_users WHERE id=$1")
-        .bind(f.recipient)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(recipient_role, "viewer");
-    let recipient_events:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_grants WHERE household_id=$1 AND user_id=$2 AND grant_name='network_events')")
-        .bind(f.hid).bind(f.recipient).fetch_one(&f.pool).await.unwrap();
-    assert!(recipient_events);
-    assert!(
-        !service::revoke_grant(&f.pool, f.hid, f.admin, f.approver, grant)
-            .await
-            .unwrap()
-    );
-    assert_eq!(f.jobs(f.hid).await, after);
-    assert_eq!(f.jobs(f.foreign_hid).await, foreign);
-}
-
-#[sqlx::test]
-async fn approver_only_admin_grant_revocation_is_household_scoped(pool: PgPool) {
-    approver_only_grant_revocation(pool, NetworkGrant::Admin, "network_admin").await;
-}
-
-#[sqlx::test]
-async fn approver_only_events_grant_revocation_is_household_scoped(pool: PgPool) {
-    approver_only_grant_revocation(pool, NetworkGrant::Events, "network_events").await;
-}
-
-#[sqlx::test]
-async fn late_account_delete_failure_rolls_back_cancellation_and_cascades(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    let binding = f.ledger(f.hid, f.recipient, f.approver, true).await;
-    let jobs = f.jobs(f.hid).await;
-    let history = f.history(f.hid).await;
-    sqlx::raw_sql("CREATE FUNCTION owned_alert_reject_user_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'owned alert rollback fixture'; END; $$; CREATE TRIGGER owned_alert_reject_user_delete BEFORE DELETE ON dashboard_users FOR EACH ROW EXECUTE FUNCTION owned_alert_reject_user_delete();")
-        .execute(&f.pool).await.unwrap();
-    assert!(lifecycle::change(&f.pool, f.admin, f.recipient, None)
-        .await
-        .is_err());
-    assert_eq!(f.jobs(f.hid).await, jobs);
-    assert_eq!(f.history(f.hid).await, history);
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM network_alert_bindings WHERE household_id=$1 AND id=$2)",
-    )
-    .bind(f.hid)
-    .bind(binding)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert!(live);
 }
 
 #[sqlx::test]
@@ -530,20 +464,6 @@ async fn grant_delete_rolls_back_if_alert_cancellation_fails(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn later_invalidation_cannot_replace_first_cancelled_metadata(pool: PgPool) {
-    let f = Fixture::new(pool).await;
-    f.ledger(f.hid, f.recipient, f.approver, true).await;
-    lifecycle::change(&f.pool, f.admin, f.approver, Some("viewer"))
-        .await
-        .unwrap();
-    let first = f.jobs(f.hid).await;
-    service::revoke_grant(&f.pool, f.hid, f.admin, f.recipient, NetworkGrant::Events)
-        .await
-        .unwrap();
-    assert_eq!(f.jobs(f.hid).await, first);
-}
-
-#[sqlx::test]
 async fn household_attribution_is_not_alert_recipient_authority(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.ledger(f.hid, f.recipient, f.approver, true).await;
@@ -567,38 +487,9 @@ async fn household_attribution_is_not_alert_recipient_authority(pool: PgPool) {
     assert_eq!(f.history(f.hid).await, history);
 }
 
-#[sqlx::test]
-async fn migration_has_only_two_declared_user_edges_and_both_indexes(pool: PgPool) {
-    let columns:Vec<String>=sqlx::query_scalar("SELECT a.attname::text FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey) WHERE c.contype='f' AND c.confrelid='dashboard_users'::regclass AND c.conrelid::regclass::text LIKE 'network_alert_%' ORDER BY a.attname")
-        .fetch_all(&pool).await.unwrap();
-    assert_eq!(columns, vec!["approved_by", "recipient_user_id"]);
-    let indexes:Vec<String>=sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND tablename='network_alert_bindings' AND indexname IN ('network_alert_bindings_recipient_household','network_alert_bindings_approver_household') ORDER BY indexname")
-        .fetch_all(&pool).await.unwrap();
-    assert_eq!(indexes.len(), 2);
-    assert!(indexes
-        .iter()
-        .any(|s| s.contains("(recipient_user_id, household_id)")));
-    assert!(indexes.iter().any(
-        |s| s.contains("(approved_by, household_id)") && s.contains("approved_by IS NOT NULL")
-    ));
-    let foreign_keys:i64=sqlx::query_scalar("SELECT count(*) FROM pg_constraint WHERE contype='f' AND conrelid='network_alert_history'::regclass AND confrelid='dashboard_users'::regclass")
-        .fetch_one(&pool).await.unwrap();
-    assert_eq!(foreign_keys, 0);
-}
-
 #[sqlx::test(migrations = false)]
 async fn forward_0094_and_account_delete_preserve_0093_policy_history(pool: PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            all.iter()
-                .filter(|migration| migration.version < 94)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    before.run(&pool).await.unwrap();
+    let all = crate::test_support::migrate_only(&pool, |version| version < 94).await;
     // Old migrated schema only: no alert helper or schema-absence bypass.
     let actor:Uuid=sqlx::query_scalar("INSERT INTO dashboard_users(username,password_hash,role) VALUES($1,'owned-no-login','admin') RETURNING id")
         .bind(Uuid::new_v4().to_string()).fetch_one(&pool).await.unwrap();

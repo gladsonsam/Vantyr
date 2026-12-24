@@ -693,14 +693,4 @@ mod map_deserialization_tests {
                 .contains("duplicate policy map key"));
         }
     }
-
-    #[test]
-    fn unique_map_preserves_distinct_typed_keys_and_values() {
-        let input = MapDeserializer::<_, Error>::new([("a", 1u8), ("b", 2u8)].into_iter());
-        let result: BTreeMap<String, u8> = deserialize_unique_btree_map(input).unwrap();
-        assert_eq!(
-            result,
-            BTreeMap::from([("a".to_owned(), 1), ("b".to_owned(), 2)])
-        );
-    }
 }

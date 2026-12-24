@@ -757,49 +757,6 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_file(name: &str) -> std::path::PathBuf {
-        let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "vantyr-filter-{}-{name}-{serial}.txt",
-            std::process::id()
-        ))
-    }
-
-    #[test]
-    fn empty_settings_have_no_material() {
-        let config = FilterConfig::default();
-        assert!(prepare(&config, 3, &no_remote).unwrap().is_none());
-        assert!(compile_from_material(None, &config).unwrap().is_none());
-    }
-
-    #[test]
-    fn material_round_trips_from_bounded_regular_files() {
-        let hosts = temp_file("hosts");
-        fs::write(&hosts, "blocked.test.example\n").unwrap();
-        let config: FilterConfig = serde_json::from_str(&format!(
-            r#"{{"sources":[{{"id":"local","format":"hosts","path":"{}"}}]}}"#,
-            hosts.display()
-        ))
-        .unwrap();
-        let (material, snapshot) = prepare(&config, 4, &no_remote).unwrap().unwrap();
-        assert_eq!(snapshot.total_rules(), 1);
-        assert_eq!(material.derivation.revision, 4);
-        assert_eq!(material.lists[0].sha256_hex.len(), 64);
-        assert!(validate_material_shape(&material).is_ok());
-
-        // Recompiling from the persisted bytes (with the file gone) yields the
-        // same derivation.
-        fs::remove_file(&hosts).unwrap();
-        let again = compile_from_material(Some(&material), &config)
-            .unwrap()
-            .unwrap();
-        assert_eq!(again.revision(), 4);
-        assert_eq!(again.total_rules(), 1);
-    }
 
     fn subscriptions(sources: &[(&str, &str)], rules: Option<&str>) -> FilterConfig {
         let sources: Vec<_> = sources

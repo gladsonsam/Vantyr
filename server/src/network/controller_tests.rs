@@ -1031,7 +1031,7 @@ fn scope_of(row: &ConnectionRow) -> CredentialScope {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn http_admin_session_grants_csrf_and_cross_household_are_enforced(pool: PgPool) {
+async fn session_grants_csrf_household_and_custody_are_enforced(pool: PgPool) {
     let (base, _server) = spawn_router(pool.clone(), None).await;
     let admin = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, admin, "admin").await;
@@ -1095,6 +1095,25 @@ async fn http_admin_session_grants_csrf_and_cross_household_are_enforced(pool: P
         403
     );
 
+    // Past those checks, a server without credential custody refuses: custody is
+    // checked before validation and TLS, so nothing is contacted or stored.
+    let (status, body) = http
+        .post(
+            &controllers_path(hid),
+            create_body(
+                "https://127.0.0.1:1/proxy/network/integration",
+                API_KEY,
+                &[],
+                None,
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(status, 503, "no custody must disable mutations: {body}");
+    assert_eq!(body["code"], json!("controller_custody_unavailable"));
+    assert!(!body.to_string().contains(API_KEY));
+    assert_eq!(connection_count(&pool, hid).await, 0);
+
     // A network_events-only grant is not an admin grant for either read or write.
     let events_user = insert_user(&pool, "events", "viewer").await;
     grant(&http, hid, events_user, "network_events").await;
@@ -1135,34 +1154,6 @@ async fn http_admin_session_grants_csrf_and_cross_household_are_enforced(pool: P
         403,
         "cross-household access must be denied"
     );
-    assert_eq!(connection_count(&pool, hid).await, 0);
-}
-
-#[sqlx::test]
-async fn custody_unavailable_returns_503_and_writes_nothing(pool: PgPool) {
-    let (base, _server) = spawn_router(pool.clone(), None).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-
-    // connect() checks custody before validation/TLS, so an unconfigured server
-    // neither opens a network connection nor persists a stored credential.
-    let (status, body) = http
-        .post(
-            &controllers_path(hid),
-            create_body(
-                "https://127.0.0.1:1/proxy/network/integration",
-                API_KEY,
-                &[],
-                None,
-                false,
-            ),
-        )
-        .await;
-    assert_eq!(status, 503, "no custody must disable mutations: {body}");
-    assert_eq!(body["code"], json!("controller_custody_unavailable"));
-    assert!(!body.to_string().contains(API_KEY));
     assert_eq!(connection_count(&pool, hid).await, 0);
 }
 
@@ -1245,32 +1236,9 @@ async fn local_tls_connect_persists_encrypted_credential_only(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn untrusted_tls_create_fails_without_row(pool: PgPool) {
-    let fake = FakeController::start(FakeControllerOptions::default()).await;
-    let custody = PrivateCustody::new();
-    let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
-    let (base, _server) = spawn_router(pool.clone(), Some(store)).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-
-    // No pinned CA: the self-signed fixture must fail verification.
-    let (status, body) = http
-        .post(
-            &controllers_path(hid),
-            create_body(&fake.base, API_KEY, &[SITE_A], None, true),
-        )
-        .await;
-    assert_eq!(status, 503, "untrusted TLS must fail: {body}");
-    assert_eq!(body["code"], json!("controller_unavailable"));
-    assert!(!body.to_string().contains(API_KEY));
-    assert_eq!(connection_count(&pool, hid).await, 0);
-}
-
-#[sqlx::test]
-async fn auth_denied_create_fails_without_row(pool: PgPool) {
-    let fake = FakeController::start(FakeControllerOptions {
+async fn failed_connects_store_nothing(pool: PgPool) {
+    let trusted = FakeController::start(FakeControllerOptions::default()).await;
+    let denying = FakeController::start(FakeControllerOptions {
         info_status: 401,
         ..FakeControllerOptions::default()
     })
@@ -1283,20 +1251,30 @@ async fn auth_denied_create_fails_without_row(pool: PgPool) {
     let http = Http::new(&base, token, csrf);
     let hid = bootstrap_as(&http, "Home").await;
 
-    let (status, body) = http
-        .post(
-            &controllers_path(hid),
-            create_body(&fake.base, API_KEY, &[SITE_A], Some(&fake.ca_pem), true),
-        )
-        .await;
-    assert_eq!(status, 503, "auth denial must fail: {body}");
-    assert_eq!(body["code"], json!("controller_auth_denied"));
-    assert!(!body.to_string().contains(API_KEY));
-    assert_eq!(connection_count(&pool, hid).await, 0);
+    for (fake, ca, code) in [
+        // No pinned CA: the self-signed fixture must fail verification.
+        (&trusted, None, "controller_unavailable"),
+        (
+            &denying,
+            Some(denying.ca_pem.as_str()),
+            "controller_auth_denied",
+        ),
+    ] {
+        let (status, body) = http
+            .post(
+                &controllers_path(hid),
+                create_body(&fake.base, API_KEY, &[SITE_A], ca, true),
+            )
+            .await;
+        assert_eq!(status, 503, "{code}: {body}");
+        assert_eq!(body["code"], json!(code));
+        assert!(!body.to_string().contains(API_KEY));
+        assert_eq!(connection_count(&pool, hid).await, 0);
+    }
 }
 
 #[sqlx::test]
-async fn empty_selection_is_discovery_only_and_denies_networks_and_put(pool: PgPool) {
+async fn site_selection_denies_unselected_sites_and_fences_revision_and_origin(pool: PgPool) {
     let fake = FakeController::start(FakeControllerOptions::default()).await;
     let custody = PrivateCustody::new();
     let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
@@ -1312,7 +1290,7 @@ async fn empty_selection_is_discovery_only_and_denies_networks_and_put(pool: PgP
             create_body(&fake.base, API_KEY, &[], Some(&fake.ca_pem), true),
         )
         .await;
-    assert_eq!(status, 200, "discovery-only connect failed: {out}");
+    assert_eq!(status, 200, "connect failed: {out}");
     let cid = Uuid::parse_str(out["connection"]["id"].as_str().unwrap()).unwrap();
     let row = connection_row(&pool, hid, cid).await.unwrap();
     assert!(row.site_allowlist.as_array().unwrap().is_empty());
@@ -1355,27 +1333,6 @@ async fn empty_selection_is_discovery_only_and_denies_networks_and_put(pool: PgP
         "no IO for denied site"
     );
     assert_eq!(fake.count("PUT", ""), 0);
-}
-
-#[sqlx::test]
-async fn select_sites_fences_revision_origin_and_credential(pool: PgPool) {
-    let fake = FakeController::start(FakeControllerOptions::default()).await;
-    let custody = PrivateCustody::new();
-    let store = Arc::new(ControllerCredentialStore::open_managed(custody.path(), &[]).unwrap());
-    let (base, _server) = spawn_router(pool.clone(), Some(store)).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-
-    let (status, out) = http
-        .post(
-            &controllers_path(hid),
-            create_body(&fake.base, API_KEY, &[], Some(&fake.ca_pem), true),
-        )
-        .await;
-    assert_eq!(status, 200, "connect failed: {out}");
-    let cid = Uuid::parse_str(out["connection"]["id"].as_str().unwrap()).unwrap();
 
     // Select a discovered site under revision 1 using the stored credential.
     let (status, out) = http

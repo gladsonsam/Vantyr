@@ -86,7 +86,7 @@ trust-install field and no HTTP API in this crate.
 `InspectionRuntime::from_signer_test_seam` and
 `ProxyServer::start_with_test_tls` exist only for real loopback TLS tests. They
 inject an in-memory CA and explicit upstream trust anchors. The binary,
-`start()` and `start_with()` never call them. Tests under `tests/inspection.rs`
+`start()` and `start_with()` never call them. Tests in `tests/it/inspection.rs`
 verify the issued chain against a client trusting only the unique inspection
 CA, bad cert/hostname pre-200 failure with zero origin HTTP, no fallback on
 leaf failure, SNI/inner-Host escape rejection, credential stripping, raw

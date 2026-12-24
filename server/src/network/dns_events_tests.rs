@@ -617,7 +617,14 @@ async fn search_filters_and_pagination(pool: PgPool) {
     let gid = create_gateway(&http, hid, "dns").await;
     let cred = issue_cred(&http, hid, gid, vec!["report_dns_events"]).await;
     let bearer = cred.clone();
-    let device = device_in_household(&pool, hid).await;
+    // Owned by the household but assigned to nobody: it can still report.
+    let device: Uuid = sqlx::query_scalar(
+        "INSERT INTO network_devices (household_id, canonical_key, label, device_type) VALUES ($1, 'unassigneddnsclient', 'Desk', 'computer') RETURNING id",
+    )
+    .bind(hid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let now =
         chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros() / 1000 * 1000 + 123)
             .unwrap();
@@ -665,8 +672,6 @@ async fn search_filters_and_pagination(pool: PgPool) {
         .await;
     assert_eq!(status, 200);
 
-    let url = |q: &str| format!("/api/network/households/{hid}/dns/events?q={q}");
-    // NOTE: query strings below are built explicitly (no generic `q=` helper).
     let (status, page) = http
         .get(&format!(
             "/api/network/households/{hid}/dns/events?domain=alpha"
@@ -695,6 +700,9 @@ async fn search_filters_and_pagination(pool: PgPool) {
         ))
         .await;
     assert_eq!(page["total"], 2);
+    for row in page["rows"].as_array().unwrap() {
+        assert!(row["person_label"].is_null(), "no person is inferred");
+    }
 
     let from = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let (_, page) = http
@@ -722,7 +730,11 @@ async fn search_filters_and_pagination(pool: PgPool) {
         ))
         .await;
     assert_eq!(status, 400);
-    let (status, _) = http.get(&url("domain=example.com%2Fpath")).await;
+    let (status, _) = http
+        .get(&format!(
+            "/api/network/households/{hid}/dns/events?domain=example.com%2Fpath"
+        ))
+        .await;
     assert_eq!(status, 400);
 
     // Explicit source/decision filters; proxy/agent are refused, not silently
@@ -1035,44 +1047,6 @@ async fn retention_prunes_idle_households_by_age_and_count(pool: PgPool) {
     assert_eq!(batches, 1);
 }
 
-#[sqlx::test]
-async fn unassigned_owned_devices_can_report_activity_without_inferred_people(pool: PgPool) {
-    let (base, _task) = spawn_router(pool.clone()).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-    let gid = create_gateway(&http, hid, "dns").await;
-    let cred = issue_cred(&http, hid, gid, vec!["report_dns_events"]).await;
-    let device:Uuid=sqlx::query_scalar("INSERT INTO network_devices(household_id,canonical_key,label,device_type) VALUES($1,'unassigneddnsclient','Desk','computer') RETURNING id").bind(hid).fetch_one(&pool).await.unwrap();
-    let body = batch(
-        Uuid::new_v4(),
-        hid,
-        gid,
-        vec![event(
-            Uuid::new_v4(),
-            "example.test",
-            Utc::now(),
-            true,
-            "device_default",
-            Some(device),
-        )],
-    );
-    let (code, report) = http
-        .worker_paced("/worker/network/dns/events", &cred, body)
-        .await;
-    assert_eq!(code, 200, "{report}");
-    assert_eq!(report["inserted"], 1);
-    let (code, page) = http
-        .get(&format!(
-            "/api/network/households/{hid}/dns/events?device_id={device}"
-        ))
-        .await;
-    assert_eq!(code, 200, "{page}");
-    assert_eq!(page["total"], 1);
-    assert!(page["rows"][0]["person_label"].is_null());
-}
-
 async fn insert_lookups(pool: &PgPool, hid: Uuid, gid: Uuid, count: i32, age: ChronoDuration) {
     sqlx::query(
         r"INSERT INTO network_dns_events
@@ -1226,14 +1200,7 @@ async fn an_event_batch_marks_the_gateway_seen_and_is_not_audited(pool: PgPool) 
 
 #[sqlx::test(migrations = false)]
 async fn migration_0119_raises_only_the_old_maximum(pool: PgPool) {
-    let all = sqlx::migrate!("./migrations");
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            all.iter().filter(|m| m.version < 119).cloned().collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    before.run(&pool).await.unwrap();
+    let all = crate::test_support::migrate_only(&pool, |version| version < 119).await;
     for (name, max) in [("full", 5_000_i64), ("chosen", 300)] {
         sqlx::query("WITH h AS (INSERT INTO network_households(name) VALUES($1) RETURNING id) INSERT INTO network_dns_retention_settings SELECT id,1,7,$2 FROM h")
             .bind(name)

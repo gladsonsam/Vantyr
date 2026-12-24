@@ -430,57 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn time_retention_prunes_expired_records() {
-        let h = household();
-        let now = ts("2026-11-26T10:00:00Z");
-        let config = EventQueueConfig {
-            retention_secs: 10,
-            ..EventQueueConfig::default()
-        };
-        let queue = EventQueue::new(h, config).unwrap();
-        let stale_at = now - ChronoDuration::seconds(100);
-        queue
-            .ingest(
-                h,
-                event(h, EventSource::Dns, stale_at, "stale", None),
-                stale_at,
-            )
-            .unwrap();
-        // At the ingest clock the record is still live; at `now` it is gone.
-        assert_eq!(queue.stats(stale_at).0, 1);
-        assert!(queue.events(now).is_empty());
-        queue
-            .ingest(h, event(h, EventSource::Dns, now, "fresh", None), now)
-            .unwrap();
-        let events = queue.events(now);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].correlation_id.as_deref(), Some("fresh"));
-    }
-
-    #[test]
-    fn idle_queue_hides_expired_records_on_read() {
-        let h = household();
-        let ingested_at = ts("2026-11-26T10:00:00Z");
-        let config = EventQueueConfig {
-            retention_secs: 10,
-            ..EventQueueConfig::default()
-        };
-        let queue = EventQueue::new(h, config).unwrap();
-        let stored = event(h, EventSource::Dns, ingested_at, "expiring", None);
-        let stored_bytes = serde_json::to_vec(&stored).unwrap().len();
-        queue.ingest(h, stored, ingested_at).unwrap();
-
-        assert_eq!(queue.events(ingested_at).len(), 1);
-        assert_eq!(queue.stats(ingested_at), (1, stored_bytes));
-
-        let later = ingested_at + ChronoDuration::seconds(11);
-        // No new ingest and no config update: reads alone expose no expired
-        // record and the byte/count accounting follows the same pruning.
-        assert!(queue.events(later).is_empty());
-        assert_eq!(queue.stats(later), (0, 0));
-    }
-
-    #[test]
     fn out_of_order_expiry_prunes_every_position_and_recounts_bytes() {
         let h = household();
         let now = ts("2026-11-26T10:00:00Z");

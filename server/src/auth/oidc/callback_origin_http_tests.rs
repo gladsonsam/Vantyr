@@ -986,7 +986,9 @@ struct FamilyLogin {
 }
 impl Fixture {
     async fn family_start(&self, hid: Uuid) -> FamilyLogin {
-        tokio::time::sleep(Duration::from_secs(1)).await; // actual public route governor
+        // The public route governor allows a burst of 8 and refills one a second: a
+        // second per sign-in covers every start and callback of this flow.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let response = send(
             self.client
                 .get(format!("{}/api/family/{hid}/login", self.base))
@@ -1032,7 +1034,6 @@ impl Fixture {
         }
     }
     async fn family_callback(&self, login: &FamilyLogin, browser: &str) -> Response {
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let mut url = Url::parse(&format!("{}/api/family/callback", self.base)).unwrap();
         url.query_pairs_mut()
             .append_pair("code", &login.code)
@@ -1049,7 +1050,6 @@ impl Fixture {
         .await
     }
     async fn family_me(&self, token: &str) -> Response {
-        tokio::time::sleep(Duration::from_secs(1)).await;
         send(
             self.client
                 .get(format!("{}/api/family/me", self.base))

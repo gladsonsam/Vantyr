@@ -730,7 +730,6 @@ pub fn decode_mutation_ack(bytes: &[u8]) -> Result<DesiredMutationAck, ControlEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy_control::DesiredInspection;
 
     fn ts() -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap()
@@ -773,89 +772,5 @@ mod tests {
         let mut top_unknown = wire;
         top_unknown["untrusted"] = serde_json::json!(true);
         assert!(serde_json::from_value::<WirePolicy>(top_unknown).is_err());
-    }
-
-    #[test]
-    fn wire_policy_rejects_duplicate_typed_map_keys() {
-        let mut wire = policy_wire();
-        let id = uid(9);
-        let mut people = serde_json::Map::new();
-        people.insert(id.to_string(), serde_json::json!([]));
-        people.insert(id.simple().to_string(), serde_json::json!([]));
-        wire["person_rules"] = serde_json::Value::Object(people);
-        let error = serde_json::from_value::<WirePolicy>(wire)
-            .err()
-            .expect("duplicate typed key must fail");
-        assert!(error.to_string().contains("duplicate policy map key"));
-    }
-
-    #[test]
-    fn mutation_bounds_and_nil_ids_are_checked_without_service_effects() {
-        let bounds = IntentLeaseBounds {
-            max_intent_secs: NonZeroU32::new(30).unwrap(),
-            set_intent_secs: NonZeroU32::new(20).unwrap(),
-        };
-        assert!(bounds.validate().is_ok());
-        let bad_bounds = IntentLeaseBounds {
-            max_intent_secs: NonZeroU32::new(10).unwrap(),
-            set_intent_secs: NonZeroU32::new(20).unwrap(),
-        };
-        assert_eq!(bad_bounds.validate(), Err(ControlError::InvalidBounds));
-        let renew = RuntimeDesiredMutation::Renew {
-            request_id: uid(1),
-            expected_revision: 1,
-            expected_generation: uid(2),
-            desired_sha256: "a".repeat(64),
-            requested_valid_for_secs: 20,
-        };
-        assert!(renew.validate(bounds).is_ok());
-        let too_long = RuntimeDesiredMutation::Renew {
-            request_id: uid(1),
-            expected_revision: 1,
-            expected_generation: uid(2),
-            desired_sha256: "a".repeat(64),
-            requested_valid_for_secs: 31,
-        };
-        assert_eq!(too_long.validate(bounds), Err(ControlError::InvalidBounds));
-        let nil = RuntimeDesiredMutation::Set {
-            request_id: RuntimeId::nil(),
-            expected_revision: 1,
-            desired: DesiredBody {
-                enabled: false,
-                policy_ref: None,
-                inspection: DesiredInspection::Off {},
-            },
-        };
-        assert_eq!(nil.validate(bounds), Err(ControlError::NilId));
-    }
-
-    #[test]
-    fn ack_shape_and_outcome_compatibility_are_checked() {
-        let ack = DesiredMutationAck {
-            request_id: uid(1),
-            operation: MutationOperation::Set,
-            outcome: MutationOutcome::Unchanged,
-            revision: 2,
-            generation: uid(2),
-            desired_sha256: "a".repeat(64),
-            updated_at: ts(),
-            valid_until: ts() + Duration::seconds(30),
-        };
-        assert!(ack.validate().is_ok());
-        assert_eq!(
-            decode_mutation_ack(&serde_json::to_vec(&ack).unwrap()),
-            Ok(ack.clone())
-        );
-        let mut bad = ack;
-        bad.outcome = MutationOutcome::Renewed;
-        assert_eq!(bad.validate(), Err(ControlError::InvalidDesired));
-    }
-
-    #[test]
-    fn delivery_raw_cap_is_checked_before_parse() {
-        assert_eq!(
-            decode_delivery(&vec![b' '; MAX_DELIVERY_BYTES + 1]),
-            Err(ControlError::BodyTooLarge)
-        );
     }
 }

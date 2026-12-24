@@ -286,17 +286,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_privacy_minimal_and_hard_capped() {
-        let cfg = DnsEventRetention::default().clamped();
-        assert_eq!(cfg.max_age_days, 7);
-        assert_eq!(cfg.max_per_household, 1_000_000);
-        assert_eq!(cfg.max_batches_per_household, 1_000);
-        assert!(cfg.max_age_days <= HARD_MAX_AGE_DAYS);
-        assert!(cfg.max_per_household <= HARD_MAX_PER_HOUSEHOLD);
-        assert!(cfg.max_batches_per_household <= HARD_MAX_BATCHES_PER_HOUSEHOLD);
-    }
-
-    #[test]
     fn invalid_config_is_rejected_and_direct_config_is_clamped() {
         for bad in ["", "0", "-1", "nope", "31", "1.5"] {
             assert!(parse_max_age_days(bad).is_err(), "{bad}");

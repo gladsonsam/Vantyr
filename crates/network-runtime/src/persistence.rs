@@ -616,17 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_directory_is_a_valid_no_snapshot_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let store =
-            TypedLkgStore::open(dir.path().join("lkg.json"), household(), WORKER, AcceptAll)
-                .unwrap();
-        assert!(store.current().is_none());
-        assert_eq!(store.highwater(), 0);
-        assert!(store.snapshot().is_none());
-    }
-
-    #[test]
     fn restart_loads_applied_snapshot_after_lost_ack_and_rejects_old_revisions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lkg.json");

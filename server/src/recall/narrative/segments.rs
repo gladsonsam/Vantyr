@@ -232,48 +232,22 @@ mod tests {
     }
 
     #[test]
-    fn identical_segments_hash_identically() {
-        let a = vec![
-            seg(0, 60, "dev", "code.exe"),
-            seg(60, 120, "comms", "slack.exe"),
-        ];
-        let b = vec![
-            seg(0, 60, "dev", "code.exe"),
-            seg(60, 120, "comms", "slack.exe"),
-        ];
-        assert_eq!(segments_fingerprint(&a), segments_fingerprint(&b));
-    }
-
-    #[test]
-    fn a_growing_final_segment_changes_the_hash() {
-        // The common case as a day progresses: the last segment extends. If this
-        // read as "unchanged" the summary would freeze at the first tick of the day.
-        let before = vec![seg(0, 60, "dev", "code.exe")];
-        let after = vec![seg(0, 300, "dev", "code.exe")];
-        assert_ne!(segments_fingerprint(&before), segments_fingerprint(&after));
-    }
-
-    #[test]
-    fn a_new_segment_changes_the_hash() {
-        let before = vec![seg(0, 60, "dev", "code.exe")];
-        let after = vec![
-            seg(0, 60, "dev", "code.exe"),
-            seg(60, 120, "media", "vlc.exe"),
-        ];
-        assert_ne!(segments_fingerprint(&before), segments_fingerprint(&after));
-    }
-
-    #[test]
-    fn switching_app_or_category_changes_the_hash() {
+    fn whatever_the_summary_is_made_of_changes_the_hash() {
         let base = vec![seg(0, 60, "dev", "code.exe")];
-        assert_ne!(
-            segments_fingerprint(&base),
-            segments_fingerprint(&[seg(0, 60, "dev", "idea.exe")])
-        );
-        assert_ne!(
-            segments_fingerprint(&base),
-            segments_fingerprint(&[seg(0, 60, "media", "code.exe")])
-        );
+        for other in [
+            // The common case as a day progresses: the last segment extends. If this
+            // read as "unchanged" the summary would freeze at the first tick of the day.
+            vec![seg(0, 300, "dev", "code.exe")],
+            vec![
+                seg(0, 60, "dev", "code.exe"),
+                seg(60, 120, "media", "vlc.exe"),
+            ],
+            vec![seg(0, 60, "dev", "idea.exe")],
+            vec![seg(0, 60, "media", "code.exe")],
+            vec![],
+        ] {
+            assert_ne!(segments_fingerprint(&base), segments_fingerprint(&other));
+        }
     }
 
     #[test]
@@ -287,13 +261,5 @@ mod tests {
         a.source = "ai".into();
         b.source = "rule".into();
         assert_eq!(segments_fingerprint(&[a]), segments_fingerprint(&[b]));
-    }
-
-    #[test]
-    fn empty_and_nonempty_differ() {
-        assert_ne!(
-            segments_fingerprint(&[]),
-            segments_fingerprint(&[seg(0, 60, "dev", "code.exe")])
-        );
     }
 }

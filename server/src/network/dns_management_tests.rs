@@ -2,7 +2,6 @@
 //! a fresh migrated database, the real router behind session/CSRF middleware
 //! and the top-level cookie-free worker router. No mocks and no mock auth.
 
-use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -114,10 +113,6 @@ impl Http {
 
     async fn patch(&self, path: &str, body: Value) -> (u16, Value) {
         Self::send(self.builder(reqwest::Method::PATCH, path).json(&body)).await
-    }
-
-    async fn put(&self, path: &str, body: Value) -> (u16, Value) {
-        Self::send(self.builder(reqwest::Method::PUT, path).json(&body)).await
     }
 
     async fn worker(&self, path: &str, bearer: &str, body: Value) -> (u16, Value) {
@@ -286,7 +281,7 @@ fn status_body(
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn initial_get_is_null_then_cas_create_noop_and_safe_audit(pool: PgPool) {
+async fn first_save_is_validated_then_cas_noop_and_safely_audited(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let user = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, user, "admin").await;
@@ -300,6 +295,24 @@ async fn initial_get_is_null_then_cas_create_noop_and_safe_audit(pool: PgPool) {
     assert_eq!(body["supported"]["worker_consumer"], "opt_in");
     assert_eq!(body["supported"]["verified"], false);
     assert_eq!(body["supported"]["serve_stale"], false);
+
+    // Rejected requests save nothing.
+    let with = |field: &str, value: Value| {
+        let mut bad = source("bad");
+        bad[field] = value;
+        json!({"op":"add_list","source":bad})
+    };
+    for bad in [
+        with("url", json!("https://10.0.0.1/hosts")),
+        with("interval_secs", json!(10)),
+        with("format", json!("regex")),
+        json!({"op":"select_services","ids":["not-in-catalog"]}),
+        json!({"op":"unknown"}),
+    ] {
+        let (status, _) = http.patch(&path, patch_with(0, vec![bad.clone()])).await;
+        assert_eq!(status, 400, "accepted {bad}");
+    }
+    assert!(http.get(&path).await.1["desired"].is_null());
 
     let (status, body) = http
         .patch(
@@ -374,163 +387,6 @@ async fn initial_get_is_null_then_cas_create_noop_and_safe_audit(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn patch_rejects_unsafe_urls_bad_bounds_and_unknown_fields(pool: PgPool) {
-    let (base, _task) = spawn_router(pool.clone()).await;
-    let user = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, user, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-    let path = format!("/api/network/households/{hid}/dns/management");
-
-    for bad in [
-        "http://example.com/hosts",
-        "https://user:pass@example.com/hosts",
-        "https://example.com/hosts?token=abc",
-        "https://example.com/hosts#frag",
-        "https://127.0.0.1/hosts",
-        "https://10.0.0.1/hosts",
-        "https://github.com/o/r/blob/main/hosts",
-        "https://raw.githubusercontent.com/o/r",
-    ] {
-        let mut s = source("bad");
-        s["url"] = json!(bad);
-        assert_eq!(
-            http.patch(
-                &path,
-                patch_with(0, vec![json!({"op":"add_list","source":s})])
-            )
-            .await
-            .0,
-            400,
-            "accepted {bad}"
-        );
-    }
-    let mut s = source("bad");
-    s["interval_secs"] = json!(10);
-    assert_eq!(
-        http.patch(
-            &path,
-            patch_with(0, vec![json!({"op":"add_list","source":s})])
-        )
-        .await
-        .0,
-        400
-    );
-    let mut s = source("bad");
-    s["format"] = json!("regex");
-    assert_eq!(
-        http.patch(
-            &path,
-            patch_with(0, vec![json!({"op":"add_list","source":s})])
-        )
-        .await
-        .0,
-        400
-    );
-    assert_eq!(
-        http.patch(
-            &path,
-            patch_with(
-                0,
-                vec![json!({"op":"select_services","ids":["not-in-catalog"]})],
-            ),
-        )
-        .await
-        .0,
-        400
-    );
-    assert_eq!(
-        http.patch(
-            &path,
-            json!({"expected_config_version":0,"operations":[{"op":"unknown"}]}),
-        )
-        .await
-        .0,
-        400
-    );
-    // Nothing was saved by any rejected request.
-    assert!(http.get(&path).await.1["desired"].is_null());
-}
-
-#[sqlx::test]
-async fn management_never_touches_policy_history_or_assignment(pool: PgPool) {
-    let (base, _task) = spawn_router(pool.clone()).await;
-    let user = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, user, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-    let gid = create_gateway(&http, hid, "dns").await;
-
-    // Publish a policy and assign it before touching management.
-    let (status, body) = http
-        .post(
-            &format!("/api/network/households/{hid}/policies"),
-            json!({
-                "baseline": [], "device_profiles": {}, "person_rules": {}, "exceptions": [],
-                "default_effect": "deny", "timezone": "Australia/Sydney",
-                "stale_after_secs": 3600, "event_retention_secs": 86400
-            }),
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        http.put(
-            &format!("/api/network/households/{hid}/gateways/{gid}/desired-policy"),
-            json!({"revision":1}),
-        )
-        .await
-        .0,
-        200
-    );
-    let before: (i64, String) = sqlx::query_as(
-        "SELECT revision, body_sha256 FROM network_policies WHERE household_id = $1",
-    )
-    .bind(hid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let desired_before: i64 = sqlx::query_scalar(
-        "SELECT revision FROM network_gateway_desired_policy WHERE household_id = $1 AND gateway_id = $2",
-    )
-    .bind(hid)
-    .bind(gid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
-    let (status, _) = http
-        .patch(
-            &format!("/api/network/households/{hid}/dns/management"),
-            patch_with(0, vec![json!({"op":"add_list","source":source("list1")})]),
-        )
-        .await;
-    assert_eq!(status, 200);
-    let after: (i64, String) = sqlx::query_as(
-        "SELECT revision, body_sha256 FROM network_policies WHERE household_id = $1",
-    )
-    .bind(hid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let desired_after: i64 = sqlx::query_scalar(
-        "SELECT revision FROM network_gateway_desired_policy WHERE household_id = $1 AND gateway_id = $2",
-    )
-    .bind(hid)
-    .bind(gid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(before, after);
-    assert_eq!(desired_before, desired_after);
-    assert_eq!(
-        http.get(&format!("/api/network/households/{hid}/policies/current"))
-            .await
-            .1["policy"]["revision"],
-        1
-    );
-}
-
-#[sqlx::test]
 async fn grants_csrf_and_auth_separation(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let admin = insert_user(&pool, "admin", "admin").await;
@@ -573,6 +429,19 @@ async fn grants_csrf_and_auth_separation(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(no_csrf.status().as_u16(), 403);
+    let anonymous = http
+        .client
+        .patch(format!("{}{}", base, path))
+        .header("x-csrf-token", http.csrf.clone())
+        .json(&patch_with(
+            0,
+            vec![json!({"op":"add_list","source":source("l")})],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status().as_u16(), 401);
+    assert!(http.get(&path).await.1["desired"].is_null());
 
     // A worker Bearer cannot authenticate a dashboard route and a cookie
     // cannot authenticate a worker route.
@@ -1364,7 +1233,7 @@ async fn status_rejects_untrusted_fields_timestamps_and_oversize(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn deduped_refresh_keeps_stored_version_expiry_and_checks_overflow(pool: PgPool) {
+async fn deduped_refresh_keeps_stored_version_expiry_and_checks_its_limits(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let user = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, user, "admin").await;
@@ -1409,31 +1278,26 @@ async fn deduped_refresh_keeps_stored_version_expiry_and_checks_overflow(pool: P
     sqlx::query("UPDATE network_dns_refresh_request SET refresh_seq = $2, requested_at = NOW() - INTERVAL '61 seconds' WHERE household_id = $1")
         .bind(hid).bind(i64::MAX).execute(&pool).await.unwrap();
     assert_eq!(http.post(&refresh, json!({})).await.0, 409);
-}
 
-#[sqlx::test]
-async fn refresh_database_cap_allows_updates_but_not_a_33rd_insert(pool: PgPool) {
-    let (base, _task) = spawn_router(pool.clone()).await;
-    let user = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, user, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-    for i in 0..32 {
-        sqlx::query("INSERT INTO network_dns_refresh_request (household_id,source_id,refresh_seq,config_version,expires_at) VALUES ($1,$2,1,1,NOW()+INTERVAL '10 minutes')")
-            .bind(hid).bind(format!("s{i}")).execute(&pool).await.unwrap();
+    // The database holds 32 requests per household: updates pass, one more
+    // insert does not.
+    let insert = "INSERT INTO network_dns_refresh_request (household_id,source_id,refresh_seq,config_version,expires_at) VALUES ($1,$2,1,1,NOW()+INTERVAL '10 minutes')";
+    for i in 1..32 {
+        sqlx::query(insert)
+            .bind(hid)
+            .bind(format!("s{i}"))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
-    sqlx::query("UPDATE network_dns_refresh_request SET expires_at = expires_at + INTERVAL '1 minute' WHERE household_id = $1 AND source_id = 's0'")
+    sqlx::query("UPDATE network_dns_refresh_request SET expires_at = expires_at + INTERVAL '1 minute' WHERE household_id = $1 AND source_id = 's1'")
         .bind(hid).execute(&pool).await.unwrap();
-    assert!(sqlx::query("INSERT INTO network_dns_refresh_request (household_id,source_id,refresh_seq,config_version,expires_at) VALUES ($1,'extra',1,1,NOW()+INTERVAL '10 minutes')")
-        .bind(hid).execute(&pool).await.is_err());
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM network_dns_refresh_request WHERE household_id = $1",
-    )
-    .bind(hid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(count, 32);
+    assert!(sqlx::query(insert)
+        .bind(hid)
+        .bind("extra")
+        .execute(&pool)
+        .await
+        .is_err());
 }
 
 // ─── Runtime settings (schema v2) and cache-clear command ────────────────────
@@ -1781,13 +1645,7 @@ pub(super) async fn migrate_before_dns_repair(pool: &PgPool) -> Migrator {
 /// so the caller can resume it after seeding an intermediate shape. Requires
 /// `migrations = false` on the test.
 pub(super) async fn migrate_before_version(pool: &PgPool, cutoff: i64) -> Migrator {
-    let all = sqlx::migrate!("./migrations");
-    let before = Migrator {
-        migrations: Cow::Owned(all.iter().filter(|m| m.version < cutoff).cloned().collect()),
-        ..Migrator::DEFAULT
-    };
-    before.run(pool).await.unwrap();
-    all
+    crate::test_support::migrate_only(pool, |version| version < cutoff).await
 }
 
 /// Seed a coherent post-0085 household: desired `version` with current digest
@@ -2365,96 +2223,6 @@ async fn block_page_html_writes_sanitize_and_narrow_resets_preserve_other_fields
 }
 
 #[sqlx::test]
-async fn block_page_html_patch_requires_admin_csrf_and_fresh_cas(pool: PgPool) {
-    let (base, _task) = spawn_router(pool.clone()).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-    let path = format!("/api/network/households/{hid}/dns/management");
-    let audit_count = || async {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM network_audit \
-             WHERE household_id = $1 AND action = 'network_dns_management_patch'",
-        )
-        .bind(hid)
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-    };
-
-    let (code, body) = http
-        .patch(
-            &path,
-            patch_with(
-                0,
-                vec![json!({"op":"set_block_page_html","html":"<p>ok</p>"})],
-            ),
-        )
-        .await;
-    assert_eq!(code, 200, "{body}");
-    let audits_before = audit_count().await;
-
-    // Stale CAS cannot clear the field.
-    let (code, body) = http
-        .patch(
-            &path,
-            patch_with(0, vec![json!({"op":"reset_block_page_html"})]),
-        )
-        .await;
-    assert_eq!(code, 409, "{body}");
-
-    // Malformed operations are rejected before any write.
-    for bad in [
-        json!({"op":"set_block_page_html"}),
-        json!({"op":"set_block_page_html","html":"<p>ok</p>","extra":true}),
-        json!({"op":"reset_block_page_html","html":"<p>ok</p>"}),
-    ] {
-        let (code, body) = http.patch(&path, patch_with(1, vec![bad.clone()])).await;
-        assert_eq!(code, 400, "malformed block-page op accepted: {bad} {body}");
-    }
-
-    // Writes are CSRF protected and require a real session.
-    let no_csrf = http
-        .client
-        .patch(format!("{}{}", base, path))
-        .header("cookie", format!("session={}", http.token))
-        .header("content-type", "application/json")
-        .json(&patch_with(1, vec![json!({"op":"reset_block_page_html"})]))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(no_csrf.status().as_u16(), 403);
-    let no_session = http
-        .client
-        .patch(format!("{}{}", base, path))
-        .header("x-csrf-token", http.csrf.clone())
-        .header("content-type", "application/json")
-        .json(&patch_with(1, vec![json!({"op":"reset_block_page_html"})]))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(no_session.status().as_u16(), 401);
-
-    // A viewer with only events access cannot manage the snippet.
-    let viewer = insert_user(&pool, "viewer", "viewer").await;
-    let (vtoken, vcsrf) = session_for(&pool, viewer, "viewer").await;
-    let viewer_http = Http::new(&base, vtoken, vcsrf);
-    grant(&http, hid, viewer, "network_events").await;
-    assert_eq!(
-        viewer_http
-            .patch(
-                &path,
-                patch_with(1, vec![json!({"op":"reset_block_page_html"})]),
-            )
-            .await
-            .0,
-        403
-    );
-    assert_eq!(audit_count().await, audits_before);
-}
-
-#[sqlx::test]
 async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_repair(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let admin = insert_user(&pool, "admin", "admin").await;
@@ -2504,61 +2272,6 @@ async fn stored_noncanonical_block_page_html_is_rejected_without_a_read_time_rep
     .await
     .unwrap();
     assert_eq!(after, bytes);
-}
-
-#[sqlx::test]
-async fn local_records_patch_preserves_other_settings_and_enforces_cas(pool: PgPool) {
-    let (base, _task) = spawn_router(pool.clone()).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&http, "Home").await;
-    let path = format!("/api/network/households/{hid}/dns/management");
-    let records = json!([{"type":"a","name":"printer.home.arpa.","addr":"192.168.1.25","ttl":60}]);
-    let (code, body) = http.patch(&path, patch_with(0, vec![
-        json!({"op":"set_runtime_settings","runtime":{"cache":{"enabled":false,"max_entries":128},"deny":{"mode":"refused"}}}),
-        json!({"op":"set_local_records","records":records})
-    ])).await;
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(
-        body["desired"]["config"]["runtime"]["local_records"],
-        records
-    );
-    assert_eq!(
-        body["desired"]["config"]["runtime"]["cache"]["enabled"],
-        false
-    );
-    let (code, _) = http
-        .patch(
-            &path,
-            patch_with(0, vec![json!({"op":"reset_local_records"})]),
-        )
-        .await;
-    assert_eq!(code, 409);
-    let (code, body) = http
-        .patch(
-            &path,
-            patch_with(1, vec![json!({"op":"set_local_records","records":records})]),
-        )
-        .await;
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(body["changed"], false);
-    let (code, body) = http.patch(&path, patch_with(1, vec![json!({"op":"set_local_records","records":[{"type":"a","name":"bad.test.","addr":"invalid","ttl":60}]})])).await;
-    assert_eq!(code, 400, "{body}");
-    let (code, body) = http
-        .patch(
-            &path,
-            patch_with(1, vec![json!({"op":"reset_local_records"})]),
-        )
-        .await;
-    assert_eq!(code, 200, "{body}");
-    assert!(body["desired"]["config"]["runtime"]
-        .get("local_records")
-        .is_none());
-    assert_eq!(
-        body["desired"]["config"]["runtime"]["deny"]["mode"],
-        "refused"
-    );
 }
 
 #[sqlx::test]
@@ -2723,58 +2436,66 @@ async fn dns_privacy_is_scoped_versioned_and_prunes_on_save_and_idle_sweep(pool:
 }
 
 #[sqlx::test]
-async fn expanded_dns_management_validates_custom_rules_upstreams_and_access(pool: PgPool) {
+async fn home_dns_settings_validate_and_reset_without_touching_each_other(pool: PgPool) {
     let (base, _task) = spawn_router(pool.clone()).await;
     let admin = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, admin, "admin").await;
     let http = Http::new(&base, token, csrf);
     let hid = bootstrap_as(&http, "Home").await;
     let path = format!("/api/network/households/{hid}/dns/management");
+    let rules = "||ads.test^\n@@||allowed.test^";
+    let records = json!([{"type":"a","name":"printer.home.arpa.","addr":"192.168.1.25","ttl":60}]);
     let operations = vec![
-        json!({"op":"set_custom_rules","rules":"||ads.test^\n@@||allowed.test^"}),
+        json!({"op":"set_runtime_settings","runtime":{"cache":{"enabled":false,"max_entries":128},"deny":{"mode":"refused"}}}),
+        json!({"op":"set_local_records","records":records}),
+        json!({"op":"set_custom_rules","rules":rules}),
         json!({"op":"set_upstreams","settings":{"primary":{"mode":"plain","upstreams":["9.9.9.9:53"]},"fallback":null,"routes":[],"strategy":"round_robin","concurrency":1}}),
         json!({"op":"set_access","settings":{"clients":{"allowed_clients":["192.168.0.0/16"],"blocked_clients":[]},"rate_limit":{"enabled":true,"queries_per_second":20,"burst":40},"limit_exemptions":[],"refuse_any":true}}),
     ];
     let (code, saved) = http.patch(&path, patch_with(0, operations)).await;
     assert_eq!(code, 200, "{saved}");
-    let (code, bad) = http
+    for bad in [
+        json!({"op":"set_custom_rules","rules":"example.test##.advert"}),
+        json!({"op":"set_local_records","records":[{"type":"a","name":"bad.test.","addr":"invalid","ttl":60}]}),
+    ] {
+        let (code, body) = http.patch(&path, patch_with(1, vec![bad])).await;
+        assert_eq!(code, 400, "{body}");
+    }
+    let (_, view) = http.get(&path).await;
+    assert_eq!(view["desired"]["config_version"], 1);
+    let runtime = &view["desired"]["config"]["runtime"];
+    assert_eq!(runtime["custom_rules"], rules);
+    assert_eq!(runtime["local_records"], records);
+    assert_eq!(runtime["cache"]["enabled"], false);
+
+    let (code, body) = http
+        .patch(
+            &path,
+            patch_with(1, vec![json!({"op":"reset_local_records"})]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let runtime = &body["desired"]["config"]["runtime"];
+    assert!(runtime.get("local_records").is_none());
+    assert_eq!(runtime["custom_rules"], rules);
+    let (code, body) = http
         .patch(
             &path,
             patch_with(
-                1,
-                vec![json!({"op":"set_custom_rules","rules":"example.test##.advert"})],
-            ),
-        )
-        .await;
-    assert_eq!(code, 400, "{bad}");
-    let (_, view) = http.get(&path).await;
-    assert_eq!(view["desired"]["config_version"], 1);
-    assert_eq!(
-        view["desired"]["config"]["runtime"]["custom_rules"],
-        "||ads.test^\n@@||allowed.test^"
-    );
-    assert_eq!(
-        http.patch(&path, patch_with(0, vec![json!({"op":"reset_access"})]))
-            .await
-            .0,
-        409
-    );
-    assert_eq!(
-        http.patch(
-            &path,
-            patch_with(
-                1,
+                2,
                 vec![
                     json!({"op":"reset_custom_rules"}),
                     json!({"op":"reset_access"}),
-                    json!({"op":"reset_upstreams"})
-                ]
-            )
+                    json!({"op":"reset_upstreams"}),
+                ],
+            ),
         )
-        .await
-        .0,
-        200
-    );
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let runtime = &body["desired"]["config"]["runtime"];
+    assert!(runtime.get("custom_rules").is_none());
+    assert_eq!(runtime["cache"]["enabled"], false);
+    assert_eq!(runtime["deny"]["mode"], "refused");
 }
 
 #[sqlx::test]

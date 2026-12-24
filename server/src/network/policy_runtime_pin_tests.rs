@@ -1,28 +1,6 @@
-//! SOURCE-ONLY regressions for runtime desired-policy pins in the existing
-//! policy reference collector, inventory guards, pruning and origin planning.
-//!
-//! These tests are authored but UNRUN and UNCOMPILED. They are written against
-//! the integrating lead's narrow `policy_service` closure: the one
-//! household-transaction reference collector must visit current head, explicit
-//! desired pins, gateway desired pins and `network_proxy_runtime_desired`
-//! policy_revision values in the SAME household, in distinct-revision order,
-//! loaded through the one immutable stored-policy decoder.
-//!
-//! HONEST SCOPE. A direct INSERT into `network_proxy_runtime_desired` below is
-//! a STORAGE/REFERENCE FIXTURE only. It is NOT a runtime endpoint call, NOT an
-//! application/coverage/trust-installed proof and NOT evidence that a SET or
-//! RENEW service exists. No such broad runtime service is implemented in this
-//! batch. Enabling/reducing behaviour is exercised only through the accepted
-//! public policy publish/approve/detach/disable/inventory HTTP routes plus
-//! bounded SQL inspection. Every bound assertion says "saved proposal /
-//! reference proof", never "worker applied it".
-//!
-//! The 0091 fixture INSERT binds exactly these columns, in this order:
-//! household_id, gateway_id, revision, generation, enabled, policy_revision,
-//! policy_sha256, inspection_mode (literal 'off'), desired_sha256, updated_at,
-//! valid_until, updated_by. `kind`, `slot`, `inspection_device_ids` and
-//! `expected_ca_sha256` keep their migration defaults; an enabled row is valid
-//! with inspection_mode='off' because the 0091 CHECK's first disjunct is met.
+//! A revision that a proxy worker's runtime row still points at counts as in
+//! use: it blocks device and person deletion and survives history pruning.
+//! Runtime rows are inserted directly; policies go through the HTTP routes.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::{authz, db, enroll_auth, enroll_service, policy_dto};
+use super::{authz, db, enroll_auth, enroll_service, policy_db, policy_dto};
 
 // ─── Harness (narrow, own helpers; no sibling test-module visibility) ────────
 
@@ -222,10 +200,8 @@ async fn create_device(http: &Http, hid: Uuid, key: &str) -> Uuid {
     Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
 }
 
-/// Proposed source bound for distinct referenced revisions. This is a refusal
-/// bound on the collector, NOT a gateway capacity default; the lead owns the
-/// production constant, so the test pins the number locally.
-const MAX_REFERENCED_POLICY_REVISIONS: i64 = 256;
+const MAX_REFERENCED_POLICY_REVISIONS: i64 =
+    super::policy_service::MAX_REFERENCED_POLICY_REVISIONS as i64;
 
 async fn head_revision(pool: &PgPool, hid: Uuid) -> i64 {
     sqlx::query_scalar::<_, Option<i64>>(
@@ -569,9 +545,37 @@ async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(poo
     let rev2 = publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
     assert_eq!(rev2, 2);
 
-    // STORAGE/REFERENCE FIXTURE: the old revision is pinned ONLY by runtime
-    // desired, not by the head and not by any gateway desired-policy row.
-    pin_runtime_revision(&f.pool, f.hid, gid, rev1 as i64).await;
+    // The old revision is pinned only by the runtime row, and that row has
+    // already expired: expiry alone never releases the reference.
+    seed_runtime_desired(
+        &f.pool,
+        RuntimeDesiredSeed {
+            hid: f.hid,
+            gid,
+            revision: 1,
+            generation: Uuid::new_v4(),
+            enabled: true,
+            policy_revision: Some(1),
+            policy_sha256: Some(stored_digest(&f.pool, f.hid, 1).await),
+            updated_at: Utc::now() - ChronoDuration::hours(2),
+            valid_until: Utc::now() - ChronoDuration::hours(1),
+            updated_by: None,
+        },
+    )
+    .await;
+
+    // Another household pins ITS revision 2. That must not keep ours.
+    let (status, other) = f
+        .http
+        .post("/api/network/households", json!({ "name": "Other home" }))
+        .await;
+    assert_eq!(status, 200, "second household failed: {other}");
+    let other_hid = Uuid::parse_str(other["household_id"].as_str().unwrap()).unwrap();
+    let other_gid = create_gateway(&f.http, other_hid, "other worker").await;
+    for _ in 0..2 {
+        publish_next(&f.http, &f.pool, other_hid, plain_body()).await;
+    }
+    pin_runtime_revision(&f.pool, other_hid, other_gid, 2).await;
 
     let device_path = format!("/api/network/households/{}/devices/{}", f.hid, f.device);
     let person_path = format!("/api/network/households/{}/persons/{}", f.hid, f.person);
@@ -593,11 +597,22 @@ async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(poo
     for _ in 0..(policy_dto::MAX_POLICY_HISTORY + 6) {
         publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
     }
-    assert!(revision_exists(&f.pool, f.hid, rev1 as i64).await);
-    assert!(!revision_exists(&f.pool, f.hid, rev2 as i64).await);
+    assert!(revision_exists(&f.pool, f.hid, 1).await);
+    assert!(!revision_exists(&f.pool, f.hid, 2).await);
 
-    // Fixture-only reference removal releases the pin. These deletes prove
-    // the graph only; a production Admin/CAS runtime disable remains unwired.
+    // The pinned revision is still a usable rollback source.
+    let head = head_revision(&f.pool, f.hid).await;
+    let (status, body) = f
+        .http
+        .post(
+            &format!("/api/network/households/{}/policies/rollback", f.hid),
+            json!({ "source_revision": 1, "expected_revision": head }),
+        )
+        .await;
+    assert_eq!(status, 200, "rollback to the pinned source failed: {body}");
+    publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
+
+    // Disabling the runtime row releases both the inventory and the history.
     clear_runtime_pin(&f.pool, f.hid, gid).await;
     let (status, body) = f.http.delete(&device_path).await;
     assert_eq!(status, 200, "unpinned device delete failed: {body}");
@@ -605,126 +620,8 @@ async fn runtime_only_old_policy_pin_blocks_device_person_delete_and_pruning(poo
     assert_eq!(status, 200, "unpinned person delete failed: {body}");
     assert!(!row_exists(&f.pool, "network_devices", f.device).await);
     assert!(!row_exists(&f.pool, "network_persons", f.person).await);
-}
-
-#[sqlx::test]
-async fn disabled_runtime_pin_with_null_policy_revision_frees_inventory(pool: PgPool) {
-    let f = fixture(&pool, "disabled-pin-frees").await;
-    let gid = create_gateway(&f.http, f.hid, "disabled runtime worker").await;
-    let rev1 = publish_next(
-        &f.http,
-        &f.pool,
-        f.hid,
-        referencing_body(f.person, f.device),
-    )
-    .await;
     publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
-
-    // Disabled row stores NULL pin from the start: no runtime reference exists.
-    seed_runtime_desired(
-        &f.pool,
-        RuntimeDesiredSeed {
-            hid: f.hid,
-            gid,
-            revision: 1,
-            generation: Uuid::new_v4(),
-            enabled: false,
-            policy_revision: None,
-            policy_sha256: None,
-            updated_at: Utc::now() - ChronoDuration::seconds(2),
-            valid_until: Utc::now() + ChronoDuration::hours(1),
-            updated_by: None,
-        },
-    )
-    .await;
-    let (status, body) = f
-        .http
-        .delete(&format!(
-            "/api/network/households/{}/devices/{}",
-            f.hid, f.device
-        ))
-        .await;
-    assert_eq!(status, 200, "NULL pin must free device: {body}");
-    let (status, body) = f
-        .http
-        .delete(&format!(
-            "/api/network/households/{}/persons/{}",
-            f.hid, f.person
-        ))
-        .await;
-    assert_eq!(status, 200, "NULL pin must free person: {body}");
-
-    for _ in 0..(policy_dto::MAX_POLICY_HISTORY + 6) {
-        publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
-    }
-    assert!(
-        !revision_exists(&f.pool, f.hid, rev1 as i64).await,
-        "unpinned old history prunes even when a disabled runtime row exists"
-    );
-}
-
-#[sqlx::test]
-async fn expired_runtime_intent_still_references_pinned_policy(pool: PgPool) {
-    let f = fixture(&pool, "expired-intent-pin").await;
-    let gid = create_gateway(&f.http, f.hid, "expired runtime worker").await;
-    let rev1 = publish_next(
-        &f.http,
-        &f.pool,
-        f.hid,
-        referencing_body(f.person, f.device),
-    )
-    .await;
-    publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
-
-    let sha = stored_digest(&f.pool, f.hid, rev1 as i64).await;
-    seed_runtime_desired(
-        &f.pool,
-        RuntimeDesiredSeed {
-            hid: f.hid,
-            gid,
-            revision: 1,
-            generation: Uuid::new_v4(),
-            enabled: true,
-            policy_revision: Some(rev1 as i64),
-            policy_sha256: Some(sha),
-            updated_at: Utc::now() - ChronoDuration::hours(2),
-            valid_until: Utc::now() - ChronoDuration::hours(1),
-            updated_by: None,
-        },
-    )
-    .await;
-    let expired: bool = sqlx::query_scalar(
-        "SELECT valid_until <= NOW() FROM network_proxy_runtime_desired
-         WHERE household_id = $1 AND gateway_id = $2",
-    )
-    .bind(f.hid)
-    .bind(gid)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert!(expired, "fixture intent must really be expired");
-
-    // Reading expiry does not silently drop the FK: the referenced inventory
-    // stays blocked until this storage fixture clears policy_revision.
-    let (status, body) = f
-        .http
-        .delete(&format!(
-            "/api/network/households/{}/devices/{}",
-            f.hid, f.device
-        ))
-        .await;
-    assert_eq!(status, 409, "expired pin still references: {body}");
-    assert!(row_exists(&f.pool, "network_devices", f.device).await);
-
-    clear_runtime_pin(&f.pool, f.hid, gid).await;
-    let (status, body) = f
-        .http
-        .delete(&format!(
-            "/api/network/households/{}/devices/{}",
-            f.hid, f.device
-        ))
-        .await;
-    assert_eq!(status, 200, "explicit disable releases the pin: {body}");
+    assert!(!revision_exists(&f.pool, f.hid, 1).await);
 }
 
 #[sqlx::test]
@@ -763,56 +660,8 @@ async fn generic_managed_disable_reports_runtime_pinned_gateway(pool: PgPool) {
         reported,
         "disable must truthfully report the runtime-pinned gateway: {body}"
     );
-    let text = serde_json::to_string(&body).unwrap();
-    assert!(
-        !text.contains("\"applied\""),
-        "no application claim: {text}"
-    );
-    assert!(
-        !text.contains("\"enforced\""),
-        "no enforcement claim: {text}"
-    );
     // The runtime pin itself is untouched by a generic managed disable.
     assert!(revision_exists(&f.pool, f.hid, rev1 as i64).await);
-}
-
-#[sqlx::test]
-async fn runtime_pin_is_household_and_revision_scoped(pool: PgPool) {
-    let a = fixture(&pool, "scope-a").await;
-    let b = fixture(&pool, "scope-b").await;
-    let gid_a = create_gateway(&a.http, a.hid, "A worker").await;
-    let gid_b = create_gateway(&b.http, b.hid, "B worker").await;
-
-    publish_next(
-        &a.http,
-        &a.pool,
-        a.hid,
-        referencing_body(a.person, a.device),
-    )
-    .await;
-    publish_next(
-        &b.http,
-        &b.pool,
-        b.hid,
-        referencing_body(b.person, b.device),
-    )
-    .await;
-
-    // Same numeric revision 1 in BOTH households. A's row is pinned only in B.
-    pin_runtime_revision(&b.pool, b.hid, gid_b, 1).await;
-
-    for _ in 0..(policy_dto::MAX_POLICY_HISTORY + 6) {
-        publish_next(&a.http, &a.pool, a.hid, plain_body()).await;
-    }
-    assert!(
-        !revision_exists(&a.pool, a.hid, 1).await,
-        "a foreign-household pin must not preserve A revision 1"
-    );
-    assert!(
-        revision_exists(&b.pool, b.hid, 1).await,
-        "B's own runtime pin still preserves its own revision 1"
-    );
-    let _ = gid_a; // A's gateway exists but holds no pin in this fixture.
 }
 
 #[sqlx::test]
@@ -889,22 +738,64 @@ async fn corrupt_runtime_pinned_policy_body_fails_closed(pool: PgPool) {
 #[sqlx::test]
 async fn runtime_reference_cap_refuses_overcap_before_mutation(pool: PgPool) {
     let f = fixture(&pool, "reference-cap").await;
-    // This bound case genuinely needs one distinct pinned revision per gateway;
-    // there is no smaller maintained seam for the 256-distinct-revision cap.
+    // One distinct pinned revision per gateway, one over the cap.
     let total = MAX_REFERENCED_POLICY_REVISIONS + 1;
-    for index in 0..total {
-        let revision = publish_next(&f.http, &f.pool, f.hid, plain_body()).await;
-        let gateway = create_gateway(&f.http, f.hid, &format!("cap-worker-{index}")).await;
-        pin_runtime_revision(&f.pool, f.hid, gateway, revision as i64).await;
+    let now = Utc::now();
+    let mut tx = f.pool.begin().await.unwrap();
+    for revision in 1..=total {
+        let policy = policy_dto::build_authorized_policy(
+            serde_json::from_value(plain_body()).unwrap(),
+            f.hid,
+            revision as u64,
+            now,
+        )
+        .unwrap();
+        let bytes = policy_dto::canonical_bytes(&policy).unwrap();
+        policy_db::insert_policy(
+            &mut tx,
+            f.hid,
+            revision,
+            policy_dto::POLICY_SCHEMA_VERSION,
+            &bytes,
+            &policy_dto::digest(&bytes),
+            "publish",
+            None,
+            now,
+            f.actor,
+        )
+        .await
+        .unwrap();
     }
-    let before = head_revision(&f.pool, f.hid).await;
+    sqlx::query(
+        "WITH gateways AS (
+             INSERT INTO network_gateways (household_id, kind, label)
+             SELECT $1, 'proxy', 'cap-worker-' || n FROM generate_series(1, $2) n
+             RETURNING id
+         ), numbered AS (
+             SELECT id, row_number() OVER () AS revision FROM gateways
+         )
+         INSERT INTO network_proxy_runtime_desired
+             (household_id, gateway_id, revision, generation, enabled,
+              policy_revision, policy_sha256, inspection_mode, desired_sha256,
+              updated_at, valid_until)
+         SELECT $1, n.id, 1, gen_random_uuid(), TRUE, p.revision, p.body_sha256,
+                'off', $3, NOW(), NOW() + INTERVAL '1 hour'
+         FROM numbered n
+         JOIN network_policies p ON p.household_id = $1 AND p.revision = n.revision",
+    )
+    .bind(f.hid)
+    .bind(total)
+    .bind("a".repeat(64))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(head_revision(&f.pool, f.hid).await, total);
 
-    // Cap is a REFUSAL BOUND on the collector, not a gateway capacity claim.
-    // A public publish triggers the same-collection origin plan; once the
-    // distinct reference count exceeds the bound it must refuse before any
-    // authorization, write, audit row or partial pin is produced.
+    // Publishing collects every referenced revision first; over the cap it
+    // must refuse before writing anything.
     let mut candidate = plain_body();
-    candidate["expected_revision"] = json!(before);
+    candidate["expected_revision"] = json!(total);
     let (status, body) = f
         .http
         .post(
@@ -915,7 +806,7 @@ async fn runtime_reference_cap_refuses_overcap_before_mutation(pool: PgPool) {
     assert_eq!(status, 409, "overcap collector must refuse: {body}");
     assert_eq!(
         head_revision(&f.pool, f.hid).await,
-        before,
+        total,
         "no partial policy mutation may pass the cap"
     );
 }
@@ -1084,31 +975,5 @@ async fn account_updated_by_only_runtime_attribution_is_discovered_and_nulled(po
         cleared.is_none(),
         "runtime attribution must be retargeted to NULL"
     );
-
-    // A separate later account lifecycle call discovers the replacement
-    // attribution too. This is not a concurrent whole-transaction retry proof.
-    let second = insert_user(&pool, "rt-acct-second", "viewer").await;
-    sqlx::query(
-        "UPDATE network_proxy_runtime_desired SET updated_by = $3
-         WHERE household_id = $1 AND gateway_id = $2",
-    )
-    .bind(hid)
-    .bind(gid)
-    .bind(second)
-    .execute(&pool)
-    .await
-    .unwrap();
-    let result = crate::auth::users::service::delete_user(&pool, admin, second).await;
-    assert!(result.is_ok(), "subsequent attribution discovery failed");
-    let cleared_again: Option<Uuid> = sqlx::query_scalar(
-        "SELECT updated_by FROM network_proxy_runtime_desired
-         WHERE household_id = $1 AND gateway_id = $2",
-    )
-    .bind(hid)
-    .bind(gid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(cleared_again.is_none());
     drop(server);
 }

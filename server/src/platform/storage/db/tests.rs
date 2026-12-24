@@ -1,11 +1,9 @@
 use super::*;
-use uuid::Uuid;
 
 /// The test database is left unmigrated so `public` holds only these relations.
 #[sqlx::test(migrations = false)]
-async fn partition_storage_includes_descendants_indexes_and_keeps_blobs_separate(
-    pool: sqlx::PgPool,
-) -> Result<()> {
+async fn partition_storage_includes_descendants_and_indexes(pool: sqlx::PgPool) -> Result<()> {
+    crate::test_support::empty_database(&pool).await;
     sqlx::raw_sql(r"
         CREATE TABLE storage_frames (day INT, id INT, payload TEXT) PARTITION BY RANGE(day);
         CREATE TABLE storage_frames_old PARTITION OF storage_frames FOR VALUES FROM(0) TO(10);
@@ -55,18 +53,6 @@ async fn partition_storage_includes_descendants_indexes_and_keeps_blobs_separate
             .bytes,
         ordinary
     );
-    let root = std::env::temp_dir().join(format!("vantyr-accounting-{}", Uuid::new_v4()));
-    let day = root.join(Uuid::new_v4().to_string()).join("20260101");
-    std::fs::create_dir_all(day.join("thumbs"))?;
-    std::fs::write(day.join("retained.jpg"), vec![0; 12345])?;
-    std::fs::write(day.join("orphan.jpg"), vec![0; 4567])?;
-    std::fs::write(day.join("thumbs/cache.jpg"), vec![0; 2345])?;
-    assert_eq!(std::fs::metadata(day.join("retained.jpg"))?.len(), 12345);
-    let after = query_relation_storage(&pool, schema).await?;
-    assert_eq!(
-        tables, after,
-        "filesystem JPEG/orphan/cache bytes are outside DB accounting"
-    );
     let report = storage_report(actual + ordinary + 8192, tables)?;
     assert_eq!(report.public_tables_bytes, actual + ordinary);
     assert_eq!(report.other_bytes, 8192);
@@ -82,11 +68,6 @@ async fn partition_storage_includes_descendants_indexes_and_keeps_blobs_separate
             .bytes
             < actual
     );
-    assert!(
-        day.join("retained.jpg").exists(),
-        "DB partition deletion does not itself delete a JPEG"
-    );
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -105,6 +86,7 @@ fn storage_report_rejects_invalid_counts_and_saturates_concurrent_estimates() {
 async fn ordinary_multiple_inheritance_is_counted_once_as_separate_relations(
     pool: sqlx::PgPool,
 ) -> Result<()> {
+    crate::test_support::empty_database(&pool).await;
     sqlx::raw_sql(
         r"
         CREATE TABLE inheritance_left(id INT);

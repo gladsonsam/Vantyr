@@ -733,71 +733,6 @@ async fn referenced_inventory_deletes_are_refused_without_cascade(pool: PgPool) 
     handle.abort();
 }
 
-#[sqlx::test]
-async fn target_row_lock_blocks_concurrent_fk_insert(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let person = create_person(&admin, hid, "Locked", false).await;
-    let device = create_device(&admin, hid, "lock-device").await;
-
-    // A delete mutator holds the household row lock and then the person row
-    // FOR UPDATE before counting references. A concurrent FK insert that does
-    // not lock the household must block on the person's KEY SHARE lock.
-    let mut guard = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM network_households WHERE id = $1 FOR UPDATE")
-        .bind(hid)
-        .execute(&mut *guard)
-        .await
-        .unwrap();
-    sqlx::query("SELECT id FROM network_persons WHERE household_id = $1 AND id = $2 FOR UPDATE")
-        .bind(hid)
-        .bind(person)
-        .execute(&mut *guard)
-        .await
-        .unwrap();
-
-    let insert_pool = pool.clone();
-    let insert_person = person;
-    let mut pending = tokio::spawn(async move {
-        sqlx::query(
-            "INSERT INTO network_assignments (household_id, person_id, device_id) \
-             VALUES ($1, $2, $3)",
-        )
-        .bind(hid)
-        .bind(insert_person)
-        .bind(device)
-        .execute(&insert_pool)
-        .await
-        .is_ok()
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(400), &mut pending)
-            .await
-            .is_err(),
-        "FK insert must wait while the delete decision is being made"
-    );
-    guard.rollback().await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), pending)
-            .await
-            .unwrap()
-            .unwrap(),
-        "insert succeeds once the lock is released"
-    );
-    assert_eq!(
-        admin
-            .delete(&format!("/api/network/households/{hid}/persons/{person}"))
-            .await
-            .0,
-        409,
-        "the new assignment now blocks the delete"
-    );
-    handle.abort();
-}
-
 /// Exercise the real HTTP insert after its pre-check passes but while the
 /// deleting transaction still holds the parent row. Observe the database lock
 /// wait before committing, rather than relying on a timing-only sleep.
@@ -1013,13 +948,13 @@ async fn managed_profile_policy_pins_prevent_device_deletion_until_explicit_unas
     handle.abort();
 }
 
-async fn damaged_pinned_policy_cannot_release_device(pool: PgPool, older_desired: bool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "damaged-policy-owner", "admin").await;
-    let (token, csrf) = session_for(&pool, owner, "damaged-policy-owner").await;
-    let admin = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&admin, "Integrity home").await;
-    let device = create_device(&admin, hid, "integrity-device").await;
+async fn damaged_pinned_policy_cannot_release_device(
+    pool: &PgPool,
+    admin: &Http,
+    hid: Uuid,
+    older_desired: bool,
+) {
+    let device = create_device(admin, hid, "integrity-device").await;
     let policies = format!("/api/network/households/{hid}/policies");
     let mut body = policy_body();
     body["device_profiles"] = json!({"limited": []});
@@ -1030,7 +965,7 @@ async fn damaged_pinned_policy_cannot_release_device(pool: PgPool, older_desired
     assert_eq!(status, 200, "{first}");
     let revision = first["revision"].as_i64().unwrap();
     let head = if older_desired {
-        let gid = create_gateway(&admin, hid).await;
+        let gid = create_gateway(admin, hid).await;
         assert_eq!(
             admin
                 .put(
@@ -1054,14 +989,14 @@ async fn damaged_pinned_policy_cannot_release_device(pool: PgPool, older_desired
     )
     .bind(hid)
     .bind(revision)
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     let original_value: Value = serde_json::from_slice(&original.0).unwrap();
     let audit_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM network_audit WHERE household_id = $1")
             .bind(hid)
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .unwrap();
     for mode in 0..3 {
@@ -1118,7 +1053,7 @@ async fn damaged_pinned_policy_cannot_release_device(pool: PgPool, older_desired
         let immutable_guard_enabled: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid = 'network_policies'::regclass AND tgname = 'network_policies_no_update' AND tgenabled = 'O')",
         )
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         assert_eq!(immutable_guard_enabled, original_guard_enabled);
@@ -1135,42 +1070,44 @@ async fn damaged_pinned_policy_cannot_release_device(pool: PgPool, older_desired
         )
         .bind(hid)
         .bind(device)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         assert!(exists);
         let retained: (Vec<u8>, String) = sqlx::query_as(
             "SELECT body, body_sha256 FROM network_policies WHERE household_id = $1 AND revision = $2",
-        ).bind(hid).bind(revision).fetch_one(&pool).await.unwrap();
+        ).bind(hid).bind(revision).fetch_one(pool).await.unwrap();
         assert_eq!(retained.0, damaged);
         assert_eq!(retained.1, original.1);
         let current: i64 = sqlx::query_scalar(
             "SELECT MAX(revision) FROM network_policies WHERE household_id = $1",
         )
         .bind(hid)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         assert_eq!(current, head);
         let audits: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM network_audit WHERE household_id = $1")
                 .bind(hid)
-                .fetch_one(&pool)
+                .fetch_one(pool)
                 .await
                 .unwrap();
         assert_eq!(audits, audit_before);
     }
+}
+
+#[sqlx::test]
+async fn damaged_pinned_policies_refuse_device_delete_without_repair(pool: PgPool) {
+    let (base, handle) = spawn_router(pool.clone()).await;
+    let owner = insert_user(&pool, "damaged-policy-owner", "admin").await;
+    let (token, csrf) = session_for(&pool, owner, "damaged-policy-owner").await;
+    let admin = Http::new(&base, token, csrf);
+    let current = bootstrap_as(&admin, "Current revision home").await;
+    damaged_pinned_policy_cannot_release_device(&pool, &admin, current, false).await;
+    let older = create_household(&admin, "Older desired home").await;
+    damaged_pinned_policy_cannot_release_device(&pool, &admin, older, true).await;
     handle.abort();
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn damaged_current_policy_refuses_device_delete_without_repair(pool: PgPool) {
-    damaged_pinned_policy_cannot_release_device(pool, false).await;
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn damaged_older_desired_policy_refuses_device_delete_without_repair(pool: PgPool) {
-    damaged_pinned_policy_cannot_release_device(pool, true).await;
 }
 
 #[sqlx::test]

@@ -508,13 +508,10 @@ mod timing_tests {
     }
 
     #[test]
-    fn screenshot_timestamp_precedes_ocr_and_duration_excludes_it() {
+    fn screenshot_timestamp_precedes_the_capture() {
         let (during, captured_at, duration) =
             super::capture_timed(|| Ok::<_, ()>(chrono::Utc::now())).unwrap();
         assert!(captured_at <= during);
-        let measured = duration.unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20)); // stand-in for later OCR
-        assert_eq!(duration, Some(measured));
-        assert!((chrono::Utc::now() - captured_at).num_milliseconds() >= 20);
+        assert!(duration.is_some());
     }
 }

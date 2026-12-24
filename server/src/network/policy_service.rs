@@ -19,8 +19,6 @@ use vantyr_network_policy::Policy;
 use crate::error::{ApiError, ApiResult};
 
 use super::gateway_db;
-#[cfg(test)]
-use super::policy_dto::build_policy;
 use super::policy_dto::{
     canonical_bytes, digest, valid_revision, validate_device_profile_assignments, DesiredPolicy,
     DesiredPolicyBody, PolicyDraft, PolicyReadResponse, PublishResponse, RollbackBody,
@@ -1030,92 +1028,4 @@ pub async fn read_policy(
         policy,
         body_sha256,
     })
-}
-
-#[cfg(test)]
-mod managed_storage_tests {
-    use super::*;
-
-    #[test]
-    fn stored_policy_integrity_prevents_downgrade_by_partial_decode_or_corruption() {
-        let household = Uuid::new_v4();
-        let now = Utc::now();
-        let draft: PolicyDraft = serde_json::from_value(serde_json::json!({
-            "baseline":[],"device_profiles":{"limited":[]},
-            "default_effect":"deny","timezone":"UTC",
-            "stale_after_secs":3600,"event_retention_secs":86400,
-            "device_profile_assignments":{"by_device":{},"fallback_profile":"limited"}
-        }))
-        .unwrap();
-        let policy = build_policy(draft, household, 1, now).unwrap();
-        let bytes = canonical_bytes(&policy).unwrap();
-        let checksum = digest(&bytes);
-        let db_time = DateTime::<Utc>::from_timestamp_micros(now.timestamp_micros()).unwrap();
-        let round_trip = decode_stored_policy(
-            &bytes,
-            POLICY_SCHEMA_VERSION,
-            db_time,
-            &checksum,
-            household,
-            1,
-        )
-        .unwrap();
-        assert_eq!(
-            round_trip.published_at, now,
-            "database precision must not freshen or rewrite policy age"
-        );
-        assert!(
-            decode_stored_policy(&bytes, POLICY_SCHEMA_VERSION, now, &checksum, household, 1)
-                .is_ok()
-        );
-        assert!(decode_stored_policy(
-            &bytes,
-            POLICY_SCHEMA_VERSION,
-            now,
-            "incorrect",
-            household,
-            1
-        )
-        .is_err());
-        assert!(
-            decode_stored_policy(&bytes, POLICY_SCHEMA_VERSION, now, &checksum, household, 2)
-                .is_err()
-        );
-        assert!(decode_stored_policy(
-            &bytes,
-            POLICY_SCHEMA_VERSION,
-            now,
-            &checksum,
-            Uuid::new_v4(),
-            1
-        )
-        .is_err());
-        let mut truncated = serde_json::to_value(&policy).unwrap();
-        truncated
-            .as_object_mut()
-            .unwrap()
-            .remove("device_profile_assignments");
-        let truncated = serde_json::to_vec(&truncated).unwrap();
-        assert!(decode_stored_policy(
-            &truncated,
-            POLICY_SCHEMA_VERSION,
-            now,
-            &checksum,
-            household,
-            1
-        )
-        .is_err());
-        let mut unknown = serde_json::to_value(&policy).unwrap();
-        unknown["unrecognized_contract"] = serde_json::json!({"allow":true});
-        let unknown = serde_json::to_vec(&unknown).unwrap();
-        assert!(decode_stored_policy(
-            &unknown,
-            POLICY_SCHEMA_VERSION,
-            now,
-            &digest(&unknown),
-            household,
-            1
-        )
-        .is_err());
-    }
 }

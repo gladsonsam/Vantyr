@@ -1464,7 +1464,7 @@ async fn parent_push_targets_do_not_resend_successes_or_revive_reassigned_and_er
     assert!(received.try_recv().is_ok());
     assert!(received.try_recv().is_ok());
     assert!(received.try_recv().is_err());
-    // The next actual event is claimed, then its source privacy hook erases the
+    // The next actual event is claimed, then deleting its source erases the
     // history. A stale success can neither recreate a target nor expose details.
     let event_id = Uuid::new_v4();
     let batch = fixture.dns_batch(vec![fixture.dns_event(
@@ -1485,22 +1485,12 @@ async fn parent_push_targets_do_not_resend_successes_or_revive_reassigned_and_er
         200
     );
     let claim = push::claim(&pool, fixture.hid).await.unwrap().unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    super::network_alert_application::lock_household_users(&mut tx, fixture.hid, &[])
+    sqlx::query("DELETE FROM network_dns_events WHERE household_id=$1 AND event_id=$2")
+        .bind(fixture.hid)
+        .bind(event_id)
+        .execute(&pool)
         .await
         .unwrap();
-    super::network_alert_db::erase_source_payload(
-        &mut tx,
-        fixture.hid,
-        &super::network_alert_db::SourceIdentity {
-            source: "dns",
-            source_gateway: Uuid::nil(),
-            event_id,
-        },
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
     assert!(push::prepare(&pool, &claim).await.unwrap().is_none());
     push::finish(&pool, &claim, Outcome::Accepted)
         .await

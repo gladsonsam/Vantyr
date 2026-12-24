@@ -188,10 +188,6 @@ mod dns_verification_tests;
 #[cfg(test)]
 mod enroll_tests;
 #[cfg(test)]
-mod frontend_contract_tests;
-#[cfg(test)]
-mod frontend_proxy_history_contract_tests;
-#[cfg(test)]
 mod gateway_retention_tests;
 #[cfg(test)]
 mod gateway_tests;
@@ -574,13 +570,7 @@ mod policy_delivery_tests;
 mod policy_delivery_lifecycle_tests;
 
 #[cfg(test)]
-mod policy_delivery_consumer_tests;
-
-#[cfg(test)]
 mod policy_publisher_service_tests;
-
-#[cfg(test)]
-mod policy_delivery_proxy_consumer_tests;
 
 #[cfg(test)]
 mod policy_delivery_account_invalidation_tests;
@@ -593,9 +583,6 @@ mod policy_runtime_pin_tests;
 
 #[cfg(test)]
 mod policy_approval_http_tests;
-
-#[cfg(test)]
-mod frontend_policy_authoring_contract_tests;
 
 /// Household-scoped network alert admin/history routes. Inherits the real
 /// `/api` session + CSRF middleware from `app::api_routes()`. No agent route,

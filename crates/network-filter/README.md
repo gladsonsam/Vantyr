@@ -203,7 +203,7 @@ per query. Counts, source material hashes and every `evaluate` decision are
 unchanged by rewrite selection. `compile_with_limits` lets callers lower the
 general bounds.
 
-Measured with a release build (`tests/capacity.rs`), over the size of the raw
+Measured with a release build (`tests/it/capacity.rs`), over the size of the raw
 source: 500 000 ABP rules (13 MB) compile in 1.7 s, hold 49 MiB and peak at
 125 MiB; 1 000 000 (27 MB) take 3.2 s, 99 MiB and 252 MiB. Plain host names are
 faster but hold more: 90 MiB for 500 000 and 179 MiB for 1 000 000.

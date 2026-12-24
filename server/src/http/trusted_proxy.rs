@@ -165,27 +165,19 @@ mod tests {
     }
 
     #[test]
-    fn cidr_contains_v4() {
-        let c = Cidr::parse("10.0.0.0/8").unwrap();
-        assert!(c.contains(&"10.1.2.3".parse().unwrap()));
-        assert!(!c.contains(&"11.0.0.1".parse().unwrap()));
-        let host = Cidr::parse("203.0.113.4").unwrap();
-        assert!(host.contains(&"203.0.113.4".parse().unwrap()));
-        assert!(!host.contains(&"203.0.113.5".parse().unwrap()));
-    }
-
-    #[test]
-    fn cidr_contains_v6() {
-        let c = Cidr::parse("2001:db8::/32").unwrap();
-        assert!(c.contains(&"2001:db8::1".parse().unwrap()));
-        assert!(!c.contains(&"2001:db9::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn cidr_rejects_bad_input() {
-        assert!(Cidr::parse("not-an-ip").is_none());
-        assert!(Cidr::parse("10.0.0.0/99").is_none());
-        assert!(Cidr::parse("").is_none());
+    fn cidr_matches_its_range_and_rejects_bad_input() {
+        for (cidr, inside, outside) in [
+            ("10.0.0.0/8", "10.1.2.3", "11.0.0.1"),
+            ("203.0.113.4", "203.0.113.4", "203.0.113.5"),
+            ("2001:db8::/32", "2001:db8::1", "2001:db9::1"),
+        ] {
+            let c = Cidr::parse(cidr).unwrap();
+            assert!(c.contains(&inside.parse().unwrap()), "{cidr}");
+            assert!(!c.contains(&outside.parse().unwrap()), "{cidr}");
+        }
+        for bad in ["not-an-ip", "10.0.0.0/99", ""] {
+            assert!(Cidr::parse(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
@@ -216,21 +208,16 @@ mod tests {
             tp.client_ip(&h, peer("203.0.113.9:5555")),
             "1.2.3.4".parse::<IpAddr>().unwrap()
         );
+        let real_ip = hdrs(&[("x-real-ip", "5.6.7.8")]);
+        assert_eq!(
+            tp.client_ip(&real_ip, peer("203.0.113.9:5555")),
+            "5.6.7.8".parse::<IpAddr>().unwrap()
+        );
         // Falls back to peer when the trusted proxy sends no forwarding header.
         let empty = HeaderMap::new();
         assert_eq!(
             tp.client_ip(&empty, peer("203.0.113.9:5555")),
             "203.0.113.9".parse::<IpAddr>().unwrap()
-        );
-    }
-
-    #[test]
-    fn trusted_peer_falls_back_on_garbage_forwarded() {
-        let (tp, _) = TrustedProxies::parse_list("10.0.0.0/8");
-        let h = hdrs(&[("x-real-ip", "5.6.7.8")]);
-        assert_eq!(
-            tp.client_ip(&h, peer("10.0.0.5:1111")),
-            "5.6.7.8".parse::<IpAddr>().unwrap()
         );
     }
 }

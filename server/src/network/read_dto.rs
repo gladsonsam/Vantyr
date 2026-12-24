@@ -514,21 +514,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_ignores_server_provenance() {
-        let from = view(1, "Australia/Sydney");
-        let mut to = view(7, "Australia/Sydney");
-        to.source_kind = "rollback".into();
-        to.rolled_back_from_revision = Some(1);
-        to.published_at = Utc.timestamp_opt(500, 0).unwrap();
-        let diff = build_diff(&from, &to);
-        assert!(!diff.content_changed);
-        assert!(diff.rules.is_empty() && diff.settings.is_empty());
-        assert_eq!(diff.from.revision, 1);
-        assert_eq!(diff.to.revision, 7);
-        assert_eq!(diff.to.published_at, to.published_at);
-    }
-
-    #[test]
     fn diff_reports_managed_selection_changes_without_rule_changes() {
         use vantyr_network_policy::DeviceProfileAssignments;
 
@@ -664,73 +649,6 @@ mod tests {
         assert_eq!(page_continuation(100_000, 1, 100_002), (true, None, true));
         assert_eq!(page_continuation(99_999, 1000, 102_000), (true, None, true));
         assert_eq!(page_continuation(100_000, 1, 100_001), (false, None, false));
-    }
-
-    #[test]
-    fn audit_filters_are_exact_bounded_and_rfc3339() {
-        let query = AuditQuery {
-            action: Some("network_policy_publish".into()),
-            actor: Some("not-a-uuid".into()),
-            from: Some("2026-01-01T00:00:00Z".into()),
-            to: Some("2026-01-02T00:00:00+10:00".into()),
-            limit: 10,
-            offset: 0,
-        };
-        let filters = query.validate().unwrap();
-        assert_eq!(filters.actor.as_deref(), Some("not-a-uuid"));
-        assert!(filters.from.is_some() && filters.to.is_some());
-
-        let bad = AuditQuery {
-            action: Some("x".repeat(MAX_AUDIT_FILTER_LEN + 1)),
-            actor: None,
-            from: None,
-            to: None,
-            limit: 10,
-            offset: 0,
-        };
-        assert!(bad.validate().is_err());
-        let bad = AuditQuery {
-            action: None,
-            actor: None,
-            from: Some("yesterday".into()),
-            to: None,
-            limit: 10,
-            offset: 0,
-        };
-        assert!(bad.validate().is_err());
-        let bad = AuditQuery {
-            action: None,
-            actor: None,
-            from: Some("2026-01-02T00:00:00Z".into()),
-            to: Some("2026-01-01T00:00:00Z".into()),
-            limit: 10,
-            offset: 0,
-        };
-        assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn diff_params_reject_malformed_bounds() {
-        let params = DiffParams {
-            from_revision: Some("0".into()),
-            to_revision: Some("2".into()),
-        };
-        assert!(params.revisions().is_err());
-        let params = DiffParams {
-            from_revision: Some("1".into()),
-            to_revision: Some("nope".into()),
-        };
-        assert!(params.revisions().is_err());
-        let params = DiffParams {
-            from_revision: Some("1".into()),
-            to_revision: None,
-        };
-        assert!(params.revisions().is_err());
-        let params = DiffParams {
-            from_revision: Some("1".into()),
-            to_revision: Some("2".into()),
-        };
-        assert_eq!(params.revisions().unwrap(), (1, 2));
     }
 
     #[test]

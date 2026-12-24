@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_rejects_secrets_and_wrong_purpose() {
+    fn metadata_rejects_the_wrong_purpose() {
         let mut meta = CaMetadata {
             schema: METADATA_SCHEMA,
             purpose: PURPOSE_ID.into(),

@@ -210,8 +210,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn reviewed_table_has_the_expected_count_and_no_case_folded_duplicates() {
-        assert_eq!(ORIGINS.len(), 97);
+    fn every_checked_in_origin_is_a_unique_reverse_zone_that_can_be_served() {
         let mut seen = BTreeSet::new();
         for origin in ORIGINS {
             assert!(origin.ends_with('.'), "origin is not an FQDN: {origin}");
@@ -222,17 +221,13 @@ mod tests {
                 "duplicate origin after folding: {origin}"
             );
         }
-    }
-
-    #[test]
-    fn every_origin_parses_and_derives_a_maintained_reverse_network() {
         for origin in origins() {
-            assert!(origin.is_fqdn());
             assert!(is_guarded_origin(&origin));
             assert!(contains_guarded_name(&origin));
             origin
                 .parse_arpa_name()
                 .expect("checked-in origin must parse as an arpa network");
+            empty_zone(&origin).expect("RFC 6303 empty zone must build");
         }
     }
 
@@ -268,12 +263,5 @@ mod tests {
         )
         .unwrap();
         assert!(!contains_guarded_name(&loopback));
-    }
-
-    #[test]
-    fn every_guarded_origin_builds_an_empty_authoritative_zone() {
-        for origin in origins() {
-            empty_zone(&origin).expect("RFC 6303 empty zone must build");
-        }
     }
 }

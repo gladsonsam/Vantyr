@@ -154,48 +154,47 @@ mod tests {
     }
 
     #[test]
-    fn window_focus_missing_fields_yield_old_defaults() {
-        let ev = WindowFocusEvent::parse(&json!({ "type": "window_focus" }));
-        assert_eq!(ev.title, "");
-        assert_eq!(ev.app, "");
-        // `app_display` fell back to `app` (both empty here).
-        assert_eq!(ev.app_display(), "");
-        assert_eq!(ev.hwnd, 0);
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
+    fn window_focus_missing_or_wrong_typed_fields_yield_defaults() {
+        for val in [
+            json!({ "type": "window_focus" }),
+            json!({
+                "title": 7,
+                "app": ["excel.exe"],
+                "app_display": 42,
+                "hwnd": "123",
+                "ts": "yesterday",
+                "user": 99,
+            }),
+        ] {
+            let ev = WindowFocusEvent::parse(&val);
+            assert_eq!(ev.title, "");
+            assert_eq!(ev.app, "");
+            assert_eq!(ev.app_display(), "");
+            assert_eq!(ev.hwnd, 0);
+            assert_eq!(ev.ts, None);
+            assert_eq!(ev.user, None);
+        }
+        assert_eq!(
+            WindowFocusEvent::parse(&json!({ "user": "   " })).user,
+            None
+        );
     }
 
+    /// Only a missing or wrongly-typed display name falls back to `app`; an explicit
+    /// "" stays "".
     #[test]
-    fn window_focus_wrong_types_yield_old_defaults() {
-        let ev = WindowFocusEvent::parse(&json!({
-            "title": 7,
-            "app": ["excel.exe"],
-            "app_display": 42,
-            "hwnd": "123",
-            "ts": "yesterday",
-            "user": 99,
-        }));
-        assert_eq!(ev.title, "");
-        assert_eq!(ev.app, "");
-        // Wrongly-typed `app_display` reads as absent, so it falls back to `app`.
-        assert_eq!(ev.app_display(), "");
-        assert_eq!(ev.hwnd, 0);
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn window_focus_explicit_empty_app_display_is_kept() {
-        // The old `unwrap_or(app)` only applied when the field was not a
-        // string at all; an explicit "" stayed "".
-        let ev = WindowFocusEvent::parse(&json!({ "app": "excel.exe", "app_display": "" }));
-        assert_eq!(ev.app_display(), "");
-    }
-
-    #[test]
-    fn window_focus_blank_user_is_absent() {
-        let ev = WindowFocusEvent::parse(&json!({ "user": "   " }));
-        assert_eq!(ev.user, None);
+    fn app_display_falls_back_to_app_unless_it_is_a_string() {
+        for (val, expected) in [
+            (json!({ "app": "excel.exe" }), "excel.exe"),
+            (
+                json!({ "app": "excel.exe", "app_display": 42 }),
+                "excel.exe",
+            ),
+            (json!({ "app": "excel.exe", "app_display": "" }), ""),
+        ] {
+            assert_eq!(WindowFocusEvent::parse(&val).app_display(), expected);
+            assert_eq!(KeysEvent::parse(&val).app_display(), expected);
+        }
     }
 
     #[test]
@@ -218,39 +217,26 @@ mod tests {
     }
 
     #[test]
-    fn keys_missing_fields_yield_old_defaults() {
-        let ev = KeysEvent::parse(&json!({ "type": "keys" }));
-        assert_eq!(ev.app, "");
-        assert_eq!(ev.app_display(), "");
-        assert_eq!(ev.window, "");
-        assert_eq!(ev.text, "");
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn keys_wrong_types_yield_old_defaults() {
-        let ev = KeysEvent::parse(&json!({
-            "app": 1,
-            "app_display": false,
-            "window": null,
-            "text": ["h"],
-            "ts": 1.5,
-            "user": {},
-        }));
-        assert_eq!(ev.app, "");
-        // Wrongly-typed `app_display` reads as absent, so it falls back to `app`.
-        assert_eq!(ev.app_display(), "");
-        assert_eq!(ev.window, "");
-        assert_eq!(ev.text, "");
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn keys_explicit_empty_app_display_is_kept() {
-        let ev = KeysEvent::parse(&json!({ "app": "editor.exe", "app_display": "" }));
-        assert_eq!(ev.app_display(), "");
+    fn keys_missing_or_wrong_typed_fields_yield_defaults() {
+        for val in [
+            json!({ "type": "keys" }),
+            json!({
+                "app": 1,
+                "app_display": false,
+                "window": null,
+                "text": ["h"],
+                "ts": 1.5,
+                "user": {},
+            }),
+        ] {
+            let ev = KeysEvent::parse(&val);
+            assert_eq!(ev.app, "");
+            assert_eq!(ev.app_display(), "");
+            assert_eq!(ev.window, "");
+            assert_eq!(ev.text, "");
+            assert_eq!(ev.ts, None);
+            assert_eq!(ev.user, None);
+        }
     }
 
     #[test]
@@ -268,26 +254,20 @@ mod tests {
     }
 
     #[test]
-    fn activity_missing_fields_yield_old_defaults() {
-        let ev = ActivityEvent::parse(&json!({ "type": "active" }));
-        assert_eq!(ev.kind, "active");
-        assert_eq!(ev.idle_secs, None);
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
-    }
-
-    #[test]
-    fn activity_wrong_types_yield_old_defaults() {
-        let ev = ActivityEvent::parse(&json!({
-            "type": 7,
-            "idle_secs": "long",
-            "ts": [1],
-            "user": false,
-        }));
-        assert_eq!(ev.kind, "");
-        assert_eq!(ev.idle_secs, None);
-        assert_eq!(ev.ts, None);
-        assert_eq!(ev.user, None);
+    fn activity_missing_or_wrong_typed_fields_yield_defaults() {
+        for (val, kind) in [
+            (json!({ "type": "active" }), "active"),
+            (
+                json!({ "type": 7, "idle_secs": "long", "ts": [1], "user": false }),
+                "",
+            ),
+        ] {
+            let ev = ActivityEvent::parse(&val);
+            assert_eq!(ev.kind, kind);
+            assert_eq!(ev.idle_secs, None);
+            assert_eq!(ev.ts, None);
+            assert_eq!(ev.user, None);
+        }
     }
 
     #[test]
@@ -312,34 +292,27 @@ mod tests {
     }
 
     #[test]
-    fn metrics_missing_fields_yield_zero() {
-        let ev = MetricsSample::parse(&json!({ "type": "metrics" }));
-        assert_eq!(ev.cpu_pct, 0.0);
-        assert_eq!(ev.mem_used_mb, 0);
-        assert_eq!(ev.mem_total_mb, 0);
-        assert_eq!(ev.mem_pct, 0.0);
-        assert_eq!(ev.disk_pct, 0.0);
-        assert_eq!(ev.disk_used_gb, 0.0);
-        assert_eq!(ev.disk_total_gb, 0.0);
-    }
-
-    #[test]
-    fn metrics_wrong_types_yield_zero() {
-        let ev = MetricsSample::parse(&json!({
-            "cpu_pct": "high",
-            "mem_used_mb": "4GB",
-            "mem_total_mb": [8192],
-            "mem_pct": null,
-            "disk_pct": true,
-            "disk_used_gb": {},
-            "disk_total_gb": "256",
-        }));
-        assert_eq!(ev.cpu_pct, 0.0);
-        assert_eq!(ev.mem_used_mb, 0);
-        assert_eq!(ev.mem_total_mb, 0);
-        assert_eq!(ev.mem_pct, 0.0);
-        assert_eq!(ev.disk_pct, 0.0);
-        assert_eq!(ev.disk_used_gb, 0.0);
-        assert_eq!(ev.disk_total_gb, 0.0);
+    fn metrics_missing_or_wrong_typed_fields_yield_zero() {
+        for val in [
+            json!({ "type": "metrics" }),
+            json!({
+                "cpu_pct": "high",
+                "mem_used_mb": "4GB",
+                "mem_total_mb": [8192],
+                "mem_pct": null,
+                "disk_pct": true,
+                "disk_used_gb": {},
+                "disk_total_gb": "256",
+            }),
+        ] {
+            let ev = MetricsSample::parse(&val);
+            assert_eq!(ev.cpu_pct, 0.0);
+            assert_eq!(ev.mem_used_mb, 0);
+            assert_eq!(ev.mem_total_mb, 0);
+            assert_eq!(ev.mem_pct, 0.0);
+            assert_eq!(ev.disk_pct, 0.0);
+            assert_eq!(ev.disk_used_gb, 0.0);
+            assert_eq!(ev.disk_total_gb, 0.0);
+        }
     }
 }

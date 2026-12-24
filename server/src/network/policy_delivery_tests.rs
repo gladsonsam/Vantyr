@@ -1,33 +1,10 @@
-//! Real SQLx + real-HTTP delivery test for the whole typed policy path.
+//! Delivery of a whole typed policy to a worker over real HTTP, and the shared
+//! fixture for the other `policy_delivery_*` tests.
 //!
-//! SOURCE ONLY. This file is authored against the parent's validated v4
-//! authority source (staged `policy_approval_*`, `policy_stored`, managed
-//! assignments and OIDC-origin guards). It makes NO production change, mounts
-//! NO new route or handler, adds NO dependency and introduces NO helper
-//! "authority" flag. The integrating parent wires
-//! `#[cfg(test)] mod policy_delivery_tests;` in `network/mod.rs`.
-//!
-//! What the fixture proves:
-//!   * the network origin is a REAL receipt minted by `issue_grant` +
-//!     `consume_grant` under the exact OIDC dashboard cookie created by the
-//!     trusted `dashboard_oidc_session_create` fixture constructor; no positive
-//!     origin reference is seeded by hand;
-//!   * revision 1 is assembled with the INTERNAL structural builder
-//!     (`build_authorized_policy`) and carries protected person rules, device
-//!     profiles (with real reasons/schedules) and a managed device-profile map.
-//!     It is a SOURCE FIXTURE, NOT a public publication: the public
-//!     `build_policy` guard is asserted to stay closed to the same layers;
-//!   * the REAL approval SERVICE adds one server-immutable exception as the
-//!     saved revision 2, with server-owned id/approver/timestamps/expiry and a
-//!     content digest;
-//!   * an admin makes an EXPLICIT desired pin over HTTP, after which a real
-//!     bearer worker HTTP read returns the WHOLE typed policy.
-//!
-//! The worker read is a saved proposal, never an applied/enforced state. The
-//! whole decoded Policy (including its original published_at, ids, reasons,
-//! schedules, person/profile/map layers and the immutable approval payload) is
-//! compared exactly against the stored row via the one common structural
-//! decoder. All SQL is a static literal; no dynamic SQL string is built.
+//! The approval origin is a real receipt minted by `issue_grant` +
+//! `consume_grant`. `fixture` stores revision 1 directly so it can carry person
+//! rules, schedules and managed device profiles; `public_fixture` publishes it
+//! through the admin endpoint instead.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -100,38 +77,6 @@ pub(super) struct Http {
 }
 
 impl Http {
-    /// Only the nonsecret origin is exposed to the external contract runner.
-    pub(super) fn contract_base_url(&self) -> &str {
-        &self.base
-    }
-
-    /// Write Http-owned cookies directly into an already private fixture file.
-    /// No raw-cookie accessor or setup endpoint is provided.
-    pub(super) fn write_contract_fixture(
-        file: std::fs::File,
-        mut fixture: Value,
-        actors: &[(&str, &Http)],
-    ) {
-        let mut cookies = serde_json::Map::new();
-        for (name, http) in actors {
-            cookies.insert(
-                (*name).to_owned(),
-                Value::String(format!("session={}", http.token)),
-            );
-        }
-        fixture["cookies"] = Value::Object(cookies);
-        serde_json::to_writer(file, &fixture).expect("write private contract fixture");
-    }
-
-    /// End precisely this dashboard origin using the maintained session API.
-    pub(super) async fn contract_end_dashboard_origin(&self, pool: &PgPool) {
-        crate::auth::users::db::sessions::dashboard_session_delete(
-            pool,
-            &crate::auth::secrets::sha256_hex_bytes(self.token.as_bytes()),
-        )
-        .await
-        .expect("end exact contract dashboard origin");
-    }
     pub(super) fn new(base: &str, token: String, csrf: String) -> Self {
         Self {
             base: base.to_string(),
@@ -573,9 +518,7 @@ fn rule(id: &str, effect: Effect, matcher: RuleMatcher, reason: &str, when: Sche
     }
 }
 
-/// SOURCE FIXTURE draft, NOT a public publication. It deliberately carries the
-/// protected person, profile and managed-assignment layers that the public
-/// `build_policy` guard refuses.
+/// Carries person rules, schedules, profiles and managed assignments.
 fn source_draft(f: &Fixture) -> policy_dto::PolicyDraft {
     let all_week = schedule(vec![0, 1, 2, 3, 4, 5, 6], 0, 1440, "Australia/Sydney");
     let school = schedule(vec![0, 1, 2, 3, 4], 480, 960, "Australia/Sydney");
@@ -612,13 +555,25 @@ fn source_draft(f: &Fixture) -> policy_dto::PolicyDraft {
         ]),
         person_rules: policy_dto::PolicyField::present(BTreeMap::from([(
             f.person_id,
-            vec![rule(
-                "delivery-person-library",
-                Effect::Allow,
-                RuleMatcher::DomainSuffix("library.example".into()),
-                "verified person rule for the delivery fixture",
-                weekend,
-            )],
+            vec![
+                rule(
+                    "delivery-person-library",
+                    Effect::Allow,
+                    RuleMatcher::DomainSuffix("library.example".into()),
+                    "verified person rule for the delivery fixture",
+                    weekend,
+                ),
+                rule(
+                    "delivery-person-path",
+                    Effect::Allow,
+                    RuleMatcher::HttpPathExact {
+                        host: "api.example.test".into(),
+                        path: "/oauth/token".into(),
+                    },
+                    "web path rule that DNS must carry but cannot apply",
+                    all_week,
+                ),
+            ],
         )])),
         // Explicit empty: revision 1 is a source fixture with no approvals.
         exceptions: policy_dto::PolicyField::present(Vec::new()),
@@ -637,34 +592,6 @@ fn source_draft(f: &Fixture) -> policy_dto::PolicyDraft {
 /// Insert revision 1 with the internal structural builder. This is fixture
 /// setup only: it bypasses the public publication path, never weakens it.
 pub(super) async fn seed_source_revision_one(f: &Fixture, published_at: DateTime<Utc>) -> Policy {
-    // Confirm the production public guard is still shut for the same protected
-    // person layer. This assertion is the "retain all public guards" proof.
-    let guarded = policy_dto::PolicyDraft {
-        baseline: Vec::new(),
-        device_profiles: BTreeMap::new(),
-        person_rules: policy_dto::PolicyField::present(BTreeMap::from([(
-            f.person_id,
-            vec![rule(
-                "guarded-person",
-                Effect::Allow,
-                RuleMatcher::DomainSuffix("guarded.example".into()),
-                "must be refused by public build",
-                schedule(vec![0, 1, 2, 3, 4, 5, 6], 0, 1440, "UTC"),
-            )],
-        )])),
-        exceptions: policy_dto::PolicyField::default(),
-        default_effect: Effect::Deny,
-        timezone: "UTC".into(),
-        stale_after_secs: 3600,
-        event_retention_secs: 86400,
-        expected_revision: None,
-        device_profile_assignments: None,
-    };
-    assert!(
-        policy_dto::build_policy(guarded, f.hid, 1, published_at).is_err(),
-        "public publication guard must remain closed to protected person layers"
-    );
-
     let policy = policy_dto::build_authorized_policy(source_draft(f), f.hid, 1, published_at)
         .expect("source fixture must be structurally valid under the internal builder");
     let bytes = policy_dto::canonical_bytes(&policy).unwrap();
@@ -753,8 +680,6 @@ async fn admin_pin_and_bearer_read_deliver_the_whole_typed_policy(pool: PgPool) 
         );
     }
 
-    // SOURCE FIXTURE revision 1: internal builder, protected layers, public
-    // guards still shut. Published time is generated at PostgreSQL precision.
     let base = stored(&f, 1).await;
     assert_eq!(base.revision, 1);
     assert_eq!(base.person_rules.len(), 1);
@@ -924,6 +849,49 @@ async fn admin_pin_and_bearer_read_deliver_the_whole_typed_policy(pool: PgPool) 
         2,
         "reading never rewrites the pin"
     );
+
+    // Both workers carry that policy unchanged through their own config, and a
+    // later reload never freshens its age.
+    let later = Utc::now() + ChronoDuration::days(30);
+    let dns = vantyr_network_dns::Config::parse(
+        &serde_json::to_vec(&json!({
+            "household_id": f.hid,
+            "policy_revision": 1,
+            "bind": {"address": "127.0.0.1", "port": 5353}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let compiled = vantyr_network_dns::compile(&dns, &read_policy).unwrap();
+    let restored =
+        vantyr_network_dns::Config::parse(&serde_json::to_vec(&compiled).unwrap()).unwrap();
+    assert_eq!(restored.policy_at(later), read_policy);
+    assert!(
+        restored.devices.is_empty(),
+        "the global map must not create local devices"
+    );
+
+    let proxy = vantyr_network_proxy::Config::parse(
+        &serde_json::to_vec(&json!({
+            "household_id": f.hid,
+            "policy_revision": read_policy.revision,
+            "timezone": read_policy.timezone,
+            "stale_after_secs": read_policy.stale_after_secs,
+            "profiles": { "restricted": [] },
+            "default_device_profile": "restricted",
+            "devices": [{ "id": f.device_id, "default_profile": "restricted" }],
+            "clients": [{
+                "id": "22222222-3333-4444-5555-666666666666",
+                "token": "vantyr-proxy-bootstrap-token-0001",
+                "device_id": f.device_id
+            }],
+            "published_policy": read_policy
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    proxy.validate().unwrap();
+    assert_eq!(proxy.policy_at(later), read_policy);
 }
 
 /// Exact retained policy/ledger/pin/audit bytes plus credential usage for HTTP

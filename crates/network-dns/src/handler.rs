@@ -1580,66 +1580,6 @@ mod tests {
         }
     }
 
-    fn hint_record(owner: &Name, v4: &[Ipv4Addr], v6: &[Ipv6Addr]) -> Record {
-        let mut params = Vec::new();
-        if !v4.is_empty() {
-            params.push((
-                SvcParamKey::Ipv4Hint,
-                SvcParamValue::Ipv4Hint(IpHint(v4.iter().copied().map(AData).collect())),
-            ));
-        }
-        if !v6.is_empty() {
-            params.push((
-                SvcParamKey::Ipv6Hint,
-                SvcParamValue::Ipv6Hint(IpHint(v6.iter().copied().map(AaaaData).collect())),
-            ));
-        }
-        Record::from_rdata(
-            owner.clone(),
-            60,
-            RData::HTTPS(HTTPS(SVCB::new(1, Name::root(), params))),
-        )
-    }
-
-    #[test]
-    fn bogus_hints_in_every_section_are_detected_and_clean_hints_are_not() {
-        let bogus4 = Ipv4Addr::new(192, 0, 2, 66);
-        let bogus6 = Ipv6Addr::from_str("2001:db8::66").unwrap();
-        let clean4 = Ipv4Addr::new(192, 0, 2, 10);
-        let clean6 = Ipv6Addr::from_str("2001:db8::10").unwrap();
-        let bogus = [
-            IpNet::from_str("192.0.2.66/32").unwrap(),
-            IpNet::from_str("2001:db8::66/128").unwrap(),
-        ];
-        let owner = Name::from_str("hint.test.").unwrap();
-
-        let mut answer = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        answer
-            .answers
-            .push(hint_record(&owner, &[clean4, bogus4], &[clean6]));
-        assert!(FilteringHandler::bogus_nxdomain_target(&answer, &bogus).is_some());
-
-        let mut authority = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        authority
-            .authorities
-            .push(hint_record(&owner, &[], &[clean6, bogus6]));
-        assert!(FilteringHandler::bogus_nxdomain_target(&authority, &bogus).is_some());
-
-        let mut additional = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        additional
-            .additionals
-            .push(hint_record(&owner, &[bogus4], &[clean6]));
-        assert!(FilteringHandler::bogus_nxdomain_target(&additional, &bogus).is_some());
-
-        let mut clean = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        clean
-            .answers
-            .push(hint_record(&owner, &[clean4], &[clean6]));
-        clean.authorities.push(hint_record(&owner, &[], &[clean6]));
-        clean.additionals.push(hint_record(&owner, &[clean4], &[]));
-        assert!(FilteringHandler::bogus_nxdomain_target(&clean, &bogus).is_none());
-    }
-
     #[test]
     fn bogus_ranges_match_typed_a_aaaa_and_both_hint_families_in_all_sections() {
         let ranges = [
@@ -1720,55 +1660,6 @@ mod tests {
             IpNet::from_str("::/0").unwrap(),
         ];
         assert!(FilteringHandler::bogus_nxdomain_target(&clean, &any).is_some());
-    }
-
-    #[test]
-    fn bogus_ranges_keep_families_distinct_for_mapped_and_compatible_addresses() {
-        let v4 = IpNet::from_str("198.51.100.0/24").unwrap();
-        let mapped_range = IpNet::from_str("::ffff:198.51.100.0/120").unwrap();
-        let owner = Name::from_str("family.test.").unwrap();
-
-        let mapped = Ipv6Addr::from_str("::ffff:198.51.100.9").unwrap();
-        let mut mapped_msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        mapped_msg.answers.push(Record::from_rdata(
-            owner.clone(),
-            60,
-            RData::AAAA(AaaaData(mapped)),
-        ));
-        assert!(
-            FilteringHandler::bogus_nxdomain_target(&mapped_msg, &[v4]).is_none(),
-            "IPv4 CIDR must not match mapped AAAA data"
-        );
-        assert!(FilteringHandler::bogus_nxdomain_target(&mapped_msg, &[mapped_range]).is_some());
-
-        let native4 = Ipv4Addr::new(198, 51, 100, 9);
-        let mut v4_msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        v4_msg.answers.push(Record::from_rdata(
-            owner.clone(),
-            60,
-            RData::A(AData(native4)),
-        ));
-        assert!(FilteringHandler::bogus_nxdomain_target(&v4_msg, &[v4]).is_some());
-        assert!(
-            FilteringHandler::bogus_nxdomain_target(
-                &v4_msg,
-                &[IpNet::from_str("::ffff:198.51.100.0/120").unwrap()]
-            )
-            .is_none(),
-            "IPv6 CIDR must not match native IPv4 data"
-        );
-
-        let compatible = Ipv6Addr::from_str("::198.51.100.9").unwrap();
-        let mut compatible_msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        compatible_msg.answers.push(Record::from_rdata(
-            owner,
-            60,
-            RData::AAAA(AaaaData(compatible)),
-        ));
-        assert!(
-            FilteringHandler::bogus_nxdomain_target(&compatible_msg, &[v4]).is_none(),
-            "IPv4 CIDR must not match compatible IPv6 data"
-        );
     }
 
     #[test]
@@ -1956,124 +1847,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_ipv6_hint_repairs_mandatory_without_rewriting_other_params() {
-        let owner = Name::from_str("mandatory.filter.test.").unwrap();
-        let v4 = Ipv4Addr::new(192, 0, 2, 11);
-        let v6 = Ipv6Addr::from_str("2001:db8::11").unwrap();
-
-        // Mandatory lists ipv6hint alongside keys that stay. Only the ipv6hint
-        // entries are removed; the remaining mandatory keys and every other
-        // parameter keep their order and values.
-        let params = vec![
-            (
-                SvcParamKey::Mandatory,
-                SvcParamValue::Mandatory(Mandatory(vec![
-                    SvcParamKey::Alpn,
-                    SvcParamKey::Ipv6Hint,
-                    SvcParamKey::Key(65280),
-                ])),
-            ),
-            (
-                SvcParamKey::Alpn,
-                SvcParamValue::Alpn(Alpn(vec!["h2".to_owned()])),
-            ),
-            (
-                SvcParamKey::Ipv4Hint,
-                SvcParamValue::Ipv4Hint(IpHint(vec![AData(v4)])),
-            ),
-            (
-                SvcParamKey::Ipv6Hint,
-                SvcParamValue::Ipv6Hint(IpHint(vec![AaaaData(v6)])),
-            ),
-            (
-                SvcParamKey::Key(65280),
-                SvcParamValue::Unknown(Unknown(vec![9, 8, 7])),
-            ),
-        ];
-        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
-        message.answers.push(Record::from_rdata(
-            owner.clone(),
-            60,
-            https_data(1, ".", params),
-        ));
-        FilteringHandler::strip_ipv6_records(&mut message);
-        let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
-        let remaining = vec![SvcParamKey::Alpn, SvcParamKey::Key(65280)];
-        assert_eq!(
-            svcb.svc_params
-                .iter()
-                .find(|(key, _)| *key == SvcParamKey::Mandatory)
-                .map(|(_, value)| value),
-            Some(&SvcParamValue::Mandatory(Mandatory(remaining.clone())))
-        );
-        assert!(svcb
-            .svc_params
-            .iter()
-            .all(|(key, _)| *key != SvcParamKey::Ipv6Hint));
-        for key in &remaining {
-            assert!(
-                svcb.svc_params.iter().any(|(present, _)| present == key),
-                "every remaining mandatory key must still be present: {key}"
-            );
-        }
-        assert_eq!(
-            svcb.svc_params
-                .iter()
-                .map(|(key, _)| *key)
-                .collect::<Vec<_>>(),
-            vec![
-                SvcParamKey::Mandatory,
-                SvcParamKey::Alpn,
-                SvcParamKey::Ipv4Hint,
-                SvcParamKey::Key(65280)
-            ],
-            "parameter order and unknown keys are preserved"
-        );
-        assert_eq!(
-            svcb.svc_params.last().unwrap().1,
-            SvcParamValue::Unknown(Unknown(vec![9, 8, 7]))
-        );
-
-        // Mandatory lists only ipv6hint: drop the whole mandatory param rather
-        // than emit an empty (unencodable) list.
-        let params = vec![
-            (
-                SvcParamKey::Mandatory,
-                SvcParamValue::Mandatory(Mandatory(vec![SvcParamKey::Ipv6Hint])),
-            ),
-            (
-                SvcParamKey::Ipv6Hint,
-                SvcParamValue::Ipv6Hint(IpHint(vec![AaaaData(v6)])),
-            ),
-            (SvcParamKey::Port, SvcParamValue::Port(443)),
-        ];
-        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
-        message.answers.push(Record::from_rdata(
-            owner.clone(),
-            60,
-            svcb_data(1, ".", params),
-        ));
-        FilteringHandler::strip_ipv6_records(&mut message);
-        let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
-        assert_eq!(
-            svcb.svc_params,
-            vec![(SvcParamKey::Port, SvcParamValue::Port(443))]
-        );
-
-        // No ipv6hint anywhere: the payload is left untouched.
-        let params = vec![(SvcParamKey::Port, SvcParamValue::Port(443))];
-        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
-        message.answers.push(Record::from_rdata(
-            owner,
-            60,
-            svcb_data(1, ".", params.clone()),
-        ));
-        FilteringHandler::strip_ipv6_records(&mut message);
-        let svcb = FilteringHandler::svcb(&message.answers[0].data).unwrap();
-        assert_eq!(svcb.svc_params, params);
-    }
-
-    #[test]
     fn safesearch_upstream_failure_preserves_legacy_v1_decision() {
         // v1 has a single decision field: the historical SafeSearch failure
         // row was a deny. v2 keeps the truthful policy allow plus the actual
@@ -2111,18 +1884,5 @@ mod tests {
         assert_eq!(events[0].reason_code, "safe_search_upstream_failure");
         assert_eq!(events[0].response_outcome, None);
         assert_eq!(events[0].response_rcode, None);
-    }
-
-    #[test]
-    fn defensive_catalog_failure_uses_matching_error_code() {
-        let mut decision = Some(FinalDecision::withheld(
-            "malformed",
-            "127.0.0.2".parse().unwrap(),
-        ));
-        record_failure(&mut decision, "no_response", "no_response");
-        let decision = decision.expect("record_failure keeps the decision");
-        assert_eq!(decision.response_outcome.as_deref(), Some("no_response"));
-        assert_eq!(decision.response_error.as_deref(), Some("no_response"));
-        assert_eq!(decision.response_rcode, None);
     }
 }

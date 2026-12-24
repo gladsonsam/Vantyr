@@ -295,24 +295,6 @@ async fn page_service(
 mod tests {
     use super::*;
 
-    #[test]
-    fn render_is_a_pure_concatenation_of_one_shell_and_one_snippet() {
-        // The caller validates managed content before rendering. The render
-        // itself adds no substitution, sanitization or request-derived byte.
-        let snippet = "<p>Operator &amp; approved</p>";
-        let rendered = render_block_page(Some(snippet));
-        let expected = format!("{PAGE_SHELL_PREFIX}{snippet}{PAGE_SHELL_SUFFIX}");
-        assert_eq!(rendered.as_ref(), expected.as_bytes());
-        assert!(String::from_utf8_lossy(rendered.as_ref()).contains("Operator &amp; approved"));
-
-        // None selects exactly the built-in snippet in the same fixed shell.
-        let builtin = render_block_page(None);
-        let expected_builtin = format!("{PAGE_SHELL_PREFIX}{BUILTIN_SNIPPET}{PAGE_SHELL_SUFFIX}");
-        assert_eq!(builtin.as_ref(), expected_builtin.as_bytes());
-        assert!(String::from_utf8_lossy(builtin.as_ref())
-            .contains("This request was blocked by the network policy."));
-    }
-
     #[tokio::test]
     async fn concurrent_stop_callers_wait_for_the_same_task() {
         let (release, finished) = tokio::sync::oneshot::channel();

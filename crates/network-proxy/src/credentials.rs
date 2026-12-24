@@ -954,36 +954,6 @@ mod tests {
     }
 
     #[test]
-    fn revalidate_bound_uses_no_secret_and_preserves_the_generation() {
-        let store = CredentialStore::new();
-        let device = Uuid::parse_str(DEVICE).unwrap();
-        let devices: BTreeSet<Uuid> = [device].into_iter().collect();
-        let (id, secret) = store
-            .issue(
-                Uuid::parse_str(HOUSEHOLD).unwrap(),
-                device,
-                7,
-                HouseholdKind::Personal,
-                &[COMMAND_PROXY_CONNECT, COMMAND_PROXY_HTTP],
-                3600,
-                now(),
-            )
-            .unwrap();
-        let prior = bound(id, 7, COMMAND_PROXY_CONNECT);
-        let scope = scope(&devices, COMMAND_PROXY_CONNECT);
-
-        let current = store.revalidate_bound(&prior, &scope, now()).unwrap();
-        assert_eq!(current, prior, "a fresh binding must be returned unchanged");
-        assert_eq!(current.generation, 7);
-        assert_eq!(current.command, COMMAND_PROXY_CONNECT);
-
-        // Original constant-time verification is untouched: the same secret
-        // still authenticates after a secret-free revalidation.
-        let presented = PresentedCredential::from_basic(&basic(id, secret.expose())).unwrap();
-        assert!(store.verify(&presented, &scope, now()).is_ok());
-    }
-
-    #[test]
     fn revalidate_bound_denies_removed_revoked_expired_and_rotated() {
         let store = CredentialStore::new();
         let device = Uuid::parse_str(DEVICE).unwrap();

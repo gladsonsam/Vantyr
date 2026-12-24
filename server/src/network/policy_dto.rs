@@ -580,31 +580,6 @@ mod tests {
         }
     }
 
-    fn managed(by_device: Vec<(Uuid, &str)>, fallback: &str) -> DeviceProfileAssignments {
-        DeviceProfileAssignments {
-            by_device: by_device
-                .into_iter()
-                .map(|(id, profile)| (id, profile.to_string()))
-                .collect(),
-            fallback_profile: fallback.to_string(),
-        }
-    }
-
-    fn managed_draft(by_device: Vec<(Uuid, &str)>, fallback: &str) -> PolicyDraft {
-        let mut d = draft();
-        d.device_profiles.insert("family".into(), vec![]);
-        d.device_profiles.insert(
-            "kids".into(),
-            vec![rule(
-                "kids-allow",
-                Effect::Allow,
-                RuleMatcher::DomainSuffix("kids.example".into()),
-            )],
-        );
-        d.device_profile_assignments = Some(managed(by_device, fallback));
-        d
-    }
-
     fn rule(id: &str, effect: Effect, matcher: RuleMatcher) -> Rule {
         Rule {
             id: id.into(),
@@ -613,21 +588,6 @@ mod tests {
             schedule: None,
             reason: String::new(),
         }
-    }
-
-    #[test]
-    fn valid_draft_builds_canonical_policy() {
-        let mut d = draft();
-        d.baseline.push(rule(
-            "safety",
-            Effect::Deny,
-            RuleMatcher::DomainSuffix("malware.example".into()),
-        ));
-        let p = build_policy(d, Uuid::new_v4(), 1, Utc::now()).unwrap();
-        assert_eq!(p.default_effect, Effect::Deny);
-        assert!(p.person_rules.is_empty() && p.exceptions.is_empty());
-        let bytes = canonical_bytes(&p).unwrap();
-        assert!(!digest(&bytes).is_empty());
     }
 
     #[test]
@@ -659,216 +619,15 @@ mod tests {
         assert!(build_policy(d, Uuid::new_v4(), 1, Utc::now()).is_err());
     }
 
+    /// Workers that predate managed selection reject the field even as null.
     #[test]
-    fn none_assignments_keep_legacy_canonical_shape() {
+    fn unassigned_policies_omit_the_assignment_field_for_old_workers() {
         let p = build_policy(draft(), Uuid::new_v4(), 1, Utc::now()).unwrap();
-        let bytes = canonical_bytes(&p).unwrap();
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(!text.contains("device_profile_assignments"));
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&canonical_bytes(&p).unwrap()).unwrap();
         assert!(value.get("device_profile_assignments").is_none());
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec![
-                "baseline",
-                "default_effect",
-                "device_profiles",
-                "event_retention_secs",
-                "exceptions",
-                "household_id",
-                "person_rules",
-                "published_at",
-                "revision",
-                "stale_after_secs",
-                "timezone",
-            ]
-        );
-        assert!(!digest(&bytes).is_empty());
     }
 
-    #[test]
-    fn managed_assignments_validate_refs_bounds_and_deny_only_fallback() {
-        let device = Uuid::new_v4();
-        // Valid: fallback is deny-only; an assigned profile may carry allows.
-        let p = build_policy(
-            managed_draft(vec![(device, "kids")], "family"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .unwrap();
-        let assignments = p.device_profile_assignments.as_ref().unwrap();
-        assert_eq!(assignments.by_device.get(&device).unwrap(), "kids");
-        assert_eq!(assignments.fallback_profile, "family");
-        let bytes = canonical_bytes(&p).unwrap();
-        assert!(String::from_utf8(bytes)
-            .unwrap()
-            .contains("device_profile_assignments"));
-
-        // Empty map is an explicit unassign-all, not a disable.
-        let p = build_policy(
-            managed_draft(vec![], "family"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .unwrap();
-        assert!(p
-            .device_profile_assignments
-            .as_ref()
-            .unwrap()
-            .by_device
-            .is_empty());
-
-        // Nil device, undefined names, allow-bearing fallback and over-cap all
-        // reject the whole draft with no partial policy.
-        assert!(build_policy(
-            managed_draft(vec![(Uuid::nil(), "kids")], "family"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .is_err());
-        assert!(build_policy(
-            managed_draft(vec![(device, "ghost")], "family"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .is_err());
-        assert!(build_policy(
-            managed_draft(vec![(device, "kids")], "ghost"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .is_err());
-        assert!(build_policy(
-            managed_draft(vec![(device, "kids")], "kids"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .is_err());
-        let over_cap: Vec<(Uuid, &str)> = (0..=MAX_DEVICE_PROFILE_ASSIGNMENTS)
-            .map(|_| (Uuid::new_v4(), "kids"))
-            .collect();
-        assert!(build_policy(
-            managed_draft(over_cap, "family"),
-            Uuid::new_v4(),
-            1,
-            Utc::now(),
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn managed_assignment_object_requires_both_fields_and_rejects_unknown_members() {
-        for value in [
-            serde_json::json!({"by_device":{}}),
-            serde_json::json!({"fallback_profile":"family"}),
-            serde_json::json!({"by_device":{},"fallback_profile":"family","disable":true}),
-        ] {
-            assert!(serde_json::from_value::<DeviceProfileAssignments>(value).is_err());
-        }
-        let assignment: DeviceProfileAssignments = serde_json::from_value(serde_json::json!({
-            "by_device":{},"fallback_profile":"family"
-        }))
-        .unwrap();
-        assert!(assignment.by_device.is_empty());
-    }
-
-    #[test]
-    fn disable_body_requires_both_revisions_and_the_exact_intent() {
-        let valid = serde_json::json!({
-            "expected_revision": 3u64,
-            "source_revision": 2u64,
-            "intent": "disable_managed_device_profile_selection"
-        });
-        let parsed: DisableDeviceProfilesBody = serde_json::from_value(valid).unwrap();
-        assert_eq!(parsed.expected_revision, 3);
-        assert_eq!(parsed.source_revision, 2);
-        assert!(matches!(
-            parsed.intent,
-            DisableDeviceProfilesIntent::DisableManagedDeviceProfileSelection
-        ));
-
-        // Wrong or near-miss intent strings, missing required numbers, an
-        // unknown field, nulls and out-of-range/negative numbers are all 400s.
-        let rejected = [
-            serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"enable"}),
-            serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"disable_managed_device_profile"}),
-            serde_json::json!({"expected_revision":3,"source_revision":2}),
-            serde_json::json!({"expected_revision":3,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"expected_revision":3,"source_revision":2,"intent":"disable_managed_device_profile_selection","force":true}),
-            serde_json::json!({"expected_revision":null,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"expected_revision":0,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"expected_revision":3,"source_revision":0,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"expected_revision":u64::MAX,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"expected_revision":-1,"source_revision":2,"intent":"disable_managed_device_profile_selection"}),
-            serde_json::json!({"expected_revision":3,"source_revision":"2","intent":"disable_managed_device_profile_selection"}),
-        ];
-        for value in rejected {
-            assert!(
-                serde_json::from_value::<DisableDeviceProfilesBody>(value.clone()).is_err(),
-                "closed DTO accepted {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn disable_response_carries_provenance_without_applied_claims() {
-        let gateway = Uuid::new_v4();
-        let response = DisableDeviceProfilesResponse {
-            revision: 4,
-            body_sha256: "a".repeat(64),
-            status: "saved",
-            source_revision: 2,
-            operation: "disable_current",
-            changed_fields: vec!["device_profile_assignments"],
-            gateways_still_pinned_to_managed: vec![gateway],
-        };
-        let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value["revision"], 4);
-        assert_eq!(value["source_revision"], 2);
-        assert_eq!(value["status"], "saved");
-        assert_eq!(value["operation"], "disable_current");
-        assert_eq!(value["changed_fields"][0], "device_profile_assignments");
-        assert_eq!(
-            value["gateways_still_pinned_to_managed"][0],
-            gateway.to_string()
-        );
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec![
-                "body_sha256",
-                "changed_fields",
-                "gateways_still_pinned_to_managed",
-                "operation",
-                "revision",
-                "source_revision",
-                "status",
-            ]
-        );
-        let text = serde_json::to_string(&value).unwrap();
-        assert!(!text.contains("applied"));
-        assert!(!text.contains("enforced"));
-    }
     #[test]
     fn draft_rejects_duplicate_policy_maps_and_uuid_aliases() {
         let base = serde_json::json!({

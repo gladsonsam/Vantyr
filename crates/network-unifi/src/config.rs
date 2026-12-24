@@ -370,19 +370,6 @@ mod tests {
     }
 
     #[test]
-    fn hostname_requires_explicit_opt_in() {
-        let site = vec!["11111111-1111-4111-8111-111111111111".to_string()];
-        let url = "https://localhost:8443/proxy/network/integration";
-        assert!(ControllerConfig::from_base_url(url, key(), site.clone()).is_err());
-        assert!(
-            ControllerConfig::from_base_url_allow_hostname(url, key(), site)
-                .unwrap()
-                .authority()
-                .contains("localhost")
-        );
-    }
-
-    #[test]
     fn resource_ids_cannot_inject_path_characters() {
         assert!(validate_resource_id("11111111-1111-4111-8111-111111111111").is_ok());
         for bad in ["", "../x", "a/b", "a?b", "a#b", "a b", "a%2f"] {

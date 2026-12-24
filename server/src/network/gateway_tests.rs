@@ -132,17 +132,16 @@ impl Worker {
         }
     }
 
-    fn post_body(&self, body: Value) -> RequestBuilder {
-        self.client
-            .post(format!("{}/worker/network/gateway/heartbeat", self.base))
-            .header("authorization", self.bearer.clone())
-            .header("content-type", "application/json")
-            .timeout(Duration::from_secs(20))
-            .json(&body)
-    }
-
     async fn post(&self, body: Value) -> (u16, Value) {
-        Http::send(self.post_body(body)).await
+        Http::send(
+            self.client
+                .post(format!("{}{WORKER_PATH}", self.base))
+                .header("authorization", self.bearer.clone())
+                .header("content-type", "application/json")
+                .timeout(Duration::from_secs(20))
+                .json(&body),
+        )
+        .await
     }
 }
 
@@ -207,7 +206,7 @@ fn heartbeat_body(hid: Uuid, gid: Uuid, kind: &str) -> Value {
 // ─── Admin authz ─────────────────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn platform_role_alone_never_implies_gateway_access(pool: PgPool) {
+async fn gateways_need_an_explicit_grant_and_server_owned_identity(pool: PgPool) {
     let (base, handle) = spawn_router(pool.clone()).await;
     let owner = insert_user(&pool, "owner", "admin").await;
     let operator = insert_user(&pool, "op", "operator").await;
@@ -238,6 +237,34 @@ async fn platform_role_alone_never_implies_gateway_access(pool: PgPool) {
         403
     );
 
+    // Only DNS/Proxy gateways exist, and the stored identity comes from the
+    // server and the path, never from extra body fields.
+    assert_eq!(
+        admin
+            .post(&path, json!({ "kind": "dhcp", "label": "Router" }))
+            .await
+            .0,
+        400
+    );
+    let core = create_gateway(&admin, hid, "DNS", "Core DNS").await;
+    let (status, body) = admin
+        .post(
+            &path,
+            json!({ "kind": "proxy", "label": "P", "id": core, "household_id": Uuid::new_v4() }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(body["id"], core.to_string());
+    let (_, body) = admin.get(&path).await;
+    let rows = body["gateways"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "both belong to the path household: {body}");
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == core.to_string())
+        .unwrap();
+    assert_eq!(row["kind"], "dns");
+    assert_eq!(row["enabled"], true);
+
     // Only an explicit household grant opens access; the platform role never
     // did. Once granted, the scoped operator may manage this household's
     // gateway inventory and credentials through the same audited endpoints.
@@ -257,38 +284,6 @@ async fn platform_role_alone_never_implies_gateway_access(pool: PgPool) {
         200,
         "explicit network_admin grant authorizes scoped credential issuance"
     );
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn gateway_ids_are_server_generated_and_kinds_are_bounded(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (t, c) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, t, c);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let path = format!("/api/network/households/{hid}/gateways");
-
-    let (status, body) = admin
-        .post(&path, json!({ "kind": "dhcp", "label": "Router" }))
-        .await;
-    assert_eq!(status, 400, "only DNS/Proxy gateways exist: {body}");
-    let gid = create_gateway(&admin, hid, "DNS", "Core DNS").await;
-    let (status, body) = admin.get(&path).await;
-    assert_eq!(status, 200);
-    let row = &body["gateways"][0];
-    assert_eq!(row["kind"], "dns");
-    assert_eq!(Uuid::parse_str(row["id"].as_str().unwrap()).unwrap(), gid);
-    assert_eq!(row["enabled"], true);
-    // No id/household_id may be taken from the body: the response id is the
-    // immutable server-generated identity.
-    let (status, _) = admin
-        .post(
-            &path,
-            json!({ "kind": "proxy", "label": "P", "id": gid, "household_id": Uuid::new_v4() }),
-        )
-        .await;
-    assert_eq!(status, 200, "extra body fields are ignored, never trusted");
     handle.abort();
 }
 
@@ -341,8 +336,8 @@ async fn credential_issued_once_stores_only_hash_and_list_has_no_hash(pool: PgPo
     );
     assert_eq!(body["credentials"][0]["id"], cid.to_string());
 
-    // Household audit records the issuance without the secret; global audit is
-    // a generic marker with no user info or ids.
+    // Household audit records the issuance; the secret reaches neither audit
+    // table, and the global marker carries no user info or ids.
     let audit: String = sqlx::query_scalar(
         "SELECT detail::text FROM network_audit WHERE action = 'network_gateway_credential_issue'",
     )
@@ -350,7 +345,11 @@ async fn credential_issued_once_stores_only_hash_and_list_has_no_hash(pool: PgPo
     .await
     .unwrap();
     assert!(audit.contains(&cid.to_string()));
-    assert!(!audit.contains(secret));
+    let household: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM network_audit")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(household.iter().all(|detail| !detail.contains(secret)));
     let global: Vec<String> =
         sqlx::query_scalar("SELECT detail::text FROM audit_log WHERE action = 'network_action'")
             .fetch_all(&pool)
@@ -364,7 +363,7 @@ async fn credential_issued_once_stores_only_hash_and_list_has_no_hash(pool: PgPo
 }
 
 #[sqlx::test]
-async fn rotation_and_gateway_revocation_invalidate_old_credentials(pool: PgPool) {
+async fn expiry_rotation_and_revocation_stop_a_worker_at_once(pool: PgPool) {
     let (base, handle) = spawn_router(pool.clone()).await;
     let owner = insert_user(&pool, "owner", "admin").await;
     let (t, c) = session_for(&pool, owner, "owner").await;
@@ -373,7 +372,29 @@ async fn rotation_and_gateway_revocation_invalidate_old_credentials(pool: PgPool
     let gid = create_gateway(&admin, hid, "proxy", "Edge").await;
     let (cid, token) = issue(&admin, hid, gid).await;
     let worker = Worker::new(&base, token);
-    assert_eq!(worker.post(heartbeat_body(hid, gid, "proxy")).await.0, 200);
+
+    // Keep the schema's expiry > issued_at invariant: age both timestamps so
+    // the credential is genuinely expired at request time.
+    sqlx::query("UPDATE network_gateway_credentials SET issued_at = NOW() - INTERVAL '2 hours', expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(cid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
+        401,
+        "expired denied"
+    );
+    sqlx::query("UPDATE network_gateway_credentials SET expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1")
+        .bind(cid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
+        200,
+        "valid again"
+    );
 
     let (status, body) = admin
         .post(
@@ -390,15 +411,11 @@ async fn rotation_and_gateway_revocation_invalidate_old_credentials(pool: PgPool
             .await
             .unwrap();
     assert_eq!(rotated_from, Some(cid));
-    let old_revoked: bool = sqlx::query_scalar(
-        "SELECT revoked_at IS NOT NULL FROM network_gateway_credentials WHERE id = $1",
-    )
-    .bind(cid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(old_revoked);
-
+    assert_eq!(
+        worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
+        401,
+        "rotated-out credential denied"
+    );
     let new_worker = Worker::new(&base, body["token"].as_str().unwrap().to_string());
     assert_eq!(
         new_worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
@@ -407,10 +424,36 @@ async fn rotation_and_gateway_revocation_invalidate_old_credentials(pool: PgPool
 
     assert_eq!(
         admin
+            .delete(&format!(
+                "/api/network/households/{hid}/gateways/{gid}/credentials/{new_cid}"
+            ))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        new_worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
+        401,
+        "revoked denied"
+    );
+
+    let (_, token) = issue(&admin, hid, gid).await;
+    let last_worker = Worker::new(&base, token);
+    assert_eq!(
+        last_worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
+        200
+    );
+    assert_eq!(
+        admin
             .delete(&format!("/api/network/households/{hid}/gateways/{gid}"))
             .await
             .0,
         200
+    );
+    assert_eq!(
+        last_worker.post(heartbeat_body(hid, gid, "proxy")).await.0,
+        401,
+        "revoking a gateway revokes all its credentials"
     );
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM network_gateway_credentials WHERE gateway_id = $1 AND revoked_at IS NULL",
@@ -419,7 +462,7 @@ async fn rotation_and_gateway_revocation_invalidate_old_credentials(pool: PgPool
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(active, 0, "revoking a gateway revokes all its credentials");
+    assert_eq!(active, 0);
     handle.abort();
 }
 
@@ -475,7 +518,7 @@ async fn heartbeat_records_reported_unverified_observations(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn worker_rejects_foreign_scope_wrong_command_and_bad_time(pool: PgPool) {
+async fn worker_rejects_foreign_scope_wrong_command_bad_time_and_unsafe_values(pool: PgPool) {
     let (base, handle) = spawn_router(pool.clone()).await;
     let owner = insert_user(&pool, "owner", "admin").await;
     let (t, c) = session_for(&pool, owner, "owner").await;
@@ -524,61 +567,30 @@ async fn worker_rejects_foreign_scope_wrong_command_and_bad_time(pool: PgPool) {
     let mut body = heartbeat_body(hid, gid, "dns");
     body["observed_at"] = json!(Utc::now() - ChronoDuration::hours(1));
     assert_eq!(worker.post(body).await.0, 400, "stale time denied");
+    let mut body = heartbeat_body(hid, gid, "dns");
+    body["capabilities"] = json!(["file:///etc/passwd", "http://169.254.169.254/"]);
+    assert_eq!(
+        worker.post(body).await.0,
+        400,
+        "callback/SSRF-style values denied"
+    );
+    let mut body = heartbeat_body(hid, gid, "dns");
+    body["capabilities"] = json!(vec!["dns"; 33]);
+    assert_eq!(
+        worker.post(body).await.0,
+        400,
+        "unbounded collections denied"
+    );
+    assert_eq!(
+        worker.post(json!({ "failure": "x".repeat(5000) })).await.0,
+        413,
+        "oversized body is capped before any DB work"
+    );
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM network_gateway_reports")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(count, 0, "no rejected report was written");
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn expiry_and_revocation_are_checked_on_every_request(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (t, c) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, t, c);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let gid = create_gateway(&admin, hid, "dns", "Core").await;
-    let (cid, token) = issue(&admin, hid, gid).await;
-    let worker = Worker::new(&base, token.clone());
-
-    // Keep the schema's expiry > issued_at invariant: age both timestamps so
-    // the credential is genuinely expired at request time.
-    sqlx::query("UPDATE network_gateway_credentials SET issued_at = NOW() - INTERVAL '2 hours', expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
-        .bind(cid)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        worker.post(heartbeat_body(hid, gid, "dns")).await.0,
-        401,
-        "expired denied"
-    );
-    sqlx::query("UPDATE network_gateway_credentials SET expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1")
-        .bind(cid)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        worker.post(heartbeat_body(hid, gid, "dns")).await.0,
-        200,
-        "valid again"
-    );
-    assert_eq!(
-        admin
-            .delete(&format!(
-                "/api/network/households/{hid}/gateways/{gid}/credentials/{cid}"
-            ))
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        worker.post(heartbeat_body(hid, gid, "dns")).await.0,
-        401,
-        "revoked denied"
-    );
     handle.abort();
 }
 
@@ -623,98 +635,6 @@ async fn cookie_cannot_impersonate_worker_and_bearer_cannot_reach_admin(pool: Pg
     )
     .await;
     assert_eq!(status, 403, "CSRF is not bypassed by the worker mount");
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn reports_are_bounded_and_gateway_ops_never_touch_agent_credentials(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (t, c) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, t, c);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let gid = create_gateway(&admin, hid, "dns", "Core").await;
-    let (_, token) = issue(&admin, hid, gid).await;
-    let worker = Worker::new(&base, token.clone());
-
-    // A pre-existing agent identity and its module grant must be untouched.
-    let agent_id = Uuid::new_v4();
-    crate::test_support::insert_agent(&pool, agent_id)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE agents SET api_token_hash = 'agent-secret-hash' WHERE id = $1")
-        .bind(agent_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO agent_module_reports (agent_id, state, conn_id) VALUES ($1, '{}'::jsonb, $2)",
-    )
-    .bind(agent_id)
-    .bind(Uuid::new_v4())
-    .execute(&pool)
-    .await
-    .unwrap();
-    let before: (String, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT api_token_hash FROM agents WHERE id = $1), \
-                (SELECT COUNT(*) FROM agent_module_reports), \
-                (SELECT COUNT(*) FROM network_grants), \
-                (SELECT COUNT(*) FROM network_household_agents)",
-    )
-    .bind(agent_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
-    let mut body = heartbeat_body(hid, gid, "dns");
-    body["capabilities"] = json!(vec!["dns"; 33]);
-    assert_eq!(
-        worker.post(body).await.0,
-        400,
-        "unbounded collections denied"
-    );
-    let mut body = heartbeat_body(hid, gid, "dns");
-    body["capabilities"] = json!(["file:///etc/passwd", "http://169.254.169.254/"]);
-    assert_eq!(
-        worker.post(body).await.0,
-        400,
-        "callback/SSRF-style values denied"
-    );
-    let huge = json!({ "failure": "x".repeat(5000) });
-    assert!(
-        Http::send(worker.post_body(huge)).await.0 == 413,
-        "oversized body is capped before any DB work"
-    );
-
-    let after: (String, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT api_token_hash FROM agents WHERE id = $1), \
-                (SELECT COUNT(*) FROM agent_module_reports), \
-                (SELECT COUNT(*) FROM network_grants), \
-                (SELECT COUNT(*) FROM network_household_agents)",
-    )
-    .bind(agent_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        before, after,
-        "gateway slice touched agent/module/grant state"
-    );
-
-    // No secret reached either audit table.
-    let secret = token.split('.').nth(1).unwrap();
-    let household_audit: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM network_audit")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    let global_audit: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM audit_log")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert!(household_audit
-        .iter()
-        .chain(global_audit.iter())
-        .all(|d| !d.contains(secret)));
     handle.abort();
 }
 

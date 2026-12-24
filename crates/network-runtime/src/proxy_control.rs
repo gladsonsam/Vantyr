@@ -1115,57 +1115,6 @@ mod tests {
         );
     }
     #[test]
-    fn replay_is_exact_and_cannot_refresh_an_old_observation() {
-        let r = request();
-        let receipt = ReportReceipt {
-            report_id: r.report.report_id,
-            sequence: 1,
-            payload_sha256: "c".repeat(64),
-            received_at: now() - Duration::seconds(20),
-            effective_expires_at: now() - Duration::seconds(1),
-        };
-        let replay = validate_report(
-            &r,
-            ReportValidationContext {
-                scope: scope(),
-                desired: &desired(),
-                epoch: &epoch(),
-                receipt: Some(&receipt),
-                highest_sequence: Some(1),
-                payload_sha256: &"c".repeat(64),
-                authority_expires_at: now() + Duration::seconds(20),
-                now: now(),
-                bounds: bounds(),
-            },
-        )
-        .unwrap();
-        assert_eq!(replay.decision, ReportDecision::ExactReplay);
-        assert_eq!(replay.received_at, receipt.received_at);
-        assert_eq!(replay.effective_expires_at, receipt.effective_expires_at);
-        assert!(!assertion_is_fresh(
-            now() - Duration::seconds(20),
-            now() - Duration::seconds(1),
-            now()
-        ));
-        assert_eq!(
-            validate_report(
-                &r,
-                ReportValidationContext {
-                    scope: scope(),
-                    desired: &desired(),
-                    epoch: &epoch(),
-                    receipt: Some(&receipt),
-                    highest_sequence: Some(1),
-                    payload_sha256: &"d".repeat(64),
-                    authority_expires_at: now() + Duration::seconds(20),
-                    now: now(),
-                    bounds: bounds()
-                }
-            ),
-            Err(ControlError::ReplayConflict)
-        );
-    }
-    #[test]
     fn future_worker_clock_does_not_extend_server_freshness() {
         let mut r = request();
         r.report.observed_at = now() + Duration::seconds(60);

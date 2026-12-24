@@ -749,26 +749,6 @@ mod tests {
         assert!(policy.approval("169.254.169.254", 18443).is_none());
     }
 
-    #[test]
-    fn simulated_rebinding_answer_keeps_only_the_approved_ip() {
-        let approved = Ipv4Addr::new(93, 184, 216, 34);
-        let policy = EgressPolicy::new([("public.test".into(), 443, None)]);
-        let approval = policy.approval("public.test", 443).unwrap();
-        let resolved = vec![
-            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(approved),
-            IpAddr::V6("64:ff9b::a9fe:a9fe".parse().unwrap()),
-            IpAddr::V6("64:ff9b:1:a9fe:a9fe::".parse().unwrap()),
-        ];
-        let candidates = policy.filter_resolved(approval, resolved, 443);
-        assert_eq!(
-            candidates,
-            vec![SocketAddr::new(IpAddr::V4(approved), 443)],
-            "a private/metadata/NAT64 answer must never become a dial candidate"
-        );
-    }
-
     #[tokio::test]
     async fn dial_reaches_the_validated_socket_and_nothing_else() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

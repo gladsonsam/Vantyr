@@ -124,40 +124,19 @@ pub async fn consume_recovery_code(pool: &PgPool, user_id: Uuid, code: &str) -> 
 mod tests {
     use super::*;
 
-    fn code(id: i64, plain: &str) -> UnusedRecoveryCode {
-        UnusedRecoveryCode {
-            id,
-            code_hash: hash_dashboard_password(plain).unwrap(),
-        }
-    }
-
-    #[test]
-    fn matching_recovery_code_picks_the_row_whose_hash_verifies() {
-        let codes = [
-            code(1, "aaaa-1111"),
-            code(2, "bbbb-2222"),
-            code(3, "cccc-3333"),
-        ];
-        assert_eq!(
-            matching_recovery_code(&codes, "bbbb-2222"),
-            Some(codes[1].id)
-        );
-        assert_eq!(
-            matching_recovery_code(&codes, "aaaa-1111"),
-            Some(codes[0].id)
-        );
-    }
-
-    #[test]
-    fn matching_recovery_code_rejects_unknown_and_empty() {
-        let codes = [code(1, "aaaa-1111")];
-        assert_eq!(matching_recovery_code(&codes, "zzzz-9999"), None);
-        assert_eq!(matching_recovery_code(&codes, ""), None);
-        assert_eq!(matching_recovery_code(&[], "aaaa-1111"), None);
-    }
-
     #[sqlx::test]
-    async fn create_user_stores_a_verifiable_hash_not_the_password(pool: PgPool) -> Result<()> {
+    async fn accounts_store_a_verifiable_hash_and_bootstrap_needs_an_empty_table(
+        pool: PgPool,
+    ) -> Result<()> {
+        bootstrap_default_admin(&pool, "root", "first-pw").await?;
+        bootstrap_default_admin(&pool, "other", "second-pw").await?;
+        assert_eq!(users::dashboard_user_count(&pool).await?, 1);
+        let (_, hash, role) = users::dashboard_user_get_by_username(&pool, "root")
+            .await?
+            .unwrap();
+        assert_eq!(role, "admin");
+        assert!(verify_dashboard_password(&hash, "first-pw"));
+
         let id = create_user(&pool, "alice", "s3cret-pw", "viewer", "Alice").await?;
         let (found, hash, role) = users::dashboard_user_get_by_username(&pool, "ALICE")
             .await?
@@ -177,28 +156,17 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn bootstrap_default_admin_only_runs_on_an_empty_table(pool: PgPool) -> Result<()> {
-        bootstrap_default_admin(&pool, "root", "first-pw").await?;
-        bootstrap_default_admin(&pool, "other", "second-pw").await?;
-        assert_eq!(users::dashboard_user_count(&pool).await?, 1);
-        let (_, hash, role) = users::dashboard_user_get_by_username(&pool, "root")
-            .await?
-            .unwrap();
-        assert_eq!(role, "admin");
-        assert!(verify_dashboard_password(&hash, "first-pw"));
-        Ok(())
-    }
-
-    #[sqlx::test]
     async fn consume_recovery_code_burns_a_code_once(pool: PgPool) -> Result<()> {
         let id = create_user(&pool, "bob", "pw-123456", "viewer", "").await?;
         let hashes = vec![
             hash_dashboard_password("one-code")?,
             hash_dashboard_password("two-code")?,
         ];
+        assert!(!consume_recovery_code(&pool, id, "one-code").await?);
         totp::dashboard_recovery_codes_replace(&pool, id, &hashes).await?;
 
         assert!(!consume_recovery_code(&pool, id, "nope").await?);
+        assert!(!consume_recovery_code(&pool, id, "").await?);
         assert!(consume_recovery_code(&pool, id, "two-code").await?);
         assert!(!consume_recovery_code(&pool, id, "two-code").await?);
         assert!(consume_recovery_code(&pool, id, "one-code").await?);

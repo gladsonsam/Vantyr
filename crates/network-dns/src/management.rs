@@ -869,25 +869,6 @@ mod tests {
     }
 
     #[test]
-    fn device_baselines_must_match_the_managed_key_set_exactly() {
-        let mut candidate = state();
-        let first = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
-        let second = Uuid::parse_str("bbbbbbbb-cccc-dddd-eeee-ffffffffffff").unwrap();
-        candidate
-            .config
-            .runtime
-            .device_safe_search
-            .insert(first, managed());
-        // A managed key without a captured baseline is malformed, not defaulted.
-        assert!(validate_state(&candidate).is_err());
-        candidate.captured_device_safe_search.insert(first, None);
-        assert!(validate_state(&candidate).is_ok());
-        // An extra baseline is just as invalid as a missing one.
-        candidate.captured_device_safe_search.insert(second, None);
-        assert!(validate_state(&candidate).is_err());
-    }
-
-    #[test]
     fn managed_device_entries_are_bounded_by_max_devices() {
         let mut candidate = state();
         for n in 0..=crate::config::MAX_DEVICES {

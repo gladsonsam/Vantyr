@@ -632,19 +632,19 @@ answers and revisions, whole-version reads under concurrent queries/reloads,
 rejection of invalid/stale/foreign/bind-changing candidates, injected
 persistence failure, bundle restart with unchanged publication age, stale-age
 fail-closed, no-listener-on-corrupt-state, and real-process restart/SIGHUP.
-`cargo test -p vantyr-network-dns --test filter_runtime` adds real UDP/TCP tests for
+`cargo test -p vantyr-network-dns --test it filter_runtime` adds real UDP/TCP tests for
 hosts/ABP blocks and exceptions, `$important`, selected service exact/suffix
 coverage, truthful evidence, alias-target blocking, explicit unsupported query
 types, whole-version concurrent reload, missing/malformed/unsupported/oversized
 candidate rejection, restart from persisted bytes, controller-pull material
 preservation, and the typed material seam.
-`cargo test -p vantyr-network-dns --test subscription_dns` adds real verified-TLS
+`cargo test -p vantyr-network-dns --test it subscription_dns` adds real verified-TLS
 list-server tests for first-boot fail-closed, 200/304/changed-200 behaviour,
 bad/outage responses, counter-space separation, offline restart, persist
 failure retry, idempotent refreshes and baseline authority.
-`cargo test -p vantyr-network-dns --test generation_migration` covers strict rejection
+`cargo test -p vantyr-network-dns --test it generation_migration` covers strict rejection
 of missing/partial/impossible/mixed/zero/overflow counters and on-disk material
-tampering. `cargo test -p vantyr-network-dns --test controller` adds real-TLS mock-controller
+tampering. `cargo test -p vantyr-network-dns --test it controller::` adds real-TLS mock-controller
 tests: the exact read-policy request/contract, scoped bearer custody, digest
 and outer-field mismatch rejection, bad-CA/plain-HTTP rejection, 401/404
 outage preservation, unsupported person/category policies, idempotent and

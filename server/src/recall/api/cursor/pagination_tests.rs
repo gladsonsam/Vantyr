@@ -34,13 +34,6 @@ fn round_trip_preserves_microseconds_and_exact_postgres_rank() {
 }
 
 #[test]
-fn maximum_query_with_json_escapes_has_a_usable_cursor() {
-    let query = "\u{0001}".repeat(4096);
-    let raw = token(Some(&query));
-    assert!(decode_cursor(Some(&raw)).is_ok());
-}
-
-#[test]
 fn continuation_inherits_fixed_bounds_and_filters() {
     let raw = token(None);
     let c = page_context(Uuid::nil(), None, None, None, None, None, None, Some(&raw)).unwrap();

@@ -1,31 +1,6 @@
-//! Lifecycle regressions for v4 policy delivery through the REAL approval
-//! service, the explicit admin desired pin and the scoped worker read.
-//!
-//! Source-only file: the parent declares `mod policy_delivery_lifecycle_tests`
-//! under `#[cfg(test)]` in `network/mod.rs` and reconciles the sibling helper.
-//!
-//! Assumptions (parent wires these; nothing here edits production code):
-//!   * `super::policy_delivery_tests` is the sibling fixture module with
-//!     `Fixture { pool, hid, actor, person_id, device_id, origin_session_id,
-//!     dashboard_session_id, http, worker, gid, credential_id }`,
-//!     `fixture(&PgPool, &str) -> Fixture` (drop aborts its server),
-//!     `approve(&Fixture, duration_secs, expected_revision) ->
-//!     ApprovalChangeResponse`, `stored(&Fixture, revision) -> Policy`,
-//!     `pin(&Fixture, revision) -> (u16, Value)`,
-//!     `read(&Fixture) -> (u16, Value)`,
-//!     `used_at(&Fixture) -> Option<DateTime<Utc>>`,
-//!     `desired_revision(&Fixture) -> u64`, and `Http::get(&str)`.
-//!   * `super::policy_approvals_service::{revoke, detach}`,
-//!     `super::policy_approvals_dto::{RevokeApprovalBody, DetachApprovalsBody}`
-//!     and migration 0090 are in the staged v4 set.
-//!   * The protected fixture starts at revision 1 with no exceptions and the
-//!     first real `approve` advances it to revision 2.
-//!
-//! Scope: no approval HTTP route and no public builder is opened; no positive
-//! origin reference is seeded and no ledger row is written by hand. All SQL
-//! below is static `sqlx::query*` and only reads. Expiry uses `duration_secs=1`
-//! plus a bounded DB-clock poll/yield, never a mutated timestamp. Every wait
-//! is bounded; there are no fixed sleeps and no unbounded loops.
+//! An approval that is revoked or expires after its policy was pinned stops
+//! delivery until an admin explicitly pins a clean revision. History, the
+//! approval ledger and the pin itself are never rewritten.
 
 use std::time::Duration as StdDuration;
 
@@ -122,57 +97,7 @@ async fn wait_for_db_clock_after(pool: &PgPool, deadline: DateTime<Utc>) {
 // ─── Regressions ──────────────────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn approval_service_revision_admin_pin_worker_read_is_positive_control(pool: PgPool) {
-    let f = fixture(&pool, "delivery-positive").await;
-    assert!(used_at(&f).await.is_none(), "a fresh credential is unused");
-
-    let protected = stored(&f, 1).await;
-    assert!(
-        protected.exceptions.is_empty(),
-        "the protected first revision has no exceptions"
-    );
-
-    let change = approve(&f, 3600, 1).await;
-    assert_eq!(change.status, "saved");
-    assert!(change.policy_changed && change.ledger_changed);
-    assert_eq!(
-        change.revision, 2,
-        "the real approval service advances a revision"
-    );
-    assert!(!change.approval_id.is_nil());
-
-    let pinned_body = stored(&f, change.revision).await;
-    assert_eq!(pinned_body.exceptions.len(), 1);
-    assert_eq!(pinned_body.exceptions[0].id, change.approval_id.to_string());
-    assert_eq!(pinned_body.exceptions[0].approver, f.person_id);
-    assert_eq!(
-        sha(&policy_body_bytes(&f.pool, f.hid, change.revision as i64).await),
-        change.body_sha256
-    );
-
-    let (status, body) = pin(&f, change.revision).await;
-    assert_eq!(status, 200, "explicit admin pin failed: {body}");
-    assert_eq!(desired_revision(&f).await, change.revision);
-
-    let (status, body) = read(&f).await;
-    assert_eq!(status, 200, "positive worker delivery failed: {body}");
-    assert_eq!(body["revision"], change.revision);
-    assert_eq!(
-        body["body_sha256"].as_str().unwrap(),
-        change.body_sha256.as_str()
-    );
-    assert_eq!(
-        body["policy"]["exceptions"][0]["id"],
-        change.approval_id.to_string()
-    );
-    assert!(
-        used_at(&f).await.is_some(),
-        "a delivered policy must mark credential usage"
-    );
-}
-
-#[sqlx::test]
-async fn revoked_approval_invalid_ref_keeps_old_pin_failing_until_explicit_repin(pool: PgPool) {
+async fn revoked_approval_stops_delivery_until_repin_and_history_stays_readable(pool: PgPool) {
     let f = fixture(&pool, "delivery-revoke").await;
     let change = approve(&f, 3600, 1).await;
     assert_eq!(pin(&f, change.revision).await.0, 200);
@@ -236,6 +161,37 @@ async fn revoked_approval_invalid_ref_keeps_old_pin_failing_until_explicit_repin
         "failed delivery must not touch last_used"
     );
 
+    // The old revision and its diff stay readable and are not rewritten to
+    // hide the revoked exception.
+    let (status, body) = f.http.get(&history_path(f.hid, change.revision)).await;
+    assert_eq!(
+        status, 200,
+        "historical revision must stay readable: {body}"
+    );
+    assert_eq!(body["policy"]["revision"], change.revision);
+    assert_eq!(body["policy"]["body_sha256"], change.body_sha256.as_str());
+    let exceptions = body["policy"]["policy"]["exceptions"].as_array().unwrap();
+    assert_eq!(exceptions.len(), 1);
+    assert_eq!(exceptions[0]["id"], change.approval_id.to_string());
+    let (status, body) = f
+        .http
+        .get(&diff_path(f.hid, change.revision, revoked.revision))
+        .await;
+    assert_eq!(status, 200, "historical diff must stay readable: {body}");
+    let diff = &body["diff"];
+    assert_eq!(diff["from"]["revision"], change.revision);
+    assert_eq!(diff["to"]["revision"], revoked.revision);
+    assert!(diff["content_changed"].as_bool().unwrap());
+    let setting = diff["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["field"] == "exceptions")
+        .expect("diff must report the exception removal");
+    assert_eq!(setting["before"].as_array().unwrap().len(), 1);
+    assert!(setting["after"].as_array().unwrap().is_empty());
+    assert_eq!(ledger_count(&f.pool, f.hid).await, 1);
+
     let (status, body) = pin(&f, revoked.revision).await;
     assert_eq!(status, 200, "explicit admin repin failed: {body}");
     assert_eq!(desired_revision(&f).await, revoked.revision);
@@ -248,7 +204,7 @@ async fn revoked_approval_invalid_ref_keeps_old_pin_failing_until_explicit_repin
 }
 
 #[sqlx::test]
-async fn expired_approval_invalid_ref_fails_delivery_without_touching_last_used(pool: PgPool) {
+async fn expired_approval_stops_delivery_until_it_is_detached_and_repinned(pool: PgPool) {
     let f = fixture(&pool, "delivery-expiry").await;
     let change = approve(&f, 1, 1).await;
     assert_eq!(change.revision, 2);
@@ -287,29 +243,6 @@ async fn expired_approval_invalid_ref_fails_delivery_without_touching_last_used(
         change.approval_id.to_string()
     );
 
-    let after = ledger_state(&f.pool, f.hid, change.approval_id).await;
-    assert_eq!(after.payload, before.payload);
-    assert_eq!(after.payload_digest, before.payload_digest);
-    assert!(after.revoked_at.is_none());
-    assert_eq!(
-        ledger_count(&f.pool, f.hid).await,
-        1,
-        "expiry keeps ledger history"
-    );
-}
-
-#[sqlx::test]
-async fn detach_named_expired_ref_leaves_old_pin_refusing_until_admin_repin(pool: PgPool) {
-    let f = fixture(&pool, "delivery-detach").await;
-    let change = approve(&f, 1, 1).await;
-    assert_eq!(pin(&f, change.revision).await.0, 200);
-
-    let expires_at = stored(&f, change.revision).await.exceptions[0].expires_at;
-    wait_for_db_clock_after(&f.pool, expires_at).await;
-    let used_before = used_at(&f).await;
-    assert_eq!(read(&f).await.0, 409, "precondition invalid delivery");
-
-    let before = ledger_state(&f.pool, f.hid, change.approval_id).await;
     let detached = policy_approvals_service::detach(
         &f.pool,
         f.actor,
@@ -364,82 +297,4 @@ async fn detach_named_expired_ref_leaves_old_pin_refusing_until_admin_repin(pool
     assert_eq!(status, 200, "valid delivery after repin failed: {body}");
     assert_eq!(body["revision"], detached.revision);
     assert!(used_at(&f).await.is_some());
-}
-
-#[sqlx::test]
-async fn historical_revision_and_diff_stay_inspectable_with_immutable_approval_bytes(pool: PgPool) {
-    let f = fixture(&pool, "delivery-history").await;
-    let first = approve(&f, 3600, 1).await;
-    assert_eq!(pin(&f, first.revision).await.0, 200);
-    assert_eq!(read(&f).await.0, 200, "precondition positive delivery");
-
-    let before = ledger_state(&f.pool, f.hid, first.approval_id).await;
-    let bytes_before = policy_body_bytes(&f.pool, f.hid, first.revision as i64).await;
-    assert_eq!(sha(&bytes_before), first.body_sha256);
-
-    let revoked = policy_approvals_service::revoke(
-        &f.pool,
-        f.actor,
-        f.hid,
-        first.approval_id,
-        RevokeApprovalBody {
-            expected_revision: first.revision,
-        },
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-
-    // The exact historical revision remains readable after its approval is
-    // revoked; it is not rewritten to hide the old exception.
-    let (status, body) = f.http.get(&history_path(f.hid, first.revision)).await;
-    assert_eq!(
-        status, 200,
-        "historical revision must stay inspectable: {body}"
-    );
-    assert_eq!(body["policy"]["revision"], first.revision);
-    assert_eq!(
-        body["policy"]["body_sha256"].as_str().unwrap(),
-        first.body_sha256.as_str()
-    );
-    let exceptions = body["policy"]["policy"]["exceptions"].as_array().unwrap();
-    assert_eq!(exceptions.len(), 1);
-    assert_eq!(exceptions[0]["id"], first.approval_id.to_string());
-    assert_eq!(exceptions[0]["approver"], f.person_id.to_string());
-    assert_eq!(exceptions[0]["rules"].as_array().unwrap().len(), 1);
-
-    let bytes_after = policy_body_bytes(&f.pool, f.hid, first.revision as i64).await;
-    assert_eq!(
-        bytes_after, bytes_before,
-        "old revision bytes are immutable"
-    );
-    assert_eq!(sha(&bytes_after), first.body_sha256);
-
-    let (status, body) = f
-        .http
-        .get(&diff_path(f.hid, first.revision, revoked.revision))
-        .await;
-    assert_eq!(status, 200, "historical diff must stay inspectable: {body}");
-    let diff = &body["diff"];
-    assert_eq!(diff["from"]["revision"], first.revision);
-    assert_eq!(diff["to"]["revision"], revoked.revision);
-    assert!(diff["content_changed"].as_bool().unwrap());
-    let setting = diff["settings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["field"] == "exceptions")
-        .expect("diff must report the exception removal");
-    assert_eq!(setting["before"].as_array().unwrap().len(), 1);
-    assert!(setting["after"].as_array().unwrap().is_empty());
-
-    // The ledger history row is retained and its immutable bytes/digest are
-    // exactly what issuance stored; only the tombstone columns changed.
-    assert_eq!(ledger_count(&f.pool, f.hid).await, 1);
-    let after = ledger_state(&f.pool, f.hid, first.approval_id).await;
-    assert_eq!(after.payload, before.payload);
-    assert_eq!(after.payload_digest, before.payload_digest);
-    assert_eq!(after.payload_digest, sha(&after.payload));
-    assert!(after.revoked_at.is_some());
-    assert_eq!(after.revoked_by, Some(f.actor));
 }

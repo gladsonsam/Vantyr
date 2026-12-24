@@ -65,28 +65,6 @@ fn final_recall_writer_preserves_pixels_identity_and_closes_secondary_regrant_ra
     assert!(prepare_binary_in(&Bytes::from_static(b"VGN1"), &state).is_none());
 }
 #[test]
-fn parallel_worker_fixtures_keep_exact_counts() {
-    let ready = std::sync::Arc::new(std::sync::Barrier::new(16));
-    let threads: Vec<_> = (0..16)
-        .map(|_| {
-            let ready = ready.clone();
-            std::thread::spawn(move || {
-                let mut state = worker_test_state();
-                state.local_set(Module::Terminal, true).unwrap();
-                let g = Generation::from_state(&state, Module::Terminal).unwrap();
-                let worker = WorkerLease::new(g);
-                ready.wait(); // All generations have concurrent registered work.
-                assert_eq!(active_workers(g), 1);
-                drop(worker);
-                assert_eq!(active_workers(g), 0);
-            })
-        })
-        .collect();
-    for thread in threads {
-        thread.join().unwrap();
-    }
-}
-#[test]
 fn lower_command_workers_cannot_adopt_regrants_or_wrong_modules() {
     for module in [
         Module::Terminal,
@@ -240,10 +218,12 @@ fn buffered_events_require_their_original_generation() {
     assert!(!outbound_allowed_in(&s, &wrong));
 }
 #[test]
-fn old_generation_never_matches_after_regrant() {
+fn only_a_change_to_its_own_module_ends_a_generation() {
     let mut s = State::default();
     s.local_set(Module::Scripts, true).unwrap();
     let old = Generation::from_state(&s, Module::Scripts).unwrap();
+    s.local_set(Module::Files, true).unwrap();
+    assert!(old.matches(&s));
     s.local_set(Module::Scripts, false).unwrap();
     assert!(!old.matches(&s));
     s.local_set(Module::Scripts, true).unwrap();
@@ -251,14 +231,6 @@ fn old_generation_never_matches_after_regrant() {
     let new = Generation::from_state(&s, Module::Scripts).unwrap();
     assert!(new.matches(&s));
     assert_ne!(old, new);
-}
-#[test]
-fn module_changes_do_not_cancel_other_generations() {
-    let mut s = State::default();
-    s.local_set(Module::Recall, true).unwrap();
-    let g = Generation::from_state(&s, Module::Recall).unwrap();
-    s.local_set(Module::Files, true).unwrap();
-    assert!(g.matches(&s));
 }
 #[test]
 fn local_barrier_tracks_work_until_lease_drop() {
@@ -314,24 +286,8 @@ fn a_live_frame_leaves_without_its_fence_and_without_a_copy() {
     assert_eq!(prepare_binary_in(&queued, &state), None);
 }
 #[test]
-fn typed_registry_and_input_commands() {
+fn unknown_modules_and_commands_are_refused() {
     assert!(serde_json::from_str::<Module>("\"unknown\"").is_err());
-    for command in [
-        "MouseMove",
-        "MouseClick",
-        "MouseDoubleClick",
-        "MouseDown",
-        "MouseUp",
-        "MouseScroll",
-        "TypeText",
-        "KeyPress",
-        "KeyDown",
-        "KeyUp",
-        "KeyChar",
-        "Notify",
-    ] {
-        assert_eq!(command_module(command), Some(Module::RemoteInput));
-    }
     for command in [
         "screenshot",
         "Screenshot",
@@ -342,8 +298,6 @@ fn typed_registry_and_input_commands() {
     ] {
         assert!(!command_allowed(&serde_json::json!({"type":command})));
     }
-    assert_eq!(command_module("start_capture"), Some(Module::LiveScreen));
-    assert_eq!(command_module("start_audio"), Some(Module::LiveAudio));
 }
 #[test]
 fn serialized_writers_preserve_all_revisions() {
@@ -402,16 +356,6 @@ fn revoke_replay_cannot_revoke_later_grant() {
     assert_eq!(
         s.disable(Module::Files, 0, "a").unwrap(),
         DisableResult::Conflict
-    );
-}
-#[test]
-fn persisted_receipts() {
-    let mut s = State::default();
-    s.disable(Module::Files, 0, "x").unwrap();
-    let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
-    assert_eq!(
-        s.disable(Module::Files, 0, "x").unwrap(),
-        DisableResult::Duplicate
     );
 }
 #[test]

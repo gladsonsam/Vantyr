@@ -149,7 +149,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicates_and_too_many_names() {
+    fn rejects_missing_duplicate_and_too_many_names() {
+        assert!(validate_server_names(&[], &[]).is_err());
         assert!(validate_server_names(&["a.example".into(), "a.example".into()], &[]).is_err());
         let many: Vec<String> = (0..MAX_SANS + 1).map(|i| format!("h{i}.example")).collect();
         assert_eq!(
@@ -159,10 +160,5 @@ mod tests {
                 limit: MAX_SANS,
             })
         );
-    }
-
-    #[test]
-    fn requires_at_least_one_name() {
-        assert!(validate_server_names(&[], &[]).is_err());
     }
 }

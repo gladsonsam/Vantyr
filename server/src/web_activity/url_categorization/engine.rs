@@ -524,26 +524,21 @@ mod navigation_url_tests {
     }
 
     #[test]
-    fn rejects_partial_omnibox_host() {
-        assert!(!looks_like_complete_navigation_url("anti"));
-        assert!(!looks_like_complete_navigation_url("  anti  "));
-    }
-
-    #[test]
-    fn accepts_typical_urls() {
-        assert!(looks_like_complete_navigation_url(
-            "https://antigravity.com/path"
-        ));
-        assert!(looks_like_complete_navigation_url("antigravity.com/foo"));
-        assert!(looks_like_complete_navigation_url("http://localhost:8080/"));
-        assert!(looks_like_complete_navigation_url("http://127.0.0.1/"));
-        assert!(looks_like_complete_navigation_url("http://[::1]/"));
-    }
-
-    #[test]
-    fn accepts_browser_internal_schemes() {
-        assert!(looks_like_complete_navigation_url("chrome://newtab/"));
-        assert!(looks_like_complete_navigation_url("about:blank"));
+    fn only_a_half_typed_host_is_not_a_navigation() {
+        for partial in ["anti", "  anti  "] {
+            assert!(!looks_like_complete_navigation_url(partial), "{partial}");
+        }
+        for complete in [
+            "https://antigravity.com/path",
+            "antigravity.com/foo",
+            "http://localhost:8080/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "chrome://newtab/",
+            "about:blank",
+        ] {
+            assert!(looks_like_complete_navigation_url(complete), "{complete}");
+        }
     }
 }
 

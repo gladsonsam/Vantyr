@@ -381,40 +381,13 @@ mod tests {
         insert_rule(&pool, "device rule", "agent", None, Some(agent)).await;
         insert_rule(&pool, "group rule", "group", Some(group), None).await;
         insert_rule(&pool, "all rule", "all", None, None).await;
-
-        let rows = alert_rules_effective_for_agent(&pool, agent, "url")
-            .await
-            .unwrap();
-        assert_eq!(
-            scope_by_name(&rows),
-            std::collections::HashMap::from([
-                ("device rule", "agent"),
-                ("group rule", "group"),
-                ("all rule", "all"),
-            ])
-        );
-
-        // The outsider is in no group and owns no device rule: only the
-        // all-devices rule applies, still labelled `all`.
-        let rows = alert_rules_effective_for_agent(&pool, outsider, "url")
-            .await
-            .unwrap();
-        assert_eq!(
-            scope_by_name(&rows),
-            std::collections::HashMap::from([("all rule", "all")])
-        );
-    }
-
-    #[sqlx::test]
-    async fn effective_scope_kind_ignores_scopes_that_do_not_match_the_agent(pool: PgPool) {
-        let agent = insert_agent(&pool, "device").await;
+        // Scoped both to a group the agent is not in and directly to the agent: it
+        // applies only through the device scope, so it must not be labelled `group`.
         let other_group: Uuid =
             sqlx::query_scalar("INSERT INTO agent_groups (name) VALUES ('other') RETURNING id")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        // Scoped both to a group the agent is not in and directly to the agent: it
-        // applies only through the device scope, so it must not be labelled `group`.
         insert_rule(&pool, "mixed rule", "group", Some(other_group), None).await;
         sqlx::query(
             "INSERT INTO alert_rule_scopes (rule_id, scope_kind, agent_id)
@@ -430,7 +403,22 @@ mod tests {
             .unwrap();
         assert_eq!(
             scope_by_name(&rows),
-            std::collections::HashMap::from([("mixed rule", "agent")])
+            std::collections::HashMap::from([
+                ("device rule", "agent"),
+                ("group rule", "group"),
+                ("all rule", "all"),
+                ("mixed rule", "agent"),
+            ])
+        );
+
+        // The outsider is in no group and owns no device rule: only the
+        // all-devices rule applies, still labelled `all`.
+        let rows = alert_rules_effective_for_agent(&pool, outsider, "url")
+            .await
+            .unwrap();
+        assert_eq!(
+            scope_by_name(&rows),
+            std::collections::HashMap::from([("all rule", "all")])
         );
     }
 }

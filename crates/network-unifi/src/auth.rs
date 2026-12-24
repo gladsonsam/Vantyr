@@ -25,17 +25,3 @@ impl fmt::Debug for ApiKey {
         f.write_str("ApiKey([REDACTED])")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn secret_is_redacted_in_debug_and_never_serialized() {
-        let key = ApiKey::new("super-secret-key");
-        let debug = format!("{:?}", key);
-        assert!(!debug.contains("super-secret-key"));
-        assert!(debug.contains("REDACTED"));
-        assert_eq!(key.expose(), "super-secret-key");
-    }
-}

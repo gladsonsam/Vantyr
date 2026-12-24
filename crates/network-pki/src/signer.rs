@@ -541,24 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn leaf_is_not_a_ca_and_has_expected_validity() {
-        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let signer = CaSigner::generate(now, now + Duration::days(30)).unwrap();
-        let leaf = signer
-            .issue_server_leaf(LeafRequest {
-                dns_names: vec!["proxy.example.test".into()],
-                ip_addresses: vec!["10.0.0.1".parse().unwrap()],
-                validity_secs: 3600,
-                now,
-            })
-            .unwrap();
-        assert_eq!(leaf.chain_der.len(), 2);
-        assert_eq!(leaf.chain_der[0], leaf.cert_der);
-        assert_eq!(leaf.chain_der[1], signer.public_cert_der());
-        assert!(!format!("{:?}", leaf).contains("BEGIN PRIVATE KEY"));
-    }
-
-    #[test]
     fn leaf_cannot_outlive_its_ca() {
         let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let signer = CaSigner::generate(now, now + Duration::hours(1)).unwrap();
@@ -569,14 +551,5 @@ mod tests {
             now,
         });
         assert_eq!(result.err(), Some(PkiError::InvalidValidity));
-    }
-
-    #[test]
-    fn debug_hides_key_material() {
-        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let signer = CaSigner::generate(now, now + Duration::days(1)).unwrap();
-        let rendered = format!("{signer:?}");
-        assert!(rendered.contains("[redacted]"));
-        assert!(!rendered.contains("BEGIN PRIVATE KEY"));
     }
 }

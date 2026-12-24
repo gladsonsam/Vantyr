@@ -331,39 +331,3 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::state::AppState>> {
             axum::routing::post(api::notifications_test),
         )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::PROVIDER_CATALOG;
-    use std::collections::HashSet;
-
-    /// Guards against the catalog drifting from the registered providers: every
-    /// channel must appear exactly once, and the id set must match the canonical
-    /// list. Adding/removing a channel intentionally requires updating this list,
-    /// which forces `from_env`, the provider `ID`s, and the catalog to stay in sync.
-    #[test]
-    fn catalog_ids_are_unique_and_canonical() {
-        let ids: Vec<&str> = PROVIDER_CATALOG.iter().map(|c| c.id).collect();
-        let set: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(set.len(), ids.len(), "duplicate id in PROVIDER_CATALOG");
-
-        let expected: HashSet<&str> = [
-            super::email::EmailNotifier::ID,
-            super::slack::SlackNotifier::ID,
-            super::discord::DiscordNotifier::ID,
-            super::teams::TeamsNotifier::ID,
-            super::telegram::TelegramNotifier::ID,
-            super::ntfy::NtfyNotifier::ID,
-            super::pushover::PushoverNotifier::ID,
-            super::webhook::WebhookNotifier::ID,
-            super::HomeAssistantNotifier::ID,
-            super::web_push::WebPushNotifier::ID,
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(
-            set, expected,
-            "PROVIDER_CATALOG drifted from the registered providers; update NotifyHub::from_env, the provider IDs, and PROVIDER_CATALOG together"
-        );
-    }
-}

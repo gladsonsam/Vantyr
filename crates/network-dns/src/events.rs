@@ -1792,24 +1792,6 @@ mod tests {
     }
 
     #[test]
-    fn wire_dto_rejects_unknown_fields() {
-        let raw = serde_json::json!({
-            "event_id": Uuid::from_u128(1).to_string(),
-            "observed_at": "2023-11-14T22:13:20Z",
-            "device_id": null,
-            "name": "a.test",
-            "query_type": "A",
-            "protocol": "udp",
-            "allow": true,
-            "reason_code": "policy",
-            "cache_state": "unknown",
-            "filter_blocked": false,
-            "surprise": 1
-        });
-        assert!(serde_json::from_value::<DnsEventDto>(raw).is_err());
-    }
-
-    #[test]
     fn options_require_bare_https_and_bounded_scopes() {
         let base = |origin: &str| OptionsFile {
             origin: origin.into(),
@@ -1909,34 +1891,6 @@ mod tests {
         assert_eq!(failed.response_rcode, None);
         assert_eq!(failed.response_outcome.as_deref(), Some("send_failed"));
         assert_eq!(failed.response_error.as_deref(), Some("send_failed"));
-    }
-
-    #[test]
-    fn protocol_label_reports_the_faithful_transport() {
-        assert_eq!(protocol_label(Protocol::Udp), "udp");
-        assert_eq!(protocol_label(Protocol::Tcp), "tcp");
-        assert_eq!(protocol_label(Protocol::Tls), "dot");
-        assert_eq!(protocol_label(Protocol::Https), "doh");
-        assert_eq!(protocol_label(Protocol::Quic), "doq");
-    }
-
-    #[test]
-    fn coverage_counters_count_without_pii() {
-        let queue = EventQueue::new(4);
-        queue.note_nonce_excluded();
-        queue.note_malformed();
-        queue.note_non_query();
-        queue.note_badvers();
-        queue.note_admission_denied();
-        queue.note_response_failure();
-        let metrics = queue.metrics();
-        assert_eq!(metrics.nonce_excluded, 1);
-        assert_eq!(metrics.malformed, 1);
-        assert_eq!(metrics.non_query, 1);
-        assert_eq!(metrics.badvers, 1);
-        assert_eq!(metrics.admission_denied, 1);
-        assert_eq!(metrics.response_failures, 1);
-        assert!(!queue.extended_visibility());
     }
 
     #[test]

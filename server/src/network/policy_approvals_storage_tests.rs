@@ -4,11 +4,6 @@
 //! helpers and the migration's SQL constraints. Stored ids are treated as
 //! opaque coordinates: these tests seed no authentication origin and make no
 //! claim that a stored row was authorized or enforced.
-//!
-//! Assumptions the parent wires outside this file (it is source only):
-//!   * `super::policy_approvals_db` is declared in `network/mod.rs`.
-//!   * migration 0090 (`network_policy_approvals`) is in the migrated set.
-//!   * migration 0092 (dashboard session origin guard) is in the migrated set.
 
 use chrono::{DateTime, Timelike, Utc};
 use sqlx::PgPool;
@@ -196,18 +191,8 @@ async fn immutable_payload_and_origin_fields_cannot_be_changed(pool: PgPool) {
     assert_eq!(row.actor_dashboard_user_id, created.actor_dashboard_user_id);
     assert!(row.revoked_at.is_none());
     assert!(row.revoked_by.is_none());
-}
 
-#[sqlx::test]
-async fn unchanged_row_update_is_a_harmless_noop(pool: PgPool) {
-    let now = stable_now();
-    let hid = insert_household(&pool, "noop-home").await;
-    let actor = insert_user(&pool, "noop-actor").await;
-    let sid = insert_session(&pool, actor).await;
-    let created = approval(hid, Uuid::new_v4(), sid, actor, now);
-    let id = created.id;
-    store(&pool, &created).await;
-
+    // Only changes are refused: writing the same values back passes.
     let affected = sqlx::query(
         "UPDATE network_policy_approvals SET payload = payload WHERE household_id = $1 AND id = $2",
     )
@@ -217,12 +202,7 @@ async fn unchanged_row_update_is_a_harmless_noop(pool: PgPool) {
     .await
     .unwrap()
     .rows_affected();
-    assert_eq!(affected, 1, "an unchanged row must pass the guard");
-
-    let mut conn = pool.acquire().await.unwrap();
-    let row = fetch_on_conn(&mut conn, hid, id).await.unwrap().unwrap();
-    assert_eq!(row.payload, created.payload);
-    assert!(row.revoked_at.is_none());
+    assert_eq!(affected, 1);
 }
 
 #[sqlx::test]
@@ -295,35 +275,6 @@ async fn first_revocation_is_paired_and_the_only_write(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn count_unexpired_includes_revoked_and_excludes_hard_expired(pool: PgPool) {
-    let now = stable_now();
-    let hid = insert_household(&pool, "count-home").await;
-    let other = insert_household(&pool, "count-other").await;
-    let actor = insert_user(&pool, "count-actor").await;
-    let sid = insert_session(&pool, actor).await;
-
-    store(&pool, &approval(hid, Uuid::new_v4(), sid, actor, now)).await;
-    let revoked = approval(hid, Uuid::new_v4(), sid, actor, now);
-    store(&pool, &revoked).await;
-    let mut conn = pool.acquire().await.unwrap();
-    assert!(revoke_on_conn(&mut conn, hid, revoked.id, actor, now)
-        .await
-        .unwrap());
-
-    let mut expired = approval(hid, Uuid::new_v4(), sid, actor, now);
-    expired.approved_at = now - chrono::Duration::hours(2);
-    expired.hard_expires_at = now - chrono::Duration::minutes(30);
-    store(&pool, &expired).await;
-
-    store(&pool, &approval(other, Uuid::new_v4(), sid, actor, now)).await;
-
-    // Occupancy counts the revoked-but-live row and ignores the hard-expired
-    // one, which is exactly the snapshot an insert cap must compare against.
-    assert_eq!(unexpired(&pool, hid, now).await, 2);
-    assert_eq!(unexpired(&pool, other, now).await, 1);
-}
-
-#[sqlx::test]
 async fn sweep_deletes_only_hard_expired_rows_and_keeps_revoked_unexpired(pool: PgPool) {
     let now = stable_now();
     let hid = insert_household(&pool, "sweep-home").await;
@@ -360,6 +311,9 @@ async fn sweep_deletes_only_hard_expired_rows_and_keeps_revoked_unexpired(pool: 
     foreign_expired.approved_at = now - chrono::Duration::hours(2);
     foreign_expired.hard_expires_at = now - chrono::Duration::minutes(30);
     store(&pool, &foreign_expired).await;
+
+    // The insert cap counts a revoked row until it expires, and no expired row.
+    assert_eq!(unexpired(&pool, hid, now).await, 2);
 
     let removed = sweep_expired_on_conn(&mut conn, hid, now).await.unwrap();
     assert_eq!(removed, 2, "both hard-expired rows in this household go");
@@ -440,6 +394,13 @@ async fn ledger_rows_are_scoped_to_their_household(pool: PgPool) {
     assert_eq!(b.payload, in_second.payload);
     assert_eq!(b.dashboard_session_id, sid + 1);
 
+    // Reusing an id in the same household never overwrites the stored row.
+    let mut clash = approval(first, id, sid, actor, now);
+    clash.payload = b"overwrite-attempt".to_vec();
+    assert!(insert_on_conn(&mut conn, &clash).await.is_err());
+    let kept = fetch_on_conn(&mut conn, first, id).await.unwrap().unwrap();
+    assert_eq!(kept.payload, in_first.payload);
+
     assert!(fetch_on_conn(&mut conn, first, Uuid::new_v4())
         .await
         .unwrap()
@@ -479,39 +440,6 @@ async fn ledger_rows_are_scoped_to_their_household(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn duplicate_id_cannot_overwrite_an_existing_row(pool: PgPool) {
-    let now = stable_now();
-    let first_household = insert_household(&pool, "dup-first").await;
-    let second_household = insert_household(&pool, "dup-second").await;
-    let actor = insert_user(&pool, "dup-actor").await;
-    let sid = insert_session(&pool, actor).await;
-
-    let id = Uuid::new_v4();
-    let original = approval(first_household, id, sid, actor, now);
-    store(&pool, &original).await;
-
-    let mut clash = approval(first_household, id, sid, actor, now);
-    clash.payload = b"overwrite-attempt".to_vec();
-    clash.payload_sha256 = "c".repeat(64);
-    let mut conn = pool.acquire().await.unwrap();
-    assert!(
-        insert_on_conn(&mut conn, &clash).await.is_err(),
-        "primary key must block an overwrite"
-    );
-    let row = fetch_on_conn(&mut conn, first_household, id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.payload, original.payload);
-    assert_eq!(row.payload_sha256, original.payload_sha256);
-
-    let other = approval(second_household, id, sid, actor, now);
-    insert_on_conn(&mut conn, &other).await.unwrap();
-    assert_eq!(row_count(&pool, first_household).await, 1);
-    assert_eq!(row_count(&pool, second_household).await, 1);
-}
-
-#[sqlx::test]
 async fn schema_constraints_reject_malformed_rows(pool: PgPool) {
     let now = stable_now();
     let hid = insert_household(&pool, "constraint-home").await;
@@ -548,76 +476,6 @@ async fn schema_constraints_reject_malformed_rows(pool: PgPool) {
     assert!(insert_on_conn(&mut conn, &zero_generation).await.is_err());
 
     assert_eq!(row_count(&pool, hid).await, 0);
-}
-
-#[sqlx::test]
-async fn approval_migration_does_not_weaken_unrelated_origin_guard(pool: PgPool) {
-    let user_id = insert_user(&pool, "origin-guard-user").await;
-    let hid = insert_household(&pool, "origin-guard-home").await;
-
-    let token = format!("origin-guard-{}", Uuid::new_v4());
-    let hash = crate::auth::secrets::sha256_hex_bytes(token.as_bytes());
-    crate::auth::users::db::sessions::dashboard_session_create(
-        &pool,
-        &hash,
-        user_id,
-        Utc::now() + chrono::Duration::hours(1),
-        None,
-        "origin-guard-csrf",
-    )
-    .await
-    .unwrap();
-    let session_id: i64 =
-        sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE token_sha256_hex = $1")
-            .bind(&hash)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let original_expiry: DateTime<Utc> =
-        sqlx::query_scalar("SELECT expires_at FROM dashboard_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-    assert!(
-        sqlx::query("UPDATE dashboard_sessions SET expires_at = $1 WHERE id = $2")
-            .bind(original_expiry + chrono::Duration::hours(1))
-            .bind(session_id)
-            .execute(&pool)
-            .await
-            .is_err()
-    );
-    assert!(
-        sqlx::query("UPDATE dashboard_sessions SET user_id = $1 WHERE id = $2")
-            .bind(Uuid::new_v4())
-            .bind(session_id)
-            .execute(&pool)
-            .await
-            .is_err()
-    );
-
-    let still: DateTime<Utc> =
-        sqlx::query_scalar("SELECT expires_at FROM dashboard_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(still, original_expiry);
-
-    // Ordinary unrelated updates remain possible; the new guard is local.
-    sqlx::query("UPDATE network_households SET name = $1 WHERE id = $2")
-        .bind("renamed-home")
-        .bind(hid)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE dashboard_users SET role = $1 WHERE id = $2")
-        .bind("viewer")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
 }
 
 #[sqlx::test]

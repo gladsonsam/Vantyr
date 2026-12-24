@@ -317,87 +317,46 @@ mod history_frame_wire_tests {
 
     #[test]
     fn round_trips_header_and_jpeg() {
-        let jpeg: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
-        let frame = encode(&sample_header(), &jpeg);
-        let (val, out) = parse_history_frame_binary(&frame).unwrap();
+        for jpeg in [
+            (0..=255u8).cycle().take(5000).collect::<Vec<u8>>(),
+            // Parsing succeeds; the caller is what rejects and acks an empty picture.
+            Vec::new(),
+            // A Recall frame is identified by its own prefix; payload bytes can't
+            // re-trigger the dispatch.
+            b"HST\0AUD\0 arbitrary payload".to_vec(),
+        ] {
+            let frame = encode(&sample_header(), &jpeg);
+            let (val, out) = parse_history_frame_binary(&frame).unwrap();
 
-        assert_eq!(out, jpeg, "JPEG bytes must survive framing exactly");
-        assert_eq!(val["monitor"].as_i64(), Some(1));
-        assert_eq!(val["w"].as_i64(), Some(1600));
-        assert_eq!(val["ocr_text"].as_str(), Some("hello world"));
-        // The u64 aHash must survive as a string — a JSON number would lose bits.
-        assert_eq!(val["phash"].as_str(), Some(u64::MAX.to_string().as_str()));
+            assert_eq!(out, jpeg, "JPEG bytes must survive framing exactly");
+            assert_eq!(val["monitor"].as_i64(), Some(1));
+            assert_eq!(val["w"].as_i64(), Some(1600));
+            assert_eq!(val["ocr_text"].as_str(), Some("hello world"));
+            // The u64 aHash must survive as a string — a JSON number would lose bits.
+            assert_eq!(val["phash"].as_str(), Some(u64::MAX.to_string().as_str()));
+        }
     }
 
     #[test]
-    fn binary_framing_is_smaller_than_base64_json() {
-        // The whole point of the format: no ~33% inflation on a shared socket.
-        let jpeg: Vec<u8> = (0..=255u8).cycle().take(40_000).collect();
-        let binary = encode(&sample_header(), &jpeg).len();
-        let legacy = serde_json::json!({
-            "type": "history_frame",
-            "uid": sample_header()["uid"],
-            "captured_at": sample_header()["captured_at"],
-            "monitor": 1, "w": 1600, "h": 900,
-            "phash": u64::MAX.to_string(),
-            "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(&jpeg),
-            "ocr_text": "hello world",
-        })
-        .to_string()
-        .len();
-        assert!(
-            binary < legacy,
-            "binary framing ({binary}B) should beat base64 JSON ({legacy}B)"
-        );
-        // Base64 is 4/3 of the payload, so the saving should be roughly a quarter.
-        assert!(legacy - binary > jpeg.len() / 4);
-    }
-
-    #[test]
-    fn empty_jpeg_parses_but_yields_no_bytes() {
-        // Parsing succeeds; the caller is what rejects and acks it.
-        let frame = encode(&sample_header(), &[]);
-        let (_, out) = parse_history_frame_binary(&frame).unwrap();
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn rejects_wrong_magic() {
-        let mut frame = encode(&sample_header(), &[1, 2, 3]);
-        frame[..4].copy_from_slice(AUDIO_FRAME_MAGIC);
-        assert_eq!(parse_history_frame_binary(&frame), Err("bad magic"));
-    }
-
-    #[test]
-    fn rejects_truncated_and_overlong_headers() {
-        assert_eq!(
-            parse_history_frame_binary(b"HST\0"),
-            Err("truncated header")
-        );
+    fn rejects_malformed_frames() {
+        let mut wrong_magic = encode(&sample_header(), &[1, 2, 3]);
+        wrong_magic[..4].copy_from_slice(AUDIO_FRAME_MAGIC);
         // Header length pointing past the end of the buffer must not panic.
-        let mut frame = encode(&sample_header(), &[1, 2, 3]);
-        frame[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(parse_history_frame_binary(&frame), Err("bad header length"));
-    }
-
-    #[test]
-    fn rejects_malformed_header_json() {
-        let mut out = Vec::new();
-        out.extend_from_slice(HISTORY_FRAME_MAGIC);
-        out.extend_from_slice(&5u32.to_le_bytes());
-        out.extend_from_slice(b"{not!");
-        out.extend_from_slice(&[0xFF, 0xD8]);
-        assert_eq!(parse_history_frame_binary(&out), Err("bad header JSON"));
-    }
-
-    #[test]
-    fn a_jpeg_starting_with_other_magics_is_not_confused() {
-        // Guard the dispatch convention: a Recall frame is identified by its own
-        // prefix, and arbitrary JPEG payload bytes inside it can't re-trigger it.
-        let jpeg = b"HST\0AUD\0 arbitrary payload".to_vec();
-        let frame = encode(&sample_header(), &jpeg);
-        let (_, out) = parse_history_frame_binary(&frame).unwrap();
-        assert_eq!(out, jpeg);
+        let mut overlong = encode(&sample_header(), &[1, 2, 3]);
+        overlong[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut bad_json = Vec::new();
+        bad_json.extend_from_slice(HISTORY_FRAME_MAGIC);
+        bad_json.extend_from_slice(&5u32.to_le_bytes());
+        bad_json.extend_from_slice(b"{not!");
+        bad_json.extend_from_slice(&[0xFF, 0xD8]);
+        for (frame, error) in [
+            (wrong_magic, "bad magic"),
+            (b"HST\0".to_vec(), "truncated header"),
+            (overlong, "bad header length"),
+            (bad_json, "bad header JSON"),
+        ] {
+            assert_eq!(parse_history_frame_binary(&frame), Err(error));
+        }
     }
 }
 

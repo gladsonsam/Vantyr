@@ -137,39 +137,31 @@ mod tests {
     }
 
     #[test]
-    fn payload_hash_and_metadata_are_independent_integrity_gates() {
-        let mut row = fixture();
-        row.payload.push(b' ');
-        assert_eq!(
-            decode(&row).unwrap_err(),
-            "approval payload integrity mismatch"
-        );
-        row.payload_sha256 = policy_dto::digest(&row.payload);
-        assert_eq!(
-            decode(&row).unwrap_err(),
-            "approval payload is not canonical"
-        );
-        let mut row = fixture();
-        row.approver_person_id = Uuid::new_v4();
-        assert_eq!(
-            decode(&row).unwrap_err(),
-            "approval payload metadata mismatch"
-        );
-        let mut row = fixture();
-        row.dashboard_session_id = 0;
-        assert_eq!(
-            decode(&row).unwrap_err(),
-            "approval payload metadata mismatch"
-        );
-    }
+    fn altered_rows_are_refused() {
+        assert!(decode(&fixture()).is_ok());
 
-    #[test]
-    fn unknown_payload_fields_cannot_be_dropped_even_with_a_valid_checksum() {
-        let mut row = fixture();
-        let mut value: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+        let mut wrong_hash = fixture();
+        wrong_hash.payload.push(b' ');
+        let mut noncanonical = wrong_hash.clone();
+        noncanonical.payload_sha256 = policy_dto::digest(&noncanonical.payload);
+        let mut unknown_field = fixture();
+        let mut value: serde_json::Value = serde_json::from_slice(&unknown_field.payload).unwrap();
         value["caller_authority"] = serde_json::json!(true);
-        row.payload = serde_json::to_vec(&value).unwrap();
-        row.payload_sha256 = policy_dto::digest(&row.payload);
-        assert!(decode(&row).is_err());
+        unknown_field.payload = serde_json::to_vec(&value).unwrap();
+        unknown_field.payload_sha256 = policy_dto::digest(&unknown_field.payload);
+        let mut other_approver = fixture();
+        other_approver.approver_person_id = Uuid::new_v4();
+        let mut no_session = fixture();
+        no_session.dashboard_session_id = 0;
+
+        for (case, row) in [
+            ("wrong hash", wrong_hash),
+            ("noncanonical payload", noncanonical),
+            ("unknown field", unknown_field),
+            ("other approver", other_approver),
+            ("no session", no_session),
+        ] {
+            assert!(decode(&row).is_err(), "{case} was accepted");
+        }
     }
 }

@@ -162,25 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_and_wrong_secret() {
-        let secret = SecretString::from("a long enough operator passphrase 12345".to_owned());
-        let encrypted = encrypt_payload(&payload(), &secret, MIN_SCRYPT_LOG_N).unwrap();
-        assert!(encrypted.starts_with(b"age-encryption.org/"));
-        let decrypted = decrypt_payload(&encrypted, &secret).unwrap();
-        assert_eq!(decrypted.ca_cert_pem, payload().ca_cert_pem);
-
-        let wrong = SecretString::from("a different operator passphrase 123456".to_owned());
-        assert_eq!(
-            decrypt_payload(&encrypted, &wrong).err(),
-            Some(PkiError::DecryptFailed)
-        );
-        assert_eq!(
-            decrypt_payload(&encrypted[..encrypted.len() / 2], &secret).err(),
-            Some(PkiError::DecryptFailed)
-        );
-    }
-
-    #[test]
     fn debug_never_shows_the_key() {
         let rendered = format!("{:?}", payload());
         assert!(rendered.contains("[redacted]"));

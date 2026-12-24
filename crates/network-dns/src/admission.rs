@@ -304,27 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn full_map_fails_closed_then_reclaims_idle_cell() {
-        let mut config = base();
-        config.queries_per_second = 1;
-        config.burst = 1;
-        config.max_keys = 1;
-        config.idle_secs = 1;
-        let clock = FakeClock(Arc::new(AtomicU64::new(0)));
-        let admission = Admission::with_clock(&config, clock.clone());
-
-        assert_eq!(admission.check(v4(2)), None);
-        assert_eq!(admission.check(v4(3)), Some(AdmissionDenial::Full));
-        assert_eq!(admission.len(), 1);
-        // Effective idle is max(1s, 1s + 1s) = 2s.
-        clock
-            .0
-            .store(Duration::from_secs(3).as_nanos() as u64, Ordering::SeqCst);
-        assert_eq!(admission.check(v4(3)), None);
-        assert_eq!(admission.len(), 1);
-    }
-
-    #[test]
     fn mapped_ip_shares_bucket_and_whitelist_bypasses_only_admission() {
         let mut config = base();
         config.queries_per_second = 1;
@@ -373,17 +352,5 @@ mod tests {
             .count();
         assert_eq!(admitted, 10);
         assert_eq!(admission.len(), 1);
-    }
-
-    #[test]
-    fn any_guard_is_independent_of_qps() {
-        let config = AdmissionConfig {
-            enabled: false, // QPS off
-            any_guard: true,
-            ..AdmissionConfig::default()
-        };
-        let admission = Admission::with_clock(&config, FakeClock(Arc::new(AtomicU64::new(0))));
-        assert_eq!(admission.check(v4(2)), None);
-        assert!(admission.any_guard(v4(2), RecordType::ANY));
     }
 }

@@ -9,11 +9,37 @@ pub mod recall;
 
 use std::sync::Arc;
 
+use sqlx::migrate::Migrator;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::http::AuthUser;
 use crate::state::{AppState, Settings};
+
+/// An empty `public` schema. New databases copy `template1`, which may already be migrated
+/// (server/docs/testing.md), so `migrations = false` alone does not promise an empty one.
+pub async fn empty_database(pool: &PgPool) {
+    // Moved aside, not dropped: dropping everything at once runs out of lock slots.
+    sqlx::raw_sql(
+        "DROP EXTENSION IF EXISTS pgcrypto; ALTER SCHEMA public RENAME TO migrated; CREATE SCHEMA public",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Start over with only the migrations whose version `keep` accepts, to seed an older schema.
+/// Running the returned migrator performs the upgrade.
+pub async fn migrate_only(pool: &PgPool, keep: impl Fn(i64) -> bool) -> Migrator {
+    empty_database(pool).await;
+    let all = sqlx::migrate!("./migrations");
+    let older = Migrator {
+        migrations: all.iter().filter(|m| keep(m.version)).cloned().collect(),
+        ..Migrator::DEFAULT
+    };
+    older.run(pool).await.unwrap();
+    all
+}
 
 /// A dashboard admin; tests adjust `role` or `user_id` where they need another actor.
 pub fn admin() -> AuthUser {

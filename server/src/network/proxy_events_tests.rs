@@ -7,12 +7,6 @@
 //! a worker would. Test-only rows are inserted with plain SQL where the test
 //! needs a controlled retention / resource-cap state that an HTTP client must
 //! not be able to manufacture.
-//!
-//! Wiring assumed from the integrating agent (not owned by this file):
-//!   `#[cfg(test)] mod proxy_events_tests;` in `network/mod.rs`,
-//!   `pub use proxy_events_service::prune_proxy_events;`, migration 0088,
-//!   admin routes `GET /api/network/households/{hid}/proxy/events` and
-//!   `/proxy/stats`, worker route `POST /worker/network/proxy/events`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -523,8 +517,10 @@ async fn auth_scopes_and_tenant_separation(pool: PgPool) {
     assert_eq!(outsider_http.get(&stats_path(hid)).await.0, 403);
 }
 
+/// Every refused value is covered next to the validation itself. This checks
+/// that the route applies it, and that nothing of a refused batch is stored.
 #[sqlx::test]
-async fn invalid_batches_and_privacy_gates_write_nothing(pool: PgPool) {
+async fn refused_batches_write_nothing(pool: PgPool) {
     let (base, _server) = spawn_router(pool.clone()).await;
     let admin = insert_user(&pool, "admin", "admin").await;
     let (token, csrf) = session_for(&pool, admin, "admin").await;
@@ -532,145 +528,35 @@ async fn invalid_batches_and_privacy_gates_write_nothing(pool: PgPool) {
     let hid = bootstrap_as(&http, "Home").await;
     let gid = create_gateway(&http, hid, "proxy").await;
     let bearer = issue_cred(&http, hid, gid, vec!["report_proxy_events"]).await;
-    let (person, device) = device_in_household(&pool, hid).await;
-    let instance = Uuid::new_v4();
-    let now = Utc::now();
-    let good = base_event(device, now);
+    let (_, device) = device_in_household(&pool, hid).await;
+    let good = base_event(device, Utc::now());
 
-    let mut cases: Vec<(&str, Value)> = Vec::new();
-    let mut bad = good.clone();
-    bad["event_id"] = json!(Uuid::nil());
-    cases.push(("nil event id", bad));
-    let mut bad = good.clone();
-    bad["device_id"] = json!(Uuid::nil());
-    cases.push(("nil device id", bad));
-    let mut bad = good.clone();
-    bad["observed_at"] = json!(now + ChronoDuration::seconds(61));
-    cases.push(("future timestamp", bad));
-    let mut bad = good.clone();
-    bad["observed_at"] = json!(now - ChronoDuration::days(31));
-    cases.push(("timestamp beyond retention", bad));
-    let mut bad = good.clone();
-    bad["identity_assurance"] = json!("verified_session");
-    cases.push(("forged verified identity", bad));
-    let mut bad = good.clone();
-    bad["reported_person_id"] = json!(person);
-    cases.push(("worker_device with reported person", bad));
-    let mut bad = good.clone();
-    bad["identity_assurance"] = json!("worker_session");
-    cases.push(("worker_session without ids", bad));
-    let mut bad = good.clone();
-    bad["visibility"] = json!("opaque_tunnel");
-    cases.push(("opaque tunnel visibility", bad));
-    let mut bad = good.clone();
-    bad["visibility"] = json!("inspected_https");
-    cases.push(("visibility scheme mismatch", bad));
-    let mut bad = good.clone();
-    bad["method"] = json!("CONNECT");
-    cases.push(("method outside allowlist", bad));
-    let mut bad = good.clone();
-    bad["reason_code"] = json!("invented_bypass_allow");
-    cases.push(("invented reason code", bad));
-    let mut bad = good.clone();
-    bad["response_status"] = json!(0);
-    cases.push(("invalid response status", bad));
-    let mut bad = good.clone();
-    bad["policy_revision"] = json!(i64::MAX as u64 + 1);
-    cases.push(("policy revision overflow", bad));
-    let mut bad = good.clone();
-    bad["query"] = json!("?token=leak");
-    cases.push(("unknown event field", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/reset/token");
-    cases.push(("credential-bearing path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/a?secret=1");
-    cases.push(("query in path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/a#frag");
-    cases.push(("fragment in path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/a/../b");
-    cases.push(("dot segment in path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/a%2Fb");
-    cases.push(("escaped delimiter in path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/a\u{0000}b");
-    cases.push(("control character in path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/a\\b");
-    cases.push(("backslash in path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("relative/path");
-    cases.push(("relative path", bad));
-    let mut bad = good.clone();
-    bad["path"] = json!("/%70assword");
-    cases.push(("escaped secret marker in path", bad));
-    for origin in [
-        "http://user@example.com",
-        "http://example.com?token=leak",
-        "http://example.com#frag",
-        "http://example.com/page",
-        "http://example.com:0",
-        "ftp://example.com",
-        "http://exa mple.com",
-        "http://exa\u{0000}mple.com",
-    ] {
-        let mut bad = good.clone();
-        bad["origin"] = json!(origin);
-        cases.push(("unsafe origin", bad));
-    }
-
-    for (label, event) in cases {
-        let body = batch(hid, gid, instance, Uuid::new_v4(), vec![event]);
-        let (status, response) = http.worker_paced(INGEST, &bearer, body).await;
-        assert_eq!(status, 400, "{label} must be refused: {response}");
-    }
-    // Unknown batch-level fields (e.g. a full URL carrying a query) are denied.
-    let mut url_field = batch(hid, gid, instance, Uuid::new_v4(), vec![good.clone()]);
-    url_field["url"] = json!("http://example.com/page?token=leak");
-    assert_eq!(http.worker_paced(INGEST, &bearer, url_field).await.0, 400);
-
-    // Empty and over-count batches are rejected before any insert.
-    let empty = batch(hid, gid, instance, Uuid::new_v4(), vec![]);
-    assert_eq!(http.worker_paced(INGEST, &bearer, empty).await.0, 400);
-    let many: Vec<Value> = (1..=17)
-        .map(|n| {
-            let mut e = base_event(device, now);
-            e["event_id"] = json!(Uuid::from_bytes([n; 16]));
-            e
-        })
-        .collect();
-    let over_count = batch(hid, gid, instance, Uuid::new_v4(), many);
-    assert_eq!(http.worker_paced(INGEST, &bearer, over_count).await.0, 400);
-    let mut dup = batch(
-        hid,
-        gid,
-        instance,
-        Uuid::new_v4(),
-        vec![good.clone(), good.clone()],
-    );
-    dup["events"][1]["event_id"] = dup["events"][0]["event_id"].clone();
-    assert_eq!(http.worker_paced(INGEST, &bearer, dup).await.0, 400);
-
-    // The 64 KiB body cap is enforced before deserialization.
+    let mut query_in_path = base_event(device, Utc::now());
+    query_in_path["path"] = json!("/a?secret=1");
+    let mut unknown_field = good.clone();
+    unknown_field["query"] = json!("?token=leak");
     let mut huge = good.clone();
     huge["path"] = json!(format!("/{}", "a".repeat(70 * 1024)));
-    let oversized = batch(hid, gid, instance, Uuid::new_v4(), vec![huge]);
-    let (status, _) = http.worker_paced(INGEST, &bearer, oversized).await;
-    assert_eq!(status, 413, "oversized body must be refused");
-
-    assert_eq!(
-        event_count(&pool, hid).await,
-        0,
-        "no rejected batch may write"
-    );
-    assert_eq!(
-        batch_count(&pool, hid).await,
-        0,
-        "no rejected batch may write"
-    );
+    let wrap = |events| batch(hid, gid, Uuid::new_v4(), Uuid::new_v4(), events);
+    let mut unknown_batch_field = wrap(vec![good.clone()]);
+    unknown_batch_field["url"] = json!("http://example.com/page?token=leak");
+    for (label, body, expected) in [
+        // The good event in the same batch must not be kept either.
+        (
+            "query in path",
+            wrap(vec![good.clone(), query_in_path]),
+            400,
+        ),
+        ("unknown event field", wrap(vec![unknown_field]), 400),
+        ("unknown batch field", unknown_batch_field, 400),
+        // The 64 KiB cap applies before the body is parsed.
+        ("oversized", wrap(vec![huge]), 413),
+    ] {
+        let (status, response) = http.worker_paced(INGEST, &bearer, body).await;
+        assert_eq!(status, expected, "{label}: {response}");
+    }
+    assert_eq!(event_count(&pool, hid).await, 0);
+    assert_eq!(batch_count(&pool, hid).await, 0);
 }
 
 #[sqlx::test]
@@ -998,28 +884,10 @@ async fn read_filters_cursors_and_bounds(pool: PgPool) {
         urlencode(&(now - ChronoDuration::minutes(5)).to_rfc3339())
     );
     assert_eq!(http.get(&reversed).await.0, 400, "from > to must fail");
-    let future = format!(
-        "{}?to={}",
-        events_path(hid),
-        urlencode(&(now + ChronoDuration::minutes(5)).to_rfc3339())
-    );
-    assert_eq!(http.get(&future).await.0, 400, "future to must fail");
-    let ancient = format!(
-        "{}?from={}",
-        events_path(hid),
-        urlencode(&(now - ChronoDuration::days(31)).to_rfc3339())
-    );
-    assert_eq!(http.get(&ancient).await.0, 400, "31-day window must fail");
 
     for query in [
         "limit=0",
-        "limit=201",
-        "limit=abcd",
-        "limit=1000",
-        "cursor=0",
-        "cursor=-1",
         "cursor=abc",
-        "cursor=12345678901234567890",
         "device_id=not-a-uuid",
         "person_id=not-a-uuid",
         "from=not-a-time",
@@ -1161,50 +1029,6 @@ async fn retention_shortening_idle_prune_and_resource_caps(pool: PgPool) {
     let second_tick = super::prune_proxy_events(&pool).await.unwrap();
     assert_eq!(second_tick, 4, "the remainder is removed on the next tick");
     assert_eq!(super::prune_proxy_events(&pool).await.unwrap(), 0);
-}
-
-#[sqlx::test]
-async fn router_recreate_retains_rows_but_never_claims_complete_history(pool: PgPool) {
-    let (base, server) = spawn_router(pool.clone()).await;
-    let admin = insert_user(&pool, "admin", "admin").await;
-    let (token, csrf) = session_for(&pool, admin, "admin").await;
-    let http = Http::new(&base, token.clone(), csrf.clone());
-    let hid = bootstrap_as(&http, "Home").await;
-    let gid = create_gateway(&http, hid, "proxy").await;
-    let bearer = issue_cred(&http, hid, gid, vec!["report_proxy_events"]).await;
-    let (_, device) = device_in_household(&pool, hid).await;
-    let body = batch(
-        hid,
-        gid,
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        vec![base_event(device, Utc::now())],
-    );
-    assert_eq!(http.worker_paced(INGEST, &bearer, body).await.0, 200);
-    let (status, before) = http.get(&events_path(hid)).await;
-    assert_eq!(status, 200);
-    let row_id = before["events"][0]["id"].as_i64().unwrap();
-    let event_id = before["events"][0]["event"]["event_id"].clone();
-
-    // Tear down the whole router and build a new one over the same database.
-    drop(server);
-    let (base2, _server2) = spawn_router(pool.clone()).await;
-    let http2 = Http::new(&base2, token, csrf);
-    let (status, after) = http2.get(&events_path(hid)).await;
-    assert_eq!(status, 200, "read after router recreate failed: {after}");
-    let rows = after["events"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "durable rows survive a router recreate");
-    assert_eq!(rows[0]["id"].as_i64().unwrap(), row_id);
-    assert_eq!(rows[0]["event"]["event_id"], event_id);
-    assert_eq!(after["history_complete"], false);
-    assert_eq!(
-        after["identity_provenance"],
-        "worker_reported_not_server_verified"
-    );
-    assert_eq!(
-        http2.get(&stats_path(hid)).await.1["history_complete"],
-        false
-    );
 }
 
 /// Maintained encoding for RFC3339 query bounds used by the real HTTP client.

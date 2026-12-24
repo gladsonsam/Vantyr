@@ -1605,87 +1605,45 @@ mod tests {
         assert!(validate_config(&config).is_err());
     }
 
-    /// The dedicated operations are audited by name and reject anything that
+    /// The narrow operations are audited by exact name and reject anything that
     /// tries to smuggle an operator-local field or provider address onto them.
     #[test]
-    fn managed_safe_search_operations_are_named_and_strict() {
-        let body: PatchBody = serde_json::from_value(json!({
-            "expected_config_version": 1,
-            "operations": [
-                {"op":"set_safe_search","safe_search":{
-                    "enabled":true,"google":true,"bing":true,"youtube":"strict"
-                }},
-                {"op":"reset_safe_search"}
-            ]
-        }))
-        .unwrap();
-        assert_eq!(body.operations.len(), 2);
-        assert_eq!(body.operations[0].name(), "set_safe_search");
-        assert_eq!(body.operations[1].name(), "reset_safe_search");
-        let PatchOperation::SetSafeSearch { safe_search } = &body.operations[0] else {
-            panic!("set operation did not carry the SafeSearch object");
-        };
-        assert!(safe_search.enabled && safe_search.google && safe_search.bing);
-        assert_eq!(safe_search.youtube, SafeSearchYouTubeDto::Strict);
+    fn narrow_operations_are_named_and_strict() {
+        let device = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let policy = json!({"enabled":true,"google":true,"bing":true,"youtube":"strict"});
+        for good in [
+            json!({"op":"set_safe_search","safe_search":policy}),
+            json!({"op":"reset_safe_search"}),
+            json!({"op":"set_device_safe_search","device_id":device,"safe_search":policy}),
+            json!({"op":"reset_device_safe_search","device_id":device}),
+            json!({"op":"set_block_page_html","html":"<p>hello</p>"}),
+            json!({"op":"reset_block_page_html"}),
+        ] {
+            let operation: PatchOperation = serde_json::from_value(good.clone()).unwrap();
+            assert_eq!(good["op"], operation.name());
+        }
 
         for bad in [
             json!({"op":"set_safe_search","safe_search":{"enabled":true,"provider_ip":"203.0.113.9"}}),
             json!({"op":"set_safe_search","safe_search":{"enabled":true,"google_domain":"example.com"}}),
             json!({"op":"set_safe_search","safe_search":{"youtube":"strict"}}),
-            json!({"op":"reset_safe_search","safe_search":{"enabled":true}}),
             json!({"op":"set_safe_search","safe_search":{"enabled":true,"youtube":"unrestricted"}}),
-        ] {
-            assert!(
-                serde_json::from_value::<PatchOperation>(bad.clone()).is_err(),
-                "malformed SafeSearch operation accepted: {bad}"
-            );
-        }
-    }
-
-    /// The per-device operations are audited by exact snake_case name and
-    /// reject malformed UUIDs, operator-local fields and provider addresses.
-    /// The device map itself stays a closed existing-DTO policy object.
-    #[test]
-    fn managed_device_safe_search_operations_are_named_and_strict() {
-        let device = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
-        let body: PatchBody = serde_json::from_value(json!({
-            "expected_config_version": 1,
-            "operations": [
-                {"op":"set_device_safe_search","device_id":device,"safe_search":{
-                    "enabled":true,"google":true,"bing":true,"youtube":"strict"
-                }},
-                {"op":"reset_device_safe_search","device_id":device}
-            ]
-        }))
-        .unwrap();
-        assert_eq!(body.operations[0].name(), "set_device_safe_search");
-        assert_eq!(body.operations[1].name(), "reset_device_safe_search");
-        let PatchOperation::SetDeviceSafeSearch {
-            device_id,
-            safe_search,
-        } = &body.operations[0]
-        else {
-            panic!("set operation did not carry the device id and SafeSearch object");
-        };
-        assert_eq!(*device_id, device);
-        assert!(safe_search.enabled && safe_search.google && safe_search.bing);
-        assert_eq!(safe_search.youtube, SafeSearchYouTubeDto::Strict);
-        let PatchOperation::ResetDeviceSafeSearch { device_id } = &body.operations[1] else {
-            panic!("reset operation did not carry the device id");
-        };
-        assert_eq!(*device_id, device);
-
-        for bad in [
+            json!({"op":"reset_safe_search","safe_search":{"enabled":true}}),
             json!({"op":"set_device_safe_search","device_id":"not-a-uuid","safe_search":{"enabled":true}}),
             json!({"op":"set_device_safe_search","device_id":device,"safe_search":{"enabled":true,"provider_ip":"203.0.113.9"}}),
             json!({"op":"set_device_safe_search","device_id":device,"safe_search":{"enabled":true,"google_domain":"example.com"}}),
             json!({"op":"set_device_safe_search","device_id":device,"safe_search":{"youtube":"unrestricted"}}),
             json!({"op":"reset_device_safe_search","device_id":device,"safe_search":{"enabled":true}}),
             json!({"op":"reset_device_safe_search"}),
+            json!({"op":"set_block_page_html"}),
+            json!({"op":"set_block_page_html","html":"<p>ok</p>","extra":true}),
+            json!({"op":"set_block_page_html","html":123}),
+            json!({"op":"reset_block_page_html","html":"<p>ok</p>"}),
+            json!({"op":"reset_block_page_html","extra":true}),
         ] {
             assert!(
                 serde_json::from_value::<PatchOperation>(bad.clone()).is_err(),
-                "malformed device SafeSearch operation accepted: {bad}"
+                "malformed operation accepted: {bad}"
             );
         }
     }
@@ -1735,61 +1693,6 @@ mod tests {
         );
     }
 
-    /// The new optional field is appended last and omitted when unmanaged, so
-    /// the pinned fixture bytes and its digest are unchanged.
-    #[test]
-    fn block_page_html_is_appended_optional_and_preserves_pinned_digest() {
-        let read: Value = serde_json::from_str(include_str!(
-            "../../../tests/network-contracts/dns-management/read.json"
-        ))
-        .unwrap();
-        let config: ManagementConfig = serde_json::from_value(read["config"].clone()).unwrap();
-        assert!(config.runtime.block_page_html.is_none());
-        let bytes = canonical_bytes(&config).unwrap();
-        assert_eq!(
-            digest(&bytes),
-            "4652ce3244e14658db02de0c05520507d0d92619a434a6a455a8309f5dbb6d37"
-        );
-        assert!(!String::from_utf8_lossy(&bytes).contains("block_page_html"));
-
-        let mut managed = config.clone();
-        managed.runtime.block_page_html = Some("<p>ok</p>".to_owned());
-        let changed = String::from_utf8(canonical_bytes(&managed).unwrap()).unwrap();
-        assert!(changed.ends_with("\"block_page_html\":\"<p>ok</p>\"}}"));
-        assert_ne!(digest(changed.as_bytes()), digest(&bytes));
-    }
-
-    #[test]
-    fn block_page_html_operations_are_named_and_strict() {
-        let body: PatchBody = serde_json::from_value(json!({
-            "expected_config_version": 1,
-            "operations": [
-                {"op":"set_block_page_html","html":"<p>hello</p>"},
-                {"op":"reset_block_page_html"}
-            ]
-        }))
-        .unwrap();
-        assert_eq!(body.operations[0].name(), "set_block_page_html");
-        assert_eq!(body.operations[1].name(), "reset_block_page_html");
-        let PatchOperation::SetBlockPageHtml { html } = &body.operations[0] else {
-            panic!("set operation did not carry the HTML string");
-        };
-        assert_eq!(html, "<p>hello</p>");
-
-        for bad in [
-            json!({"op":"set_block_page_html"}),
-            json!({"op":"set_block_page_html","html":"<p>ok</p>","extra":true}),
-            json!({"op":"set_block_page_html","html":123}),
-            json!({"op":"reset_block_page_html","html":"<p>ok</p>"}),
-            json!({"op":"reset_block_page_html","extra":true}),
-        ] {
-            assert!(
-                serde_json::from_value::<PatchOperation>(bad.clone()).is_err(),
-                "malformed block-page operation accepted: {bad}"
-            );
-        }
-    }
-
     #[test]
     fn block_page_html_writes_sanitize_and_stored_values_validate_strictly() {
         let raw =
@@ -1837,13 +1740,14 @@ mod local_record_tests {
         }
     }
     #[test]
-    fn local_records_validate_and_keep_unmanaged_digest_unchanged() {
+    fn optional_runtime_fields_match_the_worker_bytes_and_keep_unmanaged_ones_unchanged() {
         let mut config = ManagementConfig::default();
         let old = canonical_bytes(&config).unwrap();
-        assert!(!String::from_utf8(old.clone())
-            .unwrap()
-            .contains("local_records"));
+        let unmanaged = String::from_utf8(old.clone()).unwrap();
+        assert!(!unmanaged.contains("local_records"));
+        assert!(!unmanaged.contains("block_page_html"));
         config.runtime.local_records = Some(vec![a("printer.home.arpa.", "192.168.1.25")]);
+        config.runtime.block_page_html = Some("<p>ok</p>".to_owned());
         validate_config(&config).unwrap();
         let changed = canonical_bytes(&config).unwrap();
         assert_ne!(digest(&old), digest(&changed));
@@ -1854,6 +1758,7 @@ mod local_record_tests {
             changed
         );
         config.runtime.local_records = None;
+        config.runtime.block_page_html = None;
         assert_eq!(old, canonical_bytes(&config).unwrap());
     }
     #[test]

@@ -1,7 +1,6 @@
-//! Independent SOURCE tests for the NEW `proxy_delivery` DTO module.
+//! Contract tests for the `proxy_delivery` DTO module.
 //!
-//! These tests are authored but UNRUN and UNCOMPILED. They exercise only the
-//! closed wire/boundary contract: strict nested decode, independent size caps,
+//! They exercise only the closed wire/boundary contract: strict nested decode, independent size caps,
 //! caller-computed digest equality, explicit enabled/disabled attachment rules,
 //! pure mutation/ack input validation and configuration bounds.
 //!
@@ -348,6 +347,7 @@ fn delivery_rejects_stale_authority_and_foreign_scope() {
     delivery.runtime.epoch.desired_generation = uid(99);
     assert!(validate_with(&delivery, Some(&digest())).is_err());
 
+    let delivery = enabled_delivery();
     let mut request = read();
     request.command = "read_policy".into();
     let result = delivery.validate(DeliveryValidationContext {

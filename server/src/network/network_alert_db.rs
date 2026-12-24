@@ -391,39 +391,6 @@ pub async fn history_page(
         .bind(hid).bind(before_at).bind(before).bind(now).bind(limit).fetch_all(conn).await
 }
 
-/// Source retention owners must call this BEFORE their count eviction/erasure.
-/// It removes sensitive history and cascades queued jobs, keeping only minimal
-/// still-eligible admission/evaluation IDs so replay cannot re-alert.
-#[cfg(test)]
-pub async fn erase_source_payload(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    key: &SourceIdentity,
-) -> sqlx::Result<u64> {
-    Ok(sqlx::query("DELETE FROM network_alert_history WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
-        .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).execute(conn).await?.rows_affected())
-}
-#[cfg(test)]
-pub async fn shorten_source(
-    conn: &mut PgConnection,
-    hid: Uuid,
-    key: &SourceIdentity,
-    deadline: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> sqlx::Result<()> {
-    if deadline <= now {
-        erase_source_payload(conn, hid, key).await?;
-        return Ok(());
-    }
-    sqlx::query("DELETE FROM network_alert_history WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4 AND observed_at>=$5")
-        .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).bind(deadline).execute(&mut *conn).await?;
-    sqlx::query("UPDATE network_alert_history SET expires_at=LEAST(expires_at,$5) WHERE household_id=$1 AND source=$2 AND source_gateway=$3 AND event_id=$4")
-        .bind(hid).bind(key.source).bind(key.source_gateway).bind(key.event_id).bind(deadline).execute(&mut *conn).await?;
-    sqlx::query("UPDATE network_alert_outbox o SET expires_at=LEAST(o.expires_at,h.expires_at) FROM network_alert_history h WHERE o.household_id=$1 AND h.household_id=o.household_id AND o.history_id=h.id")
-        .bind(hid).execute(&mut *conn).await?;
-    prune_sensitive(conn, hid, now).await?;
-    Ok(())
-}
 pub async fn prune_sensitive(
     conn: &mut PgConnection,
     hid: Uuid,

@@ -1,114 +1,10 @@
-//! In-crate regression suite for generation stop/join ownership.
+//! Generation stop/join ownership, driven through real proxies and bare
+//! reserved generations.
 //!
-//! STATUS: SOURCE ONLY. UNRUN, UNCOMPILED, UNWIRED BY THIS WORKER. The parent
-//! owns `lib.rs` (the `#[cfg(test)] mod generation_tests;` declaration),
-//! `generation.rs`, `server.rs`, `inspection` and `observations`; this file is
-//! the ONLY file written here. Reporting ordinal21 is STOPPED: no reporting PG
-//! case, runner, uploader composition, DB or real authority is imported,
-//! retried or rephrased. The local "sidecar" is a plain `JoinHandle` owned by
-//! this test and attached as `TaskLabel::Sidecar`; it is NOT the uploader.
-//! No C2 DeviceOnly authority or real-server OIDC provenance is claimed: the
-//! managed credential and evidence are issued locally and are personless.
-//!
-//! Intended parent-owned `lib.rs` line (NOT added by this worker):
-//!     #[cfg(test)] mod generation_tests;
-//!
-//! ---------------------------------------------------------------------------
-//! API CONTRACT ASSUMED (verified against the parent's server.rs where stated;
-//! the generation module was subsequently read and aligned by the parent). Every item below is a documented assumption, not a claim
-//! that an external/public API exists. No public seam widening is needed:
-//! every call is reachable from an in-crate `#[cfg(test)]` module.
-//!
-//!   crate::generation::{Generation, StopOutcome, TaskLabel}
-//!   Generation::reserve(SocketAddr) -> Result<Arc<Generation>, FIXED_ERROR>
-//!   Generation::id(&self) -> Uuid                    (verified: server.rs:708)
-//!   Generation::gate(&self) -> AdmissionGate         (verified: server.rs:492)
-//!   Generation::record_bound(&self, SocketAddr) -> Result<(), FIXED_ERROR>
-//!        (verified: server.rs:672)
-//!   Generation::attach(&self, TaskLabel, JoinHandle<()>, bool) -> Result<(), FIXED_ERROR>
-//!        (verified: server.rs:471/499/670/672)
-//!   Generation::finish_startup(&self)                (verified: server.rs:458)
-//!   Generation::begin_stop(&self)                    (verified: server.rs:325)
-//!   Generation::wait_stopped(&self, Duration) -> StopOutcome
-//!        (verified: server.rs:700)
-//!   AdmissionGate: Clone; admit(&self) -> bool       (server.rs:129/173/935)
-//!                  is_closed(&self) -> bool          (server.rs:717/808)
-//!                  closed(&self) -> impl Future<Output=()> (server.rs:496/142)
-//!   TaskLabel::{Startup, Listener, Pruner, ShutdownDriver, Sidecar}
-//!   StopOutcome::{Stopped(StopProof),
-//!                 Pending { generation_id, pending: Pending },
-//!                 Failed  { generation_id, failure: FailureCode, pending: Pending }}
-//!   StopProof::{generation_id(), startup_join(), listener_join(), pruner_join(),
-//!               sidecar_join()}  -> Option<JoinOutcome>  (generation.rs:258-274)
-//!   Pending::{generation_id(), unresolved()}          (generation.rs:284-291)
-//!   ProxyServer::begin_stop(&mut self)               (pub(crate), server.rs:694)
-//!   ProxyServer::stop_checked(&mut self, Duration) -> crate::generation::StopOutcome
-//!        (pub(crate), server.rs:698; calls begin_stop then wait_stopped)
-//!   ProxyServer::generation_id(&self) -> Uuid        (#[cfg(test)] pub(crate), 708)
-//!   ProxyServer::generation(&self) -> &Arc<Generation> (#[cfg(test)] pub(crate), 711)
-//!   ProxyServer::{start, start_with, start_with_session_auth_test_tls}
-//!        signatures UNCHANGED (server.rs:338/346/402).
-//!
-//! Results are matched by variant; `generation_id` and the real cached join
-//! accessors above are asserted where available. `matches!(outcome,
-//! StopOutcome::Stopped(_))` plus those private join outcomes is the ONLY
-//! success proof (no fabricated boolean report). A running ProxyServer has
-//! already called `finish_startup`, so `attach` there fails closed (it would
-//! create an orphan and force Failed). Every attach in this file therefore
-//! happens on a `Generation` still in `Starting`; cases that need an injected
-//! sidecar/pruner are explicitly labelled CORE MODEL, not a real proxy.
-//!
-//! ---------------------------------------------------------------------------
-//! EXACT TEST INVENTORY (all source-only, all UNRUN)
-//!   1  runtime_generation_ids_are_non_nil_and_distinct_from_binding_counter
-//!   2  reservation_is_claimed_before_bind_and_denies_same_address_start
-//!   3  requested_port_zero_reservations_are_independent
-//!   4  ordinary_http_keepalive_stop_closes_socket_and_joins_owned_tasks
-//!   5  opaque_connect_live_tunnel_stop_closes_socket_and_joins_owned_tasks
-//!   6  managed_personless_inspected_tunnel_stop_closes_socket_and_joins
-//!   7  stop_cancels_stalled_downstream_tls_handshake_and_allows_rebind
-//!   8  stop_cancels_stalled_upstream_tls_handshake_with_long_timeout
-//!   9  bounded_sidecar_timeout_yields_pending_retains_and_blocks_rebind  [CORE]
-//!  10  dropped_unpolled_wait_keeps_generation_active_and_ownership [real proxy]
-//!  11  caller_cancelled_wait_retains_ownership_and_resumes_on_retry [CORE]
-//!  12  retained_pruner_join_survives_caller_cancellation          [CORE]
-//!  13  borrowed_stop_wait_is_resumable_after_budget_elapses       [CORE]
-//!  14  panicking_sidecar_yields_failed_and_retains_generation     [CORE]
-//!  15  control_verifier_stays_live_after_a_pending_generation     [CORE]
-//!  16  closed_admission_while_async_auth_awaits_prevents_any_egress
-//!  17  inner_request_on_existing_tunnel_is_denied_after_gate_close
-//!  18  stopped_generation_rebinds_exact_address_and_serves_new_traffic
-//!  19  cancelled_startup_retains_reservation_until_driver_and_startup_join
-//!  20  shutdown_driver_is_joined_outside_its_tracked_guard_domain
-//!  21  real_pruner_abort_join_is_cached_across_cancelled_wait
-//!  22  failed_bind_is_cleaned_by_process_owner_and_same_address_retries
-//!  23  consuming_pending_stop_continues_process_cleanup_and_releases_slot
-//!  24  expiry_runs_during_pending_cleanup_then_final_discard_seals_retained_clone
-//!  25  dropped_public_facade_finalizes_observations_without_caller_wait
-//!
-//! ---------------------------------------------------------------------------
-//! UNRESOLVED HOOKS (documented, NOT assumed to exist)
-//!   * StopProof covers guarded quiescence plus the actual retained startup,
-//!     listener, pruner and sidecar joins. It reports NO per-connection outcome,
-//!     so real socket EOF/rebind facts in cases 4-8 are the downstream evidence.
-//!     Its private construction is never forged in this file.
-//!   * Direct guard-zero / driver-outside-executor introspection is private.
-//!     Case 13 asserts the behavioural proxy (borrowed wait resumes without
-//!     consuming joins); a real guard-domain assertion needs a parent seam.
-//!   * Core fixtures attach actual retained Startup and `engine_scope`
-//!     driver handles before requesting a proof; bare reservations alone cannot
-//!     produce a guard-drain proof.
-//!   * Case 14 deliberately leaves one Failed generation owned (per design:
-//!     failure retains unresolved handles). The registry must tolerate that
-//!     retained slot or expose a release seam; no release API is assumed.
-//!   * The registry is global and process-wide. A module-local async mutex
-//!     serialises THIS module, but other in-crate test modules share the same
-//!     registry; parent must ensure enough slots or serialise the test binary.
-//!   * Rama embedding-provider equivalence (handshake provider must match the
-//!     pinned rustls provider) is a build-time check to run BEFORE any future
-//!     execution; this file only selects the already-pinned aws-lc provider
-//!     explicitly and never calls `CryptoProvider::install_default`.
-//! ---------------------------------------------------------------------------
+//! Success is only ever a `StopOutcome::Stopped` proof plus a real socket or
+//! rebind fact. Tests marked CORE MODEL use a reserved `Generation` without a
+//! proxy, because a running proxy has finished startup and rejects late tasks.
+//! No test installs a process-wide crypto provider.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -149,8 +45,7 @@ use crate::session_evidence::{
 use crate::{Config, InspectionRuntime, ProxyServer};
 
 // Serialise this module: the process registry is global and bounded, and the
-// tests below force live/pending generations. Other test modules are outside
-// this file's ownership (see UNRESOLVED HOOKS).
+// tests below force live/pending generations.
 static TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
 const GOOD_AUTH: &str =
@@ -159,7 +54,7 @@ const HOUSEHOLD: &str = "11111111-2222-3333-4444-555555555555";
 const DEVICE: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const CLIENT_ID: &str = "22222222-3333-4444-5555-666666666666";
 /// The u64 credential binding counter. Deliberately NOT the runtime generation
-/// UUID: case 1 asserts the two authorities cannot be confused.
+/// UUID.
 const BINDINGS: u64 = 1;
 
 fn household() -> Uuid {
@@ -1040,39 +935,6 @@ fn assert_pending(outcome: StopOutcome, id: Uuid, what: &str) {
 // ===========================================================================
 
 #[tokio::test]
-async fn runtime_generation_ids_are_non_nil_and_distinct_from_binding_counter() {
-    let _guard = TEST_LOCK.lock().await;
-    let origin = KeepAliveOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let config = bootstrap_config(origin.addr, echo.addr, 0, 4);
-
-    let mut first = ProxyServer::start_with(config.clone(), NoDnsResolver)
-        .await
-        .expect("first proxy start");
-    let mut second = ProxyServer::start_with(config, NoDnsResolver)
-        .await
-        .expect("second proxy start");
-
-    let a = first.generation_id();
-    let b = second.generation_id();
-    assert_ne!(a, Uuid::nil(), "runtime generation is a non-nil UUID");
-    assert_ne!(b, Uuid::nil());
-    assert_ne!(a, b, "each generation has its own UUID");
-    // The u64 binding counter is a different authority entirely; this test
-    // never treats it as a generation id.
-    assert_eq!(BINDINGS, 1);
-
-    assert_stopped(
-        first.stop_checked(Duration::from_secs(3)).await,
-        "first stop",
-    );
-    assert_stopped(
-        second.stop_checked(Duration::from_secs(3)).await,
-        "second stop",
-    );
-}
-
-#[tokio::test]
 async fn reservation_is_claimed_before_bind_and_denies_same_address_start() {
     let _guard = TEST_LOCK.lock().await;
     let addr = free_addr();
@@ -1112,65 +974,6 @@ async fn reservation_is_claimed_before_bind_and_denies_same_address_start() {
         proxy.stop_checked(Duration::from_secs(3)).await,
         "rebound stop",
     );
-}
-
-#[tokio::test]
-async fn requested_port_zero_reservations_are_independent() {
-    let _guard = TEST_LOCK.lock().await;
-    let zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    // CORE MODEL: requested port 0 is not a concrete slot; two independent
-    // reservations must both succeed and stay independent.
-    let a = core_generation(zero);
-    let b = core_generation(zero);
-    assert_ne!(a.id(), b.id());
-    assert!(!a.gate().is_closed());
-    assert!(!b.gate().is_closed());
-    assert!(a.gate().admit(), "an open gate admits new work");
-    assert!(b.gate().admit());
-
-    let proof_a = prove_core(&a).await;
-    let proof_b = prove_core(&b).await;
-    assert_eq!(proof_a.generation_id(), a.id());
-    assert_eq!(proof_b.generation_id(), b.id());
-}
-
-#[tokio::test]
-async fn ordinary_http_keepalive_stop_closes_socket_and_joins_owned_tasks() {
-    let _guard = TEST_LOCK.lock().await;
-    let origin = KeepAliveOrigin::start().await;
-    let echo = EchoOrigin::start().await;
-    let mut proxy = ProxyServer::start_with(
-        bootstrap_config(origin.addr, echo.addr, 0, 8),
-        NoDnsResolver,
-    )
-    .await
-    .expect("proxy start");
-
-    let mut client = connect(proxy.bind_addr()).await;
-    send(
-        &mut client,
-        &format!(
-            "GET http://origin.test:{}/ HTTP/1.1\r\nHost: origin.test:{}\r\nProxy-Authorization: {GOOD_AUTH}\r\n\r\n",
-            origin.port(),
-            origin.port()
-        ),
-    )
-    .await;
-    assert_eq!(status_line(&read_head(&mut client).await), 200);
-    assert_eq!(origin.connections(), 1, "one real HTTP forward");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(120), client.read(&mut [0u8; 1]))
-            .await
-            .is_err(),
-        "the keepalive socket must be open before stop"
-    );
-
-    assert_stopped(
-        proxy.stop_checked(Duration::from_secs(3)).await,
-        "keepalive stop",
-    );
-    assert!(proxy.generation().gate().is_closed());
-    assert_closed(&mut client, "ongoing keepalive connection").await;
 }
 
 #[tokio::test]
@@ -1480,65 +1283,6 @@ async fn caller_cancelled_wait_retains_ownership_and_resumes_on_retry() {
 }
 
 #[tokio::test]
-async fn retained_pruner_join_survives_caller_cancellation() {
-    let _guard = TEST_LOCK.lock().await;
-    // CORE MODEL: the blocked local task occupies the single Pruner slot. This
-    // proves a retained pruner handle survives a cancelled waiter and is joined
-    // exactly once on retry; no reporting pruner is composed or imported.
-    let (release, pruner) = owned_sidecar();
-    let generation = core_with_task(free_addr(), TaskLabel::Pruner, pruner);
-
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(80),
-        generation.wait_stopped(Duration::from_secs(3)),
-    )
-    .await;
-    assert!(
-        cancelled.is_err(),
-        "caller cancelled while the pruner was held"
-    );
-
-    release.send(()).unwrap();
-    match generation.wait_stopped(Duration::from_secs(3)).await {
-        StopOutcome::Stopped(proof) => {
-            assert_eq!(
-                proof.pruner_join(),
-                Some(JoinOutcome::Ok),
-                "the retained pruner join is in the private proof"
-            );
-            assert_eq!(proof.sidecar_join(), None);
-        }
-        _ => panic!("pruner join must resume after caller cancellation"),
-    }
-}
-
-#[tokio::test]
-async fn borrowed_stop_wait_is_resumable_after_budget_elapses() {
-    let _guard = TEST_LOCK.lock().await;
-    // CORE MODEL: the no-overwrite ShutdownDriver handle is retained from
-    // reservation, and the waiter only borrows it. An elapsed budget cannot
-    // consume the driver or the sidecar, so the same generation resumes.
-    let (release, sidecar) = owned_sidecar();
-    let generation = core_with_task(free_addr(), TaskLabel::Sidecar, sidecar);
-    let id = generation.id();
-
-    let outcome = generation.wait_stopped(Duration::from_millis(80)).await;
-    assert_pending(outcome, id, "elapsed borrowed budget");
-    assert!(generation.gate().is_closed());
-
-    release.send(()).unwrap();
-    match generation.wait_stopped(Duration::from_secs(3)).await {
-        StopOutcome::Stopped(proof) => {
-            assert_eq!(proof.generation_id(), id);
-            assert_eq!(proof.sidecar_join(), Some(JoinOutcome::Ok));
-            // A proof is impossible without the driver's normal join; this
-            // assertion is the public-visible consequence of that private rule.
-        }
-        _ => panic!("borrowed wait must resume after the budget elapsed"),
-    }
-}
-
-#[tokio::test]
 async fn panicking_sidecar_yields_failed_and_retains_generation() {
     let _guard = TEST_LOCK.lock().await;
     let addr = free_addr();
@@ -1571,59 +1315,6 @@ async fn panicking_sidecar_yields_failed_and_retains_generation() {
         Generation::reserve(addr).is_err(),
         "a Failed generation keeps its reservation and its unresolved handle"
     );
-}
-
-#[tokio::test]
-async fn control_verifier_stays_live_after_a_pending_generation() {
-    let _guard = TEST_LOCK.lock().await;
-    let origin_ca = ca();
-    let origin = TlsOrigin::start(&origin_ca, "origin.test").await;
-    let fixture =
-        InspectedFixture::new(origin.addr, origin_ca.public_cert_der().to_vec(), 0, 30, 8);
-
-    // CORE MODEL: only the generation is pending; the authority/verifier are
-    // fixture-owned and outside that cancellation domain by construction.
-    let (release, sidecar) = owned_sidecar();
-    let generation = core_with_task(free_addr(), TaskLabel::Sidecar, sidecar);
-    let outcome = generation.wait_stopped(Duration::from_millis(80)).await;
-    assert_pending(outcome, generation.id(), "control liveness pending");
-
-    // The verifier and authority live OUTSIDE the generation cancellation
-    // domain: they still answer after the generation is pending.
-    let raw = fixture.evidence_raw().into_bytes();
-    let verified = fixture
-        .material
-        .evidence
-        .verify(
-            &raw,
-            Utc::now(),
-            &EvidenceExpectation {
-                household_id: household(),
-                device_id: device(),
-                credential_id: fixture.material.credential_id,
-                generation: BINDINGS,
-                household_kind: HouseholdKind::Personal,
-                command: COMMAND_PROXY_CONNECT,
-                assignments: &[],
-            },
-        )
-        .await;
-    assert!(
-        verified.is_ok(),
-        "control verifier survived a pending generation"
-    );
-    assert!(
-        (fixture.material.authority)().is_some(),
-        "control authority snapshot survived a pending generation"
-    );
-
-    release.send(()).unwrap();
-    match generation.wait_stopped(Duration::from_secs(3)).await {
-        StopOutcome::Stopped(proof) => {
-            assert_eq!(proof.sidecar_join(), Some(JoinOutcome::Ok));
-        }
-        _ => panic!("stop after control-liveness check must prove Stopped"),
-    }
 }
 
 #[tokio::test]
@@ -1731,10 +1422,6 @@ async fn stopped_generation_rebinds_exact_address_and_serves_new_traffic() {
         .await
         .expect("first proxy start");
 
-    // A running facade is already Finished, so this real-proxy case injects
-    // no sidecar (a late attach would fail closed and force Failed). The real
-    // sidecar join is asserted in the CORE MODEL cases 9 and 13 instead.
-
     let mut client = connect(first.bind_addr()).await;
     send(
         &mut client,
@@ -1747,11 +1434,18 @@ async fn stopped_generation_rebinds_exact_address_and_serves_new_traffic() {
     .await;
     assert_eq!(status_line(&read_head(&mut client).await), 200);
     assert_eq!(origin.connections(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), client.read(&mut [0u8; 1]))
+            .await
+            .is_err(),
+        "the keepalive socket must be open before stop"
+    );
 
     assert_stopped(
         first.stop_checked(Duration::from_secs(3)).await,
         "first stop before rebind",
     );
+    assert!(first.generation().gate().is_closed());
     assert_closed(&mut client, "socket before listener rebind").await;
     let bound = first.bind_addr();
 

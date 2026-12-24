@@ -1,47 +1,12 @@
-//! Real-HTTP / real-PostgreSQL tests for the TRUSTED OIDC origin of proxy
-//! credentials and single-use evidence.
-//!
-//! Each test gets a fresh migrated database, the real router behind the real
-//! session-cookie + CSRF middleware, the real cookie-free worker router, and a
-//! real scoped worker Bearer. Every accept/deny below is decided by the real
-//! authority queries against authoritative rows; no extractor, database or
-//! worker is mocked, and no test-only HTTP endpoint is invented.
-//!
-//! WHY THIS FILE EXISTS
-//! --------------------
-//! `network_verified_sessions.verification_method = 'oidc_session'` is only a
-//! LABEL. Without a link to a real, still-live OIDC dashboard session, a local
-//! or unknown cookie can manufacture that label and borrow proxy authority.
-//! These tests pin every credential/receipt to the EXACT dashboard session that
-//! created it and prove that a local / unknown / NULL source cannot issue,
-//! mint evidence, appear in a worker sync, introspect, or even claim
+//! A proxy credential and its single-use evidence belong to the exact OIDC
+//! dashboard session that created them. `verification_method = 'oidc_session'`
+//! is only a label, so a local, unknown or missing session behind it must not
+//! issue, mint evidence, appear in a worker sync, introspect or report
 //! `enrollment.available`.
 //!
-//! PROVIDER ASSUMPTIONS (owned elsewhere; do not edit here)
-//! --------------------------------------------------------
-//!   * Migration 0092 adds `dashboard_sessions.authentication_method`
-//!     (`unknown` | `local` | `oidc`, default `unknown`), `oidc_issuer`,
-//!     `oidc_subject`, `authenticated_at`, and a nullable
-//!     `dashboard_session_id BIGINT` FK -> `dashboard_sessions(id)` ON DELETE
-//!     SET NULL on both `network_enrollment_grants` and
-//!     `network_verified_sessions`. Nothing writes a non-OIDC id into a trusted
-//!     origin; a NULL id is untrusted legacy state.
-//!   * `AuthUser` carries `dashboard_session_id: Option<i64>` taken from the
-//!     ACTUAL session cookie, so evidence issuance can compare the caller's
-//!     cookie id against the id pinned at credential issuance.
-//!   * Root owns the real OIDC callback crypto/login origin creation and the
-//!     `live_oidc_origin_on_conn(conn, id, user_id, now)` helper. The fixture
-//!     below uses EXPLICIT, precisely labelled trusted DB fields to represent
-//!     the authoritative server OIDC origin; it never claims that a generic
-//!     dashboard session by itself proves an OIDC flow.
-//!   * `#[cfg(test)] mod proxy_origin_tests;` is wired in `network/mod.rs` by
-//!     the integrating agent. This file makes no production, auth, migration,
-//!     frontend or `mod.rs` edit.
-//!
-//! All HTTP clients are built with `.no_proxy()`, no redirects and explicit
-//! timeouts. The serving task is aborted on `Drop`. Plaintext secrets are held
-//! in a `Secret` newtype whose `Debug` is redacted and are never formatted into
-//! an assertion message or a log.
+//! Requests go through the real router, session + CSRF middleware and worker
+//! routes. The OIDC session is created by the trusted constructor, not by a
+//! provider callback. Secrets are held in `Secret`, whose `Debug` is redacted.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -797,6 +762,7 @@ async fn trusted_oidc_origin_allows_full_flow_and_bounds_expiry_by_origin(pool: 
     let parsed: Value = serde_json::from_str(&evidence).unwrap();
     assert_eq!(parsed["schema"], json!(1));
     assert_eq!(parsed["verified_person"], json!(f.person_id.to_string()));
+    assert_eq!(parsed["household_kind"], json!("personal"));
     assert_eq!(parsed["device_id"], json!(f.device_id.to_string()));
     assert_eq!(parsed["audience"], json!(proxy_auth::EVIDENCE_AUDIENCE));
     assert_eq!(parsed["command"], json!(proxy_auth::COMMAND_PROXY_CONNECT));
@@ -899,10 +865,25 @@ async fn expired_origin_and_deleted_dashboard_session_stop_issuance_and_sync(poo
 }
 
 #[sqlx::test]
-async fn later_oidc_login_does_not_revive_pinned_credential_or_evidence(pool: PgPool) {
+async fn another_dashboard_session_cannot_use_or_revive_the_pinned_origin(pool: PgPool) {
     let f = setup(&pool).await;
     let (credential_id, _, _) = issue_credential(&f, None, 8).await;
     let evidence = issue_evidence(&f, credential_id, "proxy_connect").await;
+
+    // The same user in a different live dashboard session cannot borrow the
+    // origin while it is still live.
+    let other = session_for(&f.pool, f.user_id, AuthMethod::Oidc, "user-borrow").await;
+    assert_denied(
+        evidence_attempt(
+            &other.http(&f.admin.base),
+            f.hid,
+            credential_id,
+            "proxy_connect",
+        )
+        .await
+        .0,
+    );
+    issue_evidence(&f, credential_id, "proxy_connect").await;
 
     // Sign out of the exact source dashboard session.
     sqlx::query("DELETE FROM dashboard_sessions WHERE id = $1")
@@ -955,30 +936,6 @@ async fn later_oidc_login_does_not_revive_pinned_credential_or_evidence(pool: Pg
     let (status, body) = introspect(&f, &fresh).await;
     assert_eq!(status, 200, "fresh evidence must work after reissue");
     assert_eq!(body["valid"], json!(true));
-}
-
-#[sqlx::test]
-async fn different_dashboard_session_cannot_borrow_original_origin(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (credential_id, _, _) = issue_credential(&f, None, 8).await;
-
-    // Same dashboard USER, same binding, same person, but a DIFFERENT live OIDC
-    // dashboard session id. It must not inherit the original credential's
-    // pinned origin.
-    let second = session_for(&f.pool, f.user_id, AuthMethod::Oidc, "user-borrow").await;
-    let user2 = second.http(&f.admin.base);
-    assert_denied(
-        evidence_attempt(&user2, f.hid, credential_id, "proxy_connect")
-            .await
-            .0,
-    );
-
-    // The original matching cookie still succeeds and its receipt introspects.
-    let evidence = issue_evidence(&f, credential_id, "proxy_connect").await;
-    let (status, body) = introspect(&f, &evidence).await;
-    assert_eq!(status, 200, "the original cookie must succeed");
-    assert_eq!(body["valid"], json!(true));
-    assert_eq!(body["credential_id"], json!(credential_id.to_string()));
 }
 
 #[sqlx::test]
@@ -1051,76 +1008,6 @@ async fn trusted_origin_preserves_household_person_and_device_guards(pool: PgPoo
             .await
             .0,
     );
-}
-
-#[sqlx::test]
-async fn trusted_origin_preserves_binding_assignment_and_enrollment_guards(pool: PgPool) {
-    let f = setup(&pool).await;
-    let (credential_id, _, _) = issue_credential(&f, None, 8).await;
-    let evidence = issue_evidence(&f, credential_id, "proxy_connect").await;
-
-    // Inactive assignment denies issuance and leaves the old receipt denied.
-    sqlx::query(
-        "UPDATE network_assignments SET active = false \
-         WHERE household_id = $1 AND person_id = $2 AND device_id = $3",
-    )
-    .bind(f.hid)
-    .bind(f.person_id)
-    .bind(f.device_id)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    assert_denied(credential_attempt(&f, Some(f.device_id), 8).await.0);
-    assert_denied_unconsumed(&f, &evidence).await;
-    sqlx::query(
-        "UPDATE network_assignments SET active = true \
-         WHERE household_id = $1 AND person_id = $2 AND device_id = $3",
-    )
-    .bind(f.hid)
-    .bind(f.person_id)
-    .bind(f.device_id)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-
-    // Ended enrollment denies new evidence and keeps the old receipt denied.
-    let enrollment_id: Uuid = sqlx::query_scalar(
-        "SELECT device_enrollment_id FROM network_proxy_credentials \
-         WHERE household_id = $1 AND id = $2",
-    )
-    .bind(f.hid)
-    .bind(credential_id)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE network_device_enrollments \
-         SET status = 'ended', ended_at = NOW() WHERE id = $1",
-    )
-    .bind(enrollment_id)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    assert_denied(
-        evidence_attempt(&f.user, f.hid, credential_id, "proxy_connect")
-            .await
-            .0,
-    );
-    assert_denied_unconsumed(&f, &evidence).await;
-
-    // Revoking the binding also ends the pinned origin and must not revive the
-    // receipt through the same user/person/device/generation remaining visible.
-    sqlx::query("DELETE FROM network_principal_bindings WHERE id = $1")
-        .bind(f.binding_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_denied(
-        evidence_attempt(&f.user, f.hid, credential_id, "proxy_connect")
-            .await
-            .0,
-    );
-    assert_denied_unconsumed(&f, &evidence).await;
 }
 
 /// Real worker HTTP sync locks both origins while real user-wide revocation

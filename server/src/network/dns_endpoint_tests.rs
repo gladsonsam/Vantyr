@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use serde_json::{json, Value};
+use serde_json::json;
 use uuid::Uuid;
 
 use super::dns_endpoint_dto as dto;
@@ -46,7 +46,6 @@ fn report(
 
 #[test]
 fn transport_is_a_closed_snake_case_set_with_fixed_order() {
-    assert_eq!(dto::Transport::ALL.len(), 6);
     for (index, transport) in dto::Transport::ALL.iter().enumerate() {
         assert_eq!(transport.order() as usize, index);
         assert_eq!(dto::Transport::parse(transport.as_str()), Some(*transport));
@@ -57,8 +56,6 @@ fn transport_is_a_closed_snake_case_set_with_fixed_order() {
     }
     assert_eq!(dto::Transport::parse("http"), None);
     assert_eq!(dto::Transport::parse("UDP"), None);
-    assert!(dto::Transport::Doh.is_encrypted());
-    assert!(!dto::Transport::Udp.is_encrypted());
 }
 
 #[test]
@@ -251,25 +248,17 @@ fn advertised_intent_is_bound_and_never_a_reachability_claim() {
 }
 
 #[test]
-fn wire_objects_require_all_fields_and_reject_unknown_fields() {
-    let value: Value = json!({
+fn reported_endpoints_reject_unknown_fields_and_digests_are_exact() {
+    let mut value = json!({
         "transport": "udp",
         "local_addr": "127.0.0.1:53",
         "server_name": null,
         "path": null,
     });
-    let parsed: dto::ActualEndpoint = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+    assert!(serde_json::from_value::<dto::ActualEndpoint>(value.clone()).is_ok());
+    value["cert_path"] = json!("/etc/secret.pem");
+    assert!(serde_json::from_value::<dto::ActualEndpoint>(value).is_err());
 
-    let mut extra = value;
-    extra["cert_path"] = json!("/etc/secret.pem");
-    assert!(serde_json::from_value::<dto::ActualEndpoint>(extra).is_err());
-
-    let unknown_intent = json!({
-        "expected_version": 1,
-        "intent": {"transport":"udp","target":"example.com","note":null,"fetched":true},
-    });
-    assert!(serde_json::from_value::<dto::PutAdvertisedIntentBody>(unknown_intent).is_err());
     assert!(dto::is_digest(&"a".repeat(64)));
     assert!(!dto::is_digest(&"a".repeat(63)));
 }

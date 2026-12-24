@@ -84,15 +84,15 @@ mod tests {
     }
 
     #[test]
-    fn software_item_missing_name_is_skipped() {
-        assert!(SoftwareItem::parse(&json!({ "version": "1.0" })).is_none());
-    }
-
-    #[test]
-    fn software_item_blank_or_wrong_typed_name_is_skipped() {
-        assert!(SoftwareItem::parse(&json!({ "name": "   " })).is_none());
-        assert!(SoftwareItem::parse(&json!({ "name": 42 })).is_none());
-        assert!(SoftwareItem::parse(&json!({ "name": ["app"] })).is_none());
+    fn software_item_without_a_usable_name_is_skipped() {
+        for entry in [
+            json!({ "version": "1.0" }),
+            json!({ "name": "   " }),
+            json!({ "name": 42 }),
+            json!({ "name": ["app"] }),
+        ] {
+            assert!(SoftwareItem::parse(&entry).is_none(), "{entry}");
+        }
     }
 
     #[test]
@@ -112,22 +112,20 @@ mod tests {
     }
 
     #[test]
-    fn software_item_key_matches_old_identity() {
-        let item = SoftwareItem::parse(&json!({
-            "name": "  Example App ",
-            "version": " 1.2.3 ",
-            "publisher": "EXAMPLE Corp ",
-        }))
-        .expect("valid entry parses");
-        assert_eq!(
-            item.key().as_deref(),
-            Some("example app\n1.2.3\nexample corp")
-        );
-    }
-
-    #[test]
-    fn software_item_key_ignores_missing_version_and_publisher() {
-        let item = SoftwareItem::parse(&json!({ "name": "App" })).expect("parses");
-        assert_eq!(item.key().as_deref(), Some("app\n\n"));
+    fn software_item_key_ignores_case_padding_and_missing_parts() {
+        for (entry, key) in [
+            (
+                json!({
+                    "name": "  Example App ",
+                    "version": " 1.2.3 ",
+                    "publisher": "EXAMPLE Corp ",
+                }),
+                "example app\n1.2.3\nexample corp",
+            ),
+            (json!({ "name": "App" }), "app\n\n"),
+        ] {
+            let item = SoftwareItem::parse(&entry).expect("valid entry parses");
+            assert_eq!(item.key().as_deref(), Some(key));
+        }
     }
 }

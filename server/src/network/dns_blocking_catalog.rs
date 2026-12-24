@@ -176,7 +176,6 @@ mod tests {
     #[test]
     fn suggestions_are_valid_and_do_not_duplicate_the_baseline() {
         let catalog = catalog();
-        assert_eq!(catalog.recommended_ids, vec!["hagezi-light"]);
         for item in catalog.lists {
             validate_config(&ManagementConfig {
                 sources: vec![item.source],

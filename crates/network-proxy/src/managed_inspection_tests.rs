@@ -956,57 +956,13 @@ fn evidence(nonce: &str, attributed_person: Option<Uuid>) -> SessionEvidence {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn central_device_only_connect_stays_personless_and_reaches_verified_origin() {
+async fn allowed_path_reaches_origin_and_denied_path_never_does_on_one_connect() {
     let fixture = start_fixture(5, device(), &[COMMAND_PROXY_CONNECT], Vec::new()).await;
     assert_eq!(fixture.authority.state.sync_count(), 1);
-
     let mut tls = fixture
         .tunnel(None)
         .await
         .expect("a managed device credential is inspected and its leaf verifies");
-    let response = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&response), 200, "{response}");
-    assert!(response.ends_with("ok"));
-    assert_eq!(
-        fixture.origin.http_hits(),
-        1,
-        "one decrypted origin request"
-    );
-    assert_eq!(fixture.origin.accepts(), 1, "one pinned upstream dial");
-    assert_eq!(
-        fixture.authority.state.introspect_count(),
-        0,
-        "a device-only CONNECT never consults the evidence endpoint"
-    );
-
-    let snapshot = fixture.observations();
-    assert_eq!(snapshot.events.len(), 1);
-    let event = &snapshot.events[0];
-    assert_eq!(event.visibility, HttpVisibility::InspectedHttps);
-    assert_eq!(
-        event.verified_person_id, None,
-        "a binding alone is not a person"
-    );
-    assert!(event.allowed);
-    assert_eq!(event.reason_code, "device_profile_allow");
-    assert_eq!(event.response_status, Some(200));
-    assert_eq!(event.path, map_rule_path("/allowed").unwrap());
-    assert_eq!(
-        event.origin,
-        format!("https://origin.test:{}", fixture.origin.port())
-    );
-    assert!(!snapshot.history_complete);
-    fixture.proxy.stop().await;
-}
-
-#[tokio::test]
-async fn allowed_path_reaches_origin_and_denied_path_never_does_on_one_connect() {
-    let fixture = start_fixture(5, device(), &[COMMAND_PROXY_CONNECT], Vec::new()).await;
-    let mut tls = fixture.tunnel(None).await.unwrap();
     let marker = "managed-secret-query-7731";
     let allowed = send_inner(
         &mut tls,
@@ -1031,11 +987,29 @@ async fn allowed_path_reaches_origin_and_denied_path_never_does_on_one_connect()
         "the denied path caused no origin HTTP request"
     );
     assert_eq!(fixture.origin.accepts(), 1, "still one CONNECT dial");
+    assert_eq!(
+        fixture.authority.state.introspect_count(),
+        0,
+        "a device-only CONNECT never consults the evidence endpoint"
+    );
 
     let snapshot = fixture.observations();
     assert_eq!(snapshot.events.len(), 2);
+    assert!(!snapshot.history_complete);
+    for event in &snapshot.events {
+        assert_eq!(event.visibility, HttpVisibility::InspectedHttps);
+        assert_eq!(
+            event.verified_person_id, None,
+            "a binding alone is not a person"
+        );
+        assert_eq!(
+            event.origin,
+            format!("https://origin.test:{}", fixture.origin.port())
+        );
+    }
     let first = &snapshot.events[0];
     assert!(first.allowed);
+    assert_eq!(first.reason_code, "device_profile_allow");
     assert_eq!(first.response_status, Some(200));
     assert_eq!(first.path, map_rule_path("/allowed").unwrap());
     let second = &snapshot.events[1];
@@ -1053,108 +1027,6 @@ async fn allowed_path_reaches_origin_and_denied_path_never_does_on_one_connect()
         "headers are never recorded"
     );
     assert!(!rendered.contains("never-send"));
-    fixture.proxy.stop().await;
-}
-
-#[tokio::test]
-async fn unchanged_authority_refresh_on_same_connect_still_allows() {
-    let fixture = start_fixture(5, device(), &[COMMAND_PROXY_CONNECT], Vec::new()).await;
-    let mut tls = fixture.tunnel(None).await.unwrap();
-    let first = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&first), 200);
-
-    // The authority publishes a new generation with an identical hash-only
-    // credential set while the CONNECT remains open.
-    fixture.remote.sync().await.unwrap();
-    assert_eq!(fixture.authority.state.sync_count(), 2);
-    let second = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&second), 200, "{second}");
-    assert_eq!(fixture.origin.http_hits(), 2);
-    assert_eq!(fixture.origin.accepts(), 1);
-
-    let snapshot = fixture.observations();
-    assert_eq!(snapshot.events.len(), 2);
-    assert!(snapshot
-        .events
-        .iter()
-        .all(|event| event.allowed && event.response_status == Some(200)));
-    fixture.proxy.stop().await;
-}
-
-#[tokio::test]
-async fn removed_credential_in_new_snapshot_denies_next_inner_without_origin_http() {
-    let fixture = start_fixture(5, device(), &[COMMAND_PROXY_CONNECT], Vec::new()).await;
-    let mut tls = fixture.tunnel(None).await.unwrap();
-    let first = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&first), 200);
-
-    // A later sync removes the credential entirely. Removal is observed on the
-    // NEXT decrypted request, after the sync, with no extra authority call.
-    fixture.authority.state.set_sync(Vec::new(), Vec::new());
-    fixture.remote.sync().await.unwrap();
-    let introspects = fixture.authority.state.introspect_count();
-    let denied = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&denied), 407, "{denied}");
-    assert_eq!(fixture.authority.state.introspect_count(), introspects);
-    assert_eq!(
-        fixture.origin.http_hits(),
-        1,
-        "no new origin HTTP after removal"
-    );
-    assert_eq!(fixture.observations().events.len(), 1);
-    fixture.proxy.stop().await;
-}
-
-#[tokio::test]
-async fn removed_command_scope_in_new_snapshot_denies_next_inner_without_origin_http() {
-    let fixture = start_fixture(5, device(), &[COMMAND_PROXY_CONNECT], Vec::new()).await;
-    let mut tls = fixture.tunnel(None).await.unwrap();
-    let first = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&first), 200);
-
-    // Same id, generation and device, but the refreshed row no longer carries
-    // the original proxy_connect command: the captured scope cannot widen.
-    fixture.authority.state.set_sync(
-        vec![credential_value(
-            fixture.credential_id,
-            household(),
-            device(),
-            GENERATION,
-            sha256_hex(fixture.secret.expose().as_bytes()),
-            &[COMMAND_PROXY_HTTP],
-            None,
-        )],
-        Vec::new(),
-    );
-    fixture.remote.sync().await.unwrap();
-    let denied = send_inner(
-        &mut tls,
-        &inner_request(fixture.origin.port(), "/allowed", ""),
-    )
-    .await;
-    assert_eq!(status_line(&denied), 407, "{denied}");
-    assert_eq!(fixture.origin.http_hits(), 1);
-    assert_eq!(fixture.observations().events.len(), 1);
     fixture.proxy.stop().await;
 }
 
@@ -1227,7 +1099,7 @@ async fn out_of_scope_device_cannot_bypass_url_policy_via_opaque_connect() {
 }
 
 #[tokio::test]
-async fn valid_original_evidence_preserves_person_context_across_inner_requests() {
+async fn original_evidence_keeps_the_person_across_inner_requests_and_is_not_replayable() {
     let assignment = assignment_value(person(), device(), true);
     let fixture = start_fixture(
         5,
@@ -1295,6 +1167,25 @@ async fn valid_original_evidence_preserves_person_context_across_inner_requests(
         .events
         .iter()
         .all(|event| event.allowed && event.response_status == Some(200)));
+    drop(tls);
+
+    // A reconnect is a new authorization and must present a fresh receipt.
+    let replay = fixture.tunnel(Some(&raw)).await;
+    assert!(
+        replay.is_err(),
+        "a consumed receipt cannot authorize a new CONNECT"
+    );
+    assert_eq!(
+        fixture.authority.state.introspect_count(),
+        2,
+        "the replay attempt reached the introspection endpoint and was denied"
+    );
+    assert_eq!(
+        fixture.origin.accepts(),
+        1,
+        "no new upstream dial for the rejected reconnect"
+    );
+    assert_eq!(fixture.observations().events.len(), 2);
     fixture.proxy.stop().await;
 }
 
@@ -1370,64 +1261,14 @@ async fn assignment_removal_denies_next_inner_without_person_downgrade() {
 }
 
 #[tokio::test]
-async fn consumed_receipt_is_not_replayed_on_a_reconnect() {
-    let fixture = start_fixture(
-        5,
-        device(),
-        &[COMMAND_PROXY_CONNECT],
-        vec![assignment_value(person(), device(), true)],
-    )
-    .await;
-    let receipt = evidence("managed-person-nonce-3", Some(person()));
-    let raw = String::from_utf8(receipt.to_canonical_bytes().unwrap()).unwrap();
-    fixture.authority.state.add_receipt(
-        raw.as_bytes(),
-        proof_value(
-            fixture.credential_id,
-            receipt.session_id,
-            household(),
-            device(),
-            Some(person()),
-            GENERATION,
-            COMMAND_PROXY_CONNECT,
-        ),
-    );
-
-    let mut tls = fixture.tunnel(Some(&raw)).await.unwrap();
-    for _ in 0..2 {
-        let response = send_inner(
-            &mut tls,
-            &inner_request(fixture.origin.port(), "/allowed", ""),
-        )
-        .await;
-        assert_eq!(status_line(&response), 200);
-    }
-    assert_eq!(fixture.authority.state.introspect_count(), 1);
-    drop(tls);
-
-    // A reconnect is a new authorization and must present a fresh receipt.
-    let replay = fixture.tunnel(Some(&raw)).await;
-    assert!(
-        replay.is_err(),
-        "a consumed receipt cannot authorize a new CONNECT"
-    );
-    assert_eq!(
-        fixture.authority.state.introspect_count(),
-        2,
-        "the replay attempt reached the introspection endpoint and was denied"
-    );
-    assert_eq!(
-        fixture.origin.accepts(),
-        1,
-        "no new upstream dial for the rejected reconnect"
-    );
-    assert_eq!(fixture.observations().events.len(), 2);
-    fixture.proxy.stop().await;
-}
-
-#[tokio::test]
-async fn refreshed_revocation_generation_or_device_remap_denies_original_inner_context() {
-    for change in ["revocation", "generation", "device_remap"] {
+async fn refreshed_credential_changes_deny_the_next_inner_request_without_origin_http() {
+    for change in [
+        "removed",
+        "command_scope",
+        "revocation",
+        "generation",
+        "device_remap",
+    ] {
         let fixture = start_fixture(5, device(), &[COMMAND_PROXY_CONNECT], Vec::new()).await;
         let mut tls = fixture.tunnel(None).await.unwrap();
         assert_eq!(
@@ -1450,12 +1291,20 @@ async fn refreshed_revocation_generation_or_device_remap_denies_original_inner_c
             None,
         );
         match change {
+            "removed" => {}
+            // The captured proxy.connect scope cannot widen to another command.
+            "command_scope" => row["scopes"] = json!([COMMAND_PROXY_HTTP]),
             "revocation" => row["revoked_at"] = json!(now().to_rfc3339()),
             "generation" => row["binding_generation"] = json!(GENERATION + 1),
             "device_remap" => row["device_id"] = json!(other_device()),
             _ => unreachable!(),
         }
-        fixture.authority.state.set_sync(vec![row], Vec::new());
+        let rows = if change == "removed" {
+            Vec::new()
+        } else {
+            vec![row]
+        };
+        fixture.authority.state.set_sync(rows, Vec::new());
         fixture.remote.sync().await.unwrap();
         let denied = send_inner(
             &mut tls,
@@ -1464,6 +1313,7 @@ async fn refreshed_revocation_generation_or_device_remap_denies_original_inner_c
         .await;
         assert_eq!(status_line(&denied), 407, "{change}: {denied}");
         assert_eq!(fixture.origin.http_hits(), 1);
+        assert_eq!(fixture.observations().events.len(), 1);
         assert_eq!(fixture.authority.state.introspect_count(), 0);
         fixture.proxy.stop().await;
     }

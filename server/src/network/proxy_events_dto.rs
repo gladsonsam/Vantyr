@@ -543,138 +543,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn valid_batch_yields_typed_events_and_hex_digests() {
-        let (events, digest) = validate_batch(&batch(), now()).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_id, id(5));
-        assert_eq!(events[0].origin, "http://example.com");
-        assert_eq!(events[0].path, "/products");
-        assert_eq!(events[0].policy_revision, 7_i64);
-        assert_eq!(events[0].reported_person_id, None);
-        assert_eq!(digest.len(), 64);
-        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
-        let event_hash = event_digest(&batch().events[0]).unwrap();
-        assert_eq!(event_hash.len(), 64);
-        assert_eq!(event_hash, event_digest(&batch().events[0]).unwrap());
+    fn validate(raw: ProxyEventDto) -> ApiResult<ValidEvent> {
+        let body = EventBatchBody {
+            events: vec![raw],
+            ..batch()
+        };
+        validate_batch(&body, now()).map(|(mut events, _)| events.remove(0))
     }
 
     #[test]
     fn identity_assurance_gates_optional_ids() {
-        let mut raw = event();
-        raw.identity_assurance = "worker_device".into();
-        raw.reported_person_id = Some(id(7));
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.identity_assurance = "worker_session".into();
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
+        // A device observation cannot name a person, a session one must.
+        for (assurance, person, context) in [
+            ("worker_device", Some(id(7)), None),
+            ("worker_session", None, None),
+            ("verified_session", None, None),
+        ] {
+            let mut raw = event();
+            raw.identity_assurance = assurance.into();
+            raw.reported_person_id = person;
+            raw.context_id = context;
+            assert!(validate(raw).is_err(), "{assurance}");
+        }
 
         let mut raw = event();
         raw.identity_assurance = "worker_session".into();
         raw.reported_person_id = Some(id(7));
         raw.context_id = Some(id(8));
-        let (events, _) = validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now(),
-        )
-        .unwrap();
-        assert_eq!(events[0].identity_assurance, "worker_session");
-        assert_eq!(events[0].reported_person_id, Some(id(7)));
-        assert_eq!(events[0].context_id, Some(id(8)));
-
-        let mut raw = event();
-        raw.identity_assurance = "verified_session".into();
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
+        let kept = validate(raw).unwrap();
+        assert_eq!(kept.identity_assurance, "worker_session");
+        assert_eq!(kept.reported_person_id, Some(id(7)));
+        assert_eq!(kept.context_id, Some(id(8)));
     }
 
     #[test]
     fn visibility_must_match_origin_scheme() {
-        let mut raw = event();
-        raw.visibility = "inspected_https".into();
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.visibility = "opaque_tunnel".into();
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.visibility = "inspected_https".into();
-        raw.origin = "https://example.com/".into();
-        let (events, _) = validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now(),
-        )
-        .unwrap();
-        assert_eq!(events[0].origin, "https://example.com");
+        for (visibility, origin, ok) in [
+            ("plain_http", "http://example.com", true),
+            ("inspected_https", "https://example.com/", true),
+            ("inspected_https", "http://example.com", false),
+            ("plain_http", "https://example.com", false),
+            ("opaque_tunnel", "http://example.com", false),
+            ("opaque_tunnel", "https://example.com", false),
+        ] {
+            let mut raw = event();
+            raw.visibility = visibility.into();
+            raw.origin = origin.into();
+            assert_eq!(validate(raw).is_ok(), ok, "{visibility} {origin}");
+        }
     }
 
     #[test]
     fn origin_admits_only_scheme_host_and_nonzero_port() {
-        assert_eq!(
-            normalize_origin("http://Example.com").unwrap(),
-            "http://example.com"
-        );
-        assert_eq!(
-            normalize_origin("http://example.com:80/").unwrap(),
-            "http://example.com"
-        );
-        assert_eq!(
-            normalize_origin("https://example.com:8443").unwrap(),
-            "https://example.com:8443"
-        );
+        for (raw, normalized) in [
+            ("http://Example.com", "http://example.com"),
+            ("http://example.com:80/", "http://example.com"),
+            ("https://example.com:8443", "https://example.com:8443"),
+        ] {
+            assert_eq!(normalize_origin(raw).unwrap(), normalized);
+        }
         for bad_origin in [
             "",
             "example.com",
             "ftp://example.com",
             "http://user@example.com",
+            "https://user:pass@example.com",
             "http://example.com?x=1",
             "http://example.com#f",
             "http://example.com/page",
             "http://example.com:0",
             "http://exa mple.com",
+            "http://exa\u{0000}mple.com",
             "http://example.com.",
+            "https://::1",
             "http://",
             &"http://example.com/".repeat(20),
         ] {
@@ -706,6 +647,7 @@ mod tests {
             "/a%2",
             "/%70assword",
             "/reset/token",
+            "/oauth/token",
             "/u@host",
         ] {
             assert!(normalize_path(bad_path).is_err(), "{bad_path}");
@@ -713,31 +655,16 @@ mod tests {
     }
 
     #[test]
-    fn method_and_reason_codes_use_real_static_identifiers() {
+    fn only_known_methods_and_reason_codes_are_accepted() {
         for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
             let mut raw = event();
             raw.method = method.into();
-            let (events, _) = validate_batch(
-                &EventBatchBody {
-                    events: vec![raw],
-                    ..batch()
-                },
-                now(),
-            )
-            .unwrap();
-            assert_eq!(events[0].method, method);
+            assert_eq!(validate(raw).unwrap().method, method);
         }
         for method in ["get", "CONNECT", "TRACE", "PROPFIND", ""] {
             let mut raw = event();
             raw.method = method.into();
-            assert!(validate_batch(
-                &EventBatchBody {
-                    events: vec![raw],
-                    ..batch()
-                },
-                now()
-            )
-            .is_err());
+            assert!(validate(raw).is_err(), "{method}");
         }
 
         for reason in [
@@ -755,213 +682,88 @@ mod tests {
         ] {
             let mut raw = event();
             raw.reason_code = reason.into();
-            assert!(validate_batch(
-                &EventBatchBody {
-                    events: vec![raw],
-                    ..batch()
-                },
-                now()
-            )
-            .is_ok());
+            assert!(validate(raw).is_ok(), "{reason}");
         }
-        let too_long = "x".repeat(MAX_REASON_LEN + 1);
-        let mut invented = vec![
+        for reason in [
             "baseline",
             "person_rule",
             "schedule_inactive",
             "inspection_required_by_url_policy",
-            "device_profile_bypass",
-        ];
-        invented.push(&too_long);
-        for code in invented {
+            "invented_bypass_allow",
+            &"x".repeat(MAX_REASON_LEN + 1),
+        ] {
             let mut raw = event();
-            raw.reason_code = code.into();
-            assert!(
-                validate_batch(
-                    &EventBatchBody {
-                        events: vec![raw],
-                        ..batch()
-                    },
-                    now()
-                )
-                .is_err(),
-                "{code}"
-            );
+            raw.reason_code = reason.into();
+            assert!(validate(raw).is_err(), "{reason}");
         }
     }
 
     #[test]
-    fn timestamp_window_uses_shared_retention_constant() {
-        let mut raw = event();
-        raw.observed_at = now() + ChronoDuration::seconds(61);
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.observed_at = now() + ChronoDuration::seconds(60);
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_ok());
-
-        let mut raw = event();
-        raw.observed_at = now() - max_observation_age() - ChronoDuration::seconds(1);
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.observed_at = now() - max_observation_age();
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_ok());
+    fn observation_time_is_bounded_on_both_sides() {
+        for (observed_at, ok) in [
+            (now() + ChronoDuration::seconds(60), true),
+            (now() + ChronoDuration::seconds(61), false),
+            (now() - max_observation_age(), true),
+            (
+                now() - max_observation_age() - ChronoDuration::seconds(1),
+                false,
+            ),
+        ] {
+            let mut raw = event();
+            raw.observed_at = observed_at;
+            assert_eq!(validate(raw).is_ok(), ok, "{observed_at}");
+        }
     }
 
     #[test]
     fn batch_caps_ids_duplicates_and_counters() {
-        let mut body = batch();
-        body.events = vec![event(), event()];
-        assert!(validate_batch(&body, now()).is_err());
+        let numbered = |count: usize| {
+            (0..count)
+                .map(|n| ProxyEventDto {
+                    event_id: id(n as u8 + 10),
+                    ..event()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut full = batch();
+        full.events = numbered(MAX_EVENTS_PER_BATCH);
+        assert!(validate_batch(&full, now()).is_ok());
 
-        let mut body = batch();
-        body.events = (1..=MAX_EVENTS_PER_BATCH + 1)
-            .map(|n| {
-                let mut raw = event();
-                raw.event_id = id(n as u8 + 10);
-                raw
-            })
-            .collect();
-        assert!(validate_batch(&body, now()).is_err());
+        type Spoil = fn(&mut EventBatchBody);
+        let refused: [(&str, Spoil); 9] = [
+            ("duplicate event", |b| b.events = vec![event(), event()]),
+            ("no events", |b| b.events.clear()),
+            ("nil household", |b| b.household_id = Uuid::nil()),
+            ("nil worker", |b| b.worker_instance_id = Uuid::nil()),
+            ("counter overflow", |b| {
+                b.dropped_events = i64::MAX as u64 + 1
+            }),
+            ("revision overflow", |b| {
+                b.events[0].policy_revision = i64::MAX as u64 + 1
+            }),
+            ("nil event", |b| b.events[0].event_id = Uuid::nil()),
+            ("nil device", |b| b.events[0].device_id = Uuid::nil()),
+            ("status", |b| b.events[0].response_status = Some(0)),
+        ];
+        for (label, change) in refused {
+            let mut body = batch();
+            change(&mut body);
+            assert!(validate_batch(&body, now()).is_err(), "{label}");
+        }
+        let mut over = batch();
+        over.events = numbered(MAX_EVENTS_PER_BATCH + 1);
+        assert!(validate_batch(&over, now()).is_err());
 
-        let mut body = batch();
-        body.events.clear();
-        assert!(validate_batch(&body, now()).is_err());
-
-        let mut body = batch();
-        body.household_id = Uuid::nil();
-        assert!(validate_batch(&body, now()).is_err());
-
-        let mut body = batch();
-        body.worker_instance_id = Uuid::nil();
-        assert!(validate_batch(&body, now()).is_err());
-
-        let mut body = batch();
-        body.dropped_events = i64::MAX as u64 + 1;
-        assert!(validate_batch(&body, now()).is_err());
-
-        let mut raw = event();
-        raw.policy_revision = i64::MAX as u64 + 1;
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.device_id = Uuid::nil();
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-
-        let mut raw = event();
-        raw.response_status = Some(0);
-        assert!(validate_batch(
-            &EventBatchBody {
-                events: vec![raw],
-                ..batch()
-            },
-            now()
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn batch_digest_tracks_accepted_field_bytes() {
-        let first = validate_batch(&batch(), now()).unwrap().1;
-        let mut changed = batch();
-        changed.audience = "dashboard".into();
-        let second = validate_batch(&changed, now()).unwrap().1;
-        assert_ne!(first, second);
-
-        let mut event_changed = batch();
-        event_changed.events[0].allowed = false;
-        let third = validate_batch(&event_changed, now()).unwrap().1;
-        assert_ne!(first, third);
-        assert_eq!(third, validate_batch(&event_changed, now()).unwrap().1);
-    }
-
-    #[test]
-    fn query_params_reject_unknown_keys() {
-        assert!(serde_json::from_str::<EventQueryParams>(
-            r#"{"device_id":"6","person_id":"7","from":"a","to":"b","limit":"50","cursor":"c"}"#
-        )
-        .is_ok());
-        assert!(serde_json::from_str::<EventQueryParams>(r#"{"offset":"10"}"#).is_err());
-        assert!(serde_json::from_str::<StatsQueryParams>(
-            r#"{"device_id":"6","person_id":"7","from":"a","to":"b"}"#
-        )
-        .is_ok());
-        assert!(serde_json::from_str::<StatsQueryParams>(r#"{"window":"24h"}"#).is_err());
-    }
-}
-
-#[cfg(test)]
-mod regression_tests {
-    use super::*;
-    #[test]
-    fn event_hash_does_not_merge_default_port_payloads() {
-        let original: ProxyEventDto = serde_json::from_value(serde_json::json!({
-            "event_id":Uuid::new_v4(),"observed_at":Utc::now(),"device_id":Uuid::new_v4(),
-            "identity_assurance":"worker_device","visibility":"plain_http","method":"GET",
-            "origin":"http://example.com","path":"/feed","allowed":true,
-            "reason_code":"device_profile_allow","policy_revision":1,"response_status":200
-        }))
-        .unwrap();
-        let mut changed = original.clone();
-        changed.origin = "http://example.com:80".into();
-        assert_eq!(
-            normalize_origin(&original.origin).unwrap(),
-            normalize_origin(&changed.origin).unwrap()
-        );
-        assert_ne!(
-            event_digest(&original).unwrap(),
-            event_digest(&changed).unwrap()
-        );
-        let mut event = original;
-        for code in [0, 1, 99, 100, 599, 600] {
-            event.response_status = Some(code);
-            assert_eq!(
-                validate_event(&event, Utc::now()).is_ok(),
-                (100..600).contains(&code)
-            );
+        for (status, ok) in [
+            (1, false),
+            (99, false),
+            (100, true),
+            (599, true),
+            (600, false),
+        ] {
+            let mut raw = event();
+            raw.response_status = Some(status);
+            assert_eq!(validate(raw).is_ok(), ok, "{status}");
         }
     }
 }

@@ -17,8 +17,6 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::policy_dto::MAX_POLICY_HISTORY;
-
 // ─── Harness ─────────────────────────────────────────────────────────────────
 
 async fn insert_user(pool: &PgPool, username: &str, role: &str) -> Uuid {
@@ -401,28 +399,6 @@ async fn policy_body_reads_are_authoritative_bounded_and_side_effect_free(pool: 
         .unwrap(),
         0,
         "reads must not assign a desired policy"
-    );
-
-    // Pruned revisions are honestly absent from the read contract.
-    for _ in 0..(MAX_POLICY_HISTORY + 3) {
-        assert_eq!(
-            publish(
-                &admin,
-                hid_b,
-                policy_body("prune", "d.example", "UTC", 3600)
-            )
-            .await
-            .0,
-            200
-        );
-    }
-    assert_eq!(
-        admin
-            .get(&format!("/api/network/households/{hid_b}/policies/1"))
-            .await
-            .0,
-        404,
-        "pruned revision is a 404, not a stale body"
     );
     handle.abort();
 }

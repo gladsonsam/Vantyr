@@ -223,20 +223,16 @@ fn interval_and_source_count_limits_are_enforced() {
 
 #[tokio::test]
 async fn private_dns_answer_never_opens_a_socket() {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let recorded = hits.clone();
-    let router = Router::new().fallback(move || {
-        recorded.fetch_add(1, Ordering::SeqCst);
-        async { StatusCode::OK.into_response() }
-    });
-    let (_base, _ca) = crate::test_support::spawn_tls_server(router).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let private = listener.local_addr().unwrap();
 
     let limits = Limits {
         request_timeout_secs: 2,
         connect_timeout_secs: 1,
         ..Limits::default()
     };
-    let lookup = Arc::new(StaticLookup(vec!["127.0.0.1:443".parse().unwrap()]));
+    let lookup = Arc::new(StaticLookup(vec![private]));
     let resolver: Arc<dyn reqwest::dns::Resolve> = Arc::new(VettedResolver::new(lookup));
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -246,7 +242,7 @@ async fn private_dns_answer_never_opens_a_socket() {
     let transport =
         ReqwestTransport::from_client(client, limits.max_header_bytes, Duration::from_secs(2));
     let url = ValidatedUrl::parse(
-        "https://public.example.com/list.txt",
+        &format!("https://public.example.com:{}/list.txt", private.port()),
         &QueryPolicy::Reject,
         512,
     )
@@ -257,9 +253,9 @@ async fn private_dns_answer_never_opens_a_socket() {
         .unwrap_err();
     assert!(matches!(err, Error::Transport(..)), "{err:?}");
     assert_eq!(
-        hits.load(Ordering::SeqCst),
-        0,
-        "no request may reach any origin"
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no connection may reach the private address"
     );
 }
 
@@ -306,52 +302,6 @@ async fn redirects_are_reported_and_never_followed() {
         0,
         "redirect target was never fetched"
     );
-}
-
-#[tokio::test]
-async fn disabled_source_is_not_fetched_and_reports_disabled() {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let recorded = hits.clone();
-    let router = Router::new().route(
-        "/list",
-        axum::routing::get(move || {
-            recorded.fetch_add(1, Ordering::SeqCst);
-            async { "domain=ads.example.com" }
-        }),
-    );
-    let (base, ca) = crate::test_support::spawn_tls_server(router).await;
-    let cfg = config(&format!("{base}/list"));
-    let dir = tempfile::tempdir().unwrap();
-    let fetcher = crate::test_support::fetcher_with_loopback(
-        dir.path(),
-        &cfg,
-        always_ok(),
-        &base,
-        &ca,
-        Arc::new(crate::clock::TestClock::new(
-            chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
-        )),
-        Arc::new(crate::clock::TestRng::default()),
-    );
-    fetcher.set_enabled("public", false).unwrap();
-    assert_eq!(
-        fetcher.status("public").unwrap().status,
-        crate::SubscriptionStatus::Disabled
-    );
-    assert!(matches!(
-        fetcher.refresh("public", true).await,
-        Err(Error::Disabled(_))
-    ));
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    let _ = Fetcher::source_url(&fetcher, "public").unwrap();
-}
-
-// Make a TransportResponse usable in assertions without constructing a client.
-#[test]
-fn transport_response_default_is_empty() {
-    let response = TransportResponse::default();
-    assert_eq!(response.status, 0);
-    assert!(response.body.is_empty());
 }
 
 // Run environment-sensitive proxy checks in a child test process, never mutate

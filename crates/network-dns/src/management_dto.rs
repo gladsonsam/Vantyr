@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_schema_rejects_missing_expiry_and_unknown_fields() {
+    fn missing_old_and_unknown_fields_are_rejected_without_a_fallback() {
         let mut value: Value = serde_json::from_str(READ).unwrap();
         value["pending_cache_clear"][0]
             .as_object_mut()
@@ -525,10 +525,7 @@ mod tests {
         let mut value: Value = serde_json::from_str(REPORT).unwrap();
         value["future_field"] = json!(1);
         assert!(serde_json::from_value::<WorkerStatusBody>(value).is_err());
-    }
 
-    #[test]
-    fn unknown_old_shape_is_rejected_without_a_fallback() {
         let current: Value = serde_json::from_str(READ).unwrap();
         let mut old = current["config"].clone();
         old.as_object_mut().unwrap().remove("runtime");

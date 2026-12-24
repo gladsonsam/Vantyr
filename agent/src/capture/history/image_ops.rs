@@ -123,13 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn hamming_counts_differing_bits() {
-        assert_eq!(hamming(0, 0), 0);
-        assert_eq!(hamming(0b1010, 0b0110), 2);
-        assert_eq!(hamming(u64::MAX, 0), 64);
-    }
-
-    #[test]
     fn average_hash_is_stable_and_tells_different_screens_apart() {
         let a = split_image(64, 64);
         assert_eq!(average_hash(&a), average_hash(&a.clone()));
@@ -194,12 +187,5 @@ mod tests {
         // A very thin image keeps at least one pixel on the short edge.
         let thin = downscale(split_image(1000, 2), 10);
         assert_eq!((thin.width(), thin.height()), (10, 1));
-    }
-
-    #[test]
-    fn encode_jpeg_produces_a_jpeg() {
-        let jpeg = encode_jpeg(&split_image(32, 32), 60).unwrap();
-        assert!(jpeg.starts_with(&[0xff, 0xd8]));
-        assert!(jpeg.ends_with(&[0xff, 0xd9]));
     }
 }

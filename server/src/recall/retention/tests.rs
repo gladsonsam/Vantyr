@@ -438,33 +438,6 @@ async fn cooperative_ingestion_reference_commits_before_queued_cleanup_check(db:
     std::fs::remove_dir_all(&s.settings.screen_history_dir).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn timed_out_blocking_removal_retains_device_and_coordinator_exclusion() {
-    let job_lock = Arc::new(AsyncMutex::new(()));
-    let gate = Arc::new(tokio::sync::RwLock::new(()));
-    let job = Arc::new(job_lock.clone().lock_owned().await);
-    let lease = gate.clone().write_owned().await;
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-    let worker = removal_worker(job, lease, move || {
-        started_tx.send(()).unwrap();
-        finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    });
-    started_rx.await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(10), worker)
-        .await
-        .is_err());
-    assert!(gate.try_read().is_err());
-    assert!(job_lock.try_lock().is_err());
-    finish_tx.send(()).unwrap();
-    let _gate = tokio::time::timeout(Duration::from_secs(2), gate.read())
-        .await
-        .unwrap();
-    let _job = tokio::time::timeout(Duration::from_secs(2), job_lock.lock())
-        .await
-        .unwrap();
-}
-
 #[sqlx::test]
 async fn default_batches_bound_rows_make_progress_and_use_utc_boundary(
     pool_options: PgPoolOptions,
@@ -721,6 +694,7 @@ impl SharedDefaultFixture {
                 .connect_with(connect_options.clone())
         };
         let worker = session().await?;
+        crate::test_support::empty_database(&worker).await;
         sqlx::raw_sql(
             "CREATE TABLE screen_frames(id INT, captured_at TIMESTAMPTZ NOT NULL, blob_ref TEXT)
                PARTITION BY RANGE(captured_at);

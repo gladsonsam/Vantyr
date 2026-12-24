@@ -1,19 +1,7 @@
-//! Source regressions for the household-transaction authority gate on network
-//! inventory writes: device `shared`, connection `status`, assignment
-//! create/update and network-grant creation.
-//!
-//! Every test is a real HTTP request through the mounted network router behind
-//! session + CSRF middleware, backed by a fresh migrated PostgreSQL fixture.
-//! No mock extractor and no production declaration is changed here.
-//!
-//! Two properties are pinned:
-//!   * a legitimate household admin still succeeds, and grant insertion stays
-//!     idempotent (`created: false`, no duplicate row, no rewritten `granted_at`);
-//!   * an admin whose `network_admin` grant is revoked *while the request is
-//!     queued on the household row lock* gets 403 from the post-lock recheck,
-//!     with the target table and the household audit trail byte-for-byte
-//!     unchanged. The lock wait is observed through `pg_stat_activity` under a
-//!     bounded timeout, never through a fixed sleep.
+//! Network inventory, grant and agent-enrollment writes need household admin
+//! authority twice: when the request arrives and again once it holds the
+//! household lock. An admin revoked while queued on that lock gets 403 and
+//! changes nothing. The lock wait is observed through `pg_stat_activity`.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -315,7 +303,7 @@ where
 // ─── Legitimate admin writes ─────────────────────────────────────────────────
 
 #[sqlx::test]
-async fn admin_device_shared_and_connection_status_mutations_succeed(pool: PgPool) {
+async fn admin_inventory_writes_persist_and_are_audited_once(pool: PgPool) {
     let (base, handle) = spawn_router(pool.clone()).await;
     let owner = insert_user(&pool, "owner", "admin").await;
     let outsider = insert_user(&pool, "outsider", "admin").await;
@@ -373,38 +361,6 @@ async fn admin_device_shared_and_connection_status_mutations_succeed(pool: PgPoo
         "inactive"
     );
 
-    for action in ["network_device_update", "network_connection_update"] {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM network_audit WHERE household_id = $1 AND action = $2",
-        )
-        .bind(hid)
-        .bind(action)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 1, "expected one audit row for {action}");
-    }
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn admin_assignment_create_and_update_succeed(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let person = create_person(&admin, hid, "Owner").await;
-    let device = create_device(&admin, hid, "assignment-device").await;
-
-    let (status, body) = admin
-        .post(
-            &format!("/api/network/households/{hid}/assignments"),
-            json!({ "person_id": person, "device_id": device }),
-        )
-        .await;
-    assert_eq!(status, 200, "assignment create failed: {body}");
-    let assignment = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
     assert!(
         scalar_bool(
             &pool,
@@ -414,28 +370,39 @@ async fn admin_assignment_create_and_update_succeed(pool: PgPool) {
         .await,
         "default active must be persisted"
     );
-
-    let path = format!("/api/network/households/{hid}/assignments/{assignment}");
     let (status, body) = admin
         .patch(
-            &path,
+            &format!("/api/network/households/{hid}/assignments/{assignment}"),
             json!({ "role": "owner", "active": false, "note": "updated" }),
         )
         .await;
     assert_eq!(status, 200, "assignment update failed: {body}");
-    let (role, active, note): (String, bool, Option<String>) =
-        sqlx::query_as::<_, (String, bool, Option<String>)>(
-            "SELECT role, active, note FROM network_assignments WHERE id = $1",
-        )
-        .bind(assignment)
-        .fetch_one(&pool)
+    let updated: (String, bool, Option<String>) =
+        sqlx::query_as("SELECT role, active, note FROM network_assignments WHERE id = $1")
+            .bind(assignment)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated, ("owner".into(), false, Some("updated".into())));
+
+    // An agent joins a household once.
+    let agent = Uuid::new_v4();
+    crate::test_support::insert_agent(&pool, agent)
         .await
         .unwrap();
-    assert_eq!(role, "owner");
-    assert!(!active);
-    assert_eq!(note.as_deref(), Some("updated"));
+    let path = format!("/api/network/households/{hid}/agent-enrollments");
+    assert_eq!(admin.post(&path, json!({"agent_id": agent})).await.0, 200);
+    assert_eq!(admin.post(&path, json!({"agent_id": agent})).await.0, 409);
+    let rows = rows_snapshot(&pool, "network_household_agents", hid).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
 
-    for action in ["network_assignment_create", "network_assignment_update"] {
+    for action in [
+        "network_device_update",
+        "network_connection_update",
+        "network_assignment_create",
+        "network_assignment_update",
+        "network_agent_enroll",
+    ] {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM network_audit WHERE household_id = $1 AND action = $2",
         )
@@ -507,264 +474,97 @@ async fn admin_network_grant_create_is_idempotent(pool: PgPool) {
 // ─── Revoked while queued on the household lock ──────────────────────────────
 
 #[sqlx::test]
-async fn device_shared_mutation_revoked_while_queued_is_forbidden(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let device = create_device(&admin, hid, "revoked-device").await;
-    let path = format!("/api/network/households/{hid}/devices/{device}");
-
-    let devices_before = rows_snapshot(&pool, "network_devices", hid).await;
-    let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
-
-    let client = admin.clone();
-    let (status, body) = revoke_admin_while_queued(&pool, hid, owner, move || {
-        let client = client.clone();
-        let path = path.clone();
-        async move { client.patch(&path, json!({ "shared": true })).await }
-    })
-    .await;
-    assert_eq!(status, 403, "stale admin must be refused: {body}");
-    assert!(
-        !scalar_bool(
-            &pool,
-            "SELECT shared FROM network_devices WHERE id = $1",
-            device,
-        )
-        .await,
-        "shared flag must not change on a refused write"
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_devices", hid).await,
-        devices_before
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_audit", hid).await,
-        audit_before
-    );
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn connection_status_mutation_revoked_while_queued_is_forbidden(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let person = create_person(&admin, hid, "Owner").await;
-    let device = create_device(&admin, hid, "revoked-status-device").await;
-    let assignment = create_assignment(&admin, hid, person, device).await;
-    let connection = create_connection(&admin, hid, device, assignment).await;
-    let path = format!("/api/network/households/{hid}/connections/{connection}");
-
-    let connections_before = rows_snapshot(&pool, "network_connections", hid).await;
-    let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
-
-    let client = admin.clone();
-    let (status, body) = revoke_admin_while_queued(&pool, hid, owner, move || {
-        let client = client.clone();
-        let path = path.clone();
-        async move { client.patch(&path, json!({ "status": "inactive" })).await }
-    })
-    .await;
-    assert_eq!(status, 403, "stale admin must be refused: {body}");
-    assert_eq!(
-        scalar_text(
-            &pool,
-            "SELECT status FROM network_connections WHERE id = $1",
-            connection,
-        )
-        .await,
-        "active",
-        "connection status must not change on a refused write"
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_connections", hid).await,
-        connections_before
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_audit", hid).await,
-        audit_before
-    );
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn assignment_create_revoked_while_queued_is_forbidden(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let person = create_person(&admin, hid, "Owner").await;
-    let device = create_device(&admin, hid, "revoked-create-device").await;
-
-    let assignments_before = rows_snapshot(&pool, "network_assignments", hid).await;
-    let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
-
-    let client = admin.clone();
-    let (status, body) = revoke_admin_while_queued(&pool, hid, owner, move || {
-        let client = client.clone();
-        let path = format!("/api/network/households/{hid}/assignments");
-        async move {
-            client
-                .post(&path, json!({ "person_id": person, "device_id": device }))
-                .await
-        }
-    })
-    .await;
-    assert_eq!(status, 403, "stale admin must be refused: {body}");
-    assert_eq!(
-        rows_snapshot(&pool, "network_assignments", hid).await,
-        assignments_before,
-        "no assignment may be inserted by a revoked admin"
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_audit", hid).await,
-        audit_before
-    );
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn assignment_update_revoked_while_queued_is_forbidden(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "owner", "admin").await;
-    let (at, ac) = session_for(&pool, owner, "owner").await;
-    let admin = Http::new(&base, at, ac);
-    let hid = bootstrap_as(&admin, "Home").await;
-    let person = create_person(&admin, hid, "Owner").await;
-    let device = create_device(&admin, hid, "revoked-update-device").await;
-    let assignment = create_assignment(&admin, hid, person, device).await;
-    let path = format!("/api/network/households/{hid}/assignments/{assignment}");
-
-    let assignments_before = rows_snapshot(&pool, "network_assignments", hid).await;
-    let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
-
-    let client = admin.clone();
-    let (status, body) = revoke_admin_while_queued(&pool, hid, owner, move || {
-        let client = client.clone();
-        let path = path.clone();
-        async move {
-            client
-                .patch(&path, json!({ "role": "owner", "active": false }))
-                .await
-        }
-    })
-    .await;
-    assert_eq!(status, 403, "stale admin must be refused: {body}");
-    assert_eq!(
-        rows_snapshot(&pool, "network_assignments", hid).await,
-        assignments_before,
-        "no assignment field may be changed by a revoked admin"
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_audit", hid).await,
-        audit_before
-    );
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn grant_create_revoked_while_queued_is_forbidden(pool: PgPool) {
+async fn writes_by_an_admin_revoked_while_queued_are_refused(pool: PgPool) {
     let (base, handle) = spawn_router(pool.clone()).await;
     let owner = insert_user(&pool, "owner", "admin").await;
     let target = insert_user(&pool, "target", "viewer").await;
     let (at, ac) = session_for(&pool, owner, "owner").await;
     let admin = Http::new(&base, at, ac);
     let hid = bootstrap_as(&admin, "Home").await;
+    let person = create_person(&admin, hid, "Owner").await;
+    let device = create_device(&admin, hid, "assigned-device").await;
+    let free_device = create_device(&admin, hid, "unassigned-device").await;
+    let assignment = create_assignment(&admin, hid, person, device).await;
+    let connection = create_connection(&admin, hid, device, assignment).await;
+    let agent = Uuid::new_v4();
+    crate::test_support::insert_agent(&pool, agent)
+        .await
+        .unwrap();
 
-    let grants_before = rows_snapshot(&pool, "network_grants", hid).await;
-    let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
-
-    let client = admin.clone();
-    let (status, body) = revoke_admin_while_queued(&pool, hid, owner, move || {
-        let client = client.clone();
-        let path = format!("/api/network/households/{hid}/grants");
-        async move {
-            client
-                .post(
-                    &path,
-                    json!({ "user_id": target, "grant": "network_admin" }),
-                )
-                .await
+    let home = format!("/api/network/households/{hid}");
+    let post = reqwest::Method::POST;
+    let patch = reqwest::Method::PATCH;
+    let writes = [
+        (
+            "network_devices",
+            &patch,
+            format!("{home}/devices/{device}"),
+            json!({ "shared": true }),
+        ),
+        (
+            "network_connections",
+            &patch,
+            format!("{home}/connections/{connection}"),
+            json!({ "status": "inactive" }),
+        ),
+        (
+            "network_assignments",
+            &post,
+            format!("{home}/assignments"),
+            json!({ "person_id": person, "device_id": free_device }),
+        ),
+        (
+            "network_assignments",
+            &patch,
+            format!("{home}/assignments/{assignment}"),
+            json!({ "role": "owner", "active": false }),
+        ),
+        (
+            "network_household_agents",
+            &post,
+            format!("{home}/agent-enrollments"),
+            json!({ "agent_id": agent }),
+        ),
+        (
+            "network_grants",
+            &post,
+            format!("{home}/grants"),
+            json!({ "user_id": target, "grant": "network_admin" }),
+        ),
+    ];
+    for (table, method, path, body) in writes {
+        let case = format!("{method} {path}");
+        let before = rows_snapshot(&pool, table, hid).await;
+        let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
+        let request = admin.builder(method.clone(), &path).json(&body);
+        let (status, response) =
+            revoke_admin_while_queued(&pool, hid, owner, move || Http::send(request)).await;
+        assert_eq!(status, 403, "{case}: {response}");
+        if table == "network_grants" {
+            // The admin's own row is gone by design; no new grant was made.
+            assert_eq!(
+                grant_count(&pool, hid, target, "network_admin").await,
+                0,
+                "{case}"
+            );
+        } else {
+            assert_eq!(rows_snapshot(&pool, table, hid).await, before, "{case}");
         }
-    })
-    .await;
-    assert_eq!(status, 403, "stale admin must be refused: {body}");
-    assert_eq!(
-        grant_count(&pool, hid, target, "network_admin").await,
-        0,
-        "a revoked admin must not mint a new grant"
-    );
-    // The only expected difference in `network_grants` is the deliberately
-    // committed revocation of the fixture admin's own row; the audit trail is
-    // untouched because no grant write completed.
-    let grants_after = rows_snapshot(&pool, "network_grants", hid).await;
-    assert_ne!(grants_after, grants_before);
-    assert_eq!(
-        rows_snapshot(&pool, "network_audit", hid).await,
-        audit_before
-    );
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn admin_explicit_agent_enrollment_remains_scoped_and_audited(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "agent-owner", "admin").await;
-    let (token, csrf) = session_for(&pool, owner, "agent-owner").await;
-    let admin = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&admin, "Agent enrollment").await;
-    let agent = Uuid::new_v4();
-    crate::test_support::insert_agent(&pool, agent)
+        assert_eq!(
+            rows_snapshot(&pool, "network_audit", hid).await,
+            audit_before,
+            "{case}"
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        super::db::insert_grant_on_conn(
+            &mut conn,
+            hid,
+            owner,
+            super::authz::NetworkGrant::Admin,
+            owner,
+        )
         .await
         .unwrap();
-    let path = format!("/api/network/households/{hid}/agent-enrollments");
-    assert_eq!(admin.post(&path, json!({"agent_id": agent})).await.0, 200);
-    assert_eq!(admin.post(&path, json!({"agent_id": agent})).await.0, 409);
-    let rows = rows_snapshot(&pool, "network_household_agents", hid).await;
-    assert_eq!(rows.as_array().unwrap().len(), 1);
-    let audits: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM network_audit WHERE household_id = $1 AND action = 'network_agent_enroll'",
-    ).bind(hid).fetch_one(&pool).await.unwrap();
-    assert_eq!(audits, 1);
-    handle.abort();
-}
-
-#[sqlx::test]
-async fn explicit_agent_enrollment_revoked_while_queued_is_forbidden(pool: PgPool) {
-    let (base, handle) = spawn_router(pool.clone()).await;
-    let owner = insert_user(&pool, "agent-wait-owner", "admin").await;
-    let (token, csrf) = session_for(&pool, owner, "agent-wait-owner").await;
-    let admin = Http::new(&base, token, csrf);
-    let hid = bootstrap_as(&admin, "Agent wait").await;
-    let agent = Uuid::new_v4();
-    crate::test_support::insert_agent(&pool, agent)
-        .await
-        .unwrap();
-    let before = rows_snapshot(&pool, "network_household_agents", hid).await;
-    let audit_before = rows_snapshot(&pool, "network_audit", hid).await;
-    let (status, _) = revoke_admin_while_queued(&pool, hid, owner, move || async move {
-        admin
-            .post(
-                &format!("/api/network/households/{hid}/agent-enrollments"),
-                json!({"agent_id": agent}),
-            )
-            .await
-    })
-    .await;
-    assert_eq!(status, 403);
-    assert_eq!(
-        rows_snapshot(&pool, "network_household_agents", hid).await,
-        before
-    );
-    assert_eq!(
-        rows_snapshot(&pool, "network_audit", hid).await,
-        audit_before
-    );
+    }
     handle.abort();
 }

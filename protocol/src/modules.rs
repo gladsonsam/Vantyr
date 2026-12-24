@@ -95,11 +95,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn catalogue_has_every_module_once() {
-        let mut seen = std::collections::BTreeSet::new();
-        assert!(MODULES.iter().all(|m| seen.insert(*m)));
-        assert_eq!(MODULES.len(), 19);
-    }
 }

@@ -143,156 +143,78 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_metadata() {
-        let (hid, revision, _, db_time, bytes, checksum, _) = fixture();
-        assert!(decode_stored_policy(
-            &bytes,
-            POLICY_SCHEMA_VERSION,
-            db_time,
-            &checksum,
-            hid,
-            revision
-        )
-        .is_ok());
-
-        assert!(matches!(
-            decode_stored_policy(
-                &bytes,
-                POLICY_SCHEMA_VERSION + 1,
-                db_time,
-                &checksum,
-                hid,
-                revision
+    fn altered_rows_are_refused() {
+        let (hid, revision, _, db_time, bytes, checksum, policy) = fixture();
+        let decode = |schema, at, checksum: &str, hid, revision| {
+            decode_stored_policy(&bytes, schema, at, checksum, hid, revision)
+        };
+        let schema = POLICY_SCHEMA_VERSION;
+        assert!(decode(schema, db_time, &checksum, hid, revision).is_ok());
+        let later = db_time + Duration::microseconds(1);
+        for (case, result) in [
+            (
+                "schema",
+                decode(schema + 1, db_time, &checksum, hid, revision),
             ),
-            Err(ApiError::Conflict(msg)) if msg == "unsupported stored policy body"
-        ));
-        assert!(matches!(
-            decode_stored_policy(
-                &bytes,
-                POLICY_SCHEMA_VERSION,
-                db_time,
-                &checksum,
-                Uuid::new_v4(),
-                revision
+            (
+                "household",
+                decode(schema, db_time, &checksum, Uuid::new_v4(), revision),
             ),
-            Err(ApiError::Conflict(msg)) if msg == "stored policy metadata mismatch"
-        ));
-        assert!(decode_stored_policy(
-            &bytes,
-            POLICY_SCHEMA_VERSION,
-            db_time,
-            &checksum,
-            hid,
-            revision + 1
-        )
-        .is_err());
-        assert!(decode_stored_policy(
-            &bytes,
-            POLICY_SCHEMA_VERSION,
-            db_time + Duration::microseconds(1),
-            &checksum,
-            hid,
-            revision
-        )
-        .is_err());
-        assert!(
-            decode_stored_policy(&bytes, POLICY_SCHEMA_VERSION, db_time, &checksum, hid, -1)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_noncanonical_bytes_and_digest_mismatch() {
-        let (hid, revision, _, db_time, bytes, _, policy) = fixture();
-
-        // A digest over mutated bytes cannot make non-canonical bytes valid:
-        // the rebuilt policy must reproduce the exact stored serialisation.
-        let mut value = serde_json::to_value(&policy).unwrap();
-        value["unrecognized_contract"] = serde_json::json!({"allow": true});
-        let mutated = serde_json::to_vec(&value).unwrap();
-        assert!(matches!(
-            decode_stored_policy(
-                &mutated,
-                POLICY_SCHEMA_VERSION,
-                db_time,
-                &digest(&mutated),
-                hid,
-                revision
+            (
+                "revision",
+                decode(schema, db_time, &checksum, hid, revision + 1),
             ),
-            Err(ApiError::Conflict(msg)) if msg == "stored policy integrity mismatch"
-        ));
+            (
+                "negative revision",
+                decode(schema, db_time, &checksum, hid, -1),
+            ),
+            (
+                "published time",
+                decode(schema, later, &checksum, hid, revision),
+            ),
+            (
+                "checksum",
+                decode(schema, db_time, "incorrect", hid, revision),
+            ),
+        ] {
+            assert!(result.is_err(), "altered {case} was accepted");
+        }
 
-        // Trailing whitespace changes the bytes without changing the model.
+        // A matching digest over altered bytes does not make them valid.
+        let altered = |change: fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(&policy).unwrap();
+            change(&mut value);
+            serde_json::to_vec(&value).unwrap()
+        };
         let mut spaced = bytes.clone();
         spaced.push(b' ');
-        assert!(decode_stored_policy(
-            &spaced,
-            POLICY_SCHEMA_VERSION,
-            db_time,
-            &digest(&spaced),
-            hid,
-            revision
-        )
-        .is_err());
-
-        // Canonical bytes with a wrong checksum remain unreadable.
-        assert!(matches!(
-            decode_stored_policy(
-                &bytes,
-                POLICY_SCHEMA_VERSION,
-                db_time,
-                "incorrect",
-                hid,
-                revision
+        for (case, body) in [
+            ("trailing space", spaced),
+            (
+                "unknown field",
+                altered(|v| v["unrecognized_contract"] = serde_json::json!({"allow": true})),
             ),
-            Err(ApiError::Conflict(msg)) if msg == "stored policy integrity mismatch"
-        ));
-    }
-
-    #[test]
-    fn rejects_structural_invalidity_even_with_a_matching_digest() {
-        let (hid, revision, _, db_time, _, _, policy) = fixture();
-
-        let mut value = serde_json::to_value(&policy).unwrap();
-        value["default_effect"] = serde_json::json!("allow");
-        let bad_effect = serde_json::to_vec(&value).unwrap();
-        assert!(matches!(
-            decode_stored_policy(
-                &bad_effect,
-                POLICY_SCHEMA_VERSION,
-                db_time,
-                &digest(&bad_effect),
-                hid,
-                revision
+            (
+                "allow by default",
+                altered(|v| v["default_effect"] = serde_json::json!("allow")),
             ),
-            Err(ApiError::Conflict(msg)) if msg == "stored policy content is unsupported"
-        ));
-
-        let mut value = serde_json::to_value(&policy).unwrap();
-        value["exceptions"][0]["expires_at"] = value["exceptions"][0]["approved_at"].clone();
-        let bad_exception = serde_json::to_vec(&value).unwrap();
-        assert!(decode_stored_policy(
-            &bad_exception,
-            POLICY_SCHEMA_VERSION,
-            db_time,
-            &digest(&bad_exception),
-            hid,
-            revision
-        )
-        .is_err());
-
-        let mut value = serde_json::to_value(&policy).unwrap();
-        value["baseline"][0]["matcher"] = serde_json::json!({"category": "ads"});
-        let bad_matcher = serde_json::to_vec(&value).unwrap();
-        assert!(decode_stored_policy(
-            &bad_matcher,
-            POLICY_SCHEMA_VERSION,
-            db_time,
-            &digest(&bad_matcher),
-            hid,
-            revision
-        )
-        .is_err());
+            (
+                "empty exception window",
+                altered(|v| {
+                    v["exceptions"][0]["expires_at"] = v["exceptions"][0]["approved_at"].clone();
+                }),
+            ),
+            (
+                "unsupported matcher",
+                altered(|v| {
+                    v["baseline"][0]["matcher"] = serde_json::json!({"category": "ads"});
+                }),
+            ),
+        ] {
+            let result =
+                decode_stored_policy(&body, schema, db_time, &digest(&body), hid, revision);
+            assert!(result.is_err(), "{case} was accepted");
+        }
     }
 
     #[test]
@@ -316,8 +238,8 @@ mod tests {
         assert_eq!(decoded, original);
         assert_eq!(decoded.exceptions[0].id, "historical-allow");
         assert_eq!(
-            decoded.published_at.timestamp_micros(),
-            published.timestamp_micros()
+            decoded.published_at, published,
+            "database precision must not rewrite the policy's age"
         );
     }
 }

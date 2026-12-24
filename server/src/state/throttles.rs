@@ -124,28 +124,7 @@ mod recall_audit_tests {
     }
 
     #[test]
-    fn first_access_is_audited() {
-        let mut seen = HashMap::new();
-        assert!(recall_audit_decision(&mut seen, key(), Instant::now()));
-    }
-
-    #[test]
-    fn repeat_access_within_window_is_throttled() {
-        let mut seen = HashMap::new();
-        let t0 = Instant::now();
-        assert!(recall_audit_decision(&mut seen, key(), t0));
-        // A replay fetches hundreds of blobs; none of them should add a row.
-        for i in 1..500 {
-            let t = t0 + Duration::from_millis(i * 100);
-            assert!(
-                !recall_audit_decision(&mut seen, key(), t),
-                "blob fetch at +{i}00ms should not have been audited"
-            );
-        }
-    }
-
-    #[test]
-    fn access_after_window_is_audited_again() {
+    fn access_is_audited_once_per_window() {
         let mut seen = HashMap::new();
         let t0 = Instant::now();
         assert!(recall_audit_decision(&mut seen, key(), t0));

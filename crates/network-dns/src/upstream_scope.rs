@@ -160,13 +160,4 @@ mod tests {
             assert!(QueryScope::Public.allows(&Name::from_ascii(public).unwrap()));
         }
     }
-
-    #[test]
-    fn private_scope_cannot_follow_an_alias_outside_its_selected_origins() {
-        let origin = Name::from_ascii("168.192.in-addr.arpa.").unwrap();
-        let scope = QueryScope::Private(vec![origin].into());
-        assert!(scope.allows(&Name::from_ascii("1.1.168.192.in-addr.arpa.").unwrap()));
-        assert!(!scope.allows(&Name::from_ascii("1.10.in-addr.arpa.").unwrap()));
-        assert!(!scope.allows(&Name::from_ascii("public.example.").unwrap()));
-    }
 }

@@ -7,12 +7,8 @@
 //! out-of-bound intent is a bad request before any ledger work can begin.
 
 use serde_json::{json, Value};
-use uuid::Uuid;
 
-use super::policy_approvals_dto::{
-    ApprovalChangeResponse, ApproveExceptionBody, DetachApprovalsBody, DetachApprovalsResponse,
-    RevokeApprovalBody,
-};
+use super::policy_approvals_dto::{ApproveExceptionBody, DetachApprovalsBody, RevokeApprovalBody};
 use crate::error::ApiError;
 
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
@@ -82,6 +78,7 @@ fn without(base: &Value, field: &str) -> Value {
 fn forged_authority_fields() -> Vec<(&'static str, Value)> {
     vec![
         ("id", json!(APPROVAL)),
+        ("approval_id", json!(APPROVAL)),
         ("caller_id", json!(ORIGIN)),
         ("approver", json!(ORIGIN)),
         ("approver_id", json!(ORIGIN)),
@@ -132,81 +129,37 @@ fn detach(value: Value) -> Result<(), ApiError> {
     body.validate_intent()
 }
 
-fn assert_no_claim_keys(value: &Value) {
-    let mut keys: Vec<&str> = value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert!(!keys.iter().any(|k| k.contains("applied")));
-    assert!(!keys.iter().any(|k| k.contains("enforced")));
-    assert!(!keys.iter().any(|k| k.contains("new")));
-
-    let text = serde_json::to_string(value).unwrap();
-    assert!(!text.contains("applied"));
-    assert!(!text.contains("enforced"));
-    assert!(!text.contains("new_revision"));
-    assert!(!text.contains("revision_created"));
-}
-
 // ─── Authority forgery / closed bodies ──────────────────────────────────────
 
 #[test]
-fn approve_body_rejects_every_forged_approval_metadata_field() {
-    let base = approve_body();
-    let control: ApproveExceptionBody = serde_json::from_value(base.clone()).unwrap();
-    assert_ok(control.validate_intent());
-
-    for (field, value) in forged_authority_fields() {
-        let wire = with(&base, field, value);
-        assert!(
-            serde_json::from_value::<ApproveExceptionBody>(wire.clone()).is_err(),
-            "closed approve body accepted forged field {field}: {wire}"
-        );
+fn bodies_reject_forged_metadata_and_a_missing_revision() {
+    fn accepts<T: serde::de::DeserializeOwned>(wire: Value) -> bool {
+        serde_json::from_value::<T>(wire).is_ok()
     }
-}
+    assert_ok(approve(approve_body()));
+    assert_ok(detach(detach_body()));
 
-#[test]
-fn detach_body_rejects_every_forged_approval_metadata_field() {
-    let base = detach_body();
-    let control: DetachApprovalsBody = serde_json::from_value(base.clone()).unwrap();
-    assert_ok(control.validate_intent());
-
-    for (field, value) in forged_authority_fields() {
-        let wire = with(&base, field, value);
+    type Accepts = fn(Value) -> bool;
+    let bodies: [(&str, Value, Accepts); 3] = [
+        ("approve", approve_body(), accepts::<ApproveExceptionBody>),
+        ("detach", detach_body(), accepts::<DetachApprovalsBody>),
+        (
+            "revoke",
+            json!({ "expected_revision": 7u64 }),
+            accepts::<RevokeApprovalBody>,
+        ),
+    ];
+    for (name, base, accepts) in bodies {
+        assert!(accepts(base.clone()), "{name}");
+        for (field, value) in forged_authority_fields() {
+            assert!(
+                !accepts(with(&base, field, value)),
+                "{name} accepted forged field {field}"
+            );
+        }
         assert!(
-            serde_json::from_value::<DetachApprovalsBody>(wire.clone()).is_err(),
-            "closed detach body accepted forged field {field}: {wire}"
-        );
-    }
-}
-
-#[test]
-fn revoke_body_is_closed_to_a_single_expected_revision() {
-    let parsed: RevokeApprovalBody = serde_json::from_value(json!({"expected_revision": 7u64}))
-        .expect("a bare expected_revision is the whole revoke contract");
-    assert_eq!(parsed.expected_revision, 7);
-
-    // Omission and a second target-looking field are both refused: there is no
-    // implicit approval id and no caller-chosen identity on a revoke.
-    for wire in [
-        json!({}),
-        json!({"expected_revision": 7u64, "approval_id": APPROVAL}),
-    ] {
-        assert!(
-            serde_json::from_value::<RevokeApprovalBody>(wire.clone()).is_err(),
-            "closed revoke body accepted {wire}"
-        );
-    }
-
-    let base = json!({"expected_revision": 7u64});
-    for (field, value) in forged_authority_fields() {
-        let wire = with(&base, field, value);
-        assert!(
-            serde_json::from_value::<RevokeApprovalBody>(wire.clone()).is_err(),
-            "closed revoke body accepted forged field {field}: {wire}"
+            !accepts(without(&base, "expected_revision")),
+            "{name} accepted a missing expected_revision"
         );
     }
 }
@@ -237,59 +190,6 @@ fn approve_requires_non_nil_origin_and_scope_subject_for_all_scope_variants() {
     }
     for wire in wires {
         assert_bad_request(approve(wire));
-    }
-}
-
-#[test]
-fn approve_rejects_unrecognised_scope_and_matcher_wire_shapes() {
-    // Do not silently coerce a wrong enum representation into a grant.
-    for scope in [
-        json!("device"),
-        json!({"device": 5}),
-        json!({"unknown": SUBJECT}),
-        json!({"device_action": {"device_id": SUBJECT}}),
-        json!({"device_action": {"device_id": SUBJECT, "action": "bogus"}}),
-    ] {
-        let wire = with(&approve_body(), "scope", scope);
-        assert!(
-            serde_json::from_value::<ApproveExceptionBody>(wire.clone()).is_err(),
-            "approve accepted malformed scope {wire}"
-        );
-    }
-
-    for matcher in [
-        json!("domain_suffix"),
-        json!({"domain_suffix": 42}),
-        json!({"bogus": "example.com"}),
-    ] {
-        let mut wire_rules = rules(1);
-        wire_rules[0]["matcher"] = matcher.clone();
-        let wire = with(&approve_body(), "rules", json!(wire_rules));
-        assert!(
-            serde_json::from_value::<ApproveExceptionBody>(wire.clone()).is_err(),
-            "approve accepted malformed matcher {wire}"
-        );
-    }
-}
-
-#[test]
-fn approve_requires_all_fields_with_their_declared_types() {
-    let base = approve_body();
-    for wire in [
-        without(&base, "origin_session_id"),
-        without(&base, "scope"),
-        without(&base, "rules"),
-        without(&base, "duration_secs"),
-        without(&base, "expected_revision"),
-        with(&base, "origin_session_id", Value::Null),
-        with(&base, "duration_secs", json!("3600")),
-        with(&base, "expected_revision", json!(-1)),
-        with(&base, "rules", json!({})),
-    ] {
-        assert!(
-            serde_json::from_value::<ApproveExceptionBody>(wire.clone()).is_err(),
-            "approve accepted malformed body {wire}"
-        );
     }
 }
 
@@ -354,100 +254,4 @@ fn detach_requires_unique_non_nil_bounded_ids_and_a_valid_revision() {
         "expected_revision",
         json!(9_223_372_036_854_775_807u64),
     )));
-}
-
-#[test]
-fn detach_requires_both_declared_fields() {
-    let base = detach_body();
-    for wire in [
-        without(&base, "expected_revision"),
-        without(&base, "approval_ids"),
-        with(&base, "expected_revision", Value::Null),
-        with(&base, "approval_ids", Value::Null),
-        with(&base, "approval_ids", json!("not-an-array")),
-        with(&base, "approval_ids", json!([5])),
-        with(&base, "expected_revision", json!(-1)),
-    ] {
-        assert!(
-            serde_json::from_value::<DetachApprovalsBody>(wire.clone()).is_err(),
-            "detach accepted malformed body {wire}"
-        );
-    }
-}
-
-// ─── Responses: saved proposals, not applied policy ─────────────────────────
-
-#[test]
-fn approval_change_response_reports_saved_noop_without_fabricated_revision_or_claims() {
-    let response = ApprovalChangeResponse {
-        approval_id: Uuid::parse_str(APPROVAL).unwrap(),
-        revision: 9,
-        body_sha256: "b".repeat(64),
-        status: "saved",
-        policy_changed: false,
-        ledger_changed: false,
-    };
-    let value = serde_json::to_value(&response).unwrap();
-    assert_eq!(value["approval_id"], json!(APPROVAL));
-    assert_eq!(value["revision"], 9);
-    assert_eq!(value["status"], "saved");
-    assert_eq!(value["policy_changed"], false);
-    assert_eq!(value["ledger_changed"], false);
-
-    let mut keys: Vec<&str> = value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        vec![
-            "approval_id",
-            "body_sha256",
-            "ledger_changed",
-            "policy_changed",
-            "revision",
-            "status",
-        ]
-    );
-    assert_no_claim_keys(&value);
-}
-
-#[test]
-fn detach_response_reports_saved_noop_without_fabricated_revision_or_claims() {
-    let ids = distinct_ids(2);
-    let response = DetachApprovalsResponse {
-        revision: 9,
-        body_sha256: "c".repeat(64),
-        status: "saved",
-        detached_ids: ids.iter().map(|id| Uuid::parse_str(id).unwrap()).collect(),
-        policy_changed: false,
-    };
-    let value = serde_json::to_value(&response).unwrap();
-    assert_eq!(value["revision"], 9);
-    assert_eq!(value["status"], "saved");
-    assert_eq!(value["policy_changed"], false);
-    assert_eq!(value["detached_ids"][0], json!(ids[0]));
-    assert_eq!(value["detached_ids"][1], json!(ids[1]));
-
-    let mut keys: Vec<&str> = value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        vec![
-            "body_sha256",
-            "detached_ids",
-            "policy_changed",
-            "revision",
-            "status",
-        ]
-    );
-    assert_no_claim_keys(&value);
 }

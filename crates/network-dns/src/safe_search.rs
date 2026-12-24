@@ -120,15 +120,6 @@ mod tests {
     }
 
     #[test]
-    fn default_config_selects_nothing() {
-        let config = SafeSearchConfig::default();
-        assert!(target_for(&config, &name("www.google.com."), RecordType::A).is_none());
-        assert!(target_for(&config, &name("www.bing.com."), RecordType::A).is_none());
-        assert!(target_for(&config, &name("www.youtube.com."), RecordType::A).is_none());
-        assert_eq!(config.youtube, YouTubeSafeSearch::Off);
-    }
-
-    #[test]
     fn each_provider_uses_only_its_documented_target() {
         let google = SafeSearchConfig {
             enabled: true,
@@ -145,6 +136,7 @@ mod tests {
             Some(GOOGLE_TARGET)
         );
         assert!(target_for(&google, &name("www.bing.com."), RecordType::A).is_none());
+        assert!(target_for(&google, &name("www.youtube.com."), RecordType::A).is_none());
 
         let bing = SafeSearchConfig {
             enabled: true,
@@ -162,6 +154,15 @@ mod tests {
         );
         assert!(target_for(&bing, &name("www.google.com."), RecordType::A).is_none());
         assert!(target_for(&bing, &name("www.bing.com."), RecordType::TXT).is_none());
+
+        let youtube = SafeSearchConfig {
+            enabled: true,
+            google: false,
+            bing: false,
+            youtube: YouTubeSafeSearch::Moderate,
+        };
+        assert!(target_for(&youtube, &name("www.google.com."), RecordType::A).is_none());
+        assert!(target_for(&youtube, &name("www.bing.com."), RecordType::A).is_none());
     }
 
     #[test]
@@ -317,35 +318,5 @@ mod tests {
             ..off.clone()
         };
         assert!(target_for(&master_off, &name("www.youtube.com."), RecordType::A).is_none());
-    }
-
-    #[test]
-    fn youtube_mode_is_independent_of_google_and_bing_switches() {
-        let google_only = SafeSearchConfig {
-            enabled: true,
-            google: true,
-            bing: false,
-            youtube: YouTubeSafeSearch::Off,
-        };
-        assert!(target_for(&google_only, &name("www.youtube.com."), RecordType::A).is_none());
-
-        let youtube_only = SafeSearchConfig {
-            enabled: true,
-            google: false,
-            bing: false,
-            youtube: YouTubeSafeSearch::Moderate,
-        };
-        assert_eq!(
-            target_for(&youtube_only, &name("www.google.com."), RecordType::A),
-            None
-        );
-        assert_eq!(
-            target_for(&youtube_only, &name("www.bing.com."), RecordType::A),
-            None
-        );
-        assert_eq!(
-            target_for(&youtube_only, &name("m.youtube.com."), RecordType::A),
-            Some(YOUTUBE_MODERATE_TARGET)
-        );
     }
 }

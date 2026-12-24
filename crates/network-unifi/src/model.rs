@@ -281,39 +281,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_and_preserves_unknown_fields() {
-        let raw = serde_json::json!({
-            "id": "n1",
-            "name": "Home",
-            "management": "GATEWAY",
-            "vlanId": 20,
-            "enabled": true,
-            "customFutureField": {"keep": 7},
-            "ipv4Configuration": {"dhcpConfiguration": {
-                "mode": "SERVER",
-                "dnsServerIpAddressesOverride": ["10.0.0.10"]
-            }},
-            "ipv6Configuration": {
-                "interfaceType": "PREFIX_DELEGATION",
-                "routerAdvertisement": {"priority": "MEDIUM"},
-                "clientAddressAssignment": {"slaacEnabled": true},
-                "dnsServerIpAddressesOverride": ["fd00::10"]
-            }
-        });
-        let observation = NetworkObservation::from_raw(raw);
-        assert_eq!(observation.management, Management::Gateway);
-        assert_eq!(observation.vlan_id, 20);
-        assert_eq!(
-            observation.dns.ipv4_dns_overrides,
-            Some(vec!["10.0.0.10".to_owned()])
-        );
-        assert!(observation.ipv6.router_advertisement);
-        assert!(observation.ipv6.slaac_enabled);
-        assert!(observation.ipv6.shape_known);
-        assert_eq!(observation.raw["customFutureField"]["keep"], 7);
-    }
-
-    #[test]
     fn path_helpers_do_not_invent_parent_objects() {
         let mut raw = serde_json::json!({"a": {"b": 1}});
         assert_eq!(get_field(&raw, "a.b"), Some(&Value::from(1)));

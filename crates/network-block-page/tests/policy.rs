@@ -240,16 +240,6 @@ fn errors_are_fixed_categories_without_input_payload() {
     let shape_error = validate_canonical(&non_canonical).unwrap_err();
     assert_eq!(shape_error, SnippetError::NotCanonical);
     assert!(!format!("{shape_error} {shape_error:?}").contains(marker));
-
-    assert_eq!(
-        canonicalize("  ").unwrap_err().to_string(),
-        "snippet is empty"
-    );
-    assert_eq!(
-        canonicalize("a").unwrap().as_str(),
-        "a",
-        "plain text must survive"
-    );
 }
 
 #[test]

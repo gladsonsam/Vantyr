@@ -352,24 +352,24 @@ async fn issuing_during_revocation_never_leaves_an_active_credential(pool: PgPoo
     .fetch_one(&pool)
     .await
     .unwrap();
-    let mut tasks: Vec<JoinHandle<ApiResult<String>>> = (0..6)
-        .map(|_| {
-            let p = pool.clone();
-            let actor = issued_by;
-            tokio::spawn(async move {
-                super::gateway_service::issue_credential(
-                    &p,
-                    hid,
-                    gid,
-                    actor,
-                    Utc::now() + chrono::Duration::hours(1),
-                    &[super::gateway_auth::COMMAND_HEARTBEAT.to_string()],
-                )
-                .await
-                .map(|(_, secret)| secret)
-            })
+    let issue = || {
+        let p = pool.clone();
+        tokio::spawn(async move {
+            super::gateway_service::issue_credential(
+                &p,
+                hid,
+                gid,
+                issued_by,
+                Utc::now() + chrono::Duration::hours(1),
+                &[super::gateway_auth::COMMAND_HEARTBEAT.to_string()],
+            )
+            .await
+            .map(|(_, secret)| secret)
         })
-        .collect();
+    };
+    // The revoke may win every race, so one credential is certain to exist before it.
+    let before = issue().await.unwrap().unwrap();
+    let mut tasks: Vec<JoinHandle<ApiResult<String>>> = (0..5).map(|_| issue()).collect();
     let revoke_pool = pool.clone();
     tasks.push(tokio::spawn(async move {
         super::gateway_service::revoke_gateway(&revoke_pool, hid, gid)
@@ -388,29 +388,24 @@ async fn issuing_during_revocation_never_leaves_an_active_credential(pool: PgPoo
             .all(|r| matches!(r, Ok(Ok(_)) | Ok(Err(ApiError::NotFound(_))))),
         "unexpected error: {results:?}"
     );
-    let mut issued = 0;
-    for result in results.iter().take(6) {
-        if let Ok(Ok(secret)) = result {
-            issued += 1;
-            let hash = crate::auth::secrets::sha256_hex_bytes(secret.as_bytes());
-            let id: Uuid = sqlx::query_scalar(
-                "SELECT id FROM network_gateway_credentials WHERE secret_hash = $1",
-            )
-            .bind(hash)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            let bearer = super::gateway_auth::format_bearer(id, secret);
-            assert!(
-                heartbeat(&pool, &bearer, hid, gid, caps(10)).await.is_err(),
-                "a credential issued before revocation must be revoked with its gateway"
-            );
-        }
+    let raced = results
+        .iter()
+        .take(5)
+        .filter_map(|r| r.as_ref().ok()?.as_ref().ok());
+    for secret in std::iter::once(&before).chain(raced) {
+        let hash = crate::auth::secrets::sha256_hex_bytes(secret.as_bytes());
+        let id: Uuid =
+            sqlx::query_scalar("SELECT id FROM network_gateway_credentials WHERE secret_hash = $1")
+                .bind(hash)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let bearer = super::gateway_auth::format_bearer(id, secret);
+        assert!(
+            heartbeat(&pool, &bearer, hid, gid, caps(10)).await.is_err(),
+            "a credential issued before revocation must be revoked with its gateway"
+        );
     }
-    assert!(
-        issued >= 1,
-        "at least one credential must be issued before revoke"
-    );
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM network_gateway_credentials WHERE gateway_id = $1 AND revoked_at IS NULL",
     )

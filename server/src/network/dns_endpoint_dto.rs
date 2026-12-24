@@ -83,14 +83,6 @@ impl Transport {
     pub fn parse(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.as_str() == raw)
     }
-
-    #[cfg(test)]
-    pub const fn is_encrypted(self) -> bool {
-        matches!(
-            self,
-            Transport::Dot | Transport::Doh | Transport::Doq | Transport::H3
-        )
-    }
 }
 
 /// One real listener as reported by the authenticated worker. All four fields

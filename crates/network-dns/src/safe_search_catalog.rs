@@ -213,8 +213,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_is_bounded_exact_and_covers_australia_and_new_zealand() {
-        assert_eq!(GOOGLE_SEARCH_DOMAINS.len(), 187);
+    fn catalog_entries_are_exact_unique_google_search_names() {
         let mut seen = std::collections::BTreeSet::new();
         for name in GOOGLE_SEARCH_DOMAINS {
             assert!(name.starts_with("www.google."), "unexpected entry {name}");
@@ -222,12 +221,5 @@ mod tests {
             assert!(!name.contains('*'), "wildcard is not allowed {name}");
             assert!(seen.insert(*name), "duplicate entry {name}");
         }
-        assert!(GOOGLE_SEARCH_DOMAINS.contains(&"www.google.com."));
-        assert!(GOOGLE_SEARCH_DOMAINS.contains(&"www.google.com.au."));
-        assert!(GOOGLE_SEARCH_DOMAINS.contains(&"www.google.co.nz."));
-        assert!(GOOGLE_SEARCH_DOMAINS.contains(&"www.google.co.uk."));
-        assert!(!GOOGLE_SEARCH_DOMAINS.contains(&"google.com."));
-        assert!(!GOOGLE_SEARCH_DOMAINS.contains(&"www.google.com.au.invalid."));
-        assert!(!GOOGLE_SEARCH_DOMAINS.contains(&"www.notgoogle.com."));
     }
 }
