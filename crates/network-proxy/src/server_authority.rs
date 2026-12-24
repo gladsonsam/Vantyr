@@ -205,6 +205,9 @@ impl HttpBridge {
     }
 
     fn build_client(deadline: Duration, max_calls: usize, tls_config: TlsClientConfig) -> Self {
+        // Built together with the server, rustls has two providers and panics on
+        // the first HTTPS call unless one is chosen.
+        crate::inspection::install_crypto_provider();
         // TCP to the configured origin only: Rama would otherwise add an
         // HTTP/3 route and follow HTTPS records or Alt-Svc to other hosts.
         let client = EasyHttpConnectorBuilder::new(WeakScope::detached())
@@ -732,24 +735,6 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(!stale.fresh());
-
-        // The fail-closed predicate reads the same publication point.
-        let current: Arc<Mutex<Option<AuthoritySnapshot>>> = Arc::new(Mutex::new(None));
-        let gate = {
-            let current = Arc::clone(&current);
-            Arc::new(move || {
-                current
-                    .lock()
-                    .ok()
-                    .and_then(|value| value.as_ref().map(AuthoritySnapshot::fresh))
-                    .unwrap_or(false)
-            }) as Arc<dyn Fn() -> bool + Send + Sync>
-        };
-        assert!(!gate(), "a worker that never synced must fail closed");
-        *current.lock().unwrap() = Some(snapshot);
-        assert!(gate());
-        *current.lock().unwrap() = Some(stale);
-        assert!(!gate());
     }
 
     /// A minimal loopback HTTP/1 responder whose JSON body can be swapped
@@ -824,8 +809,11 @@ mod tests {
         )
         .unwrap();
         let source = authority.snapshot_source();
+        let fresh = authority.fresh_gate();
 
+        assert!(!fresh(), "a worker that never synced must fail closed");
         assert_eq!(authority.sync().await.unwrap(), 1);
+        assert!(fresh());
         let first = source().expect("a successful sync publishes a generation");
         assert_eq!(first.assignments.len(), 1);
 
