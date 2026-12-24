@@ -47,6 +47,9 @@ enigo = "0.6.1"
 # ── Clipboard ─────────────────────────────────────────────────────────────────
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 
+# ── XML escaping for Windows notifications (the crate is imported as `xml`) ───
+xml-rs = "1.0.0"
+
 # ── Wire protocol shared with the server (in-repo, no OS-specific deps) ───────
 vantyr-protocol = { path = "../protocol" }
 
