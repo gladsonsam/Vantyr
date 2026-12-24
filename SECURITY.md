@@ -43,10 +43,10 @@ Please **do not** include real screen captures, keystrokes, credentials, tokens,
 
 ## Deployment hardening (operators)
 
-The server supports common production patterns; see **`.env.example`** in the repository (copy to `.env`) and the wiki ([Configuration](https://github.com/gladsonsam/Vantyr/wiki/Configuration), [Environment template](https://github.com/gladsonsam/Vantyr/wiki/Environment-template)).
+The server supports common production patterns; see **`.env.example`** in the repository (copy to `.env`) and the [Configuration](https://github.com/gladsonsam/Vantyr/wiki/Configuration) and [Security](https://github.com/gladsonsam/Vantyr/wiki/Security) pages of the wiki.
 
 - **TLS**: Terminate HTTPS in a reverse proxy; keep `ENFORCE_HTTPS=true` and forward `X-Forwarded-Proto: https` (or `wss` for WebSocket upgrades).
-- **Secrets**: Prefer `DATABASE_URL_FILE`, `ADMIN_PASSWORD_FILE`, `AGENT_SECRET_FILE`, etc., instead of embedding secrets in the environment.
+- **Secrets**: Prefer `DATABASE_URL_FILE`, `ADMIN_PASSWORD_FILE`, etc., instead of embedding secrets in the environment.
 - **Rate limiting**: Optional `API_RATE_LIMIT_PER_SECOND` limits authenticated `/api/`* traffic per client IP (useful when the dashboard is exposed).
 - **Audit trail**: Sensitive dashboard actions are recorded in the audit log (viewable in the Activity log UI and via `/api/audit`).
 - **Observability**: `GET /metrics` (Prometheus), `GET /healthz` (liveness), `GET /readyz` (DB readiness), structured logs via `LOG_JSON=true`.
